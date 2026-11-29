@@ -79,7 +79,13 @@ struct ControlMapConfig{T<:AbstractFloat}
     lower::T
     upper::T
     scale::T
+    model::Symbol             # [inversion] node_model: :value (STiC's depth_model = 0) or :correction (SIR/NICOLE)
+    interpolation::Symbol     # [inversion] node_interpolation: :hermite (STiC's depth_interpolation = 2) or :linear
 end
+
+"""Positional form without the node model: corrections, linear in depth (the code's behaviour before STiC's model)."""
+ControlMapConfig(variable::Symbol,nodes::Vector{T},kind::Symbol,control_nx::Int,control_ny::Int,lower::T,upper::T,scale::T) where {T<:AbstractFloat} =
+    ControlMapConfig(variable,nodes,kind,control_nx,control_ny,lower,upper,scale,:correction,:linear)
 
 """Legacy positional form: nodes on log10tau500."""
 ControlMapConfig(variable::Symbol,nodes::Vector{T},control_nx::Int,control_ny::Int,lower::T,upper::T,scale::T) where {T<:AbstractFloat} =
@@ -159,7 +165,7 @@ function _controls_in_code_sign(controls,vz_positive)
     vz_positive===:up && return controls
     map(controls) do c
         c.variable===:vz || return c
-        ControlMapConfig(c.variable,c.nodes,c.kind,c.control_nx,c.control_ny,-c.upper,-c.lower,c.scale)
+        ControlMapConfig(c.variable,c.nodes,c.kind,c.control_nx,c.control_ny,-c.upper,-c.lower,c.scale,c.model,c.interpolation)
     end
 end
 
@@ -246,8 +252,20 @@ end
 
 const _NODE_KEYS = Dict(:z_m=>"z_nodes_m",:log10tau500=>"log_tau_nodes",:log10m=>"log_m_nodes")
 
+# [inversion] node_model / node_interpolation. The default is STiC's: the node values are the model (depth_model = 0),
+# a cubic Hermite in depth (depth_interpolation = 2), nothing of the start atmosphere kept but the initial node values.
+const _NODE_MODELS = Dict("value"=>:value,"correction"=>:correction)
+
 function _controls(section,vertical_coordinate::Symbol=:log10tau500)
     key=_NODE_KEYS[vertical_coordinate]
+    model_name=lowercase(String(get(section,"node_model","value")))
+    haskey(_NODE_MODELS,model_name) || throw(ArgumentError("inversion.node_model must be \"value\" or \"correction\""))
+    model=_NODE_MODELS[model_name]
+    interpolation=Symbol(lowercase(String(get(section,"node_interpolation",model===:value ? "hermite" : "linear"))))
+    interpolation in NODE_INTERPOLATIONS || throw(ArgumentError(
+        "inversion.node_interpolation must be one of $(join(NODE_INTERPOLATIONS,", "))"))
+    model===:correction && interpolation!==:linear && throw(ArgumentError(
+        "inversion.node_model = \"correction\" supports node_interpolation = \"linear\" only"))
     raw_controls=get(section,"controls",Any[])
     isempty(raw_controls) && throw(ArgumentError("at least one [[inversion.controls]] entry is required"))
     controls=ControlMapConfig{Float64}[]
@@ -275,7 +293,7 @@ function _controls(section,vertical_coordinate::Symbol=:log10tau500)
         scale>0 || throw(ArgumentError("inversion.controls[$i] scale must be positive"))
         variable===:temperature && lower<=0 && throw(ArgumentError("temperature lower bound must be positive"))
         variable===:vturb && lower<0 && throw(ArgumentError("vturb lower bound must be non-negative"))
-        push!(controls,ControlMapConfig(variable,nodes,vertical_coordinate,nx,ny,lower,upper,scale))
+        push!(controls,ControlMapConfig(variable,nodes,vertical_coordinate,nx,ny,lower,upper,scale,model,interpolation))
     end
     variables=getfield.(controls,:variable)
     length(unique(variables))==length(variables) || throw(ArgumentError("inversion control variables must be unique"))
@@ -307,6 +325,7 @@ function _lbfgs_solver(section)
         armijo_coefficient=Float64(get(section,"armijo_coefficient",1e-4)),
         maximum_line_search_trials=Int(get(section,"maximum_line_search_trials",20)),
         reset_history=Bool(get(section,"reset_history",true)),
+        active_set_tolerance=Float64(get(section,"active_set_tolerance",1e-3)),
         maximum_forward_evaluations=Int(get(section,"maximum_forward_evaluations",typemax(Int))),
         curvature_tolerance=Float64(get(section,"curvature_tolerance",1e-10)),
         checkpoint_every=Int(get(section,"checkpoint_every",1)),
@@ -359,7 +378,8 @@ end
 function build_control_layout(atmosphere::Atmosphere3D{T},configs::AbstractVector{ControlMapConfig{T}}) where T
     specs=ControlMapSpec{T}[]
     for config in configs
-        field=_sample_control_field(atmosphere,config)
+        f=_sample_control_field(atmosphere,config)      # STiC's compress: the start sampled linearly at the nodes
+        field=NodeField(f.values,f.nodes,f.kind,config.interpolation)
         push!(specs,ControlMapSpec(config.variable,field;lower=config.lower,upper=config.upper,scale=config.scale))
     end
     ControlMapLayout(specs)
@@ -591,11 +611,12 @@ function load_config(path::AbstractString)
 end
 
 const _POPULATION_MESH_KEYS=("enabled","bottom_m","top_m","spacing_m","uniform_top_m","stretch","max_spacing_m","nabla","corona_temperature_k","corona_transition_m",
-    "heights_m","refinement","min_spacing_m","growth","lnT_step","log_ne_step","log_rho_step","velocity_step_m_s","extend")
+    "heights_m","refinement","min_spacing_m","growth","lnT_step","log_ne_step","log_rho_step","velocity_step_m_s","extend","interpolation")
 
 """`[population.mesh]`: the height mesh FFNO runs on, on every axis and in both modes, unless `enabled = false` feeds FFNO the native grid.
 `refinement = "adaptive"` (the default) builds it from each atmosphere (`adaptive_population_mesh`; `extend = false` keeps it
-within the columns' own heights); `"fixed"` is the generated mesh, or `heights_m` when given (then fixed is the default)."""
+within the columns' own heights); `"fixed"` is the generated mesh, or `heights_m` when given (then fixed is the default).
+`interpolation = "cubic"` maps column <-> mesh with natural cubic splines in z (default `"linear"`)."""
 function _population_mesh(raw,vertical_coordinate,has_table=true)
     unknown=setdiff(collect(keys(raw)),["mesh","given"])
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [population]: $(join(sort(unknown),", "))"))
@@ -607,12 +628,14 @@ function _population_mesh(raw,vertical_coordinate,has_table=true)
     has_table || throw(ArgumentError("[population.mesh] extends the columns through the EOS table: set [equilibrium] eos_table_file, or [population.mesh] enabled = false"))
     refinement=String(get(mesh,"refinement",haskey(mesh,"heights_m") ? "fixed" : "adaptive"))
     refinement in ("fixed","adaptive") || throw(ArgumentError("[population.mesh] refinement must be \"fixed\" or \"adaptive\", got \"$refinement\""))
+    interpolation=String(get(mesh,"interpolation","linear"))
+    interpolation in ("linear","cubic") || throw(ArgumentError("[population.mesh] interpolation must be \"linear\" or \"cubic\", got \"$interpolation\""))
     PopulationMeshConfig(;corona_temperature_k=1.0e6,adaptive=refinement=="adaptive",
         heights_m=Float64.(get(mesh,"heights_m",Float64[])),
-        extend=Bool(get(mesh,"extend",true)),
+        extend=Bool(get(mesh,"extend",true)),interpolation=Symbol(interpolation),
         # adaptive: up to 200 km where every column is smooth (FALC: 204 heights, the 452-height fixed mesh's accuracy)
         max_spacing_m=Float64(get(mesh,"max_spacing_m",refinement=="adaptive" ? 2.0e5 : 1.0e5)),
-        (Symbol(k)=>Float64(v) for (k,v) in mesh if !(k in ("enabled","refinement","heights_m","extend","max_spacing_m")))...)
+        (Symbol(k)=>Float64(v) for (k,v) in mesh if !(k in ("enabled","refinement","heights_m","extend","max_spacing_m","interpolation")))...)
 end
 
 function dry_run_summary(config::RunConfig)

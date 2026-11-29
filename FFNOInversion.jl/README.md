@@ -381,6 +381,7 @@ for them σ and α must be given or Unsöld is used.
 | `nabla` | 0.13 | d ln T / d ln P of the extension below a column's bottom |
 | `corona_temperature_k` | 1 MK | temperature of the corona above a column's top; 0 holds the top values instead |
 | `corona_transition_m` | 240 km | height over which the corona reaches that temperature |
+| `interpolation` | `"linear"` | column <-> mesh inside the column: `"linear"`, or `"cubic"` (natural cubic splines in z of ln T, v, log nₑ, log ρ and back of ln n). Linear has a kink in the objective wherever a column point crosses a mesh height, where L-BFGS can stall; cubic is smooth |
 
 The defaults lie inside the range of the training grids. See [Population mesh](#population-mesh). `PopulationMeshConfig()` called
 directly in Julia still builds the fixed mesh; only configurations read from TOML default to the adaptive one.
@@ -473,6 +474,11 @@ full recovered atmosphere, independent of the chi-square weights (ADR-007).
 
 ### `[inversion]` controls
 
+`node_model = "value"` (default, STiC's `depth_model = 0`): the node values are the model, interpolated in depth with
+`node_interpolation = "hermite"` (default for value; STiC's cubic Hermite, `depth_interpolation = 2`) or `"linear"`,
+constant outside the node range; the start atmosphere gives only the initial node values. `node_model = "correction"`:
+corrections at the nodes, linear in depth, added to the start atmosphere.
+
 Repeat `[[inversion.controls]]` for each inverted variable:
 
 | Key | Meaning |
@@ -480,7 +486,7 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 | `variable` | `temperature`, `vx`, `vy`, `vz`, `vlos` (alias of `vz`), `vturb`, `Bx`, `By`, `Bz` |
 | `log_tau_nodes` or `z_nodes_m` | vertical node positions (must match the native coordinate) |
 | `control_nx`, `control_ny` | coarse horizontal control-map size |
-| `lower`, `upper` | physical bounds of the full field |
+| `lower`, `upper` | physical bounds of the full field (points carried past them are held at the bound) |
 | `scale` | unit scaling of this variable's parameters |
 
 ### `[solver]`
@@ -489,7 +495,9 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 `history_length`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance`,
 `initial_step`, `backtracking_factor`, `armijo_coefficient`,
 `maximum_line_search_trials`, `maximum_forward_evaluations`, `curvature_tolerance`,
-`checkpoint_every`, `checkpoint_path`, and the stop and resume keys below.
+`checkpoint_every`, `checkpoint_path`, `active_set_tolerance` (default 1e-3 in scaled units: a parameter this close to
+a bound with the gradient pushing it out is held at the bound when the direction is formed, Bertsekas' ε-active set;
+0 is the old rule), and the stop and resume keys below.
 
 | Key | Meaning |
 |---|---|

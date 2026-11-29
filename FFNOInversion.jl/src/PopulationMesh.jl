@@ -10,13 +10,14 @@ outside that: H n2 is ~100x off in the chromosphere with the simulation's own T,
 `MeshPopulationModel` maps each column from its log-tau points (HSE heights `z`) onto a mesh, calls the wrapped model
 there and interpolates the populations back. The mesh is by default adaptive (`adaptive_population_mesh`: as fine as
 the atmosphere's features need, from `bottom_m` to `top_m`), or fixed (`population_mesh`, or `heights_m`):
-  * inside the column: log T, log ne, log rho log-linear in z, velocities linear;
+  * inside the column: log T, log ne, log rho log-linear in z, velocities linear (`interpolation = :cubic`: natural cubic
+    splines in z of the same variables, C2, so that a column point crossing a mesh height leaves the objective smooth);
   * above its top: a transition region (ln T linear in z) to `corona_temperature_k` over `corona_transition_m`, then that
     temperature, hydrostatic from the column's top, rho and ne from the HSEMHS EOS table, velocities held; a column already
     hotter keeps its temperature (`corona_temperature_k` = 0: the top values held);
   * below its bottom (log tau500 ~ 1.4, 0.1-0.3 Mm deep): hydrostatic equilibrium with d ln T/d ln P = `nabla`
     (the near-adiabatic convection zone), rho and ne from the HSEMHS EOS table, velocities held;
-  * back: populations log-linear in z.
+  * back: populations log-linear in z (`:cubic`: ln n a natural cubic spline in z over the mesh).
 The VJP is the transpose of these maps and the JVP their tangent map (finite differences for the three bottom
 values of the deep extension in both).
 
@@ -45,9 +46,10 @@ struct PopulationMeshConfig{T<:AbstractFloat}
     log_rho_step::T
     velocity_step_m_s::T
     extend::Bool                  # adaptive: from bottom_m to top_m; false: only between the columns' own lowest and highest point
+    interpolation::Symbol         # column <-> mesh inside the column: :linear, or :cubic (natural cubic splines in z)
     function PopulationMeshConfig{T}(bottom_m,top_m,spacing_m,uniform_top_m,stretch,max_spacing_m,nabla,corona_temperature_k,
             corona_transition_m,heights_m=T[],adaptive=false,min_spacing_m=1.0e4,growth=1.2,lnT_step=0.05,log_ne_step=0.1,
-            log_rho_step=0.1,velocity_step_m_s=1.0e3,extend=true) where T
+            log_rho_step=0.1,velocity_step_m_s=1.0e3,extend=true,interpolation=:linear) where T
         bottom_m<uniform_top_m<=top_m || throw(ArgumentError("population mesh needs bottom_m < uniform_top_m <= top_m"))
         0<spacing_m<=max_spacing_m || throw(ArgumentError("population mesh needs 0 < spacing_m <= max_spacing_m"))
         stretch>=1 || throw(ArgumentError("population mesh stretch must be >= 1"))
@@ -60,21 +62,25 @@ struct PopulationMeshConfig{T<:AbstractFloat}
         0<min_spacing_m<=max_spacing_m || throw(ArgumentError("population mesh needs 0 < min_spacing_m <= max_spacing_m"))
         growth>1 || throw(ArgumentError("population mesh growth must be > 1"))
         min(lnT_step,log_ne_step,log_rho_step,velocity_step_m_s)>0 || throw(ArgumentError("population mesh refinement steps must be positive"))
+        interpolation in (:linear,:cubic) || throw(ArgumentError("population mesh interpolation must be :linear or :cubic"))
         new{T}(bottom_m,top_m,spacing_m,uniform_top_m,stretch,max_spacing_m,nabla,corona_temperature_k,corona_transition_m,
-            T.(heights_m),adaptive,min_spacing_m,growth,lnT_step,log_ne_step,log_rho_step,velocity_step_m_s,extend)
+            T.(heights_m),adaptive,min_spacing_m,growth,lnT_step,log_ne_step,log_rho_step,velocity_step_m_s,extend,interpolation)
     end
 end
 """Defaults inside the range of the training grids (bottoms -1 to -2.5 Mm, spacing 12-30 km stretching to
 100-160 km in the corona, tops up to 14.4 Mm). `heights_m` gives the mesh outright; `adaptive = true` builds it from
 each atmosphere (`adaptive_population_mesh`) between the same `bottom_m` and `top_m`, with spacings from `min_spacing_m`
 to `max_spacing_m`; with `extend = false` only between the columns' own lowest and highest point (no corona or deep
-extension)."""
+extension). `interpolation = :cubic` maps column <-> mesh with natural cubic splines in z instead of linearly: the
+objective then stays smooth when a column point crosses a mesh height (linear: a kink there, where L-BFGS can stall)."""
 PopulationMeshConfig(;bottom_m=-1.0e6,top_m=1.4e7,spacing_m=2.0e4,uniform_top_m=4.5e6,stretch=1.01,
     max_spacing_m=1.0e5,nabla=0.13,corona_temperature_k=0.0,corona_transition_m=2.4e5,heights_m=Float64[],adaptive=false,
-    min_spacing_m=1.0e4,growth=1.2,lnT_step=0.05,log_ne_step=0.1,log_rho_step=0.1,velocity_step_m_s=1.0e3,extend=true)=
+    min_spacing_m=1.0e4,growth=1.2,lnT_step=0.05,log_ne_step=0.1,log_rho_step=0.1,velocity_step_m_s=1.0e3,extend=true,
+    interpolation=:linear)=
     PopulationMeshConfig{Float64}(Float64.((bottom_m,top_m,spacing_m,uniform_top_m,stretch,max_spacing_m,nabla,
         corona_temperature_k,corona_transition_m))...,Float64.(heights_m),Bool(adaptive),
-        Float64.((min_spacing_m,growth,lnT_step,log_ne_step,log_rho_step,velocity_step_m_s))...,Bool(extend))
+        Float64.((min_spacing_m,growth,lnT_step,log_ne_step,log_rho_step,velocity_step_m_s))...,Bool(extend),
+        Symbol(interpolation))
 
 """Mesh heights [m], top first: `heights_m` when given; otherwise `spacing_m` up to `uniform_top_m`, then growing by
 `stretch` per point up to `max_spacing_m`. An adaptive mesh starts as this one and is replaced at each prediction."""
@@ -101,12 +107,14 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     corona_temperature::Float64
     corona_transition::Float64
     adaptive::Union{Nothing,PopulationMeshConfig}   # set: the mesh follows each atmosphere (adaptive_population_mesh)
+    interpolation::Symbol     # column <-> mesh: :linear or :cubic (PopulationMeshConfig)
 end
 function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false)
     gravity>0 || throw(ArgumentError("population mesh gravity must be positive"))
     config.adaptive || _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,nothing,native_z,
-        Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing)
+        Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
+        config.interpolation)
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
@@ -182,15 +190,90 @@ function _mesh_locate(zc,zeta,k)
     :inside,k,(zc[k]-zeta)/(zc[k]-zc[k+1])
 end
 
+# Natural cubic splines (`interpolation = :cubic`) through the points (x[i], Y[c,i]), x strictly monotone in either order.
+# On [x_k, x_{k+1}] with h = x_{k+1} - x_k, B = (zeta - x_k)/h (the w of _mesh_locate, the u of _mesh_bracket), A = 1 - B:
+#   s_c(zeta) = A Y[c,k] + B Y[c,k+1] + ((A^3 - A) M[c,k] + (B^3 - B) M[c,k+1]) h^2/6,
+# the second derivatives M from h_{i-1} M_{i-1} + 2(h_{i-1} + h_i) M_i + h_i M_{i+1} = 6(d_i - d_{i-1}),
+# d_i = (Y[c,i+1] - Y[c,i])/h_i, M_1 = M_n = 0. Linear in Y, C2 in zeta, and smooth in x also when a knot crosses zeta.
+
+"""Solve the (symmetric, tridiagonal) spline system for `M[:,2:n-1]` from the right-hand sides `R[:,2:n-1]`; M_1 = M_n = 0."""
+function _spline_solve!(M,x,R)
+    n=length(x); C=size(R,1); fill!(M,zero(eltype(M))); n<=2 && return M
+    cp=zeros(n); dp=zeros(C,n)
+    for i in 2:n-1
+        lo=x[i]-x[i-1]; hi=x[i+1]-x[i]; den=2(lo+hi)-(i>2 ? lo*cp[i-1] : 0.0)
+        for c in 1:C; dp[c,i]=(R[c,i]-(i>2 ? lo*dp[c,i-1] : 0.0))/den; end
+        cp[i]=hi/den
+    end
+    for c in 1:C; M[c,n-1]=dp[c,n-1]; end
+    for i in n-2:-1:2, c in 1:C; M[c,i]=dp[c,i]-cp[i]*M[c,i+1]; end
+    M
+end
+
+"""Second derivatives M (C, n) of the natural cubic splines through Y (C, n) at the knots x."""
+function _spline_second(x,Y)
+    n=length(x); C=size(Y,1); R=zeros(C,n)
+    for i in 2:n-1, c in 1:C
+        R[c,i]=6*((Y[c,i+1]-Y[c,i])/(x[i+1]-x[i])-(Y[c,i]-Y[c,i-1])/(x[i]-x[i-1]))
+    end
+    _spline_solve!(zeros(C,n),x,R)
+end
+
+"""Spline c on [x_k, x_{k+1}] at weight B."""
+function _spline_value(x,Y,M,c,k,B)
+    A=1-B; h=x[k+1]-x[k]
+    A*Y[c,k]+B*Y[c,k+1]+((A^3-A)*M[c,k]+(B^3-B)*M[c,k+1])*h^2/6
+end
+
+"""d s_c / d zeta on [x_k, x_{k+1}] at weight B."""
+function _spline_slope(x,Y,M,c,k,B)
+    A=1-B; h=x[k+1]-x[k]
+    (Y[c,k+1]-Y[c,k])/h+((3B^2-1)*M[c,k+1]-(3A^2-1)*M[c,k])*h/6
+end
+
+"""Transpose of spline evaluations: for the cotangents G[c] of s_c at the points (k, B, G) of `points`, adds the
+derivatives in Y to `Ybar` (C, n) and, unless `xbar` is nothing, those in the knots x to `xbar` (n)."""
+function _spline_vjp!(Ybar,xbar,x,Y,M,points)
+    n=length(x); C=size(Y,1); Mbar=zeros(C,n)
+    for (k,B,G) in points
+        A=1-B; h=x[k+1]-x[k]
+        for c in 1:C
+            g=G[c]; iszero(g) && continue
+            Ybar[c,k]+=g*A; Ybar[c,k+1]+=g*B
+            Mbar[c,k]+=g*(A^3-A)*h^2/6; Mbar[c,k+1]+=g*(B^3-B)*h^2/6
+            if xbar!==nothing                 # A = (x_{k+1} - zeta)/h: dA/dx_k = A/h, dA/dx_{k+1} = B/h; h^2 explicitly
+                sA=Y[c,k]-Y[c,k+1]+((3A^2-1)*M[c,k]-(3B^2-1)*M[c,k+1])*h^2/6
+                sh=((A^3-A)*M[c,k]+(B^3-B)*M[c,k+1])*h/3
+                xbar[k]+=g*(sA*A/h-sh); xbar[k+1]+=g*(sA*B/h+sh)
+            end
+        end
+    end
+    n<=2 && return Ybar
+    lambda=_spline_solve!(zeros(C,n),x,Mbar)           # M = T^-1 R: Rbar = T^-1 Mbar, Tbar = -lambda M'
+    for i in 1:n-1
+        h=x[i+1]-x[i]; hbar=0.0
+        for c in 1:C
+            d=(Y[c,i+1]-Y[c,i])/h; dbar=6*(lambda[c,i]-lambda[c,i+1])
+            Ybar[c,i+1]+=dbar/h; Ybar[c,i]-=dbar/h
+            hbar-=dbar*d/h+2lambda[c,i]*M[c,i]+2lambda[c,i+1]*M[c,i+1]+lambda[c,i]*M[c,i+1]+lambda[c,i+1]*M[c,i]
+        end
+        xbar===nothing || (xbar[i+1]+=hbar; xbar[i]-=hbar)
+    end
+    Ybar
+end
+
 """Mesh features `(6, nmesh)` (T, vx, vy, vz, log10 ne, log10 rho) of column (x, y)."""
 function _mesh_column!(f,model,atmosphere,x,y,mesh=model.mesh)
     a=_mesh_column_variables(atmosphere,x,y); zc=@view atmosphere.z[:,x,y]
+    cubic=model.interpolation===:cubic; M=cubic ? _spline_second(zc,a) : nothing
     k=1; deep=Int[]; top=Int[]
     for m in eachindex(mesh)
         kind,k,w=_mesh_locate(zc,mesh[m],k)
         kind===:deep && (push!(deep,m); continue)
         kind===:top && model.corona_temperature>0 && mesh[m]>zc[1] && (push!(top,m); continue)
-        for c in 1:6; f[c,m]=kind===:top ? a[c,1] : (1-w)*a[c,k]+w*a[c,k+1]; end
+        for c in 1:6
+            f[c,m]=kind===:top ? a[c,1] : cubic ? _spline_value(zc,a,M,c,k,w) : (1-w)*a[c,k]+w*a[c,k+1]
+        end
         f[1,m]=exp(f[1,m])
     end
     if !isempty(top)
@@ -349,15 +432,26 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
     f=_mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(out,4)
     pm=_mesh_predict!(model,atmosphere,f,T,levels)
+    cubic=model.interpolation===:cubic; mesh=model.mesh
     Threads.@threads for x in 1:nx
-        for y in 1:ny, k in 1:nz
-            j0,j1,u=_mesh_bracket(model.mesh,atmosphere.z[k,x,y])
-            for l in 1:levels
-                out[k,x,y,l]=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
+        for y in 1:ny
+            L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
+            for k in 1:nz
+                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                for l in 1:levels
+                    out[k,x,y,l]=cubic && j0!=j1 ? exp(_spline_value(mesh,L,M,l,j0,u)) :
+                        exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
+                end
             end
         end
     end
     out
+end
+
+"""ln of the mesh populations of column (x, y), (levels, nmesh), and their spline second derivatives."""
+function _mesh_log_spline(mesh,pm,x,y)
+    L=[log(Float64(pm[j,x,y,l])) for l in axes(pm,4), j in eachindex(mesh)]
+    L,_spline_second(mesh,L)
 end
 
 function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,3},model::MeshPopulationModel,
@@ -371,12 +465,30 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
     pm_bar=zeros(T,nm,nx,ny,levels)
     Threads.@threads for x in 1:nx
-        for y in 1:ny, k in 1:nz
-            zk=atmosphere.z[k,x,y]; j0,j1,u=_mesh_bracket(mesh,zk)
-            for l in 1:levels
-                p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l])); g=population_bar[k,x,y,l]*p
-                pm_bar[j0,x,y,l]+=g*(1-u)/pm[j0,x,y,l]; pm_bar[j1,x,y,l]+=g*u/pm[j1,x,y,l]
-                j0!=j1 && (z_bar[k,x,y]-=g*(log(pm[j1,x,y,l])-log(pm[j0,x,y,l]))/(mesh[j0]-mesh[j1]))
+        if model.interpolation===:cubic          # ln p(z_k) = s_l(z_k), the spline through ln pm over the mesh
+            for y in 1:ny
+                L,M=_mesh_log_spline(mesh,pm,x,y); points=Tuple{Int,Float64,Vector{Float64}}[]
+                for k in 1:nz
+                    j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                    if j0==j1
+                        for l in 1:levels; pm_bar[j0,x,y,l]+=population_bar[k,x,y,l]; end
+                        continue
+                    end
+                    G=[population_bar[k,x,y,l]*exp(_spline_value(mesh,L,M,l,j0,u)) for l in 1:levels]
+                    z_bar[k,x,y]+=sum(G[l]*_spline_slope(mesh,L,M,l,j0,u) for l in 1:levels)
+                    push!(points,(j0,u,G))
+                end
+                Lbar=_spline_vjp!(zeros(levels,nm),nothing,mesh,L,M,points)
+                for l in 1:levels, j in 1:nm; pm_bar[j,x,y,l]+=Lbar[l,j]/pm[j,x,y,l]; end
+            end
+        else
+            for y in 1:ny, k in 1:nz
+                zk=atmosphere.z[k,x,y]; j0,j1,u=_mesh_bracket(mesh,zk)
+                for l in 1:levels
+                    p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l])); g=population_bar[k,x,y,l]*p
+                    pm_bar[j0,x,y,l]+=g*(1-u)/pm[j0,x,y,l]; pm_bar[j1,x,y,l]+=g*u/pm[j1,x,y,l]
+                    j0!=j1 && (z_bar[k,x,y]-=g*(log(pm[j1,x,y,l])-log(pm[j0,x,y,l]))/(mesh[j0]-mesh[j1]))
+                end
             end
         end
     end
@@ -463,13 +575,24 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     else
         population_jvp!(pm_dot,model.inner,_mesh_atmosphere(model,atmosphere,f),fm_dot)
     end
-    # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1], heights fixed
+    # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
+    cubic=model.interpolation===:cubic
     Threads.@threads for x in 1:nx
-        for y in 1:ny, k in 1:nz
-            j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
-            for l in 1:levels
-                p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
-                population_dot[k,x,y,l]=p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l])
+        for y in 1:ny
+            if cubic
+                L,M=_mesh_log_spline(mesh,pm,x,y)
+                Ld=[Float64(pm_dot[j,x,y,l]/pm[j,x,y,l]) for l in 1:levels, j in 1:nm]; Md=_spline_second(mesh,Ld)
+            end
+            for k in 1:nz
+                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                for l in 1:levels
+                    population_dot[k,x,y,l]=if cubic && j0!=j1
+                        exp(_spline_value(mesh,L,M,l,j0,u))*_spline_value(mesh,Ld,Md,l,j0,u)
+                    else
+                        p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
+                        p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l])
+                    end
+                end
             end
         end
     end
@@ -481,12 +604,16 @@ mesh-feature tangents `out` (6, nmesh)."""
 function _mesh_column_jvp!(out,model,atmosphere,x,y,f,fd)
     zc=@view atmosphere.z[:,x,y]; mesh=model.mesh; nz=length(zc)
     ad(c,k)=c==1 ? fd[1,k]/atmosphere.temperature[k,x,y] : fd[c,k]      # tangents of (ln T, v, log10 ne, log10 rho)
+    cubic=model.interpolation===:cubic                                    # the spline is linear in the values
+    D=cubic ? [ad(c,k) for c in 1:6, k in 1:nz] : nothing; MD=cubic ? _spline_second(zc,D) : nothing
     k=1; deep=Int[]; top=Int[]
     for m in eachindex(mesh)
         kind,k,w=_mesh_locate(zc,mesh[m],k)
         kind===:deep && (push!(deep,m); continue)
         kind===:top && model.corona_temperature>0 && mesh[m]>zc[1] && (push!(top,m); continue)
-        for c in 1:6; out[c,m]=kind===:top ? ad(c,1) : (1-w)*ad(c,k)+w*ad(c,k+1); end
+        for c in 1:6
+            out[c,m]=kind===:top ? ad(c,1) : cubic ? _spline_value(zc,D,MD,c,k,w) : (1-w)*ad(c,k)+w*ad(c,k+1)
+        end
         out[1,m]*=f[1,m]
     end
     if !isempty(top)
@@ -525,6 +652,7 @@ feature cotangents (6, nz) and height cotangents."""
 function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
     a=_mesh_column_variables(atmosphere,x,y); zc=@view atmosphere.z[:,x,y]; mesh=model.mesh; nz=length(zc)
     a_bar=zeros(6,nz); k=1; deep=Int[]; top=Int[]
+    cubic=model.interpolation===:cubic; inside=Tuple{Int,Float64,NTuple{6,Float64}}[]
     for m in eachindex(mesh)
         kind,k,w=_mesh_locate(zc,mesh[m],k)
         kind===:deep && (push!(deep,m); continue)
@@ -532,6 +660,8 @@ function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
         G=ntuple(c->fb[c,m]*(c==1 ? f[1,m] : 1.0),6)      # cotangents of the interpolated variables
         if kind===:top
             for c in 1:6; a_bar[c,1]+=G[c]; end
+        elseif cubic
+            push!(inside,(k,w,G))
         else
             w_bar=0.0
             for c in 1:6
@@ -540,6 +670,7 @@ function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
             d=zc[k]-zc[k+1]; z_bar[k]+=w_bar*(1-w)/d; z_bar[k+1]+=w_bar*w/d
         end
     end
+    isempty(inside) || _spline_vjp!(a_bar,z_bar,zc,a,_spline_second(zc,a),inside)
     if !isempty(deep)
         zs=mesh[deep]; zb=zc[nz]; lnT=a[1,nz]; lnrho=a[6,nz]*_LN10
         ext(dz,dT,dr)=_mesh_deep!(Matrix{Float64}(undef,3,length(deep)),model.eos,model.gravity,model.nabla,

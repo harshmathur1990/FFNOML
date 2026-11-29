@@ -13,6 +13,7 @@ struct ControlMapSpec{T<:AbstractFloat}
     lower::T
     upper::T
     scale::T
+    interpolation::Symbol     # in depth, as NodeField
 end
 
 function ControlMapSpec(variable::Symbol,field::NodeField{T};lower::Real,upper::Real,
@@ -26,7 +27,7 @@ function ControlMapSpec(variable::Symbol,field::NodeField{T};lower::Real,upper::
     all(v->lo<=v<=hi,field.values) || throw(ArgumentError("initial $variable controls violate bounds [$lo,$hi]"))
     variable===:temperature && lo<=0 && throw(ArgumentError("temperature lower bound must be positive"))
     variable===:vturb && lo<0 && throw(ArgumentError("vturb lower bound must be non-negative"))
-    ControlMapSpec{T}(variable,Array(field.values),copy(field.nodes),field.kind,lo,hi,s)
+    ControlMapSpec{T}(variable,Array(field.values),copy(field.nodes),field.kind,lo,hi,s,field.interpolation)
 end
 
 """Deterministic packing layout for the small global control maps.
@@ -100,7 +101,7 @@ function parameter_nodefield(layout::ControlMapLayout{T},parameters::AbstractVec
     index=findfirst(spec->spec.variable===variable,layout.specs)
     index===nothing && throw(KeyError(variable))
     spec=layout.specs[index]; values=reshape(T.(parameters[layout.ranges[index]]),size(spec.initial))
-    NodeField(values,spec.nodes,spec.kind)
+    NodeField(values,spec.nodes,spec.kind,spec.interpolation)
 end
 
 """Interpolate a solved set of controls onto a finer control-map layout."""
@@ -121,7 +122,7 @@ function refine_control_maps(layout::ControlMapLayout{T},parameters::AbstractVec
         target=Grid3D(VerticalAxis(spec.kind,new_nodes[top_first]),x,y)
         sorted_values=expand_nodes(parameter_nodefield(layout,parameters,spec.variable),target)
         values=similar(sorted_values); values[top_first,:,:].=sorted_values
-        field=NodeField(values,new_nodes,spec.kind)
+        field=NodeField(values,new_nodes,spec.kind,spec.interpolation)
         push!(refined,ControlMapSpec(spec.variable,field;lower=spec.lower,upper=spec.upper,scale=spec.scale))
     end
     new_layout=ControlMapLayout(refined)
@@ -256,6 +257,10 @@ end
 The packed coordinates retain physical node units for solver scaling/bounds;
 `parameters - spec.initial` are the corrections and are initially zero.
 The bare distributed overload remains an absolute-field interpolation utility.
+
+The bounds bind the nodes and also every point of the interpolated field: a point the corrections carry past
+`spec.lower`/`spec.upper` is held at the bound (`_control_clamp_mask` gives the matching gradient), so one point at a
+bound never blocks the step of every other control.
 """
 function apply_control_maps!(problem::DistributedInversionProblem,layout::ControlMapLayout,parameters)
     isempty(problem.control_reference) && return apply_control_maps!(problem.distributed,layout,parameters)
@@ -263,20 +268,34 @@ function apply_control_maps!(problem::DistributedInversionProblem,layout::Contro
         "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
     _check_parameter_length(layout,parameters)
     for (spec,indices) in zip(layout.specs,layout.ranges)
-        delta=reshape(parameters[indices],size(spec.initial)).-spec.initial
-        correction=expand_nodes(NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
-        a=problem.distributed.local_atmosphere
+        a=problem.distributed.local_atmosphere; ref=problem.control_reference
+        values=clamp!(_unclamped_control_values(problem,spec,indices,parameters),spec.lower,spec.upper)
         if spec.variable===:vlos && !is_vertical(a.grid.view)
-            n=view_direction(a.grid.view); ref=problem.control_reference
+            n=view_direction(a.grid.view); correction=values.-ref[:vlos]
             a.vx.=ref[:vlos_prior_vx].+n[1].*correction
             a.vy.=ref[:vlos_prior_vy].+n[2].*correction
             a.vz.=ref[:vlos_prior_vz].+n[3].*correction
         else
-            destination=_control_destination(a,spec.variable)
-            destination.=problem.control_reference[spec.variable].+correction
+            copyto!(_control_destination(a,spec.variable),values)
         end
     end
     problem.distributed
+end
+
+"""The rank-local field of control `spec` (packed at `indices` of `parameters`) before the bounds: start plus correction."""
+function _unclamped_control_values(problem::DistributedInversionProblem,spec,indices,parameters)
+    delta=reshape(parameters[indices],size(spec.initial)).-spec.initial
+    problem.control_reference[spec.variable].+
+        expand_nodes(NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
+end
+
+"""1 where control `spec`'s field is inside its bounds before clamping, 0 where `apply_control_maps!` holds it at a
+bound: the derivative of the clamp, applied to the field cotangent."""
+function _control_clamp_mask(problem::DistributedInversionProblem,layout::ControlMapLayout,spec,parameters)
+    index=findfirst(s->s===spec,layout.specs)
+    values=_unclamped_control_values(problem,spec,layout.ranges[index],parameters)
+    T=eltype(values)
+    map(v->spec.lower<=v<=spec.upper ? one(T) : zero(T),values)
 end
 
 function _physical_controls_valid(problem,layout,context)

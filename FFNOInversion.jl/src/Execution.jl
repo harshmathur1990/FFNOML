@@ -376,7 +376,7 @@ function run_inversion!(config::RunConfig,root_inputs,
         layout=mpi_broadcast(isroot(context) ? build_control_layout(root_inputs.atmosphere,config.controls) : nothing,context)
         problem=DistributedInversionProblem(model,workspace,distributed,local_observation,
             config.regularization,config.synthesis.dx_m,config.synthesis.dy_m,context;
-            control_layout=layout,reference_id=metadata.reference_id)
+            control_layout=_node_model(config.controls)===:value ? nothing : layout,reference_id=metadata.reference_id)
         solver=if config.solver isa LBFGSSolverOptions
             resume=finish || restart || _resume_requested(config.solver,context)
             lbfgs_invert!(problem,layout,gradient_backend,context;options=config.solver,restart=resume,iterate=!finish)
@@ -474,6 +474,9 @@ end
 
 # Hash the full independent input fields in canonical order without another
 # full-domain copy. The ID is independent of the MPI decomposition.
+"""The controls' node model: `:value` (no reference atmosphere, `apply_control_maps!` writes the expanded nodes) or `:correction`."""
+_node_model(controls)=only(unique(getfield.(controls,:model)))
+
 function _atmosphere_reference_id(atmosphere)
     hash=SHA.SHA2_256_CTX()
     SHA.update!(hash,codeunits(string(vertical_coordinate(atmosphere.grid))))

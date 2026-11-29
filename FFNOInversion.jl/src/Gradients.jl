@@ -56,7 +56,7 @@ end
 
 function _node_expansion_vjp_local!(node_cotangent::AbstractArray{T,3},
         atmosphere_cotangent::AbstractArray{T,3},spec::ControlMapSpec{T},
-        grid::Grid3D{T},tile::Tile2D) where T<:AbstractFloat
+        grid::Grid3D{T},tile::Tile2D;values=nothing) where T<:AbstractFloat
     size(node_cotangent)==size(spec.initial) || throw(DimensionMismatch(
         "node cotangent shape differs from control map"))
     _check_node_kind(NodeField(spec.initial,spec.nodes,spec.kind),grid)
@@ -64,6 +64,12 @@ function _node_expansion_vjp_local!(node_cotangent::AbstractArray{T,3},
     size(atmosphere_cotangent)==(length(depth),length(tile.xrange),length(tile.yrange)) ||
         throw(DimensionMismatch("atmosphere cotangent shape differs from rank-owned tile"))
     fill!(node_cotangent,zero(T))
+    if spec.interpolation===:hermite
+        # nonlinear in the node values: the pullback is taken at `values` (the current controls, physical units)
+        values===nothing && throw(ArgumentError("the :hermite node pullback needs the current node values"))
+        field=NodeField(reshape(T.(values),size(spec.initial)),spec.nodes,spec.kind,:hermite)
+        return _hermite_expansion_vjp_local!(node_cotangent,atmosphere_cotangent,field,grid,tile.xrange,tile.yrange)
+    end
     _,ncx,ncy=size(spec.initial)
     cx=ncx==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncx))
     cy=ncy==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncy))
@@ -89,9 +95,9 @@ end
 """Adjoint of rank-local node expansion, reduced onto the replicated control map."""
 function node_expansion_vjp(atmosphere_cotangent::AbstractArray{T,3},
         spec::ControlMapSpec{T},grid::Grid3D{T},tile::Tile2D,
-        context::ParallelContext) where T<:AbstractFloat
+        context::ParallelContext;values=nothing) where T<:AbstractFloat
     local_cotangent=zeros(T,size(spec.initial))
-    _node_expansion_vjp_local!(local_cotangent,atmosphere_cotangent,spec,grid,tile)
+    _node_expansion_vjp_local!(local_cotangent,atmosphere_cotangent,spec,grid,tile;values)
     if context.enabled
         _assert_mpi_thread(context)
         MPI.Allreduce!(local_cotangent,MPI.SUM,context.comm)
@@ -107,13 +113,14 @@ that final chain-rule factor after the MPI reduction.
 function accumulate_control_vjp!(scaled_gradient::AbstractVector{T},
         layout::ControlMapLayout{T},variable::Symbol,
         atmosphere_cotangent::AbstractArray{T,3},distributed::DistributedAtmosphere,
-        context::ParallelContext) where T<:AbstractFloat
+        context::ParallelContext;parameters=nothing) where T<:AbstractFloat
     _check_parameter_length(layout,scaled_gradient)
     index=findfirst(spec->spec.variable===variable,layout.specs)
     index===nothing && throw(KeyError(variable))
     spec=layout.specs[index]
+    values=parameters===nothing ? nothing : view(parameters,layout.ranges[index])
     node_cotangent=node_expansion_vjp(atmosphere_cotangent,spec,distributed.global_grid,
-        distributed.tile,context)
+        distributed.tile,context;values)
     @views scaled_gradient[layout.ranges[index]].+=vec(node_cotangent).*spec.scale
     scaled_gradient
 end

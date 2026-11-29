@@ -20,10 +20,15 @@
     report=gradient_taylor_validation(Phase6RecoveryVJP(),problem,layout,initial,
         [0.3,-0.4,0.2,0.1,0.1,-0.2],f.context;steps=(1e-2,5e-3,2.5e-3))
     @test minimum(report.observed_orders)>1.9
-    # Node values stay inside bounds, but the unresolved bump would exceed 8000.
+    # Node values stay inside bounds, but the unresolved bump would exceed 8000: those points are held at the bound
+    # (one point at a bound must not reject the whole trial).
     trial[1:4].=7800
-    rejected=evaluate_objective!(problem,layout,trial,f.context)
-    @test isinf(rejected.components.total)
+    clamped=evaluate_objective!(problem,layout,trial,f.context)
+    @test isfinite(clamped.components.total)
+    @test a.temperature==min.(baseline.+2300,8000.0)
+    @test maximum(a.temperature)==8000 && minimum(a.temperature)<8000
+    mask=FFNOInversion._control_clamp_mask(problem,layout,layout.specs[1],trial)
+    @test mask==map(v->v<=8000 ? 1.0 : 0.0,baseline.+2300) && 0<sum(mask)<length(mask)
     evaluate_objective!(problem,layout,initial,f.context)
     @test a.temperature==baseline
     # Finite differences at a full-grid bound must use feasible one-sided steps.
@@ -68,5 +73,13 @@ end
     initial=initial_parameters(f.layout)
     analytic=objective_gradient!(HybridAdjointObjectiveGradient(force_balance_step=2e-5),problem,f.layout,initial,f.context)
     oracle=objective_gradient!(FiniteDifferenceObjectiveGradient(step=2e-5),problem,f.layout,initial,f.context)
+    @test norm(analytic.gradient-oracle.gradient)/max(norm(oracle.gradient),eps())<5e-3
+    # with points held at the upper bound (the +200 K layer over nodes near 8000 K) the adjoint still matches
+    clamped=copy(initial); clamped[f.layout.ranges[1]].=7950
+    mask=FFNOInversion._control_clamp_mask(problem,f.layout,f.layout.specs[1],clamped)
+    @test 0<sum(mask)<length(mask)
+    analytic=objective_gradient!(HybridAdjointObjectiveGradient(force_balance_step=2e-5),problem,f.layout,clamped,f.context)
+    oracle=objective_gradient!(FiniteDifferenceObjectiveGradient(step=2e-5),problem,f.layout,clamped,f.context)
+    @test maximum(problem.distributed.local_atmosphere.temperature)==8000
     @test norm(analytic.gradient-oracle.gradient)/max(norm(oracle.gradient),eps())<5e-3
 end
