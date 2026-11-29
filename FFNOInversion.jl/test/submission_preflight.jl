@@ -148,7 +148,8 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
         @test inversion_config.mode===:inversion
         inversion_report=String(take!(inversion_output))
         @test occursin("Mode:           INVERSION",inversion_report)
-        @test occursin("  Controls:\n    temperature: nodes [-1.0, 0.0] (log10tau500)",inversion_report)
+        @test occursin("  Controls:       node model value (node values are the model, as STiC), hermite in depth\n"*
+            "    temperature: nodes [-1.0, 0.0] (log10tau500)",inversion_report)
         @test occursin("  Solver:         ",inversion_report)
         @test occursin("  Observed data:  file=",inversion_report)
     end

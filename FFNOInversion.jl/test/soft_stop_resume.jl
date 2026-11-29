@@ -208,6 +208,7 @@ types = [0,0,0,0,0,0,0]
 regularize = 0.0
 weights = [1,1,1,1,1,1,1]
 [inversion]
+node_model = "correction"
 [[inversion.controls]]
 variable = "temperature"
 log_tau_nodes = [-5.0,-1.0]

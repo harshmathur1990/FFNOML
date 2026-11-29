@@ -287,6 +287,7 @@ function _configuration_details(io,config,run_dir)
         end
         println(io,"    below the columns: ∇ = ",mesh.nabla,"; corona ",mesh.corona_temperature_k," K over ",
             round(mesh.corona_transition_m/1e3;digits=1)," km")
+        println(io,"    column <-> mesh: ",mesh.interpolation===:cubic ? "natural cubic splines in z" : "linear in z")
     end
     config.given_populations===nothing || println(io,"    given populations: ",_short(config.given_populations))
     println(io,"  Physics:        redistribution=",config.redistribution," stokes=",join(config.stokes.components,","),
@@ -299,7 +300,9 @@ function _configuration_details(io,config,run_dir)
     config.observed===nothing || println(io,"  Observed data:  ",_fields(config.observed))
     config.weights===nothing || println(io,"  Weights:        ",_fields(config.weights))
     if !isempty(config.controls)
-        println(io,"  Controls:")
+        c=first(config.controls)
+        println(io,"  Controls:       node model ",c.model,c.model===:value ? " (node values are the model, as STiC)" :
+            " (corrections to the start atmosphere)",", ",c.interpolation," in depth")
         for c in config.controls
             println(io,"    ",c.variable,": nodes ",_short(c.nodes)," (",c.kind,") on ",c.control_nx,"×",c.control_ny,
                 " maps; bounds ",c.lower,"–",c.upper,", scale ",c.scale)

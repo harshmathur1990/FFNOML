@@ -59,3 +59,16 @@
     @test FFNOInversion._lbfgs_solver(Dict{String,Any}()).reset_history
     @test !FFNOInversion._lbfgs_solver(Dict{String,Any}("reset_history"=>false)).reset_history
 end
+
+@testset "L-BFGS: parameters a hair from a bound and pushed out count as at it (ε-active set)" begin
+    lower=[0.0,0.0,0.0,0.0]; upper=[1.0,1.0,1.0,1.0]
+    x=[1e-4,1e-4,0.5,1-1e-4]; g=[5.0,-5.0,2.0,-0.3]
+    # pushed out at the lower bound: active; pulled inwards: free; interior: free; pushed out at the upper bound: active
+    @test FFNOInversion._active_bounds(x,g,lower,upper,1e-3)==[true,false,false,true]
+    @test FFNOInversion._active_bounds(x,g,lower,upper,0.0)==[false,false,false,false]       # the old rule
+    # ε never exceeds ‖x − P(x − g)‖: near a stationary point only the parameters at their bound are active
+    @test FFNOInversion._active_bounds([1e-4,0.5],[1e-5,1e-5],[0.0,0.0],[1.0,1.0],1e-3)==[false,false]
+    @test FFNOInversion._lbfgs_solver(Dict{String,Any}()).active_set_tolerance==1e-3
+    @test FFNOInversion._lbfgs_solver(Dict{String,Any}("active_set_tolerance"=>0.0)).active_set_tolerance==0.0
+    @test_throws ArgumentError FFNOInversion._validate(LBFGSSolverOptions(active_set_tolerance=-1.0))
+end

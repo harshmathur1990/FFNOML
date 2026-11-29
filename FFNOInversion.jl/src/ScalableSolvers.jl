@@ -9,6 +9,7 @@ Base.@kwdef struct LBFGSSolverOptions
     armijo_coefficient::Float64=1e-4
     maximum_line_search_trials::Int=20
     reset_history::Bool=true                 # a failed line search clears the history and retries along the gradient
+    active_set_tolerance::Float64=1e-3       # scaled units: a parameter this close to a bound, pushed out, counts as at it
     maximum_forward_evaluations::Int=typemax(Int)
     curvature_tolerance::Float64=1e-10
     checkpoint_every::Int=1
@@ -31,6 +32,7 @@ function _validate(options::LBFGSSolverOptions)
     0<options.backtracking_factor<1 || throw(ArgumentError("backtracking_factor must be between zero and one"))
     0<options.armijo_coefficient<1 || throw(ArgumentError("armijo_coefficient must be between zero and one"))
     options.maximum_line_search_trials>0 || throw(ArgumentError("maximum_line_search_trials must be positive"))
+    options.active_set_tolerance>=0 || throw(ArgumentError("active_set_tolerance must be non-negative"))
     options.maximum_forward_evaluations>0 || throw(ArgumentError("maximum_forward_evaluations must be positive"))
     options.curvature_tolerance>=0 || throw(ArgumentError("curvature_tolerance must be non-negative"))
     options.checkpoint_every>0 || throw(ArgumentError("checkpoint_every must be positive"))
@@ -159,6 +161,14 @@ function _lbfgs_direction(gradient,s_history,y_history)
     -r
 end
 
+"""Bertsekas' ε-active set: the parameters within ε = min(`tolerance`, ‖x − P(x − g)‖∞) of a bound with the gradient
+pushing them out. The direction holds them at that bound (−g, which the projection clips there), so that a parameter
+a hair above its bound does not cut every step to that hair."""
+function _active_bounds(x,g,lower,upper,tolerance)
+    e=min(tolerance,norm(x.-clamp.(x.-g,lower,upper),Inf))
+    [(x[i]-lower[i]<=e && g[i]>0) || (upper[i]-x[i]<=e && g[i]<0) for i in eachindex(x)]
+end
+
 function _feasible_direction!(direction,x,lower,upper)
     for i in eachindex(direction)
         if (x[i]<=lower[i] && direction[i]<0) || (x[i]>=upper[i] && direction[i]>0)
@@ -185,7 +195,10 @@ is empty or gives no descent. `status` is `:accepted`, `:failed`, or `:step_tole
 function _lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context)
     T=eltype(x)
     direction,from_history=mpi_broadcast(if isroot(context)
-        proposed=_lbfgs_direction(projected,state.s_history,state.y_history)
+        active=_active_bounds(x,projected,lower,upper,options.active_set_tolerance)
+        free=copy(projected); free[active].=zero(T)
+        proposed=_lbfgs_direction(free,state.s_history,state.y_history)
+        proposed[active].=-projected[active]
         _feasible_direction!(proposed,x,lower,upper)
         descent=dot(projected,proposed)<0
         descent || (proposed.=-projected; _feasible_direction!(proposed,x,lower,upper))

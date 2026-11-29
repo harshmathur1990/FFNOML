@@ -733,8 +733,10 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     end
     gradient=zeros(T,layout.parameter_count)
     for spec in layout.specs
-        accumulate_control_vjp!(gradient,layout,spec.variable,
-            _direct_bar(atmosphere_bar,spec.variable,problem.distributed.global_grid.view),problem.distributed,context)
+        bar=_direct_bar(atmosphere_bar,spec.variable,problem.distributed.global_grid.view)
+        # points held at a bound do not move with the controls (apply_control_maps!)
+        isempty(problem.control_reference) || (bar=bar.*_control_clamp_mask(problem,layout,spec,parameters))
+        accumulate_control_vjp!(gradient,layout,spec.variable,bar,problem.distributed,context;parameters)
     end
     adjoint || _force_regularization_vjp!(gradient,backend,atmosphere_bar,problem,layout,parameters,evaluation,context)
     lap!(7)

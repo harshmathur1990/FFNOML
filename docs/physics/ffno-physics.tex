@@ -429,7 +429,7 @@ The parameters $\mathbf p$ are physical values on coarse maps with a few vertica
 \begin{equation}
 A=A_{\rm start}+\mathcal I\big(\mathbf p-\mathbf p_{\rm initial}\big),
 \end{equation}
-with $\mathcal I$ a trilinear expansion to the full grid. So the nodes carry only \emph{corrections}: fine structure in the starting atmosphere is preserved, and the first evaluation is that atmosphere itself. Bounds apply to the full field. An out-of-bounds trial is rejected, not clipped.
+with $\mathcal I$ a trilinear expansion to the full grid. So the nodes carry only \emph{corrections}: fine structure in the starting atmosphere is preserved, and the first evaluation is that atmosphere itself. Bounds apply to the full field: a point the corrections carry past a bound is held at the bound, and the gradient through it is zero. (Rejecting such a trial instead stops every other control as soon as one point sits on a bound.)
 
 \subsection{Sensitivity: what the data constrain}
 Which parts of the atmosphere the spectrum constrains is expressed by the response function $R_v(\lambda,k)=\partial I(\lambda)/\partial v(k)$. Figure~\ref{fig:rf} shows it for \Halpha: the core responds near $\log\tau_{500}\approx-6$, at the top of the chromosphere, and sometimes in a second, deeper layer; the wing responds near $\log\tau_{500}\approx-0.5$. FFNO and MULTI3D populations give the same picture.
