@@ -480,7 +480,7 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 | `variable` | `temperature`, `vx`, `vy`, `vz`, `vlos` (alias of `vz`), `vturb`, `Bx`, `By`, `Bz` |
 | `log_tau_nodes` or `z_nodes_m` | vertical node positions (must match the native coordinate) |
 | `control_nx`, `control_ny` | coarse horizontal control-map size |
-| `lower`, `upper` | physical bounds of the full field |
+| `lower`, `upper` | physical bounds of the full field (points carried past them are held at the bound) |
 | `scale` | unit scaling of this variable's parameters |
 
 ### `[solver]`
