@@ -107,7 +107,7 @@ export objective_gradient!, TaylorRemainderSample, GradientTaylorReport, gradien
 export AtmosphereCotangent, HybridAdjointObjectiveGradient
 export observation_vjp!, synthesis_vjp!, predict_distributed_populations_vjp!
 export LBFGSSolverOptions, LBFGSIterationRecord, LBFGSSolverState, LBFGSInversionResult
-export lbfgs_invert!, write_lbfgs_diagnostics
+export lbfgs_invert!, write_lbfgs_diagnostics, curvature_diagonal, regularization_curvature, probe_signs
 export AtmosphereInputConfig, ObservedDataConfig, WeightInputConfig, OutputConfig, SynthesisGridConfig, SpectralSourceConfig, SpectralRegionConfig, wavelengths, RunConfig
 export ControlMapConfig, build_control_layout
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line

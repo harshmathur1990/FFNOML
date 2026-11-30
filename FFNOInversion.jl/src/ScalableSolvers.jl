@@ -22,6 +22,19 @@ Base.@kwdef struct LBFGSSolverOptions
     walltime_margin::Float64=1.5             # stop when less than margin x the longest iteration ...
     walltime_reserve_seconds::Float64=600.0  # ... plus this reserve for the final outputs is left
     resume::Symbol=:never                    # :never, :always, or :if_present (resume when the checkpoint exists)
+    # diagonal Gauss-Newton preconditioner (H0 of the two-loop recursion): :none, :gauss_newton_diagonal from
+    # curvature probes (curvature_diagonal), averaged over the columns per (variable, node) (:node) or kept per
+    # parameter (:parameter), floored at `preconditioner_floor` x its mean; recomputed after a history reset and
+    # every `preconditioner_refresh` iterations (0: only then and at the start). :adaptive starts without it and
+    # escalates each time the run stalls (the objective_patience stop, or a line search failed along the gradient):
+    # none -> node -> parameter; a stall at parameter ends the run. The stage is kept next to the checkpoint.
+    preconditioner::Symbol=:none
+    preconditioner_min_probes::Int=2         # the probes are added one at a time until the estimate's relative error
+    preconditioner_max_probes::Int=32        # is at most preconditioner_tolerance, or max_probes are drawn
+    preconditioner_tolerance::Float64=0.2
+    preconditioner_grouping::Symbol=:node
+    preconditioner_floor::Float64=1e-3        # smallest curvature as a fraction of the largest (1/floor: largest step ratio)
+    preconditioner_refresh::Int=0
 end
 
 function _validate(options::LBFGSSolverOptions)
@@ -44,6 +57,15 @@ function _validate(options::LBFGSSolverOptions)
     options.walltime_reserve_seconds>=0 || throw(ArgumentError("walltime_reserve_seconds must be non-negative"))
     options.resume in (:never,:always,:if_present) || throw(ArgumentError("resume must be never, always or if_present"))
     options.resume===:never || !isempty(options.checkpoint_path) || throw(ArgumentError("resume requires checkpoint_path"))
+    options.preconditioner in (:none,:gauss_newton_diagonal,:adaptive) || throw(ArgumentError(
+        "preconditioner must be none, gauss_newton_diagonal or adaptive"))
+    1<=options.preconditioner_min_probes<=options.preconditioner_max_probes || throw(ArgumentError(
+        "need 1 <= preconditioner_min_probes <= preconditioner_max_probes"))
+    options.preconditioner_tolerance>0 || throw(ArgumentError("preconditioner_tolerance must be positive"))
+    options.preconditioner_grouping in (:node,:parameter) || throw(ArgumentError(
+        "preconditioner_grouping must be node or parameter"))
+    options.preconditioner_floor>0 || throw(ArgumentError("preconditioner_floor must be positive"))
+    options.preconditioner_refresh>=0 || throw(ArgumentError("preconditioner_refresh must be non-negative"))
     options
 end
 
@@ -156,7 +178,110 @@ function _projected_gradient(x,g,lower,upper)
     projected
 end
 
-function _lbfgs_direction(gradient,s_history,y_history)
+"""Diagonal of the Gauss-Newton Hessian of the data term, 2/N JᵀJ in scaled units, by Hutchinson's estimator
+diag JᵀJ = E[(Jᵀz)²] over Rademacher probes z (each one forward model and one adjoint at `parameters`). The probes are
+drawn one at a time; after each, from `min_probes` on, the estimate's relative standard error is measured (from the
+spread of the probes' squares) and the probing stops once it is at most `tolerance`, or after `max_probes`. With
+`grouping = :node` the estimate, and its error, is the mean over the columns of each (variable, node) and the error is
+the largest over those; with `:parameter` each parameter keeps its own and the error is the 90th percentile over the
+parameters. The regularization's own curvature is added (`regularization_curvature`; without it a parameter the data
+barely see, but the regularization holds, looked free and took huge steps). Then the diagonal is floored at `floor` x
+its largest entry: no parameter steps more than 1/`floor` times the stiffest one (vx and vy, which only the FFNO
+populations see and no penalty holds, sit there). `report(k, error)` is called after each probe. Collective; the
+workspace is left at `parameters`. Returns (diagonal, probes, error)."""
+function curvature_diagonal(backend::AbstractObjectiveGradient,problem::DistributedInversionProblem,
+        layout::ControlMapLayout{T},parameters,context;min_probes::Integer=2,max_probes::Integer=32,
+        tolerance::Real=0.2,grouping::Symbol=:node,floor::Real=1e-3,first_probe::Integer=1,report=nothing,
+        regularization::Bool=true,regularization_probes::Integer=64) where T
+    1<=min_probes<=max_probes || throw(ArgumentError("need 1 <= min_probes <= max_probes"))
+    groups=grouping===:node ? [range[node:length(spec.nodes):end] for (spec,range) in zip(layout.specs,layout.ranges)
+        for node in 1:length(spec.nodes)] : nothing
+    # running sums of the probes' squares a = (Jᵀz)² and of a², per parameter (:parameter) or per group mean (:node)
+    n=groups===nothing ? layout.parameter_count : length(groups)
+    s1=zeros(Float64,layout.parameter_count); g1=zeros(Float64,n); g2=zeros(Float64,n)
+    probes=0; error=Inf
+    for k in 1:max_probes
+        v=objective_gradient!(backend,problem,layout,parameters,context;probe=first_probe+k-1).gradient
+        a=Float64.(v).^2; s1.+=a; probes=k
+        x=groups===nothing ? a : [sum(a[g])/length(g) for g in groups]
+        g1.+=x; g2.+=x.^2
+        error=k<2 ? Inf : _relative_standard_error(g1,g2,k,groups===nothing ? 0.9 : 1.0)
+        report===nothing || report(k,error)
+        k>=min_probes && error<=tolerance && break
+    end
+    d=T.(s1.*(2/(problem.active_residual_count*probes)))
+    regularization && (d.+=regularization_curvature(problem,layout,parameters,context;probes=regularization_probes))
+    if groups!==nothing
+        for g in groups
+            d[g].=sum(d[g])/length(g)
+        end
+    end
+    largest=maximum(d)
+    largest>0 || throw(ErrorException("the curvature probes found no sensitivity of the data to the controls"))
+    (diagonal=max.(d,T(floor)*largest),probes=probes,error=error)
+end
+
+"""Rademacher signs ±1 over the `n` controls, k-th probe: the same on every rank (the controls are replicated)."""
+_control_signs(::Type{T},n,probe) where T=
+    [_splitmix64(_splitmix64(UInt64(probe)⊻0x5ca1ab1e)⊻UInt64(i))>>63==1 ? one(T) : -one(T) for i in 1:n]
+
+"""Gradient of the regularization alone with respect to the scaled controls, through the control maps (the fields
+set from `parameters`; pgas and the other derived fields held). Collective."""
+function _regularization_gradient(problem,layout::ControlMapLayout{T},parameters,context) where T
+    apply_control_maps!(problem,layout,parameters)
+    bar=AtmosphereCotangent(problem.distributed.local_atmosphere)
+    distributed_regularization_vjp!(bar,problem.distributed,problem.regularization,problem.dx_m,problem.dy_m,context)
+    gradient=zeros(T,layout.parameter_count)
+    for spec in layout.specs
+        accumulate_control_vjp!(gradient,layout,spec.variable,_direct_bar(bar,spec.variable,
+            problem.distributed.global_grid.view),problem.distributed,context;parameters)
+    end
+    gradient
+end
+
+"""Diagonal of the regularization's Hessian in scaled controls, by Hutchinson: E[z ∘ H z], H z from the difference of
+the regularization gradient at x ± ε z (the vertical and horizontal penalties are quadratic in the control fields, so
+this is exact up to the probes; no forward model, so many probes are cheap). Collective; the control fields are set
+back to `parameters`."""
+function regularization_curvature(problem,layout::ControlMapLayout{T},parameters,context;probes::Integer=64,
+        step::Real=1e-3) where T
+    x=scaled_parameters(layout,parameters); d=zeros(T,layout.parameter_count)
+    for k in 1:probes
+        z=_control_signs(T,layout.parameter_count,k)
+        plus=_regularization_gradient(problem,layout,_physical_from_scaled(layout,x.+T(step).*z),context)
+        minus=_regularization_gradient(problem,layout,_physical_from_scaled(layout,x.-T(step).*z),context)
+        d.+=z.*(plus.-minus)./(2*T(step))
+    end
+    apply_control_maps!(problem,layout,parameters)
+    max.(d./probes,zero(T))
+end
+
+"""Relative standard error of the mean of k samples per entry (sums `s1`, `s2` of the samples and their squares), over
+the entries with a positive mean: its `q` quantile (1: the largest)."""
+function _relative_standard_error(s1,s2,k,q)
+    errors=Float64[]
+    for i in eachindex(s1)
+        mean=s1[i]/k; mean>0 || continue
+        variance=max(s2[i]-k*mean^2,0.0)/(k-1)
+        push!(errors,sqrt(variance/k)/mean)
+    end
+    isempty(errors) && return Inf
+    q>=1 ? maximum(errors) : sort(errors)[clamp(ceil(Int,q*length(errors)),1,length(errors))]
+end
+
+"""One log line per control variable: log10 of the (variable, node) curvature, node by node (the spread is the
+conditioning the preconditioner removes)."""
+function _log_curvature(context,layout,d,seconds,probes)
+    parts=String[]
+    for (spec,range) in zip(layout.specs,layout.ranges)
+        n=length(spec.nodes); g=[sum(d[range[node:n:end]])/length(range[node:n:end]) for node in 1:n]
+        push!(parts,"$(spec.variable)=["*join(string.(round.(log10.(g);digits=1)),",")*"]")
+    end
+    _lbfgs_progress(context,"preconditioner probes=$probes seconds=$(round(seconds;digits=1)) "*
+        "log10 curvature per node: "*join(parts," "))
+end
+
+function _lbfgs_direction(gradient,s_history,y_history,inverse_diagonal=nothing)
     q=copy(gradient); count=length(s_history); alpha=zeros(eltype(q),count); rho=similar(alpha)
     for i in count:-1:1
         curvature=dot(y_history[i],s_history[i])
@@ -164,11 +289,12 @@ function _lbfgs_direction(gradient,s_history,y_history)
         rho[i]=inv(curvature); alpha[i]=rho[i]*dot(s_history[i],q)
         q.-=alpha[i].*y_history[i]
     end
-    if count==0
-        r=q
+    # H0: the identity scaled by sᵀy/yᵀy, or the inverse curvature diagonal D⁻¹ scaled by sᵀy/yᵀD⁻¹y
+    if inverse_diagonal===nothing
+        r=count==0 ? q : (dot(s_history[end],y_history[end])/dot(y_history[end],y_history[end])).*q
     else
-        sy=dot(s_history[end],y_history[end]); yy=dot(y_history[end],y_history[end])
-        r=(sy/yy).*q
+        r=inverse_diagonal.*q
+        count==0 || (r.*=dot(s_history[end],y_history[end])/dot(y_history[end],inverse_diagonal.*y_history[end]))
     end
     for i in 1:count
         beta=rho[i]*dot(y_history[i],r)
@@ -208,16 +334,18 @@ end
 """One backtracking line search from `x`: along the L-BFGS direction, or along the projected gradient when the history
 is empty or gives no descent. `status` is `:accepted`, `:failed`, or `:step_tolerance` (the direction is negligible);
 `from_history` says whether the direction came from the L-BFGS history."""
-function _lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context)
+function _lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context;
+        inverse_diagonal=nothing)
     T=eltype(x)
     direction,from_history=mpi_broadcast(if isroot(context)
         active=_active_bounds(x,projected,lower,upper,options.active_set_tolerance)
         free=copy(projected); free[active].=zero(T)
-        proposed=_lbfgs_direction(free,state.s_history,state.y_history)
+        proposed=_lbfgs_direction(free,state.s_history,state.y_history,inverse_diagonal)
         proposed[active].=-projected[active]
         _feasible_direction!(proposed,x,lower,upper)
         descent=dot(projected,proposed)<0
-        descent || (proposed.=-projected; _feasible_direction!(proposed,x,lower,upper))
+        fallback=inverse_diagonal===nothing ? -projected : -(inverse_diagonal.*projected)
+        descent || (proposed.=fallback; _feasible_direction!(proposed,x,lower,upper))
         (proposed,descent && !isempty(state.s_history))
     else
         nothing
@@ -243,6 +371,15 @@ function _lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper
     (status=:failed,from_history=from_history,step=zero(T),trials=trials,rejected=rejected,
         parameters=state.parameters,evaluation=current,x=x)
 end
+
+"""The adaptive preconditioner's stage beside the checkpoint (`<checkpoint>.preconditioner`): :none, :node or
+:parameter; :none when there is no file. Collective: rank 0 reads, all ranks get the value."""
+function _load_preconditioner_stage(path,context)
+    mpi_broadcast(isroot(context) ? (isempty(path) || !isfile(path*".preconditioner") ? :none :
+        Symbol(strip(read(path*".preconditioner",String)))) : nothing,context)
+end
+_save_preconditioner_stage(path,stage,context)=
+    (isempty(path) || !isroot(context)) || write(path*".preconditioner",string(stage))
 
 """Run synchronized bounded limited-memory BFGS on the distributed objective.
 
@@ -310,6 +447,38 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
     # the setup (first gradient, or the restart evaluation) stands in for an iteration until one is timed
     longest_iteration=time()-started
     streak=_objective_streak(state.history,options.objective_tolerance)
+    # the diagonal preconditioner: curvature probes at the current point, again after a history reset and every
+    # preconditioner_refresh iterations (each refresh draws new probes)
+    probes_drawn=0; preconditioned_at=state.iteration
+    # the grouping in use (:none, :node, :parameter): fixed by the options, or the adaptive stage
+    stage=options.preconditioner===:gauss_newton_diagonal ? options.preconditioner_grouping :
+        options.preconditioner===:adaptive && restart ? _load_preconditioner_stage(options.checkpoint_path,context) : :none
+    options.preconditioner===:adaptive && !restart && _save_preconditioner_stage(options.checkpoint_path,stage,context)
+    function precondition()
+        stage===:none && return nothing
+        t=time()
+        estimate=curvature_diagonal(gradient_backend,problem,layout,state.parameters,context;
+            min_probes=options.preconditioner_min_probes,max_probes=options.preconditioner_max_probes,
+            tolerance=options.preconditioner_tolerance,grouping=stage,
+            floor=options.preconditioner_floor,first_probe=probes_drawn+1,
+            report=(k,e)->_lbfgs_progress(context,"preconditioner probe=$k relative_error=$(round(e;sigdigits=3)) "*
+                "tolerance=$(options.preconditioner_tolerance)"))
+        probes_drawn+=estimate.probes; state.forward_evaluations+=estimate.probes
+        preconditioned_at=state.iteration
+        _log_curvature(context,layout,estimate.diagonal,time()-t,estimate.probes)
+        inv.(estimate.diagonal)
+    end
+    inverse_diagonal=state.converged ? nothing : precondition()
+    # :adaptive: a stall moves to the next stage (new curvature, history cleared) instead of ending the run
+    can_escalate()=options.preconditioner===:adaptive && stage!==:parameter
+    function escalate(iteration,reason)
+        previous=stage; stage=stage===:none ? :node : :parameter
+        _lbfgs_progress(context,"iteration=$iteration stalled ($reason) with preconditioner=$previous: "*
+            "switching to the diagonal Gauss-Newton preconditioner, grouping=$stage")
+        empty!(state.s_history); empty!(state.y_history)
+        _save_preconditioner_stage(options.checkpoint_path,stage,context)
+        precondition()
+    end
     # a converged checkpoint is finished: resuming it must not iterate again
     for iteration in (state.converged ? (1:0) : (state.iteration+1:options.max_iterations))
         stop=_soft_stop(options,longest_iteration,context)
@@ -329,7 +498,12 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
         if gradient_norm<=options.gradient_tolerance
             state.converged=true; state.termination=:gradient_tolerance; break
         end
-        search=_lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context)
+        if inverse_diagonal!==nothing && options.preconditioner_refresh>0 &&
+                state.iteration-preconditioned_at>=options.preconditioner_refresh
+            inverse_diagonal=precondition()
+        end
+        search=_lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context;
+            inverse_diagonal)
         # a line search that fails along the L-BFGS direction clears the history and is tried once more along the
         # projected gradient; the run stops only when that also fails
         if search.status===:failed && search.from_history && options.reset_history &&
@@ -339,7 +513,9 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
             _lbfgs_progress(context,"iteration=$iteration line search failed after $(search.trials) trials along the "*
                 "L-BFGS direction; history cleared, retrying along the projected gradient")
             empty!(state.s_history); empty!(state.y_history); streak=0
-            search=_lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context)
+            inverse_diagonal===nothing || (inverse_diagonal=precondition())
+            search=_lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context;
+                inverse_diagonal)
         end
         if search.status===:step_tolerance
             state.converged=true; state.termination=:step_tolerance; break
@@ -358,6 +534,12 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
                 state.data_term,state.regularization_term,T(gradient_norm),zero(T),trials,rejected,false))
             _lbfgs_progress(context,"iteration=$iteration line search failed after $trials trials ($(state.termination))")
             log_memory(context,problem.model.populations)
+            if state.termination===:line_search_failed && can_escalate()
+                state.termination=:running; streak=0
+                inverse_diagonal=escalate(iteration,"line search failed")
+                _save_lbfgs_checkpoint(options.checkpoint_path,layout,state,manifest,options.history_length,context,problem)
+                continue
+            end
             _save_lbfgs_checkpoint(options.checkpoint_path,layout,state,manifest,options.history_length,context,problem)
             break
         end
@@ -394,6 +576,8 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
             state.converged=true; state.termination=:gradient_tolerance
         elseif parameter_step<=options.step_tolerance
             state.converged=true; state.termination=:step_tolerance
+        elseif small_change && streak>=options.objective_patience && can_escalate()
+            streak=0; inverse_diagonal=escalate(iteration,"objective_patience")
         elseif small_change && streak>=options.objective_patience
             state.converged=true; state.termination=:objective_tolerance
         elseif small_change
