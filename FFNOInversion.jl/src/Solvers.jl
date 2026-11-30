@@ -350,6 +350,12 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
     problem.prepared_initial_available[]=false
     forward_result=forward!(problem.workspace,problem.model,problem.distributed,context;
         reuse_prepared=reuse_prepared)
+    # a trial whose FFNO input is not finite is infeasible: Inf, which every line search rejects (collective)
+    if !forward_result.valid && forward_result.reason===:nonfinite_features
+        T=eltype(parameters)
+        return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
+            forward_result.timings)
+    end
     # Phase 3: an invalid equilibrium is a collective error (the reject-trial policy arrives in Phase 4)
     forward_result.valid || throw(ArgumentError("equilibrium reconstruction failed: $(forward_result.equilibrium.reason); "*
         join(forward_result.equilibrium.messages,"; ")))

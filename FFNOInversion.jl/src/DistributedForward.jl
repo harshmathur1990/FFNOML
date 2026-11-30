@@ -84,8 +84,15 @@ struct CompositeDistributedPopulationModel{M<:AbstractDict} <: AbstractDistribut
     end
 end
 
+# Each returns `out`, or `nothing` when the trial atmosphere's FFNO input is not finite (NonFiniteFeaturesError): an
+# infeasible trial, decided identically on every rank.
 function predict_distributed_populations!(out,backend::LocalDistributedPopulationModel,distributed,context)
-    predict_populations!(out,backend.model,distributed.local_atmosphere)
+    infeasible=try
+        predict_populations!(out,backend.model,distributed.local_atmosphere); false
+    catch e
+        e isa NonFiniteFeaturesError || rethrow(); true
+    end
+    allreduce_max(infeasible ? 1 : 0,context)==1 ? nothing : out
 end
 
 function predict_distributed_populations!(out,backend::RootDistributedPopulationModel,distributed,context)
@@ -94,10 +101,16 @@ function predict_distributed_populations!(out,backend::RootDistributedPopulation
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
         populations=zeros(eltype(out),shape...,backend.levels)
-        predict_populations!(populations,backend.root_model,global_atmosphere)
+        try
+            predict_populations!(populations,backend.root_model,global_atmosphere)
+        catch e
+            e isa NonFiniteFeaturesError || rethrow()
+            return nothing                       # rejected before anything reached the GPU service
+        end
         populations
     end;launcher_rank=context.root)
     global_populations=launch_gpu!(coordinator,context)
+    mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
     packed=isroot(context) ? permutedims(global_populations,(1,4,2,3)) : nothing
     field=distribute_field(eltype(out),packed,(shape[1],backend.levels,shape[2],shape[3]),context;tag=350)
     out.=permutedims(field.values,(1,3,4,2)); out
@@ -121,7 +134,8 @@ function predict_distributed_populations!(out::AbstractDict,backend::CompositeDi
     Set(keys(out))==Set(keys(backend.models)) || throw(ArgumentError(
         "population workspace species differ from composite model"))
     for species in _population_model_order(backend.models)
-        predict_distributed_populations!(out[species],backend.models[species],distributed,context)
+        predict_distributed_populations!(out[species],backend.models[species],distributed,context)===nothing &&
+            return nothing
     end
     out
 end
@@ -346,12 +360,17 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
         equilibrium_elapsed=(time_ns()-stage_start)/1e9
         if !equilibrium.valid
             timings=HybridForwardTimings(equilibrium_elapsed,0.0,0.0,0.0,(time_ns()-total_start)/1e9)
-            return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false)
+            return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false,reason=:equilibrium)
         end
         stage_start=time_ns()
         _forward_stage(context,"populations begin")
-        predict_distributed_populations!(cartesian_populations(workspace),model.populations,distributed,context)
+        predicted=predict_distributed_populations!(cartesian_populations(workspace),model.populations,distributed,context)
         populations_elapsed=(time_ns()-stage_start)/1e9
+        if predicted===nothing
+            _forward_stage(context,"populations rejected reason=nonfinite_features (FFNO input holds NaN or Inf)")
+            timings=HybridForwardTimings(equilibrium_elapsed,populations_elapsed,0.0,0.0,(time_ns()-total_start)/1e9)
+            return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false,reason=:nonfinite_features)
+        end
         _forward_stage(context,"populations done seconds=$(round(populations_elapsed;digits=1))")
         (equilibrium,equilibrium_elapsed,populations_elapsed)
     else
@@ -376,7 +395,7 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
     _forward_stage(context,"observation done seconds=$(round(observation_seconds;digits=1))")
     timings=HybridForwardTimings(equilibrium_seconds,populations_seconds,synthesis_seconds,
         observation_seconds,(time_ns()-total_start)/1e9)
-    (spectrum=workspace.output,equilibrium=outcome,timings=timings,valid=true)
+    (spectrum=workspace.output,equilibrium=outcome,timings=timings,valid=true,reason=:none)
 end
 
 _array_bytes(value)=value isa AbstractArray ? sizeof(eltype(value))*length(value) : 0
