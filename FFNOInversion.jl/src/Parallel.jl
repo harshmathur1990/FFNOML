@@ -447,6 +447,10 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
     server=isroot(context) ? listen(ip"0.0.0.0",0) : nothing
     endpoint=mpi_broadcast(isroot(context) ?
         (get(ENV,"FFNO_GPU_CONTROL_HOST",string(getipaddr())),Int(getsockname(server)[2])) : nothing,context)
+    # Some MPI transports need root to keep entering MPI until every peer has
+    # consumed the serialized endpoint. Finish that exchange before root blocks
+    # in accept; otherwise a peer can remain inside Bcast and never connect.
+    barrier(context)
     diagnostic_checkpoint!(diagnostics,"gpu_control_endpoint_ready";host=endpoint[1],port=endpoint[2])
     peers=TCPSocket[]
     control=nothing

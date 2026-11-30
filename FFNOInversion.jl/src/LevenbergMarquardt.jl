@@ -140,6 +140,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
         created,evaluated
     end
     state.iteration<=options.max_iterations || throw(ArgumentError("LM checkpoint iteration exceeds max_iterations"))
+    _log_line(context,"LM backend=dense iteration=$(state.iteration) total=$(state.objective) data=$(state.data_term) regularization=$(state.regularization_term)")
     if !iterate
         state.termination===:running && (state.termination=:incomplete_checkpoint)
         _end_log_section(); return LMInversionResult(state,current)
@@ -200,7 +201,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             reg=evaluation===nothing ? T(Inf) : T(evaluation.components.regularization)
             push!(state.history,LMIterationRecord(iteration,trial,state.forward_evaluations,total,data,reg,
                 state.damping,T(predicted),T(actual),T(ratio),T(step),accepted))
-            _log_line(context,"LM trial=$trial damping=$(state.damping) total=$total predicted=$predicted actual=$actual ratio=$ratio accepted=$accepted")
+            _log_line(context,"LM trial=$trial damping=$(state.damping) total=$total data=$data regularization=$reg predicted=$predicted actual=$actual ratio=$ratio accepted=$accepted")
             if accepted
                 state.parameters=parameters; current=evaluation; state.objective=total
                 state.data_term=data; state.regularization_term=reg

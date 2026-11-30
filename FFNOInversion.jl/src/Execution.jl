@@ -365,6 +365,7 @@ function run_inversion!(config::RunConfig,root_inputs,
                 "equilibrium reconstruction failed: $(result.equilibrium.reason); "*join(result.equilibrium.messages,"; ")))
             provenance=parallel_provenance(context,distributed.tile;capabilities=["intensity","non_prd","forward","fsdp_distributed_h_slab"])
             _equilibrium_provenance!(provenance,model,result.equilibrium)
+            _population_service_provenance!(provenance,model.populations)
             given===nothing || provenance===nothing || (provenance["given_populations"]=given.provenance)
             _forward_stage(context,"gather begin")
             gathered=InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
@@ -403,6 +404,7 @@ function run_inversion!(config::RunConfig,root_inputs,
         provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(["intensity","non_prd",
             "fsdp_distributed_h_slab"],solver_capabilities))
         _equilibrium_provenance!(provenance,model,objective.equilibrium)
+        _population_service_provenance!(provenance,model.populations)
         _end_log_section()
         InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)
     catch exception
@@ -444,6 +446,20 @@ function _equilibrium_provenance!(provenance,model,outcome)
         entry["final_reason"]=string(outcome.reason); entry["final_valid"]=outcome.valid; entry["final_steps"]=outcome.steps
     end
     provenance["equilibrium"]=entry
+    provenance
+end
+
+function _population_service_provenance!(provenance,populations)
+    provenance===nothing && return nothing
+    service=population_service(populations)
+    service===nothing && return provenance
+    provenance["population_service_backend"]=String(service.backend)
+    provenance["population_service_devices"]=service.world_size
+    if service.backend in (:BATCHED_AD,:BATCHED_FORWARD)
+        capabilities=provenance["capabilities"]
+        filter!(!=("fsdp_distributed_h_slab"),capabilities)
+        push!(capabilities,"batched_whole_volume")
+    end
     provenance
 end
 

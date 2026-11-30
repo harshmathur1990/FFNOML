@@ -1,7 +1,7 @@
 """Capability contract: an analytic pullback must never invoke numerical perturbations."""
 supports_analytic_derivatives(model)=false
 supports_analytic_derivatives(::MockPopulationModel)=true
-supports_analytic_derivatives(::FSDPFFNOModel)=true
+supports_analytic_derivatives(model::FSDPFFNOModel)=model.service.backend in (:FULL_SHARD_H_SLAB,:BATCHED_AD)
 supports_analytic_derivatives(model::MeshPopulationModel)=model.adaptive===nothing && supports_analytic_derivatives(model.inner)
 supports_analytic_derivatives(model::LocalDistributedPopulationModel)=supports_analytic_derivatives(model.model)
 supports_analytic_derivatives(model::RootDistributedPopulationModel)=model.root_model===nothing || supports_analytic_derivatives(model.root_model)

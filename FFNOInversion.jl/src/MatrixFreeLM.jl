@@ -70,6 +70,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             T(options.initial_damping),0,LMIterationRecord{T}[],false,:running),evaluated
     end
     state.iteration<=options.max_iterations || throw(ArgumentError("checkpoint iteration exceeds max_iterations"))
+    _log_line(context,"LM backend=krylov iteration=$(state.iteration) total=$(state.objective) data=$(state.data_term) regularization=$(state.regularization_term)")
     if !iterate
         state.termination===:running && (state.termination=:incomplete_checkpoint)
         _end_log_section();return LMInversionResult(state,current)
@@ -144,7 +145,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             reg=evaluated===nothing ? T(Inf) : T(evaluated.components.regularization)
             push!(state.history,LMIterationRecord(iteration,trial,state.forward_evaluations,total,data,reg,state.damping,
                 T(predicted),T(actual),T(ratio),T(step),accepted))
-            _log_line(context,"LM backend=krylov trial=$trial total=$total ratio=$ratio accepted=$accepted")
+            _log_line(context,"LM backend=krylov trial=$trial total=$total data=$data regularization=$reg ratio=$ratio accepted=$accepted")
             if accepted
                 state.parameters=parameters;current=evaluated;state.objective=total;state.data_term=data;state.regularization_term=reg
                 state.damping=max(T(options.minimum_damping),state.damping*(ratio>0.75 ? T(0.5) : one(T)));break

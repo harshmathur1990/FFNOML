@@ -113,6 +113,64 @@ The full-size configuration preflight also succeeded: the observation dataset ha
 `(1, 202, 252, 252)` and the initial temperature dataset `(252, 252, 96)` before the configured
 Python-storage-order conversion. All five control maps specify ten nodes and 252 × 252 pixels.
 
+## Batched GPU service with CPU MPI on Hyades
+
+The batched service now supports analytic JVP/VJP and advertises `BATCHED_AD`. Its derivatives
+stream complete FFT planes and independent vertical columns; weighted normalization includes
+whole-volume moment derivatives. Reverse mode checkpoints block boundaries and recomputes one
+block with batch-local GPU graphs. The vertical Fourier period is selected from the whole cube,
+including when only a subset of columns exceeds the reference height range.
+
+The real 21 × 21 observation fit was repeated on idle Hyades21 with **eight CPU MPI ranks,
+sixteen Julia threads per rank** (128 configured computational threads on 64 physical cores),
+and the service on Eagle7 GPUs 2 and 3. Both GPU batch dimensions were two. All 22,050 controls,
+89,082 H/Ca spectral residuals, and the configured regularization were retained.
+
+| Measurement | Result |
+| --- | ---: |
+| Initial total objective | 369.1795353862702 |
+| After one accepted global step | 254.94002199838548 |
+| Final data chi-squared | 254.3733490779688 |
+| Final regularization | 0.5666729204166767 |
+| Total objective decrease | 30.94% |
+| Actual/predicted decrease ratio | 1.0592713242296659 |
+| Inner CG iterations / relative residual | 2 / 0.5133373800833495 |
+| Solver forward / JVP / adjoint actions | 3 / 3 / 4 |
+| Logged peak summed Julia rank RSS | 28.1 GB |
+| Logged GPU peak allocation | about 0.4 GB per GPU |
+
+The inner solve was deliberately truncated at two iterations and the outer solve at one.
+`termination=maximum_iterations`, `converged=false` is correct. Forward-action counts exclude
+the factory's initial population prediction and the final output evaluation. The CPU profile
+inside a normal-operator action showed waiting for the GPU service; allocating more CPU threads
+does not eliminate streamed GPU derivative cost. This is an integration and progress check,
+not a throughput comparison or a converged atmospheric inversion.
+
+Raw compact results are in `benchmarks/results/batched-lm-bifrost-crop21-20261130/`.
+The checkpoint, synthesis, atmosphere and runtime logs are under the ignored
+`outputs/batched_lm_hyades21/` directory. The first run's generic execution capability tag still
+said `fsdp_distributed_h_slab`, because both services share a Julia client type; the actual
+service handshake and requests establish `BATCHED_AD`. Subsequent output provenance records
+the backend/device count explicitly and uses `batched_whole_volume` for this route.
+
+Regression evidence added for this route:
+
+- Whole-network AD reference comparisons pass on CPU and two GPUs, with two batch shapes,
+  feature and height VJPs, fixed-height JVPs, transpose pairing and scratch cleanup.
+- Forced memory-limit subdivision preserves both derivative actions.
+- Cross-host CPU control startup, internal timeout and recovery pass on Hyades14/15:
+  `MPI_GPU_STATUS_TIMEOUT_RECOVERY_OK ranks=2`. An MPI barrier completes endpoint distribution
+  before root waits for TCP peers; the initial cross-host attempt stalled without that barrier.
+- The full FFNOInversion suite passes on Hyades18 with 72 threads. The earlier full suite
+  on Hyades17 also passed. Native EOS tests pass 417 core, 13 derivative and six concurrent
+  compiler/cache checks. The cache uses unique staging directories and atomic library publication.
+- The full Python suite reports one failure and seven errors, reproduced on base revision
+  `88d37d3`: stale atomic-training checkpoint tests, missing `compute_line_source_function_batched` and
+  `ZScaleBucketBatchSampler`, and the forced-expand validation-baseline assertion. No new
+  failure was introduced by the batched derivative changes; these unrelated failures remain.
+
+Launch instructions and memory estimates are in [hyades-batched-lm.md](../hyades-batched-lm.md).
+
 ## Limits and next production validation
 
 The supported large-map path currently requires log-tau or column-mass column HSE, a fixed
@@ -127,8 +185,10 @@ interpolation remains unchanged. Transpose consistency verifies that forward/rev
 match, not that an ill-posed inversion recovers unique atmospheric parameters. Weak-variable
 directional discrepancies and finite-precision effects remain relevant.
 
-No real 252 × 252 solar inversion has been run as part of this validation. A production run
+No completed real 252 × 252 solar inversion has been established by this validation. A production run
 must measure physical-data progress, peak CPU/GPU memory and communication at fixed GPU
-topology. No Olivia access was performed. Access or execution there requires explicit
-approval recorded before access in
+topology. All scientific validation above ran on Hyades/Eagle7. Subsequent explicit user approval
+authorized preparation and submission of one H-alpha-only Olivia LM run; login preparation
+accesses are logged. Submission remains gated on the touched packages' full regression suites.
+Access or execution there requires explicit approval recorded before access in
 `/mn/stornext/d9/data/harshm/ffnoml_data/analysis/olivia_actions.md`, with each access logged.

@@ -1,4 +1,4 @@
-"""Forward-only FFNO prediction of a whole cube from host RAM, for GPUs too small to hold its activations.
+"""Whole-cube FFNO prediction and streaming derivatives from host RAM for small GPUs.
 
 Not tiling: every operation of FFNO3D is either local or factorizes, so it can be batched without changing the operator.
 
@@ -10,7 +10,8 @@ Not tiling: every operation of FFNO3D is either local or factorizes, so it can b
                                                          a second pass
 
 Hidden states stay in host RAM (22 GB each for 504 x 504 x 452, four at a time), and batches go through the GPUs that are
-visible. There is no FSDP and no collective, and the checkpoint's own layers do the work. VJPs and JVPs are not available.
+visible. There is no FSDP and no collective, and the checkpoint's own layers do the work.
+Streaming derivatives are implemented in ffno_batched_derivatives.py.
 
 """
 
@@ -125,6 +126,7 @@ class BatchedFFNOBackend:
         model = factory(Cin=int(metadata["Cin"]), Cout=int(metadata["Cout"]), device="cpu")
         model.load_state_dict(checkpoint["model_state"], strict=True)
         model.eval()
+        model.requires_grad_(False)
         self.levels = int(metadata["Cout"])
         self.epoch = checkpoint.get("epoch")
         self.mean_x = torch.as_tensor(normalization["mean_X"], dtype=torch.float32)[:, None, None, None]
@@ -135,14 +137,32 @@ class BatchedFFNOBackend:
             devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
         if not devices:
             raise RuntimeError("no GPU is visible (FFNO_BATCHED_DEVICES=cpu runs on the CPU)")
-        self.devices = list(devices)
+        self.devices = list(dict.fromkeys(str(torch.device(d)) for d in devices))
         self.chunk_depth = int(chunk_depth)
         self.chunk_rows = int(chunk_rows)
+        if self.chunk_depth < 1 or self.chunk_rows < 1:
+            raise ValueError("batch sizes must be positive")
         self.weights = None                    # depth_weights of the cube being predicted
         self.pool = _GPUPool(model, self.devices)
         self.width = model.lift[0].out_channels
         self.n_blocks = len(model.blocks)
         self.log = log
+
+    def prepare_vertical_boxes(self, z):
+        # HeightSpectralConv selects its period from the tallest column of the entire
+        # cube. Selecting it separately per row batch would change the operator.
+        self.vertical_boxes = {
+            id(replica): [block.vertical.box(z[None]) for block in replica.blocks]
+            for replica in self.pool.replicas.values()
+        }
+
+    def jvp_si(self, features, z_m, dx, dy, direction):
+        from ffno_batched_derivatives import jvp_si
+        return jvp_si(self, features, z_m, dx, dy, direction)
+
+    def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None):
+        from ffno_batched_derivatives import vjp_si
+        return vjp_si(self, features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory)
 
     # ------------------------------------------------ streaming pieces
 
@@ -217,7 +237,8 @@ class BatchedFFNOBackend:
         self._groupnorm(spec, lambda replica: block(replica).norm_spec, act)
 
         def vertical_columns(replica, device, a, b):
-            y = block(replica).vertical(x[:, :, a:b].to(device)[None], z[:, a:b].to(device)[None])
+            y = block(replica).vertical(x[:, :, a:b].to(device)[None], z[:, a:b].to(device)[None],
+                                        box=self.vertical_boxes[id(replica)][index])
             vert[:, :, a:b] = y[0].cpu()
 
         vert = self._new_hidden(shape)
@@ -266,6 +287,7 @@ class BatchedFFNOBackend:
         self.pool.splits = 0
         normalized = (features - self.mean_x) / self.std_x
         self.weights = depth_weights(z[None, None])[0, 0]
+        self.prepare_vertical_boxes(z)
 
         x = self._new_hidden(shape)
         self._map_depth(x, normalized, lambda replica: replica.lift[0])

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Batched forward-only FFNO service on the GPUs of this host, without Slurm (e.g. eagle7): pass it as FFNO_FSDP_LAUNCHER.
+# Batched FFNO forward/JVP/VJP service on this host, without Slurm: pass it as FFNO_FSDP_LAUNCHER.
 # One process and no torchrun. CUDA_VISIBLE_DEVICES picks the GPUs and FFNO_FSDP_PYTHON a Python with CUDA torch; see
 # ../../ffno_batched_service.py for the options.
 set -o errexit

@@ -66,7 +66,7 @@ One-rank development runs and multi-rank production runs use the same
 | Forward synthesis (`mode = "forward"`) | Production. Native log10 tau500, native log10 column mass or native z atmospheres. |
 | Inversion (`mode = "inversion"`) | Implemented: bounded L-BFGS with matrix-free gradients, checkpoints, restart across topologies. |
 | Equilibrium | HSEMHS column HSE (`column-hse-ltau`, `column-hse-logm`, `column-hse-z`). MHS Poisson modes (`model = "mhs"`) are rejected until HSEMHS-integration Phase 4. |
-| Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or for forward runs on small GPUs or CPUs the [batched service](#batched-forward-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
+| Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or on small GPUs or CPUs the [batched service](#batched-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
 | Gradient | Matrix-free adjoint, including the HSEMHS equilibrium adjoint (cost independent of the number of controls). |
 | Spectral lines | FFNO: any line of the H and Ca II atoms, found from the region (Lyman, Balmer, Paschen and Brackett lines up to n = 5; Ca II H, K and the infrared triplet). Validated for H alpha and Ca II 8542 only. LTE: any Kurucz line list. |
 | Viewing angle | `[view]` μ, azimuth, `plane_parallel` or `inclined`, all native coordinates, forward and inversion (ADR-013). Validated against MULTI3D at μ = 0.8. |
@@ -1033,24 +1033,26 @@ initial atmosphere and overwrites `checkpoint_path` after its first iteration.
 The scheduler chooses the rank count and Julia the threads per rank. For example, a
 256-core allocation can run 16 ranks × 16 threads.
 
-### Batched forward service (small GPUs)
+### Batched service (small GPUs)
 
-[`../ffno_batched_service.py`](../ffno_batched_service.py) and [`../ffno_batched_backend.py`](../ffno_batched_backend.py) answer `PREDICT` for
+[`../ffno_batched_service.py`](../ffno_batched_service.py) and [`../ffno_batched_backend.py`](../ffno_batched_backend.py) answer `PREDICT`, analytic `JVP` and `VJP` for
 cubes whose activations do not fit on the GPUs, such as 504 × 504 on eagle7's T4s. They speak the FSDP service's protocol from one process with no
 torchrun, and hold the hidden states in host RAM (about 90 GB at 504 × 504 × 467) while the visible GPUs process batches. This is not tiling. The
-layers are batched only where the operator allows it: kernel-1 layers anywhere, the 2D FFT by depth plane, the vertical branch by column, the 3×3×3
-fusion convolution by depth with a one-cell overlap, and GroupNorm through streaming statistics in two passes. A batch that runs out of GPU memory is
-split and retried. **VJP and JVP requests are refused, so this is for forward runs only.**
+layers are batched only where the operator allows it: kernel-1 layers anywhere, the 2D FFT by depth plane, the vertical branch by column, pointwise fusion by depth, and GroupNorm through streaming whole-volume statistics. A batch that runs out of GPU memory is
+split and retried. Reverse mode uses block checkpoints in host RAM (optionally disk) and recomputes each block with batch-local GPU graphs.
+[Hyades/Eagle7 analytic LM instructions](docs/hyades-batched-lm.md) cover full-map inversion and memory requirements.
 
 Use it by setting `FFNO_FSDP_LAUNCHER` to `scripts/ffno_batched_service_local.sh`, which the template `model_factory.jl` passes to the launch call,
-with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with CUDA torch and `[parallel] enabled = false`. Step-by-step guides:
+with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with CUDA torch. For CPU MPI workers and a remote GPU host, use
+`scripts/run_hyades_batched_lm.jl` with `[parallel] enabled = true`. Step-by-step guides:
 [eagle7](../examples/inversion_run/start_here_eagle7.md), [any HPC with GPUs](../examples/inversion_run/start_here_general_hpc.md) and
 [a GPU host without a scheduler](../examples/inversion_run/start_here_local_cluster_gpu.md).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | 16, 16 | batch sizes: memory and speed only |
-| `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; FFNOInversion wants a service of at least two ranks, so name one device twice) |
+| `FFNO_BATCHED_CHECKPOINT_DIR` | host RAM | scratch directory for reverse-mode block checkpoints; intermediate block states remain in RAM |
+| `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; one GPU or CPU device is sufficient) |
 
 Every GroupNorm of the final model takes whole-volume statistics in both routes (the FSDP route all-reduces them over
 the GPU slabs), so neither result depends on the number of GPUs. `tests/test_height_operator.py` checks the batched
@@ -1184,7 +1186,7 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   changes between iterations, and the gradient treats the mesh as fixed. Not yet tested in an inversion.
 - FFNO lines are limited to H alpha and Ca II 8542, with the 6-level H and Ca II
   atoms used in training.
-- The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service works on one GPU or more, but is forward only.
+- The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service supports forward prediction and analytic JVP/VJP on one GPU or more; its intermediate states require substantial host RAM.
 - FSDP results depend on the number of GPUs, by up to about 0.3 dex at isolated points, because `out_gn` in the vertical branch is normalized per slab.
 - Identical input columns do not give identical FFNO spectra: on the 5 × 5 FALC models they spread by about 4% of the maximum
   intensity. The cause has not been investigated.
