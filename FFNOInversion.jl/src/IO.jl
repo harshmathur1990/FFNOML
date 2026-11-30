@@ -239,14 +239,16 @@ end
 # [regularization.vertical] defaults, for keys the TOML does not give: full regularization at the strength of the FALC
 # H-alpha + Ca II 8542 tests (30 Nov 2026). Slots (Temp, Vlos, vturb, B, inc, azi, pgas_boundary): second derivative of T,
 # first derivative of vlos, vturb towards zero, pgas_boundary first derivative; B/inc/azi weighted 0.1. On a z grid the
-# derivative types need length_scale_m.
+# derivatives are per length_scale_m, 100 km by default (the native-z example's value), so that a z-grid TOML without
+# [regularization] still loads.
 const DEFAULT_REGULARIZATION_TYPES = [4,1,3,0,0,0,1]
 const DEFAULT_REGULARIZE = 0.1
 const DEFAULT_REGULARIZATION_WEIGHTS = [1.0,1.0,1.0,0.1,0.1,0.1,1.0]
+const DEFAULT_LENGTH_SCALE_M = 1.0e5
 
 function _regularization(section)
     vertical_raw = get(section,"vertical",Dict{String,Any}())
-    length_scale_m = haskey(vertical_raw,"length_scale_m") ? Float64(vertical_raw["length_scale_m"]) : nothing
+    length_scale_m = Float64(get(vertical_raw,"length_scale_m",DEFAULT_LENGTH_SCALE_M))
     vertical = VerticalRegularizationSpec(Int.(get(vertical_raw,"types",DEFAULT_REGULARIZATION_TYPES)),
         Float64(get(vertical_raw,"regularize",DEFAULT_REGULARIZE)),Float64.(get(vertical_raw,"weights",DEFAULT_REGULARIZATION_WEIGHTS));
         length_scale_m=length_scale_m,length_scale_dex=Float64(get(vertical_raw,"length_scale_dex",1.0)))
@@ -328,6 +330,7 @@ function _lbfgs_solver(section)
         gradient_tolerance=Float64(get(section,"gradient_tolerance",1e-6)),
         step_tolerance=Float64(get(section,"step_tolerance",1e-10)),
         objective_tolerance=Float64(get(section,"objective_tolerance",1e-12)),
+        objective_patience=Int(get(section,"objective_patience",1)),
         initial_step=Float64(get(section,"initial_step",1.0)),
         backtracking_factor=Float64(get(section,"backtracking_factor",0.5)),
         armijo_coefficient=Float64(get(section,"armijo_coefficient",1e-4)),
@@ -569,10 +572,6 @@ function load_config(path::AbstractString)
     psf_x,psf_y=_footprint_psf(Float64(get(psf,"spatial_fwhm_x_m",0.0)),Float64(get(psf,"spatial_fwhm_y_m",0.0)),view)
     observation_model = GaussianPSFObservation(Float64(get(psf,"spectral_fwhm_nm",0.0))*1e-9,psf_x,psf_y,dx_m,dy_m)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
-    if vertical_coordinate===:z_m && regularization.vertical.length_scale_m===nothing &&
-            any(t->t in (1,4),regularization.vertical.types)
-        throw(ArgumentError("vertical regularization types 1/4 on a z grid require regularization.vertical.length_scale_m [m]"))
-    end
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
     parallel_raw = get(cfg,"parallel",Dict{String,Any}())

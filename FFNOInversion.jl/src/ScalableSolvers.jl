@@ -4,6 +4,8 @@ Base.@kwdef struct LBFGSSolverOptions
     gradient_tolerance::Float64=1e-6
     step_tolerance::Float64=1e-10
     objective_tolerance::Float64=1e-12
+    objective_patience::Int=1                # stop on objective_tolerance only after this many consecutive accepted
+                                             # iterations each change the objective by less than it
     initial_step::Float64=1.0
     backtracking_factor::Float64=0.5
     armijo_coefficient::Float64=1e-4
@@ -28,6 +30,7 @@ function _validate(options::LBFGSSolverOptions)
     options.gradient_tolerance>=0 || throw(ArgumentError("gradient_tolerance must be non-negative"))
     options.step_tolerance>=0 || throw(ArgumentError("step_tolerance must be non-negative"))
     options.objective_tolerance>=0 || throw(ArgumentError("objective_tolerance must be non-negative"))
+    options.objective_patience>0 || throw(ArgumentError("objective_patience must be positive"))
     options.initial_step>0 || throw(ArgumentError("initial_step must be positive"))
     0<options.backtracking_factor<1 || throw(ArgumentError("backtracking_factor must be between zero and one"))
     0<options.armijo_coefficient<1 || throw(ArgumentError("armijo_coefficient must be between zero and one"))
@@ -97,6 +100,19 @@ mutable struct LBFGSSolverState{T<:AbstractFloat}
     history::Vector{LBFGSIterationRecord{T}}
     converged::Bool
     termination::Symbol
+end
+
+"""Consecutive accepted iterations, counted back from the last record, that changed the objective by at most
+`tolerance` x max(|objective|, 1); a record of a failed line search ends the count. A restart continues it from here."""
+function _objective_streak(history,tolerance)
+    streak=0
+    for i in length(history):-1:2
+        current,previous=history[i],history[i-1]
+        current.accepted && previous.accepted || break
+        abs(previous.total-current.total)<=tolerance*max(abs(previous.total),one(previous.total)) || break
+        streak+=1
+    end
+    streak
 end
 
 struct LBFGSInversionResult{T<:AbstractFloat,E}
@@ -293,6 +309,7 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
 
     # the setup (first gradient, or the restart evaluation) stands in for an iteration until one is timed
     longest_iteration=time()-started
+    streak=_objective_streak(state.history,options.objective_tolerance)
     # a converged checkpoint is finished: resuming it must not iterate again
     for iteration in (state.converged ? (1:0) : (state.iteration+1:options.max_iterations))
         stop=_soft_stop(options,longest_iteration,context)
@@ -321,7 +338,7 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
                 state.data_term,state.regularization_term,T(gradient_norm),zero(T),search.trials,search.rejected,false))
             _lbfgs_progress(context,"iteration=$iteration line search failed after $(search.trials) trials along the "*
                 "L-BFGS direction; history cleared, retrying along the projected gradient")
-            empty!(state.s_history); empty!(state.y_history)
+            empty!(state.s_history); empty!(state.y_history); streak=0
             search=_lbfgs_line_search(problem,layout,state,current,x,projected,lower,upper,options,context)
         end
         if search.status===:step_tolerance
@@ -371,12 +388,17 @@ function lbfgs_invert!(problem::DistributedInversionProblem,layout::ControlMapLa
 
         parameter_step=norm(trial_x.-x,Inf)
         objective_change=abs(previous_objective-state.objective)
+        small_change=objective_change<=options.objective_tolerance*max(abs(previous_objective),one(T))
+        streak=small_change ? streak+1 : 0
         if projected_norm<=options.gradient_tolerance
             state.converged=true; state.termination=:gradient_tolerance
         elseif parameter_step<=options.step_tolerance
             state.converged=true; state.termination=:step_tolerance
-        elseif objective_change<=options.objective_tolerance*max(abs(previous_objective),one(T))
+        elseif small_change && streak>=options.objective_patience
             state.converged=true; state.termination=:objective_tolerance
+        elseif small_change
+            _lbfgs_progress(context,"iteration=$iteration objective change below objective_tolerance "*
+                "($streak of objective_patience=$(options.objective_patience))")
         end
         if iteration%options.checkpoint_every==0 || state.converged
             _save_lbfgs_checkpoint(options.checkpoint_path,layout,state,manifest,options.history_length,context,problem)

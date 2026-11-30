@@ -178,11 +178,11 @@ end
             write(p2,t2); c2=load_config(p2)
             @test c2.controls[1].kind===:z_m && c2.controls[1].nodes==[-2.0e5,0.0,7.0e5]
             write(p2,replace(t2,"z_nodes_m"=>"log_tau_nodes")); @test_throws ArgumentError load_config(p2)
+            @test c2.regularization.vertical.length_scale_m==1.0e5            # no [regularization]: the 100 km default
             write(p2,replace(t2,"[solver]"=>"[regularization.vertical]\ntypes = [1,0,0,0,0,0,0]\nregularize = 1.0\n[solver]"))
-            err=try load_config(p2); "" catch e; sprint(showerror,e) end
-            @test occursin("length_scale_m",err)
-            write(p2,replace(t2,"[solver]"=>"[regularization.vertical]\ntypes = [1,0,0,0,0,0,0]\nregularize = 1.0\nlength_scale_m = 1.0e5\n[solver]"))
             @test load_config(p2).regularization.vertical.length_scale_m==1.0e5
+            write(p2,replace(t2,"[solver]"=>"[regularization.vertical]\ntypes = [1,0,0,0,0,0,0]\nregularize = 1.0\nlength_scale_m = 2.0e5\n[solver]"))
+            @test load_config(p2).regularization.vertical.length_scale_m==2.0e5
             write(p2,replace(t2,"[solver]"=>"[parallel]\ndecomposition = \"x_slabs\"\n[solver]"))
             @test load_config(p2).parallel.decomposition===:x_slabs
         end
