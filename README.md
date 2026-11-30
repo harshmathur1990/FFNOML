@@ -835,13 +835,20 @@ In brief:
   inputs must already be lines of sight at that angle; height-grid cubes are used as they
   are, with the synthesis along slanted rays. Validated against MULTI3D at μ = 0.8. See
   [`FFNOInversion.jl/docs/viewing-angle/`](FFNOInversion.jl/docs/viewing-angle/README.md).
-- **Inversion.** Temperature, velocity, microturbulence and magnetic-field
-  corrections on coarse node maps, weighted chi-square plus vertical and horizontal
-  regularization, and bounded L-BFGS with matrix-free adjoint gradients, including the adjoint of the HSEMHS
-  equilibrium (its cost does not depend on the number of controls).
-  Checkpoints restart on a different MPI/thread layout.
+- **Inversion.** Temperature, velocity, microturbulence and magnetic field on coarse node maps, with STiC's node
+  model by default (the node values are the atmosphere, cubic Hermite in depth; `node_model = "correction"` for
+  corrections to the start), weighted chi-square plus vertical and horizontal regularization (default: all vertical
+  terms at strength 0.1), and bounded L-BFGS with matrix-free adjoint gradients, including the adjoint of the HSEMHS
+  equilibrium (its cost does not depend on the number of controls). The solver holds parameters at their bounds with
+  an ε-active set, retries a failed line search along the gradient, rejects trials whose FFNO input is not finite,
+  stops after `objective_patience` slow iterations, and can rescale its steps with a diagonal Gauss-Newton
+  preconditioner, fixed or switched on when it stalls (`preconditioner = "adaptive"`). Soft stops before the time
+  limit write the outputs; checkpoints resume on a different MPI/thread layout. Inversions use the fixed population
+  mesh with cubic interpolation. The [FALC report](FFNOInversion.jl/docs/reports/falc-inversion-experiments/README.md)
+  shows what Hα, Ca II 8542 and both together recover.
 - **Runtime.** Hybrid MPI ranks × Julia threads on CPU, with rank 0 controlling the
-  multi-GPU FFNO service. Production runs go on Olivia through
+  multi-GPU FFNO service, on the same nodes or, with `scripts/ffno_fsdp_service_ssh.sh`, on another host's GPUs (MPI
+  ranks on hyades, the service on eagle7). Production runs go on Olivia through
   `FFNOInversion.jl/scripts/submit_olivia_inversion.sh`, which runs a login-node
   preflight before `sbatch`.
 
