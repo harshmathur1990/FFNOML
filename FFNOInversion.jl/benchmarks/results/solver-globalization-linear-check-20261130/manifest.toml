@@ -1,0 +1,9 @@
+parameters = 50
+interpolation = "linear"
+target = "observations"
+
+[provenance]
+factory_sha256 = "01053fedec56542b5d120d814e76911a73f8a382dc15213c6ff34b63f9e7aed0"
+config = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/inversion_stic10_reg01_haca_precond.toml"
+config_sha256 = "68d3d75027273b9f33049c09f6dd2dc8eb105b1d0e96e4dbb38d336c4d291d2f"
+factory = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/model_factory.jl"

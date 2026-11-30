@@ -1,0 +1,199 @@
+# Joint full-map run: 252 by 252 pixels, ten nodes each in T, vx, vy, vz, vturb.
+# Full execution on Olivia requires explicit approval and the approval/access log.
+# Use the existing crop21 model_factory.jl with FFNOML_RUN_DIR pointing to its asset directory.
+mode = "inversion"
+
+[inputs]
+observation_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/data/observations_ha_ca8542.h5"
+# FALC (v = 0) with vturb = 1 km/s on every column, as the FALC tests: can the inversion steer from FALC to the MULTI3D profiles
+initial_atmosphere_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/data/initial_atmosphere_falc_vturb1km.h5"
+time_index = 1
+
+[outputs]
+intensity_units = "cgs"
+synthesis_file = "outputs/matrix_free_lm_252/synthesis.h5"
+atmosphere_file = "outputs/matrix_free_lm_252/inverted_atmosphere.h5"
+
+[atmosphere]
+vertical_coordinate = "log10tau500"
+# the FALC start is in python order [k, y, x]
+storage_order = "python"
+
+[atmosphere.datasets]
+logtau500 = "logtau_500"
+temperature = "temperature"
+vx = "vx"
+vy = "vy"
+vz = "vz"
+vturb = "vturb"
+
+[equilibrium]
+backend = "HSEMHS"
+model = "column_hse"
+gravity_m_s2 = 274.0
+# LTE EOS (Wittmann), table hsemhs_data/cache/eos_table_fullz.h5
+eos_model = "lte"
+eos_table_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21/inputs/eos_table_fullz.h5"
+on_nonconvergence = "reject_trial"
+
+[equilibrium.column_ltau]
+align = "ptot"
+
+[grid]
+dx_m = 95238.1
+dy_m = 95238.1
+
+# 6561.46 ... 6564.46 Å air: MULTI3D's H-alpha core (6562.96 Å, the atom file's energies) +- 1.5 Å.
+# Must equal START_A, STEP_A, COUNT, NORMALIZATION of build_inputs.py.
+[[regions]]
+start_angstrom = 6561.46
+step_angstrom = 0.03
+count = 101
+normalization = 4.323060e-05
+psf_type = "none"
+
+[[regions.sources]]
+mode = "ffno"
+
+# 8540.10 ... 8544.10 Å air: MULTI3D's core 8542.09 Å (atom.ca2 level energies) +- 2 Å (as en024048_hion_385_inv_ca8542)
+[[regions]]
+start_angstrom = 8540.10
+step_angstrom = 0.04
+count = 101
+normalization = 3.0e-05
+psf_type = "none"
+
+[[regions.sources]]
+mode = "ffno"
+
+[physics]
+redistribution = "non_prd"
+# MULTI3D centres H-alpha on atom.h6_tiago2's level energies (6562.96 Å air); "reference" would put ours at 6562.80
+line_center = "atom"
+
+[observation]
+stokes = ["I"]
+
+[observation.datasets]
+intensity = "intensity"
+sigma = "sigma"
+wavelength_weights = "wavelength_weights"
+spatial_weights = "spatial_weights"
+
+# the observations are MULTI3D's unblurred intensities
+[observation.gaussian_psf]
+spatial_fwhm_x_m = 0.0
+spatial_fwhm_y_m = 0.0
+
+[regularization]
+horizontal_order = 1
+
+[regularization.vertical]
+types = [4, 1, 3, 0, 0, 0, 1]
+regularize = 0.1
+weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]
+
+[regularization.horizontal]
+temperature = 0.0
+# vx, vy have no vertical regularization slot: horizontal smoothness as strong as temperature
+vx = 0.0
+vy = 0.0
+vz = 0.0
+
+[regularization.scales]
+temperature = 1000.0
+vlos = 1000.0
+vturb = 1000.0
+B = 0.1
+inc = 1.0
+azi = 1.0
+pgas_boundary = 0.1
+vx = 1000.0
+vy = 1000.0
+vz = 1000.0
+
+[inversion]
+# STiC's construction (FALC test stic10_rh_cool, chi2 0.125 against RH): the node values are the model, cubic Hermite in
+# depth, 10 nodes for every variable; the start atmosphere gives only the initial node values (sampled at the nodes)
+node_model = "value"
+node_interpolation = "hermite"
+
+# upper bound as the FALC run: its -8 node rose to ~54 000 K (a transition region inside the column)
+[[inversion.controls]]
+variable = "temperature"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 252
+control_ny = 252
+lower = 2500.0
+upper = 150000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vz"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 252
+control_ny = 252
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+# vx, vy reach the synthesis only through the FFNO populations (mu = 1)
+[[inversion.controls]]
+variable = "vx"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 252
+control_ny = 252
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vy"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 252
+control_ny = 252
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vturb"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 252
+control_ny = 252
+lower = 0.0
+upper = 20000.0
+scale = 1000.0
+
+[solver]
+method = "lm"
+linear_solver = "krylov"
+jacobian = "analytic"
+max_iterations = 40
+cg_max_iterations = 20
+cg_relative_tolerance = 0.1
+curvature_probes = 2
+initial_damping = 0.01
+maximum_scaled_step = 1.0
+gradient_tolerance = 1.0e-10
+objective_tolerance = 0.0
+checkpoint_every = 1
+checkpoint_path = "outputs/matrix_free_lm_252/inversion.checkpoint"
+resume = false
+stop_file = "outputs/matrix_free_lm_252/STOP"
+
+[parallel]
+enabled = true
+decomposition = "x_slabs"
+gpu_launcher_rank = 0
+gpu_connect_timeout_seconds = 180.0
+gpu_status_timeout_seconds = 300.0
+gpu_diagnostic_interval_seconds = 30.0
+gpu_diagnostics_directory = ""
+
+# fixed population mesh: the adaptive one is rebuilt from every trial atmosphere, so the objective jumps and the adjoint
+# gradient disagrees with finite differences (FALC test, cosine 0.20; fixed 0.999997), likely why 3196565 stalled
+[population.mesh]
+refinement = "fixed"
+# natural cubic splines column <-> mesh: linear kinks the objective where a column point crosses a mesh height
+interpolation = "cubic"

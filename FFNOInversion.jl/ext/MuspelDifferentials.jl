@@ -1,0 +1,102 @@
+const DScalar=FFNOInversion.Differential
+
+function _interpolant_differential(itp,x::DScalar{N},y::DScalar{N}) where N
+    gradient=Muspel.Interpolations.gradient(itp,x.value,y.value)
+    DScalar{N}(Float64(itp(x.value,y.value)),ntuple(i->real(gradient[1])*x.partials[i]+real(gradient[2])*y.partials[i],N))
+end
+function _interpolant_differential(itp,x::DScalar{N}) where N
+    slope=only(Muspel.Interpolations.gradient(itp,x.value))
+    DScalar{N}(Float64(itp(x.value)),ntuple(i->real(slope)*x.partials[i],N))
+end
+function _continuum_differential(itp::Muspel.ExtinctionItpNLTE,t,ne,hi,hp)
+    lt=log10(t); ln=log10(ne)
+    atoms=_interpolant_differential(itp.σ_atoms,lt,ln)
+    hm=_interpolant_differential(itp.σ_hminus,lt)
+    ff=_interpolant_differential(itp.σ_h_ff,lt)
+    h2=_interpolant_differential(itp.σ_h2plus,lt)
+    rayleigh=Muspel.ustrip(Muspel.σ_rayleigh_h(itp.λ*Muspel.u"nm"))
+    atoms*(hi+hp)+hm*ne*hi+ff*ne*hp+h2*hp*hi+rayleigh*hi+Muspel.σ_THOMSON*ne
+end
+function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
+    u=abs(v); f=model.voigt
+    if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
+        value=real(f.table(a.value,u.value))
+        gradient=Muspel.Interpolations.gradient(f.table,a.value,u.value)
+        return DScalar{N}(value,ntuple(i->real(gradient[1])*a.partials[i]+real(gradient[2])*u.partials[i],N))
+    end
+    z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
+    DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],N))
+end
+function _prepare_cell_differential(model,values)
+    t,n,v,h,p,u,l,b=values
+    line=model.line
+    alpha=model.include_continuum ? _continuum_differential(model.continuum,t,n,h,p) : zero(t)
+    source=model.include_continuum ? FFNOInversion.source_planck(line.λ0*1e-9,t) : zero(t)
+    gamma=zero(t)+line.γ.natural
+    for i in eachindex(line.γ.coeff)
+        gamma+=line.γ.coeff[i]*t^line.γ.temp_exp[i]*n^line.γ.electron_exp[i]*h^line.γ.hydrogen_exp[i]
+    end
+    width=line.λ0/299792458.0*sqrt(2*FFNOInversion._KB*t/line.mass+b^2)
+    energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
+    function opacity(wavelength)
+        lambda=wavelength*1e9
+        a=gamma*lambda^2/(4pi*299792458.0*1e9*width)
+        q=(lambda-model.center_nm+line.λ0*v/299792458.0)/width
+        factor=energy*_voigt_real_differential(model,a,q)/(sqrt(pi)*width)
+        factor*(l*line.Blu-u*line.Bul)*1e9+alpha,factor*u*line.Aul*1e-3+alpha*source
+    end
+end
+function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,hp,nu,nl,vturb)
+    values=(temp,ne,vz,hi,hp,nu,nl,vturb)
+    opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],8,i),8))
+    sum(begin c,e=opacity(wavelength[k]);cb[k]*c+eb[k]*e end for k in eachindex(wavelength))
+end
+
+function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumModel,wavelength,a,p,d,pd,x,y,lookup)
+    a.h_neutral===nothing || throw(ArgumentError("analytic continuum tangent requires EOS hydrogen"))
+    for k in axes(cd,1)
+        t=Float64(a.temperature[k,x,y]);pressure=Float64(a.pgas[k,x,y]);ne=Float64(a.ne[k,x,y])
+        hydrogen=FFNOInversion.hydrogen_differential(model.eos,t,pressure)
+        dt=d.temperature[k,x,y];dp=d.pgas[k,x,y]
+        td=DScalar{1}(t,(dt,));nd=DScalar{1}(ne,(d.ne[k,x,y],))
+        hi=DScalar{1}(hydrogen[1],(hydrogen[2]*dt+hydrogen[3]*dp,))
+        hp=DScalar{1}(hydrogen[4],(hydrogen[5]*dt+hydrogen[6]*dp,))
+        alpha=_continuum_differential(model.continuum,td,nd,hi,hp)
+        for l in eachindex(wavelength)
+            emiss=alpha*FFNOInversion.source_planck(wavelength[l],td)
+            cd[k,l]+=only(alpha.partials);ed[k,l]+=only(emiss.partials)
+        end
+    end
+    nothing
+end
+
+function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacityModel,wavelength,a,p,d,pd,x,y,lookup)
+    hp=model.hydrogen_populations;hpd=lookup(hp)
+    state=model.neutral_hydrogen
+    neutral=state===nothing ? nothing : FFNOInversion.eos_neutral_hydrogen!(zeros(size(cd,1)),state,
+        Float64.(a.temperature[:,x,y]),Float64.(a.pgas[:,x,y]))
+    for k in axes(cd,1)
+        t=Float32(a.temperature[k,x,y]);ne=Float32(a.ne[k,x,y]);v=Float32(FFNOInversion.los_velocity(a,k,x,y))
+        n=FFNOInversion.view_direction(a.grid.view)
+        vd=n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y]
+        if state===nothing
+            hi=Float32(sum(hp[k,x,y,1:5]));hid=sum(hpd[k,x,y,1:5])
+        else
+            hi=Float32(neutral[k]);hd=FFNOInversion.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y])
+            hid=hd[2]*d.temperature[k,x,y]+hd[3]*d.pgas[k,x,y]
+        end
+        proton=Float32(hp[k,x,y,6]);protond=hpd[k,x,y,6]
+        nl,nu,scale,capped=_limited_levels(model,p,a,k,x,y)
+        sd=scale<1 ? scale*(d.rho[k,x,y]/a.rho[k,x,y]-sum(pd[k,x,y,:])/sum(p[k,x,y,:])) : 0.0
+        nld=scale*pd[k,x,y,model.lower_level]+sd*p[k,x,y,model.lower_level]
+        nud=capped ? model.line.Blu/model.line.Bul*nld :
+            scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level]
+        values=(t,ne,v,hi,proton,Float32(nu),Float32(nl),Float32(a.vturb[k,x,y]))
+        dots=(d.temperature[k,x,y],d.ne[k,x,y],vd,hid,protond,nud,nld,d.vturb[k,x,y])
+        opacity=_prepare_cell_differential(model,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),8))
+        for l in eachindex(wavelength)
+            c,e=opacity(wavelength[l]);cd[k,l]+=only(c.partials);ed[k,l]+=only(e.partials)
+        end
+    end
+    nothing
+end

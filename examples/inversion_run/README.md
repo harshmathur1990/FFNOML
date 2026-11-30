@@ -101,11 +101,12 @@ See [the package README](../../FFNOInversion.jl/README.md#population-mesh) for t
 
 The rules are also written out in `forward.toml`, `forward_z.toml` and `forward_logm.toml`.
 
-## Small GPUs (forward only)
+## Small GPUs
 
 For a cube whose activations don't fit on the GPUs, such as 504 × 504 on eagle7, use the
 [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus). It is full-domain prediction from host RAM, not tiling,
-and needs about 90 GB of RAM at that size. It answers forward runs only. Step-by-step guides: [eagle7](start_here_eagle7.md),
+and needs about 90 GB of RAM at that size. It supports forward runs and analytic JVP/VJP for inversion; reverse mode needs additional host memory.
+For MPI inversion on Hyades with GPUs on Eagle7, see the [LM launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Step-by-step forward guides: [eagle7](start_here_eagle7.md),
 [any HPC with GPUs](start_here_general_hpc.md) and [a GPU host without a scheduler](start_here_local_cluster_gpu.md).
 
 ## Viewing angle (off disk centre)

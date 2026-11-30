@@ -258,10 +258,10 @@ class HeightSpectralConv(nn.Module):
         factor = torch.cat([k.new_ones(1), 2 * k.new_ones(modes - 1)])
         return length, k, factor
 
-    def forward(self, x, z_scale):
+    def forward(self, x, z_scale, *, box=None):
         if z_scale.ndim == 4:
             z_scale = z_scale.unsqueeze(1)
-        length, k, mode_factor = self.box(z_scale)
+        length, k, mode_factor = self.box(z_scale) if box is None else box
         modes = k.numel()
         x = x * self.input_gate(x) + self.z_proj(z_scale)
         z = z_scale - z_scale.amin(dim=2, keepdim=True)              # a shift of z changes nothing but rounding

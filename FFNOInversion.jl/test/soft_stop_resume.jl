@@ -98,19 +98,23 @@ end
     end
 
     mktempdir() do directory
-        # resuming a converged checkpoint must not iterate again (here converged on the objective tolerance)
+        # An objective stall is not KKT convergence; resuming it can make further accepted progress.
         checkpoint=joinpath(directory,"converged.checkpoint")
         options=LBFGSSolverOptions(max_iterations=20,history_length=4,gradient_tolerance=1e-12,
             objective_tolerance=1e-2,checkpoint_path=checkpoint)
         converged_case=solver_case()
         converged=lbfgs_invert!(converged_case.problem,converged_case.layout,Phase6RecoveryVJP(),
             converged_case.fixture.context;options=options)
-        @test converged.state.converged && converged.state.termination===:objective_tolerance
+        @test !converged.state.converged && converged.state.termination===:objective_tolerance
+        # Migrate the legacy flag as well: old versions saved this same nonstationary stop as converged=true.
+        payload=restore_checkpoint(checkpoint)
+        payload.state.state.converged=true
+        checkpoint!(checkpoint,payload.state;manifest=payload.manifest)
         again_case=solver_case()
         again=lbfgs_invert!(again_case.problem,again_case.layout,Phase6RecoveryVJP(),again_case.fixture.context;
             restart=true,options=options)
-        @test again.state.history==converged.state.history
-        @test again.state.termination===:objective_tolerance
+        @test length(again.state.history)>length(converged.state.history)
+        @test again.state.objective<=converged.state.objective
     end
 
     mktempdir() do directory

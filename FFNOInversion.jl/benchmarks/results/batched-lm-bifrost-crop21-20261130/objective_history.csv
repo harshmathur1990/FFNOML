@@ -1,0 +1,2 @@
+iteration,trial,forward_evaluations,total,data,regularization,damping,predicted_decrease,actual_decrease,ratio,step_norm,accepted
+1,1,3,254.94002199838548,254.3733490779688,0.5666729204166767,0.01,107.84726327880455,114.2395133878847,1.0592713242296659,1.0,true

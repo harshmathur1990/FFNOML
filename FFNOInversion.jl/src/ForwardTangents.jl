@@ -1,0 +1,195 @@
+"""Analytic node tangent in scaled controls, with the same Hermite branches as the node pullback."""
+function controls_tangent(problem,layout,parameters,direction)
+    a=problem.distributed.local_atmosphere; result=AtmosphereCotangent(a)
+    grid=problem.distributed.global_grid;tile=problem.distributed.tile;D=Differential{1}
+    for (spec,range) in zip(layout.specs,layout.ranges)
+        field=parameter_nodefield(layout,parameters,spec.variable)
+        dv=reshape(direction[range].*spec.scale,size(spec.initial))
+        if spec.interpolation===:linear
+            expanded=expand_nodes(NodeField(dv,spec.nodes,spec.kind,:linear),grid,tile)
+        else
+            perm=_ascending(field);nodes=field.nodes[perm];n=length(nodes);depth=native_depth(grid)
+            expanded=zeros(size(a.temperature));yy=Vector{D}(undef,n);dd=similar(yy);out=Vector{D}(undef,length(depth))
+            for (j,iy) in enumerate(tile.yrange),(i,ix) in enumerate(tile.xrange)
+                x0,x1,y0,y1,wx,wy=_pixel_weights(field,grid,ix,iy)
+                blend(v,p)=(1-wx)*((1-wy)*v[p,x0,y0]+wy*v[p,x0,y1])+wx*((1-wy)*v[p,x1,y0]+wy*v[p,x1,y1])
+                for (k,p) in enumerate(perm)
+                    yy[k]=D(blend(field.values,p),(blend(dv,p),))
+                end
+                _hermite_column!(out,dd,nodes,yy,depth)
+                expanded[:,i,j].=getindex.(getfield.(out,:partials),1)
+            end
+        end
+        isempty(problem.control_reference) || (expanded.*=_control_clamp_mask(problem,layout,spec,parameters))
+        if spec.variable===:vlos
+            n=view_direction(grid.view)
+            result.vx.+=n[1].*expanded;result.vy.+=n[2].*expanded;result.vz.+=n[3].*expanded
+        elseif spec.variable in (:Bx,:By,:Bz)
+            getfield(result.magnetic_field,spec.variable).+=expanded
+        else
+            getfield(result,spec.variable).+=expanded
+        end
+    end
+    result
+end
+
+supports_equilibrium_tangent(backend)=false
+supports_equilibrium_tangent(backend::HSEMHSBackend)=!backend.ne_given &&
+    backend.config.mode in (:column_hse_ltau,:column_hse_logm)
+function equilibrium_jvp!(direction,backend::HSEMHSBackend,distributed,context)
+    supports_equilibrium_tangent(backend) || throw(ArgumentError("matrix-free LM requires an analytic equilibrium tangent for this mode"))
+    a=distributed.local_atmosphere;xd=_zxy_to_zyx(direction.temperature./a.temperature)
+    bd=direction.magnetic_field
+    fields=bd===nothing ? (;) : (Bx=_zxy_to_zyx(bd.Bx),By=_zxy_to_zyx(bd.By),Bz=_zxy_to_zyx(bd.Bz))
+    tangent=HSEMHS.tangent_embedded!(backend.workspace,xd;fields...)
+    for (name,source) in ((:pgas,:Pgas),(:rho,:rho),(:ne,:ne),(:z,:z),(:chi500,:chi500))
+        getfield(direction,name).=_zyx_to_zxy(getfield(tangent,source))
+    end
+    direction
+end
+
+function _feature_tangent(a,d)
+    out=zeros(6,size(a.temperature)...)
+    for (c,name) in enumerate((:temperature,:vx,:vy,:vz))
+        out[c,:,:,:].=getfield(d,name)
+    end
+    out[5,:,:,:].=d.ne./(a.ne.*log(10));out[6,:,:,:].=d.rho./(a.rho.*log(10))
+    out
+end
+function population_jvp_geometry!(out,model::FSDPFFNOModel,a,features,z_direction)
+    all(iszero,z_direction) || throw(ArgumentError("FFNO native moving heights require a fixed population mesh"))
+    population_jvp!(out,model,a,features)
+end
+function population_jvp_geometry!(out,model,a,features,z_direction)
+    all(iszero,z_direction) || throw(ArgumentError("population backend has no analytic geometry tangent: $(typeof(model))"))
+    population_jvp!(out,model,a,features)
+end
+function population_jvp_geometry!(out,model::MockPopulationModel,a,features,z_direction)
+    out[:,:,:,1].=model.scale/5000 .*features[1,:,:,:];out
+end
+
+function predict_distributed_populations_jvp!(out,backend::LocalDistributedPopulationModel,distributed,d,context)
+    a=distributed.local_atmosphere
+    population_jvp_geometry!(out,backend.model,a,_feature_tangent(a,d),d.z)
+end
+function predict_distributed_populations_jvp!(out,backend::RootDistributedPopulationModel,distributed,d,context)
+    a=distributed.local_atmosphere;grid=distributed.global_grid;tile=distributed.tile
+    nz=nlevels(grid);nx=length(grid.x);ny=length(grid.y)
+    features=_feature_tangent(a,d)
+    global_features=gather_field(_field(features,tile,(6,nz,nx,ny)),context;tag=871)
+    global_z=gather_field(_field(d.z,tile,(nz,nx,ny)),context;tag=872)
+    global_atmosphere=gather_atmosphere(distributed,context)
+    coordinator=RootGPUCoordinator(()->begin
+        value=zeros(eltype(out),nz,nx,ny,backend.levels)
+        population_jvp_geometry!(value,backend.root_model,global_atmosphere,global_features,global_z)
+        value
+    end;launcher_rank=context.root)
+    value=launch_gpu!(coordinator,context)
+    packed=isroot(context) ? permutedims(value,(1,4,2,3)) : nothing
+    local_values=distribute_field(eltype(out),packed,(nz,backend.levels,nx,ny),context;tag=873).values
+    out.=permutedims(local_values,(1,3,4,2));out
+end
+function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context)
+    for species in _population_model_order(backend.models)
+        predict_distributed_populations_jvp!(out[species],backend.models[species],distributed,d,context)
+    end
+    out
+end
+
+function add_opacity_emissivity_jvp! end
+function add_opacity_emissivity_jvp!(cd,ed,::TabulatedOpacityModel,wavelength,a,p,d,pd,x,y,lookup)
+    nothing
+end
+function add_opacity_emissivity_jvp!(cd,ed,model::FFNOTransition,wavelength,a,p,d,pd,x,y,lookup)
+    D=Differential{1};n=view_direction(a.grid.view)
+    for k in axes(cd,1)
+        t=D(a.temperature[k,x,y],(d.temperature[k,x,y],))
+        v=D(los_velocity(a,k,x,y),(n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y],))
+        b=D(a.vturb[k,x,y],(d.vturb[k,x,y],))
+        difference=D(p[k,x,y,model.lower_level]-p[k,x,y,model.upper_level],
+            (pd[k,x,y,model.lower_level]-pd[k,x,y,model.upper_level],))
+        difference>0 || continue
+        width=model.wavelength0_m/_C*sqrt(2*_KB*t/model.atomic_mass_kg+b^2)
+        for l in eachindex(wavelength)
+            q=(wavelength[l]*(1+v/_C)-model.wavelength0_m)/width
+            extinction=model.oscillator_strength*1e-24*difference*exp(-q^2)/(sqrt(pi)*width)
+            emiss=extinction*source_planck(wavelength[l],t)
+            cd[k,l]+=only(extinction.partials);ed[k,l]+=only(emiss.partials)
+        end
+    end
+    nothing
+end
+function add_opacity_emissivity_jvp!(cd,ed,model::KuruczLTEModel,wavelength,a,p,d,pd,x,y,lookup)
+    model.eos===nothing || throw(ArgumentError("opaque Wittmann Kurucz tangents are unsupported"))
+    D=Differential{1};n=view_direction(a.grid.view)
+    for line in model.lines,k in axes(cd,1)
+        t=D(a.temperature[k,x,y],(d.temperature[k,x,y],));rho=D(a.rho[k,x,y],(d.rho[k,x,y],))
+        v=D(los_velocity(a,k,x,y),(n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y],))
+        b=D(a.vturb[k,x,y],(d.vturb[k,x,y],))
+        width=line.wavelength0_m/_C*sqrt(2*_KB*t/(56*1.66053906660e-27)+b^2)
+        lower=rho*exp(-line.lower_energy_j/(_KB*t))
+        for l in eachindex(wavelength)
+            q=(wavelength[l]*(1+v/_C)-line.wavelength0_m)/width
+            extinction=1e-2*10^line.loggf*lower*exp(-q^2)/(sqrt(pi)*width)
+            emiss=extinction*source_planck(wavelength[l],t)
+            cd[k,l]+=only(extinction.partials);ed[k,l]+=only(emiss.partials)
+        end
+    end
+    nothing
+end
+
+Base.ceil(::Type{Int},x::Differential)=ceil(Int,x.value)
+
+function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd)
+    model.solver isa ScalarFormalSolver || throw(ArgumentError("matrix-free LM requires the scalar formal-solver tangent"))
+    nz,nx,ny=size(a.temperature);nl=length(wavelength);D=Differential{1}
+    Threads.@threads for x in 1:nx
+        c=zeros(nz,nl);e=similar(c);cd=similar(c);ed=similar(c)
+        cj=Matrix{D}(undef,nz,nl);ej=similar(cj);zj=Vector{D}(undef,nz);ij=Vector{D}(undef,nl)
+        for y in 1:ny
+            fill!(c,0);fill!(e,0);fill!(cd,0);fill!(ed,0)
+            lookup(source)=_population_lookup(p,pd,source)
+            for contributor in model.contributors
+                source=contributor.populations===nothing ? p : contributor.populations
+                source_dot=contributor.populations===nothing && p isa AbstractDict ? nothing : lookup(source)
+                add_opacity_emissivity!(c,e,contributor.model,wavelength,a,x,y,source)
+                add_opacity_emissivity_jvp!(cd,ed,contributor.model,wavelength,a,source,d,source_dot,x,y,lookup)
+            end
+            if _axis_integration(a)
+                weight=_axis_weight(a,x,y);coordinate=_axis_coordinate(a,x,y)
+                wd=_mass_integration(a) ? -weight.*d.rho[:,x,y]./a.rho[:,x,y] :
+                    -weight.*d.chi500[:,x,y]./a.chi500[:,x,y]
+                for k in 1:nz,l in 1:nl
+                    cj[k,l]=D(c[k,l]*weight[k],(cd[k,l]*weight[k]+c[k,l]*wd[k],))
+                    ej[k,l]=D(e[k,l]*weight[k],(ed[k,l]*weight[k]+e[k,l]*wd[k],))
+                end
+                for k in 1:nz;zj[k]=D(coordinate[k],(0.0,));end
+            else
+                coordinate=_geometric_path(a,x,y);factor=path_factor(a.grid.view)
+                for k in 1:nz,l in 1:nl
+                    cj[k,l]=D(c[k,l],(cd[k,l],));ej[k,l]=D(e[k,l],(ed[k,l],))
+                end
+                for k in 1:nz;zj[k]=D(coordinate[k],(d.z[k,x,y]*factor,));end
+            end
+            formal_solve!(ij,model.solver,cj,ej,zj)
+            output[:,1,x,y].=getindex.(getfield.(ij,:partials),1)
+        end
+    end
+    output
+end
+function synthesis_jvp!(output,model::MixedIntensitySynthesizer,a,p,d,pd,wavelength)
+    _synthesis_jvp!(output,wavelength,model,a,p,d,pd)
+end
+function synthesis_jvp!(output,model::MockIntensitySynthesizer,a,p,d,pd,wavelength)
+    for x in axes(output,3),y in axes(output,4),l in axes(output,1)
+        profile=exp(-((wavelength[l]-model.line_center_m)/model.width_m)^2)
+        output[l,1,x,y]=profile*sum(@view(pd[:,x,y,1]))
+    end
+    output
+end
+function synthesis_jvp!(output,setups::AbstractVector{<:RegionSynthesisSetup},a,p,d,pd,wavelength)
+    for (setup,range) in zip(setups,_region_ranges(wavelength,setups))
+        _synthesis_jvp!(@view(output[range,:,:,:]),setup.wavelength_vacuum_m,setup.synthesizer,a,p,d,pd)
+    end
+    output
+end

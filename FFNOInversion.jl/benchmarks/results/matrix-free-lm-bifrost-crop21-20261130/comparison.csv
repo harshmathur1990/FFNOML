@@ -1,0 +1,2 @@
+method,objective,data,regularization,forward_evaluations,seconds,termination
+lm_analytic,236.45456708895182,235.90402029316672,0.5505467957850912,3,410.47972798347473,maximum_iterations

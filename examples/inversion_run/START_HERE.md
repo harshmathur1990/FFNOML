@@ -201,9 +201,10 @@ Set `atmos_model_format = "iris"` and `atmos_directory` in `[atmosphere]`, with 
 
 Set `atmos_model_format = "multi3d"` and `atmos_directory` (the snapshot directory with `mesh` and `atm3d`) in `[atmosphere]`, with `[equilibrium] eos_table_file` for the population mesh. See the [package README](../../FFNOInversion.jl/README.md#a-multi3d-atmosphere).
 
-## GPUs too small for your cube (forward only)
+## GPUs too small for your cube
 
-On machines like eagle7, a cube such as 504 × 504 doesn't fit in GPU memory through the default service. The [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus) runs the same full-domain prediction from host RAM, more slowly, and can't be used for inversions. Its result, as an FSDP run's, does not depend on the number of GPUs.
+On machines like eagle7, a cube such as 504 × 504 doesn't fit in GPU memory through the default service. The [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus) runs the same full-domain prediction from host RAM, more slowly, and supports analytic JVP/VJP for inversions. Reverse mode needs additional host memory; see the
+[Hyades/Eagle7 LM guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Its result, as an FSDP run's, does not depend on the number of GPUs.
 
 To run it, follow [start_here_eagle7.md](start_here_eagle7.md), [start_here_general_hpc.md](start_here_general_hpc.md) for any HPC with GPUs, or [start_here_local_cluster_gpu.md](start_here_local_cluster_gpu.md) for a GPU host without a scheduler. The template `model_factory.jl` uses the launcher named by `FFNO_FSDP_LAUNCHER`, and the Slurm FSDP service when it is unset.
 

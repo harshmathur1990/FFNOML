@@ -27,7 +27,7 @@ end
     @test occursin("module load \"\${FFNO_PREFLIGHT_STACK_MODULE:-NRIS/Login}\"",preflight)
     @test occursin("/cluster/projects/nn2834k/harshm/julia-depot-login",preflight)
     @test occursin("must be one absolute directory",preflight)
-    @test occursin("Pkg.instantiate(; allow_autoprecomp=false)",preflight)
+    @test occursin("Pkg.instantiate(; allow_build=false, allow_autoprecomp=false)",preflight)
     @test first(findfirst("Pkg.instantiate",preflight)) <
         first(findfirst("exec \"\${julia_executable}\"",preflight))
     @test occursin("unset OLIVIA_ENV_SCRIPT OLIVIA_JULIA OLIVIA_PYTHON",preflight)

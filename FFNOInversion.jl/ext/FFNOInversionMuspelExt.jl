@@ -2,6 +2,9 @@ module FFNOInversionMuspelExt
 
 using FFNOInversion
 using Muspel
+include("MuspelDifferentials.jl")
+FFNOInversion.supports_analytic_derivatives(::MuspelLineOpacityModel)=true
+FFNOInversion.supports_analytic_derivatives(::MuspelContinuumModel)=true
 
 function _muspel_atmosphere(atmosphere,hydrogen_populations)
     nz,nx,ny=size(atmosphere.temperature)
@@ -58,23 +61,20 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
     temp=Float64.(atmosphere.temperature[:,x,y]); pgas=Float64.(atmosphere.pgas[:,x,y]); state=model.eos
     hydrogen(t,p)=(FFNOInversion.eos_neutral_hydrogen!(zeros(length(t)),state,t,p),FFNOInversion.eos_protons(state,t,p))
     neutral,protons=hydrogen(temp,pgas)
-    dT=1e-3 .* temp; dP=1e-3 .* pgas
-    hTp,pTp=hydrogen(temp.+dT,pgas); hTm,pTm=hydrogen(temp.-dT,pgas); hPp,pPp=hydrogen(temp,pgas.+dP); hPm,pPm=hydrogen(temp,pgas.-dP)
-    α(args...)=Muspel.α_cont(model.continuum,args...)
     @inbounds for k in axes(chi_bar,1)
-        t=temp[k]; ne=Float64(atmosphere.ne[k,x,y]); hi=neutral[k]; hp=protons[k]; alpha=α(t,ne,hi,hp)
-        planck(λ,value)=FFNOInversion.source_planck(λ,value)
-        weight=sum(@view chi_bar[k,:]); dsource=0.0
-        for l in eachindex(wavelength)
-            weight+=eta_bar[k,l]*planck(wavelength[l],t)
-            dsource+=eta_bar[k,l]*(planck(wavelength[l],t+dT[k])-planck(wavelength[l],t-dT[k]))/(2dT[k])
-        end
-        relative(f,value)=(h=1e-3*max(abs(value),floatmin(Float64)); (f(value+h)-f(value-h))/(2h))
-        dt=relative(v->α(v,ne,hi,hp),t); dn=relative(v->α(t,v,hi,hp),ne)
-        dh=relative(v->α(t,ne,v,hp),hi); dp=relative(v->α(t,ne,hi,v),hp)
-        atmosphere_bar.temperature[k,x,y]+=weight*(dt+dh*(hTp[k]-hTm[k])/(2dT[k])+dp*(pTp[k]-pTm[k])/(2dT[k]))+alpha*dsource
-        atmosphere_bar.ne[k,x,y]+=weight*dn
-        atmosphere_bar.pgas[k,x,y]+=weight*(dh*(hPp[k]-hPm[k])/(2dP[k])+dp*(pPp[k]-pPm[k])/(2dP[k]))
+        t=temp[k]; ne=Float64(atmosphere.ne[k,x,y])
+        h=FFNOInversion.hydrogen_differential(state,t,pgas[k])
+        isapprox(h[1],neutral[k];rtol=1e-8) && isapprox(h[4],protons[k];rtol=1e-8) ||
+            error("analytic hydrogen backend differs from the active EOS")
+        values=(t,ne,h[1],h[4])
+        td,nd,hd,pd=ntuple(i->FFNOInversion._seed(values[i],4,i),4)
+        alpha=_continuum_differential(model.continuum,td,nd,hd,pd)
+        result=sum(chi_bar[k,l]*alpha+eta_bar[k,l]*alpha*FFNOInversion.source_planck(wavelength[l],td)
+            for l in eachindex(wavelength))
+        dt,dn,dh,dp=result.partials
+        atmosphere_bar.temperature[k,x,y]+=dt+dh*h[2]+dp*h[5]
+        atmosphere_bar.ne[k,x,y]+=dn
+        atmosphere_bar.pgas[k,x,y]+=dh*h[3]+dp*h[6]
     end
     atmosphere_bar
 end
@@ -206,9 +206,9 @@ function _level_coefficients(model,wavelength,chi_bar,eta_bar,temp,ne,vz,hi,vtur
     lower,upper_opacity,upper_emissivity
 end
 
-"""Cell-local numerical VJP for Muspel's cached opacity primitives.
+"""Cell-local automatic/analytic VJP for Muspel's cached opacity primitives.
 
-Only the scalar opacity/emissivity preparation is perturbed. The formal solve,
+Scalar opacity/emissivity derivatives follow the interpolation and broadening formulas. The formal solve,
 the distributed forward model and FFNO inference are not repeated.
 """
 function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,
@@ -228,19 +228,8 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
         nu=Float32(limited_u); nl=Float32(limited_l)
         cb=@view chi_bar[k,:]; eb=@view eta_bar[k,:]
         vturb=Float32(atmosphere.vturb[k,x,y])
-        values=Float32[temp,ne,vz,hi,proton,nu,nl,vturb]
-        derivatives=zeros(Float64,length(values))
-        for q in eachindex(values)
-            q in (6,7) && continue          # the levels: _level_coefficients
-            center=values[q]
-            scale=q in (3,8) ? max(abs(center),1f3) : max(abs(center),1f0)    # velocities
-            h=1f-3*scale
-            q!=3 && center>0 && (h=min(h,center/2))
-            plus=copy(values); minus=copy(values); plus[q]+=h; minus[q]-=h
-            fp=_cell_pairing(model,wavelength,cb,eb,plus...)
-            fm=_cell_pairing(model,wavelength,cb,eb,minus...)
-            derivatives[q]=(fp-fm)/(2h)
-        end
+        differential=_cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,proton,nu,nl,vturb)
+        derivatives=differential.partials
         atmosphere_bar.temperature[k,x,y]+=derivatives[1]
         atmosphere_bar.ne[k,x,y]+=derivatives[2]
         FFNOInversion.add_los_cotangent!(atmosphere_bar,atmosphere,k,x,y,derivatives[3])
@@ -248,10 +237,10 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
             @views hydrogen_bar[k,x,y,1:5].+=derivatives[4]
         else
             # n_H⁰ from the EOS at this level: its derivative in T and P joins theirs
-            eos_at(t,p)=FFNOInversion.eos_neutral_hydrogen!(zeros(1),state,[t],[p])[1]
-            dT=1e-3*column_T[k]; dP=1e-3*column_P[k]
-            atmosphere_bar.temperature[k,x,y]+=derivatives[4]*(eos_at(column_T[k]+dT,column_P[k])-eos_at(column_T[k]-dT,column_P[k]))/(2dT)
-            atmosphere_bar.pgas[k,x,y]+=derivatives[4]*(eos_at(column_T[k],column_P[k]+dP)-eos_at(column_T[k],column_P[k]-dP))/(2dP)
+            h=FFNOInversion.hydrogen_differential(state,column_T[k],column_P[k])
+            isapprox(h[1],neutral[k];rtol=1e-8) || error("analytic hydrogen backend differs from the active EOS")
+            atmosphere_bar.temperature[k,x,y]+=derivatives[4]*h[2]
+            atmosphere_bar.pgas[k,x,y]+=derivatives[4]*h[3]
         end
         hydrogen_bar[k,x,y,6]+=derivatives[5]
         # through _limited_levels: nₗ' = s nₗ, nᵤ' = s nᵤ or, capped, s r nₗ, where the opacity cancels; s = limit/total, when the total is over

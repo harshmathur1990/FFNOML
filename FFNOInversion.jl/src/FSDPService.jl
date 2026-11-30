@@ -27,7 +27,12 @@ mutable struct FSDPServiceClient
     models::Dict{Symbol,PopulationMetadata}
     lock::ReentrantLock
     closed::Bool
+    backend::Symbol
 end
+
+# Compatibility for callers constructing the original FSDP client explicitly.
+FSDPServiceClient(socket,process,log_stream,host,port,token,world,models,lock,closed)=
+    FSDPServiceClient(socket,process,log_stream,host,port,token,world,models,lock,closed,:FULL_SHARD_H_SLAB)
 
 mutable struct FSDPFFNOModel <: AbstractPopulationModel
     service::FSDPServiceClient
@@ -36,7 +41,7 @@ mutable struct FSDPFFNOModel <: AbstractPopulationModel
     calls::Int
     function FSDPFFNOModel(service::FSDPServiceClient,name::Symbol,
             metadata::PopulationMetadata,calls::Integer=0)
-        service.world_size>=2 || throw(ArgumentError(
+        (service.backend in (:BATCHED_AD,:BATCHED_FORWARD) ? service.world_size>=1 : service.world_size>=2) || throw(ArgumentError(
             "FFNO inversion requires an FSDP service with at least two GPU ranks"))
         haskey(service.models,name) || throw(ArgumentError(
             "FSDP service does not host model $name"))
@@ -175,12 +180,12 @@ function _connect_fsdp_service(host,port,token,process,timeout_seconds)
             length(fields)==5 && fields[1]=="READY" || error(
                 "invalid FSDP service handshake: $(join(fields,' '))")
             parse(Int,fields[2])==2 || error("unsupported FSDP service protocol")
-            # BATCHED_FORWARD (ffno_batched_service.py) answers PREDICT only, from host RAM, on one GPU or more
-            world=parse(Int,fields[3]); fields[5]=="BATCHED_FORWARD" || world>=2 || error(
+            # Host-streamed services can use a single GPU; their capabilities are explicit.
+            world=parse(Int,fields[3]); (fields[5] in ("BATCHED_FORWARD","BATCHED_AD") ? world>=1 : world>=2) || error(
                 "FSDP service started with fewer than two GPU processes")
-            fields[5] in ("FULL_SHARD_H_SLAB","BATCHED_FORWARD") || error(
+            fields[5] in ("FULL_SHARD_H_SLAB","BATCHED_FORWARD","BATCHED_AD") || error(
                 "FSDP service did not advertise the required FULL_SHARD H-slab backend")
-            return socket,world
+            return socket,world,Symbol(fields[5])
         catch exception
             last_error=exception; sleep(0.2)
         end
@@ -216,7 +221,7 @@ function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
     log_path=joinpath(directory,"ffno-fsdp-service-$(getpid()).log")
     log_stream=open(log_path,"w")
     process=run(pipeline(`$(abspath(launcher)) $manifest`,stdout=log_stream,stderr=log_stream);wait=false)
-    socket,world=try
+    socket,world,backend=try
         _connect_fsdp_service(String(host),port,token,process,Float64(timeout_seconds))
     catch
         process_running(process)&&kill(process)
@@ -225,7 +230,7 @@ function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
     end
     metadata=Dict(spec.name=>spec.metadata for spec in specs)
     FSDPServiceClient(socket,process,log_stream,String(host),port,token,world,metadata,
-        ReentrantLock(),false)
+        ReentrantLock(),false,backend)
 end
 
 """Every GPU rank's memory since the previous call: `(host, local_rank, peak_allocated, reserved, total)` in bytes (the

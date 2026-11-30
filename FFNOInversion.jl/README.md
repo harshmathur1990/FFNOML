@@ -64,9 +64,9 @@ One-rank development runs and multi-rank production runs use the same
 | Area | State |
 | --- | --- |
 | Forward synthesis (`mode = "forward"`) | Production. Native log10 tau500, native log10 column mass or native z atmospheres. |
-| Inversion (`mode = "inversion"`) | Bounded L-BFGS with matrix-free gradients: STiC-style node model (node values, cubic Hermite in depth), ε-active set, history reset on a failed line search, patience-based convergence, an optional (or adaptive) diagonal Gauss-Newton preconditioner, soft stops, checkpoints and restart across topologies. Tested on FALC (RH Hα and Ca II 8542; [report](docs/reports/falc-inversion-experiments/README.md)) and on Bifrost en024048 385. |
+| Inversion (`mode = "inversion"`) | Bounded L-BFGS with matrix-free gradients, or globally coupled analytic LM (dense for small problems, matrix-free Krylov for full maps). L-BFGS supports: STiC-style node model (node values, cubic Hermite in depth), ε-active set, history reset on a failed line search, patience-based stagnation stops, an optional (or adaptive) diagonal Gauss-Newton preconditioner, soft stops, checkpoints and restart across topologies. Tested on FALC (RH Hα and Ca II 8542; [report](docs/reports/falc-inversion-experiments/README.md)) and on Bifrost en024048 385. |
 | Equilibrium | HSEMHS column HSE (`column-hse-ltau`, `column-hse-logm`, `column-hse-z`). MHS Poisson modes (`model = "mhs"`) are rejected until HSEMHS-integration Phase 4. |
-| Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or for forward runs on small GPUs or CPUs the [batched service](#batched-forward-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
+| Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or on small GPUs or CPUs the [batched service](#batched-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
 | Gradient | Matrix-free adjoint, including the HSEMHS equilibrium adjoint (cost independent of the number of controls). |
 | Spectral lines | FFNO: any line of the H and Ca II atoms, found from the region (Lyman, Balmer, Paschen and Brackett lines up to n = 5; Ca II H, K and the infrared triplet). Validated for H alpha and Ca II 8542 only. LTE: any Kurucz line list. |
 | Viewing angle | `[view]` μ, azimuth, `plane_parallel` or `inclined`, all native coordinates, forward and inversion (ADR-013). Validated against MULTI3D at μ = 0.8. |
@@ -503,7 +503,9 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 
 ### `[solver]`
 
-`method = "lbfgs"` (default) is the production solver ([L-BFGS](#l-bfgs) below explains each option).
+`method = "lbfgs"` (default) selects bounded L-BFGS ([details](#l-bfgs)).
+`method = "lm"` selects the globally coupled analytic-Jacobian Levenberg–Marquardt solver
+[described below](#analytic-lm-including-full-maps). The following tables describe L-BFGS.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -511,7 +513,7 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 | `history_length` | 10 | L-BFGS pairs kept |
 | `gradient_tolerance` | 1e-6 | stop when the projected gradient's largest entry is below it |
 | `step_tolerance` | 1e-10 | stop when the accepted step (scaled units) is below it |
-| `objective_tolerance` | 1e-12 | an accepted step that changes the objective by at most this × max(\|objective\|, 1) counts towards convergence |
+| `objective_tolerance` | 1e-12 | an accepted step that changes the objective by at most this × max(\|objective\|, 1) counts towards a stagnation stop |
 | `objective_patience` | 1 | stop only after this many consecutive accepted iterations meet `objective_tolerance`; a failed line search resets the count, a resume rebuilds it from the checkpoint's history. With 1, one slow iteration ends the run (it stopped three Bifrost jobs far from a fit) |
 | `initial_step`, `backtracking_factor`, `armijo_coefficient`, `maximum_line_search_trials` | 1, 0.5, 1e-4, 20 | backtracking Armijo line search |
 | `reset_history` | true | a line search that fails along the L-BFGS direction clears the history and is retried once along the projected gradient; the run ends with `line_search_failed` only when that also fails |
@@ -527,16 +529,102 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 | `preconditioner` | `"none"` | `"none"`: plain L-BFGS. `"gauss_newton_diagonal"`: the diagonal Gauss-Newton preconditioner from the start. `"adaptive"`: plain until the run stalls (the `objective_patience` stop, or a line search that fails along the gradient), then per node, at the next stall per parameter; a stall there ends the run |
 | `preconditioner_grouping` | `"node"` | for `"gauss_newton_diagonal"`: `"node"` (one curvature per variable and node, the mean over the columns) or `"parameter"` (each parameter its own) |
 | `preconditioner_min_probes`, `preconditioner_max_probes`, `preconditioner_tolerance` | 2, 32, 0.2 | probes are drawn one at a time until the curvature's relative standard error is at most the tolerance (node: the largest over the groups; parameter: the 90th percentile over the parameters) |
-| `preconditioner_floor` | 1e-3 | smallest curvature as a fraction of the largest: no parameter steps more than 1/floor times the stiffest one |
-| `preconditioner_refresh` | 0 | iterations between new estimates (0: at the start of a stage and after a history reset) |
+| `preconditioner_floor` | 1e-3 | smallest curvature as a fraction of the largest; bounds the inverse-diagonal ratio, not physical step ratios |
+| `preconditioner_max_step` | 1.0 | cap the initial trial displacement in scaled controls by scaling the entire direction; `Inf` disables the cap. The independent gradient recovery uses the same cap |
+| `preconditioner_refresh` | 0 | iterations between new estimates (0: only at stage initialization); history resets retain the diagonal |
 
-Each probe costs one forward model and one adjoint; the regularization's curvature needs no forward model. The run log
+Each probe costs one forward model and one adjoint; the regularization's curvature is a local finite-difference
+approximation requiring no forward model. Hermite controls and full-field clamps make this composition nonquadratic.
+Probe loops respect evaluation budgets and soft stops. Logs include raw data, raw regularization and floored curvature
+per variable/node, plus the fraction replaced by the floor. History resets retain the diagonal and retry without
+diagonal scaling, avoiding repeated expensive probes at the same accepted point. The run log
 shows the error after each probe, `LBFGS preconditioner probes=K seconds=... log10 curvature per node: temperature=[...]
 vz=[...] ...` and, in adaptive mode, `stalled (objective_patience) with preconditioner=none: switching to the diagonal
 Gauss-Newton preconditioner, grouping=node`. The adaptive stage is kept beside the checkpoint
 (`<checkpoint_path>.preconditioner`), so a resumed run continues at the stage it reached; combine `"adaptive"` with
 `objective_patience = 1`, or the switch may never come. Measured effect so far ([L-BFGS](#l-bfgs)): FALC joint Hα + Ca 8542
 data χ² 1.30 against 2.42 without it; on a 21 × 21 Bifrost crop it was slower than plain L-BFGS when on from the start.
+
+Only the projected-gradient condition sets `converged = true`. Objective patience and small-step stops retain
+their `objective_tolerance` and `step_tolerance` termination reasons but set `converged = false`: these are
+stagnation diagnostics, not proof of stationarity. Such checkpoints can be resumed. The unit-metric gradient
+mapping and physical step/gradient statistics are logged per variable; the mapping is not automatically
+normalized for domain size. Projected Armijo trials must have a strictly negative predicted directional change.
+
+For a one-rank, at-most-128-control reference experiment, `scripts/compare_global_solvers.jl` compares production
+L-BFGS (plain and diagonally preconditioned) with a globally accepted dense finite-difference LM step. It checks
+variable-block directional derivatives, includes every regularization residual and writes initial Jacobian singular
+values. The `self` mode synthesizes a reachable target from an exact control vector with regularization disabled;
+`observations` retains configured observations and priors. This is a development benchmark, not a production solver.
+
+#### Analytic LM, including full maps
+
+```toml
+[solver]
+method = "lm"                  # or "lbfgs"
+jacobian = "analytic"           # finite differences are rejected
+linear_solver = "krylov"        # "auto" (default), "dense", or "krylov"
+max_iterations = 40
+cg_max_iterations = 20
+cg_relative_tolerance = 0.1
+curvature_probes = 2
+initial_damping = 0.01
+maximum_scaled_step = 1.0
+checkpoint_path = "outputs/lm.checkpoint"
+resume = "if_present"
+```
+
+Use `krylov` for full maps. It applies the complete analytic residual operators `Jv` and `Jᵀw`
+without forming J or JᵀJ, solving `(2JᵀJ + λD) delta = -2Jᵀr` with preconditioned conjugate gradients.
+Data and regularization residuals remain rank-owned. Control/Krylov vectors are replicated as in the existing
+control-map runtime; dot products count those vectors once, while residual norms reduce distributed contributions.
+The FFNO's spatial coupling, pressure alignment/gauge and observation transforms remain in the operators.
+
+Every trial updates one global atmosphere. After the global step cap and box projection, actual/predicted
+**total** objective decrease determines acceptance. Truncated CG steps can be accepted by that test, but reaching
+its iteration limit is not convergence. Rejected trials retain the scaling diagonal and rebuild the accepted
+forward tape before further products. A configured number of adjoint probes estimates the full residual Gram
+diagonal, including regularization; `curvature_probes = 0` uses identity scaling. Logs count JVPs, adjoints,
+CG iterations, damping trials and full forward evaluations separately.
+
+`auto` chooses dense LM at or below `maximum_parameters` (default 256), otherwise Krylov. Dense LM is the
+small-problem oracle: it assembles globally coupled analytic adjoint rows on root and enforces
+`maximum_jacobian_bytes` (default 1 GB), with a data-only lower bound before any global gather. Dense mode
+performs an adjoint per active data residual and is unsuitable for millions of controls. Both backends use
+individual regularization residuals, not the square root of an aggregate penalty, and neither accepts columns
+independently.
+
+The full-map case [configs/bifrost_252_matrix_free_lm.toml](configs/bifrost_252_matrix_free_lm.toml) has 252 × 252
+independent control columns and ten nodes each in temperature, vx, vy, vz and vturb: **3,175,200 controls**.
+It references the existing local Bifrost joint H/Ca observations and FALC start. Its comments identify the existing
+model factory/asset directory. [docs/matrix-free-lm.md](docs/matrix-free-lm.md) describes the operators and validation.
+
+Krylov currently supports **column HSE on log-tau and column-mass grids**, through the new recorded HSEMHS tangent.
+It differentiates moving column heights, cubic population-mesh knots and back-mapping queries, deep/corona
+extensions, FFNO forward AD, Muspel line/continuum preparation and the formal solution. Spectral/spatial PSFs
+and vertical/horizontal regularization have matching tangents and pullbacks. The population mesh must be fixed.
+Native-z HSE tangents and inclined native-z footprint tangents remain unsupported by Krylov; dense LM and
+L-BFGS retain their existing supported paths.
+
+Both LM backends reject derivative backends without analytic support rather than falling back to numerical
+perturbations. Opaque Wittmann Kurucz opacities are excluded; simple analytic fixture lines and the production
+Muspel H/Ca path are supported. NLTE hydrogen analytic derivatives currently require states inside its EOS table.
+AD follows active branches: at flat Hermite nodes, quantile ties or other nonsmooth switches it is a branch
+linearization, not a classical derivative valid in every direction. Default node interpolation is unchanged.
+
+Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `acceptance_ratio`,
+`maximum_damping_trials`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance`, `objective_patience`,
+`maximum_forward_evaluations`, `checkpoint_every` and the shared stop/deadline/resume keys below. Only gradient
+tolerance marks convergence. Checkpoints retain accepted controls, damping, backend and patience state;
+LM/L-BFGS and dense/Krylov checkpoints cannot be interchanged. `--finish` supports either LM backend.
+
+The project pins the published HSEMHS and WittBifrostEOS revisions supplying `tangent_embedded!` and native
+`WittDifferentialContext`/`hydrogen_with_derivatives`. Native AD libraries compile lazily
+on the executing node using `CXX` (the validation commands use `CXX=g++`).
+
+`scripts/validate_analytic_lm_mpi.jl` checks one/four-rank agreement and cross-topology restart; set
+`LM_VALIDATION_LINEAR_SOLVER=krylov` for matrix-free LM. `test/matrix_free_large_map_worker.jl` is an opt-in
+manufactured CPU check at the full control count, not a test of solar accuracy or the full-network memory cost.
 
 #### Stopping and resuming
 
@@ -634,7 +722,8 @@ julia --project=. scripts/dry_run.jl configs/example_intensity_nonprd.toml
 julia --project=. --threads=auto scripts/invert.jl CONFIG.toml MODEL_FACTORY.jl
 ```
 
-Production runs need the FSDP GPU service, so they run on Olivia.
+Production runs need a GPU service. Use FSDP on Olivia, or the batched service on
+[Hyades/Eagle7](docs/hyades-batched-lm.md).
 
 ### On Olivia
 
@@ -878,8 +967,8 @@ decides on each trial; all ranks run every forward model and adjoint.
   the gradient pushing them out are held there, so a parameter a hair above its bound does not shrink every step.
 - **Failed line search:** the history (built under earlier curvature) is cleared and the search is retried along the
   projected gradient; only a second failure ends the run (`reset_history`).
-- **Convergence:** `gradient_tolerance`, `step_tolerance`, or `objective_patience` consecutive iterations below
-  `objective_tolerance`. With a relative tolerance the absolute threshold scales with χ²: 1e-5 is about Δχ² < 1e-3 at
+- **Stopping:** only `gradient_tolerance` marks convergence. `step_tolerance` and `objective_patience` consecutive
+  iterations below `objective_tolerance` stop with `converged = false`. With a relative tolerance the absolute threshold scales with χ²: 1e-5 is about Δχ² < 1e-3 at
   χ² ≈ 100.
 - **Preconditioner:** the plain two-loop recursion scales every parameter alike (sᵀy/yᵀy). Curvatures differ by orders of
   magnitude: on FALC photospheric T at log τ −1 had log10 curvature 3.4, most chromospheric nodes, velocities and vturb
@@ -887,10 +976,11 @@ decides on each trial; all ranks run every forward model and adjoint.
   preconditioner starts the recursion from D⁻¹ (scaled by sᵀy/yᵀD⁻¹y), D = diag(2/N JᵀJ) + diag(H_reg):
   - the data part by Hutchinson's estimator: E[(Jᵀz)²] over Rademacher probes z in data space, each Jᵀz one adjoint
     with the residual replaced by w z/σ (`objective_gradient!(...; probe = k)`, signs from SplitMix64);
-  - the regularization part exactly up to its probes: its penalties are quadratic in the control fields, so H z comes
-    from two regularization gradients (`regularization_curvature`), without a forward model. Without it a parameter the
+  - the regularization part is estimated from two regularization gradients (`regularization_curvature`), without
+    a forward model. Hermite controls and full-field clamps make the control-space composition nonquadratic. Without it a parameter the
     data barely see but a penalty holds (T at the end nodes, vturb) looked free and took runaway steps;
-  - the floor (`preconditioner_floor` × the largest entry) bounds the step of parameters nothing holds (vx, vy).
+  - the floor (`preconditioner_floor` × the largest entry) bounds inverse-diagonal ratios. The separate
+    `preconditioner_max_step` caps the initial global trial displacement in scaled controls; the floor does not bound physical step ratios.
 
   `"adaptive"` spends the probes only when plain L-BFGS has stalled. Evidence so far: on FALC joint Hα + Ca 8542 the
   preconditioned run reached data χ² 1.30 at iteration 115 (plain: 2.42 at its end, iteration 122), with Hα χ² 2.37 against
@@ -1012,24 +1102,28 @@ needs first (e.g. `source ~/loadnvidia.sh` and the model environment); `CUDA_VIS
 hosts see. A 21 × 21 crop with 7 ranks × 4 threads on one hyades node and the service on two T4s took about 18 s per
 L-BFGS iteration.
 
-### Batched forward service (small GPUs)
+<a id="batched-forward-service-small-gpus"></a>
 
-[`../ffno_batched_service.py`](../ffno_batched_service.py) and [`../ffno_batched_backend.py`](../ffno_batched_backend.py) answer `PREDICT` for
+### Batched service (small GPUs)
+
+[`../ffno_batched_service.py`](../ffno_batched_service.py) and [`../ffno_batched_backend.py`](../ffno_batched_backend.py) answer `PREDICT`, analytic `JVP` and `VJP` for
 cubes whose activations do not fit on the GPUs, such as 504 × 504 on eagle7's T4s. They speak the FSDP service's protocol from one process with no
 torchrun, and hold the hidden states in host RAM (about 90 GB at 504 × 504 × 467) while the visible GPUs process batches. This is not tiling. The
-layers are batched only where the operator allows it: kernel-1 layers anywhere, the 2D FFT by depth plane, the vertical branch by column, the 3×3×3
-fusion convolution by depth with a one-cell overlap, and GroupNorm through streaming statistics in two passes. A batch that runs out of GPU memory is
-split and retried. **VJP and JVP requests are refused, so this is for forward runs only.**
+layers are batched only where the operator allows it: kernel-1 layers anywhere, the 2D FFT by depth plane, the vertical branch by column, pointwise fusion by depth, and GroupNorm through streaming whole-volume statistics. A batch that runs out of GPU memory is
+split and retried. Reverse mode uses block checkpoints in host RAM (optionally disk) and recomputes each block with batch-local GPU graphs.
+[Hyades/Eagle7 analytic LM instructions](docs/hyades-batched-lm.md) cover full-map inversion and memory requirements.
 
 Use it by setting `FFNO_FSDP_LAUNCHER` to `scripts/ffno_batched_service_local.sh`, which the template `model_factory.jl` passes to the launch call,
-with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with CUDA torch and `[parallel] enabled = false`. Step-by-step guides:
+with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with CUDA torch. For CPU MPI workers and a remote GPU host, use
+`scripts/run_hyades_batched_lm.jl` with `[parallel] enabled = true`. Step-by-step guides:
 [eagle7](../examples/inversion_run/start_here_eagle7.md), [any HPC with GPUs](../examples/inversion_run/start_here_general_hpc.md) and
 [a GPU host without a scheduler](../examples/inversion_run/start_here_local_cluster_gpu.md).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | 16, 16 | batch sizes: memory and speed only |
-| `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; FFNOInversion wants a service of at least two ranks, so name one device twice) |
+| `FFNO_BATCHED_CHECKPOINT_DIR` | host RAM | scratch directory for reverse-mode block checkpoints; intermediate block states remain in RAM |
+| `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; one GPU or CPU device is sufficient) |
 
 Every GroupNorm of the final model takes whole-volume statistics in both routes (the FSDP route all-reduces them over
 the GPU slabs), so neither result depends on the number of GPUs. `tests/test_height_operator.py` checks the batched
@@ -1136,7 +1230,7 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   ADR-008 mixed-line synthesis, ADR-009 hybrid MPI/threads/GPU, ADR-010 prototype
   solver, ADR-011 matrix-free L-BFGS, ADR-012 HSEMHS equilibrium (supersedes the
   force-balance ADR-003), ADR-013 viewing angle.
-- [`docs/viewing-angle/`](docs/viewing-angle/README.md): viewing-angle design, the Codex review and the validation
+- [`docs/viewing-angle/`](docs/viewing-angle/README.md): viewing-angle design, review and validation
   results.
 - [`docs/hsemhs-integration/`](docs/hsemhs-integration/README.md): the six-phase
   HSEMHS integration plan. Phases 1–3 are done; MHS modes and equilibrium-aware
@@ -1161,17 +1255,23 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
 - The equilibrium adjoint of the column modes is exact for the solver with its discrete choices fixed (substep counts,
   EOS cells, branches); at an EOS-table slope break it is one-sided. The MHS modes' adjoint (HSEMHS) is exact at a
   stationary state, which their `polish` option reaches; they are not yet runnable here (Phase 4 of the integration).
+- STiC Hermite node interpolation has a slope limiter. At flat node profiles its branch pullback need not equal
+  derivatives along joint perturbations of the nodes; a single linear gradient cannot represent every direction
+  there. `scripts/check_flat_node_derivative.jl` reproduces a 2.17% pairing mismatch in Float64 without the FFNO.
+  Check derivatives per variable and across perturbation sizes before attributing slow weak-variable updates to
+  conditioning alone. The default node interpolation remains unchanged.
 - The adaptive population mesh is rebuilt for each atmosphere, so in an inversion the objective jumps between iterations
   and the gradient (which treats the mesh as fixed) disagrees with finite differences. Use `refinement = "fixed"` and
   `interpolation = "cubic"` for inversions.
 - Hα alone does not determine the atmosphere: on FALC every Hα-only run fitted to χ² 0.13–3 with T 1–3 kK off; the joint
   Hα + Ca II 8542 fit recovered log τ −5 … 0 to within about 250 K. The forward model applied to FALC itself gives χ² ≈ 115
-  (Hα) and 108 (Ca) against RH, a floor no inversion can remove.
+  (Hα) and 108 (Ca) against RH. This is model discrepancy at the true atmosphere, not a lower bound on the
+  fitted residual; an inversion can compensate with a biased atmosphere.
 - The diagonal Gauss-Newton preconditioner is diagonal: it does not capture the trade-off between neighbouring nodes, and on
   a Bifrost crop it has not yet beaten plain L-BFGS.
 - FFNO lines are limited to H alpha and Ca II 8542, with the 6-level H and Ca II
   atoms used in training.
-- The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service works on one GPU or more, but is forward only.
+- The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service supports forward prediction and analytic JVP/VJP on one GPU or more; its intermediate states require substantial host RAM.
 - FSDP results depend on the number of GPUs, by up to about 0.3 dex at isolated points, because `out_gn` in the vertical branch is normalized per slab.
 - Identical input columns do not give identical FFNO spectra: on the 5 × 5 FALC models they spread by about 4% of the maximum
   intensity. The cause has not been investigated.

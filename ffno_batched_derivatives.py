@@ -1,0 +1,327 @@
+"""Streaming JVP/VJP of the whole-cube batched FFNO operator.
+
+GPU graphs exist for one depth/column batch only. Reverse mode checkpoints block
+inputs in host RAM (or a configured scratch directory) and rematerializes one block.
+Volume normalization includes derivatives of its global, height-weighted moments.
+"""
+from dataclasses import dataclass
+from pathlib import Path
+import tempfile
+import threading
+
+import numpy as np
+import torch
+
+from ffno_batched_backend import spectral_by_frequency_rows
+from ffno_fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
+from models.ffno_model import depth_weights
+
+# PyTorch forward-AD levels are process-global, even though grad mode is thread-local.
+# Keep each local JVP's dual level inside one critical section across GPU workers.
+_JVP_LOCK = threading.Lock()
+
+
+@dataclass(eq=False)
+class _Value:
+    data: torch.Tensor
+    dot: torch.Tensor | None = None
+
+
+class _Stream:
+    def __init__(self, backend, mode):
+        self.backend, self.mode, self.tape = backend, mode, []
+
+    def local(self, function, *parents, axis=1, channels=None):
+        """A pointwise/depth-plane or independent-column operation, with batch-local AD."""
+        backend = self.backend
+        shape = list(parents[0].data.shape)
+        if channels is not None:
+            shape[0] = channels
+        value = _Value(torch.empty(shape), torch.empty(shape) if self.mode == 'jvp' else None)
+        step = backend.chunk_depth if axis == 1 else backend.chunk_rows
+
+        def selection(a, b):
+            sl = [slice(None)] * 4
+            sl[axis] = slice(a, b)
+            return tuple(sl)
+
+        def forward(replica, device, a, b):
+            sl = selection(a, b)
+            inputs = tuple(p.data[sl].to(device)[None] for p in parents)
+            if self.mode == 'jvp':
+                dots = tuple((p.dot[sl].to(device) if p.dot is not None else torch.zeros_like(x[0]))[None]
+                             for p, x in zip(parents, inputs))
+                with _JVP_LOCK:
+                    result, tangent = torch.func.jvp(lambda *xs: function(replica, *xs), inputs, dots)
+                    result, tangent = result[0].detach().cpu(), tangent[0].detach().cpu()
+                value.dot[sl] = tangent
+            else:
+                result = function(replica, *inputs)[0].detach().cpu()
+            value.data[sl] = result
+
+        backend.pool.run(shape[axis], step, forward)
+        if self.mode == 'vjp':
+            def reverse(seed):
+                gradients = [torch.empty_like(p.data) for p in parents]
+                def work(replica, device, a, b):
+                    sl = selection(a, b)
+                    with torch.enable_grad():
+                        inputs = tuple(p.data[sl].to(device)[None].detach().requires_grad_(True) for p in parents)
+                        result = function(replica, *inputs)
+                        bars = torch.autograd.grad(result, inputs, seed[sl].to(device)[None], allow_unused=True)
+                    # No writes until the complete batch succeeds, so OOM subdivision is safe.
+                    bars = [torch.zeros_like(p.data[sl]) if bar is None else bar[0].detach().cpu()
+                            for p, bar in zip(parents, bars)]
+                    for gradient, bar in zip(gradients, bars):
+                        gradient[sl] = bar
+                backend.pool.run(shape[axis], step, work)
+                return gradients
+            self.tape.append((value, parents, reverse))
+        return value
+
+    def add(self, left, right, alpha):
+        # Streaming this addition avoids a whole-volume temporary beyond the result.
+        return self.local(lambda _, x, y: x + alpha * y, left, right)
+
+    def norm(self, source, weights, module):
+        """Height-weighted global moments and their exact streaming linearization."""
+        backend = self.backend
+        template = module(next(iter(backend.pool.replicas.values())))
+        groups = template.num_groups
+        channels, depth, rows, columns = source.data.shape
+        per_group = channels // groups
+        sums = torch.zeros(2, groups, dtype=torch.float64)
+        sums_dot = torch.zeros_like(sums)
+        lock = threading.Lock()
+
+        def accumulate(replica, device, a, b):
+            v = source.data[:, a:b].to(device).double().reshape(groups, per_group, b-a, rows, columns)
+            w = weights.data[:, a:b].to(device).double()
+            total = torch.stack(((v*w).sum((1,2,3,4)), (v*v*w).sum((1,2,3,4)))).cpu()
+            if self.mode == 'jvp':
+                vd = source.dot[:, a:b].to(device).double().reshape_as(v)
+                wd = 0 if weights.dot is None else weights.dot[:, a:b].to(device).double()
+                total_dot = torch.stack(((vd*w+v*wd).sum((1,2,3,4)),
+                                         (2*v*vd*w+v*v*wd).sum((1,2,3,4)))).cpu()
+            with lock:
+                sums.add_(total)
+                if self.mode == 'jvp':
+                    sums_dot.add_(total_dot)
+        backend.pool.run(depth, backend.chunk_depth, accumulate)
+        count = per_group * weights.data.double().sum()
+        mean = sums[0] / count
+        raw_var = sums[1] / count - mean.square()
+        variance = raw_var.clamp_min(0)
+        if self.mode == 'jvp':
+            cd = 0 if weights.dot is None else per_group * weights.dot.double().sum()
+            md = (sums_dot[0]-mean*cd)/count
+            vd = ((sums_dot[1]-(sums[1]/count)*cd)/count - 2*mean*md)*(raw_var >= 0)
+        result = _Value(torch.empty_like(source.data), torch.empty_like(source.data) if self.mode == 'jvp' else None)
+
+        def apply(replica, x, m, v):
+            norm = module(replica)
+            y = ((x.reshape(1, groups, per_group, *x.shape[2:])-m.reshape(1,groups,1,1,1,1))
+                 * torch.rsqrt(v.reshape(1,groups,1,1,1,1)+norm.eps)).reshape_as(x)
+            if norm.affine:
+                y = y*norm.weight[None,:,None,None,None]+norm.bias[None,:,None,None,None]
+            return y
+
+        def forward(replica, device, a, b):
+            args = (source.data[:,a:b].to(device)[None], mean.float().to(device), variance.float().to(device))
+            if self.mode == 'jvp':
+                with _JVP_LOCK:
+                    y, yd = torch.func.jvp(lambda *xs: apply(replica,*xs), args,
+                        (source.dot[:,a:b].to(device)[None], md.float().to(device), vd.float().to(device)))
+                    result.dot[:,a:b] = yd[0].detach().cpu()
+                    y = y.detach()
+            else:
+                y = apply(replica,*args)
+            result.data[:,a:b] = y[0].detach().cpu()
+        backend.pool.run(depth, backend.chunk_depth, forward)
+
+        if self.mode == 'vjp':
+            def reverse(seed):
+                gradient = torch.empty_like(source.data)
+                moment_bar = torch.zeros(2, groups, dtype=torch.float64)
+                def direct(replica, device, a, b):
+                    with torch.enable_grad():
+                        args = (source.data[:,a:b].to(device)[None].detach().requires_grad_(True),
+                                mean.float().to(device).requires_grad_(True), variance.float().to(device).requires_grad_(True))
+                        bars = torch.autograd.grad(apply(replica,*args),args,seed[:,a:b].to(device)[None])
+                    xb, mb, vb = (v.detach().cpu() for v in bars)
+                    gradient[:,a:b] = xb[0]
+                    with lock:
+                        moment_bar[0].add_(mb.double()); moment_bar[1].add_(vb.double())
+                backend.pool.run(depth, backend.chunk_depth, direct)
+                vb = moment_bar[1]*(raw_var >= 0)
+                mb = moment_bar[0]-2*mean*vb
+                sb, qb = mb/count, vb/count
+                cb = -(mb*sums[0]+vb*sums[1])/count.square()
+                weight_bar = torch.empty_like(weights.data)
+                def indirect(replica, device, a, b):
+                    v = source.data[:,a:b].to(device).double().reshape(groups,per_group,b-a,rows,columns)
+                    w = weights.data[:,a:b].to(device).double()
+                    s = sb.to(device).view(groups,1,1,1,1)
+                    q = qb.to(device).view(groups,1,1,1,1)
+                    correction = (w*(s+2*v*q)).reshape(channels,b-a,rows,columns).float().cpu()
+                    wb = ((s*v+q*v*v).sum((0,1))+per_group*cb.sum().to(device)).float().cpu()
+                    gradient[:,a:b].add_(correction)
+                    weight_bar[:,a:b] = wb[None]
+                backend.pool.run(depth, backend.chunk_depth, indirect)
+                return gradient, weight_bar
+            self.tape.append((result,(source,weights),reverse))
+        return result
+
+    def backward(self, output, seed, inputs):
+        bars = {output: seed}
+        while self.tape:
+            result, parents, reverse = self.tape.pop()
+            bar = bars.pop(result, None)
+            if bar is None:
+                continue
+            for parent, gradient in zip(parents, reverse(bar)):
+                if parent in bars:
+                    bars[parent].add_(gradient)
+                else:
+                    bars[parent] = gradient
+        return tuple(bars[value] if value in bars else torch.zeros_like(value.data) for value in inputs)
+
+
+def _lift(stream, x, weights):
+    b = stream.backend
+    y = stream.local(lambda r,x: r.lift[0](x),x,channels=b.width)
+    y = stream.norm(y,weights,lambda r:r.lift[1])
+    return stream.local(lambda r,x:r.lift[2](x),y)
+
+
+def _block(stream, x, z, weights, dx, dy, index):
+    block = lambda r:r.blocks[index]
+    act = lambda r,x:block(r).act(x)
+    spec = stream.local(lambda r,x:spectral_by_frequency_rows(block(r).spec,x,dx,dy),x)
+    spec = stream.local(act,stream.norm(spec,weights,lambda r:block(r).norm_spec))
+    vert = stream.local(lambda r,x,z:block(r).vertical(x,z[:,0],box=stream.backend.vertical_boxes[id(r)][index]),x,z,axis=2)
+    vert = stream.local(act,stream.norm(vert,weights,lambda r:block(r).norm_vert))
+    def fusion(r,x,s,v):
+        layer=block(r)
+        sg,vg=layer.branch_gate(torch.cat((x,s,v),1)).chunk(2,1)
+        s,v=s*sg,v*vg
+        return layer.fuse(torch.cat((s,v),1))+0.5*(s+v)
+    fused = stream.local(fusion,x,spec,vert)
+    fused = stream.local(act,stream.norm(fused,weights,lambda r:block(r).norm_fuse))
+    template=block(next(iter(stream.backend.pool.replicas.values())))
+    x=stream.add(x,fused,float(template.res_fused.item()))
+    pw=stream.local(lambda r,x:block(r).pw(x),x)
+    x=stream.add(x,stream.norm(pw,weights,lambda r:block(r).norm_pw),float(template.res_pw.item()))
+    mlp=stream.local(lambda r,x:block(r).mlp(x),x)
+    return stream.add(x,stream.norm(mlp,weights,lambda r:block(r).norm_mlp),float(template.res_mlp.item()))
+
+
+def _head(stream,x,features):
+    b=stream.backend
+    def head(r,x,inputs):
+        y=r.proj2(r.act(r.proj1(x)))
+        log=r.head_output(y,inputs)*b.std_y.to(x.device)[None]+b.mean_y.to(x.device)[None]
+        return linear_populations(log)
+    return stream.local(head,x,features,channels=b.levels)
+
+
+class _Checkpoints:
+    """Block-boundary storage, optionally on a filesystem with sufficient scratch capacity."""
+    def __init__(self,directory):
+        self.directory=tempfile.TemporaryDirectory(prefix='ffno-ad-',dir=directory) if directory else None
+        self.values=[]
+    def save(self,tensor):
+        if self.directory:
+            path=Path(self.directory.name)/f'{len(self.values)}.npy'
+            np.save(path,tensor.numpy(),allow_pickle=False)
+            self.values.append(path)
+        else:
+            self.values.append(tensor)
+    def load(self,index):
+        value=self.values[index]
+        return torch.from_numpy(np.load(value,allow_pickle=False)) if isinstance(value,Path) else value
+    def close(self):
+        self.values.clear()
+        if self.directory:
+            self.directory.cleanup()
+
+
+def _inputs(backend,features,z_m):
+    x=torch.as_tensor(np.array(features,dtype=np.float32))
+    z=torch.as_tensor(np.array(z_m,dtype=np.float32))/Z_METRES_PER_MODEL_UNIT
+    if x.ndim!=4 or x.shape[0]!=6 or tuple(x.shape[1:])!=tuple(z.shape):
+        raise ValueError('expected SI features (6,D,H,W) and heights (D,H,W)')
+    if not torch.isfinite(x).all() or not torch.isfinite(z).all() or not (x[0]>0).all():
+        raise ValueError('non-finite inputs or non-positive temperature')
+    normalized=x.clone()
+    normalized[0]=normalized[0].log10()
+    normalized[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
+    normalized=(normalized-backend.mean_x)/backend.std_x
+    backend.prepare_vertical_boxes(z)
+    return x,normalized,z
+
+
+def jvp_si(backend,features,z_m,dx,dy,direction):
+    """Fixed-height, SI-feature directional derivative; no finite differences."""
+    original,normalized,z=_inputs(backend,features,z_m)
+    direction=torch.as_tensor(np.asarray(direction,dtype=np.float32)).clone()
+    if direction.shape!=original.shape or not torch.isfinite(direction).all():
+        raise ValueError('invalid SI feature tangent')
+    direction[0]/=original[0]*np.log(10.0)
+    direction[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
+    direction/=backend.std_x
+    features=_Value(normalized,direction)
+    heights=_Value(z[None])
+    weights=_Value(depth_weights(z[None,None])[0])
+    stream=_Stream(backend,'jvp')
+    x=_lift(stream,features,weights)
+    for index in range(backend.n_blocks):
+        x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+        backend.log(f'BATCHED JVP block {index+1}/{backend.n_blocks}')
+    result=_head(stream,x,features).dot.permute(1,2,3,0).numpy()
+    if not np.isfinite(result).all():
+        raise RuntimeError('non-finite batched JVP')
+    return result
+
+
+def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None):
+    """SI-feature and SI-height cotangents, with block checkpoint recomputation."""
+    original,normalized,z=_inputs(backend,features,z_m)
+    seed=torch.as_tensor(np.asarray(seed,dtype=np.float32))
+    if seed.shape!=(*z.shape,backend.levels) or not torch.isfinite(seed).all():
+        raise ValueError('invalid population cotangent')
+    features=_Value(normalized);heights=_Value(z[None]);weights=_Value(depth_weights(z[None,None])[0])
+    checkpoints=_Checkpoints(checkpoint_directory)
+    try:
+        stream=_Stream(backend,'forward')
+        x=_lift(stream,features,weights)
+        for index in range(backend.n_blocks):
+            checkpoints.save(x.data)
+            x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+        stream=_Stream(backend,'vjp')
+        y=_head(stream,x,features)
+        xb,feature_bar=stream.backward(y,seed.permute(3,0,1,2),(x,features))
+        del y,x,stream
+        zb=torch.zeros_like(heights.data);wb=torch.zeros_like(weights.data)
+        for index in reversed(range(backend.n_blocks)):
+            stream=_Stream(backend,'vjp');x=_Value(checkpoints.load(index))
+            y=_block(stream,x,heights,weights,float(dx),float(dy),index)
+            xb,zd,wd=stream.backward(y,xb,(x,heights,weights))
+            zb.add_(zd);wb.add_(wd)
+            del x,y,stream,zd,wd
+            backend.log(f'BATCHED VJP block {index+1}/{backend.n_blocks}')
+        stream=_Stream(backend,'vjp');y=_lift(stream,features,weights)
+        fb,wd=stream.backward(y,xb,(features,weights));feature_bar.add_(fb);wb.add_(wd)
+        # This small CPU graph only differentiates the level weights, never hidden activations.
+        with torch.enable_grad():
+            zz=z.detach().requires_grad_(True)
+            zw=torch.autograd.grad(depth_weights(zz[None,None])[0],zz,wb)[0]
+        zb=(zb[0]+zw)/Z_METRES_PER_MODEL_UNIT
+        feature_bar/=backend.std_x
+        feature_bar[0]/=original[0]*np.log(10.0)
+        feature_bar[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
+        if not torch.isfinite(feature_bar).all() or not torch.isfinite(zb).all():
+            raise RuntimeError('non-finite batched VJP')
+        return {'features':feature_bar.numpy(),'z_scale':zb.numpy()}
+    finally:
+        checkpoints.close()

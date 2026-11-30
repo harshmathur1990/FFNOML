@@ -19,11 +19,14 @@ Start the recursion from D⁻¹ (scaled by sᵀy/yᵀD⁻¹y), D = diag(2/N Jᵀ
   model and one adjoint, with the residual input replaced by w z/σ and the regularization left out
   (`objective_gradient!(...; probe = k)`). Signs come from SplitMix64 of (probe, rank, index); the low bit of Base.hash
   of a tuple was not random (probes 1 and 2 identical, 3 their negation);
-- the regularization part from its own Hessian: its penalties are quadratic in the control fields, so H z is the
-  difference of two regularization gradients (`regularization_curvature`), with no forward model;
+- the regularization part from the difference of two regularization gradients (`regularization_curvature`),
+  with no forward model. This is a local finite-difference approximation: Hermite controls and full-field clamps
+  make the composition nonquadratic in the controls;
 - probes are drawn one at a time until the relative standard error is at most `preconditioner_tolerance` (2 … 32);
 - `grouping = "node"` averages over the columns per variable and node; `"parameter"` keeps each control's own;
-- the floor, a fraction of the largest entry, bounds the step of controls nothing holds (vx, vy).
+- the floor, a fraction of the largest entry, bounds inverse-diagonal ratios. The separate `preconditioner_max_step`
+  scales the entire direction to cap the initial trial displacement; the floor does not bound physical step ratios.
+  History resets retain the diagonal, and probe loops respect evaluation budgets and soft stops.
 
 `preconditioner = "adaptive"` starts without it and escalates at each stall (the patience stop, or a line search that
 fails along the gradient): none → node → parameter; a stall at parameter ends the run. Each switch clears the history.

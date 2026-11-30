@@ -1,6 +1,6 @@
 using FFNOInversion
 
-# --finish: do not iterate; write the outputs of the L-BFGS checkpoint's parameters (a run stopped by its time limit)
+# --finish: do not iterate; write the outputs of the selected solver checkpoint's parameters.
 finish="--finish" in ARGS; arguments=filter(!=("--finish"),ARGS)
 length(arguments)==2 || error("usage: julia --project=. scripts/invert.jl [--finish] CONFIG.toml MODEL_FACTORY.jl")
 include(abspath(arguments[2]))

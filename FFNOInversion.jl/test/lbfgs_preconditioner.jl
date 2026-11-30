@@ -103,7 +103,9 @@ _weighted_residuals(problem)=vec(problem.observation.inversion_weights.*(problem
     temperature=NodeField(reshape([4900.0,6100.0],2,1,1),[-5.0,-1.0]); vz=NodeField(reshape([-300.0,500.0],2,1,1),[-5.0,-1.0])
     skewed=ControlMapLayout(ControlMapSpec(:temperature,temperature;lower=3500.0,upper=8000.0,scale=1000.0),
         ControlMapSpec(:vz,vz;lower=-5000.0,upper=5000.0,scale=10.0))
+    # Isolate curvature scaling here; step-budget/recovery behavior has its own regressions.
     base=(max_iterations=4,history_length=3,gradient_tolerance=1e-12,objective_tolerance=0.0,initial_step=1.0,
+        preconditioner_max_step=Inf,
         maximum_line_search_trials=20)
     plain=lbfgs_invert!(problem,skewed,backend,context;options=LBFGSSolverOptions(;base...))
     preconditioned,log=_captured_stdout(()->lbfgs_invert!(problem,skewed,backend,context;
@@ -122,7 +124,7 @@ _weighted_residuals(problem)=vec(problem.observation.inversion_weights.*(problem
         checkpoint=joinpath(directory,"inversion.checkpoint")
         adaptive,adaptive_log=_captured_stdout(()->lbfgs_invert!(problem,skewed,backend,context;
             options=LBFGSSolverOptions(;stall...,preconditioner=:adaptive,preconditioner_max_probes=8,checkpoint_path=checkpoint)))
-        @test adaptive.state.termination===:objective_tolerance && adaptive.state.converged
+        @test adaptive.state.termination===:objective_tolerance && !adaptive.state.converged
         @test adaptive.state.objective<1e-3*stuck.state.objective
         @test occursin("stalled (objective_patience) with preconditioner=none: switching to the diagonal Gauss-Newton "*
             "preconditioner, grouping=node",adaptive_log)

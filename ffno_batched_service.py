@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""FFNO service for forward runs on small GPUs: the wire protocol of ffno_fsdp_service.py, answering PREDICT from host RAM
-(ffno_batched_backend.py). One process, no torchrun. VJP and JVP are refused: an inversion needs the FSDP service.
+"""Whole-cube batched FFNO service: PREDICT, analytic JVP and VJP from host RAM.
+One process, no torchrun. GPU graphs are limited to individual batches.
 
 Environment: CUDA_VISIBLE_DEVICES picks the GPUs; FFNO_BATCHED_DEVICES (comma-separated torch devices, e.g. "cpu") replaces
 them. FFNO_BATCHED_CHUNK_DEPTH (16) and FFNO_BATCHED_CHUNK_ROWS (16) set the batches and do not change the result."""
@@ -10,9 +10,11 @@ import importlib
 import os
 from pathlib import Path
 import socket
+import time
 import tomllib
 
 import numpy as np
+import torch
 
 from ffno_batched_backend import BatchedFFNOBackend
 from ffno_fsdp_service import PROTOCOL_VERSION, read_array, write_array
@@ -53,7 +55,7 @@ def serve(configuration, backends):
     hello = reader.readline().decode("utf-8").strip().split()
     if len(hello) != 2 or hello[0] != "HELLO" or hello[1] != service["token"]:
         raise RuntimeError("invalid service handshake")
-    stream.sendall(f"READY {PROTOCOL_VERSION} {gpus} {len(backends)} BATCHED_FORWARD\n".encode("utf-8"))
+    stream.sendall(f"READY {PROTOCOL_VERSION} {gpus} {len(backends)} BATCHED_AD\n".encode("utf-8"))
     _log(f"FFNO_BATCHED_SERVICE_CLIENT_CONNECTED address={address}")
     while True:
         line = reader.readline()
@@ -64,6 +66,19 @@ def serve(configuration, backends):
         if operation == "SHUTDOWN":
             stream.sendall(b"BYE\n")
             break
+        if operation == "MEMORY":
+            entries = []
+            for index, device in enumerate(dict.fromkeys(next(iter(backends.values())).devices)):
+                if torch.device(device).type == "cuda":
+                    _, total = torch.cuda.mem_get_info(device)
+                    entries.append((index, torch.cuda.max_memory_allocated(device), torch.cuda.memory_reserved(device), total))
+                    torch.cuda.reset_peak_memory_stats(device)
+                else:
+                    entries.append((index, 0, 0, 0))
+            stream.sendall(f"OK MEMORY {len(entries)}\n".encode())
+            for index, peak, reserved, total in entries:
+                stream.sendall(f"{socket.gethostname()} {index} {peak} {reserved} {total}\n".encode())
+            continue
         if len(command) != 8 or operation not in ("PREDICT", "VJP", "JVP"):
             raise RuntimeError(f"invalid service command: {command}")
         _, name, nz, nx, ny, levels, dx, dy = command
@@ -71,17 +86,24 @@ def serve(configuration, backends):
         # the request's arrays are on the wire whatever the answer: read them to keep the stream in step
         features = read_array(stream, (6, nz, nx, ny))
         z = read_array(stream, (nz, nx, ny))
-        if operation != "PREDICT":
-            read_array(stream, (nz, nx, ny, levels) if operation == "VJP" else (6, nz, nx, ny))
-            stream.sendall(f"ERROR {operation} is not available in the batched forward service\n".encode("utf-8"))
-            continue
+        seed = read_array(stream, (nz, nx, ny, levels) if operation == "VJP" else (6, nz, nx, ny)) if operation != "PREDICT" else None
         backend = backends[name]
         if levels != backend.levels:
             raise ValueError("request level count differs from the model")
-        populations = backend.predict_si(features, z, float(dx), float(dy))
-        stream.sendall(f"OK PREDICT {nz} {nx} {ny} {levels}\n".encode("utf-8"))
-        write_array(stream, populations)
-        _log(f"FFNO_BATCHED_SERVICE_COMMAND_OK model={name} shape={nz}x{nx}x{ny}")
+        started = time.perf_counter()
+        _log(f"FFNO_BATCHED_SERVICE_COMMAND_START operation={operation} model={name} shape={nz}x{nx}x{ny}")
+        if operation == "VJP":
+            result = backend.vjp_si(features, z, float(dx), float(dy), seed,
+                                    checkpoint_directory=os.environ.get("FFNO_BATCHED_CHECKPOINT_DIR") or None)
+        else:
+            result = backend.predict_si(features, z, float(dx), float(dy)) if operation == "PREDICT" else backend.jvp_si(features, z, float(dx), float(dy), seed)
+        stream.sendall(f"OK {operation} {nz} {nx} {ny} {levels}\n".encode("utf-8"))
+        if operation == "VJP":
+            write_array(stream, result["features"])
+            write_array(stream, result["z_scale"])
+        else:
+            write_array(stream, result)
+        _log(f"FFNO_BATCHED_SERVICE_COMMAND_OK operation={operation} model={name} shape={nz}x{nx}x{ny} seconds={time.perf_counter()-started:.3f}")
     reader.close()
     stream.close()
     listener.close()

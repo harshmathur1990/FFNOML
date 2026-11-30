@@ -35,8 +35,9 @@ probe.
 - A failed line search clears the history and retries along the projected gradient before the run ends
   (`reset_history`).
 - A trial whose FFNO input is non-finite is infeasible (objective Inf), like a non-converged equilibrium.
-- Convergence on `objective_tolerance` needs `objective_patience` consecutive small iterations; the count is rebuilt
-  from the checkpoint's history on resume.
+- Stopping on `objective_tolerance` needs `objective_patience` consecutive small iterations; the count is rebuilt
+  from the checkpoint's history on resume. This and `step_tolerance` are stagnation stops (`converged = false`);
+  only the projected-gradient tolerance marks convergence.
 - The node model is STiC's (ADR-014). The two-loop recursion can start from a diagonal Gauss-Newton preconditioner,
   fixed or adaptive (ADR-015).
 - Soft stops (stop file, job deadline) end at an iteration boundary with the outputs written; `resume` continues from
