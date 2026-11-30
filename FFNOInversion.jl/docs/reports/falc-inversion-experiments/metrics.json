@@ -1,0 +1,251 @@
+{
+ "ha6_r0": {
+  "label": "Hα, 6 nodes, reg 0",
+  "case": "stic_rh_cool_v2",
+  "lines": "Hα",
+  "regularize": 0.0,
+  "nodes": "6/6/4",
+  "iterations": 79,
+  "termination": "line_search_failed",
+  "data_chi2_log": NaN,
+  "regularization_log": NaN,
+  "chi2_per_point": {
+   "Hα": 2.9554153404586216,
+   "Hα core": 3.9392604106844615
+  },
+  "dT_K": {
+   "-6": -1844,
+   "-5": -1693,
+   "-4": -2050,
+   "-3": -1952,
+   "-2": -949,
+   "-1": 1630,
+   "0": -82
+  },
+  "rms_dT_-5_0_K": 1599,
+  "vturb_kms": {
+   "-5": 1.04,
+   "-3": 0.7,
+   "-1": 0.54
+  },
+  "max_abs_vz_kms": 0.21
+ },
+ "ha_r0": {
+  "label": "Hα, reg 0",
+  "case": "stic10_rh_cool",
+  "lines": "Hα",
+  "regularize": 0.0,
+  "nodes": "10",
+  "iterations": 54,
+  "termination": "line_search_failed",
+  "data_chi2_log": NaN,
+  "regularization_log": NaN,
+  "chi2_per_point": {
+   "Hα": 0.12540696100504803,
+   "Hα core": 0.34984532965489634
+  },
+  "dT_K": {
+   "-6": -3087,
+   "-5": -1521,
+   "-4": 674,
+   "-3": 633,
+   "-2": -961,
+   "-1": 974,
+   "0": -431
+  },
+  "rms_dT_-5_0_K": 658,
+  "vturb_kms": {
+   "-5": 1.02,
+   "-3": 1.02,
+   "-1": 0.9
+  },
+  "max_abs_vz_kms": 0.05
+ },
+ "ha_r001": {
+  "label": "Hα, reg 0.01",
+  "case": "stic10_reg001_rh_cool",
+  "lines": "Hα",
+  "regularize": 0.01,
+  "nodes": "10",
+  "iterations": 48,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 0.26516594705344537,
+  "regularization_log": 2.8656934521228794,
+  "chi2_per_point": {
+   "Hα": 0.2651682065060373,
+   "Hα core": 0.6286648219878082
+  },
+  "dT_K": {
+   "-6": -2107,
+   "-5": -3109,
+   "-4": 535,
+   "-3": 580,
+   "-2": -426,
+   "-1": 1066,
+   "0": -473
+  },
+  "rms_dT_-5_0_K": 915,
+  "vturb_kms": {
+   "-5": 1.14,
+   "-3": 1.06,
+   "-1": 0.39
+  },
+  "max_abs_vz_kms": 1.37
+ },
+ "ha_r01": {
+  "label": "Hα, reg 0.1",
+  "case": "stic10_reg01_rh_tol5",
+  "lines": "Hα",
+  "regularize": 0.1,
+  "nodes": "10",
+  "iterations": 152,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 0.8285850014131952,
+  "regularization_log": 4.9293084151742095,
+  "chi2_per_point": {
+   "Hα": 0.8285900789793491,
+   "Hα core": 2.2351416684178425
+  },
+  "dT_K": {
+   "-6": 7137,
+   "-5": -1943,
+   "-4": -2050,
+   "-3": -1860,
+   "-2": -1814,
+   "-1": 1034,
+   "0": -307
+  },
+  "rms_dT_-5_0_K": 1605,
+  "vturb_kms": {
+   "-5": 1.2,
+   "-3": 0.92,
+   "-1": 0.04
+  },
+  "max_abs_vz_kms": 0.26
+ },
+ "ha_r1": {
+  "label": "Hα, reg 1",
+  "case": "stic10_reg_rh_cool",
+  "lines": "Hα",
+  "regularize": 1.0,
+  "nodes": "10",
+  "iterations": 62,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 3.0041309010317194,
+  "regularization_log": 13.398233247856922,
+  "chi2_per_point": {
+   "Hα": 3.004131995140439,
+   "Hα core": 7.612829293452134
+  },
+  "dT_K": {
+   "-6": 5121,
+   "-5": -266,
+   "-4": -1503,
+   "-3": -1941,
+   "-2": -893,
+   "-1": 1269,
+   "0": -308
+  },
+  "rms_dT_-5_0_K": 1254,
+  "vturb_kms": {
+   "-5": 0.0,
+   "-3": 0.72,
+   "-1": 0.06
+  },
+  "max_abs_vz_kms": 0.53
+ },
+ "ca_r01": {
+  "label": "Ca 8542, reg 0.1",
+  "case": "stic10_reg01_ca",
+  "lines": "Ca",
+  "regularize": 0.1,
+  "nodes": "10",
+  "iterations": 113,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 5.387921212733286,
+  "regularization_log": 5.353945588171326,
+  "chi2_per_point": {
+   "Ca": 5.387919357107047
+  },
+  "dT_K": {
+   "-6": 14961,
+   "-5": 8986,
+   "-4": -618,
+   "-3": 450,
+   "-2": -151,
+   "-1": 14,
+   "0": -289
+  },
+  "rms_dT_-5_0_K": 2227,
+  "vturb_kms": {
+   "-5": 2.46,
+   "-3": 0.42,
+   "-1": 1.02
+  },
+  "max_abs_vz_kms": 0.6
+ },
+ "haca_r01": {
+  "label": "Hα + Ca, reg 0.1",
+  "case": "stic10_reg01_haca",
+  "lines": "Hα+Ca",
+  "regularize": 0.1,
+  "nodes": "10",
+  "iterations": 122,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 2.4230493819216203,
+  "regularization_log": 9.017815383743898,
+  "chi2_per_point": {
+   "Hα": 4.433908833717043,
+   "Hα core": 10.862672496545002,
+   "Ca": 0.4121700653401887
+  },
+  "dT_K": {
+   "-6": 8779,
+   "-5": 265,
+   "-4": -201,
+   "-3": 58,
+   "-2": 5,
+   "-1": -44,
+   "0": 40
+  },
+  "rms_dT_-5_0_K": 83,
+  "vturb_kms": {
+   "-5": 3.2,
+   "-3": 0.59,
+   "-1": 0.05
+  },
+  "max_abs_vz_kms": 2.09
+ },
+ "core3": {
+  "label": "Hα + Ca, Hα core ×3, reg 0.1",
+  "case": "stic10_reg01_haca_core3",
+  "lines": "Hα+Ca",
+  "regularize": 0.1,
+  "nodes": "10",
+  "iterations": 224,
+  "termination": "objective_tolerance",
+  "data_chi2_log": 2.608848729687866,
+  "regularization_log": 9.992813114705205,
+  "chi2_per_point": {
+   "Hα": 0.5392248916344493,
+   "Hα core": 1.310595887228454,
+   "Ca": 1.2527953414942083
+  },
+  "dT_K": {
+   "-6": 7477,
+   "-5": -102,
+   "-4": 18,
+   "-3": 104,
+   "-2": -23,
+   "-1": -14,
+   "0": -25
+  },
+  "rms_dT_-5_0_K": 79,
+  "vturb_kms": {
+   "-5": 3.11,
+   "-3": 1.06,
+   "-1": 0.03
+  },
+  "max_abs_vz_kms": 2.79
+ }
+}
