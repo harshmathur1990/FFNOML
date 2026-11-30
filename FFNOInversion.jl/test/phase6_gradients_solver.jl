@@ -75,7 +75,7 @@ end
     fixture=phase5_fixture(); layout=phase5_layout(fill(4500.0,4),[0.0,0.0])
     problem=phase5_problem(fixture,observation)
     options=LBFGSSolverOptions(max_iterations=20,history_length=5,gradient_tolerance=1e-8,
-        objective_tolerance=1e-14,maximum_line_search_trials=20)
+        objective_tolerance=0.0,maximum_line_search_trials=20)
     result=lbfgs_invert!(problem,layout,Phase6RecoveryVJP(),fixture.context;options=options)
     @test result.state.converged
     @test result.state.objective<1e-14

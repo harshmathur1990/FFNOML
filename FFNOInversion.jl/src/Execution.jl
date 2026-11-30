@@ -274,6 +274,8 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
         if result.solver!==nothing
+            attributes(file)["solver_method"]=result.solver isa LMInversionResult ? "lm" :
+                result.solver isa LBFGSInversionResult ? "lbfgs" : "prototype_pattern_search"
             attributes(file)["solver_termination"]=hasproperty(result.solver.state,:termination) ?
                 string(result.solver.state.termination) : (result.solver.state.converged ? "converged" : "maximum_iterations")
         end
@@ -329,7 +331,7 @@ end
 """Execute the sole MPI/hybrid two-input/two-output inversion route.
 
 `restart=true` (or `solver.resume`) continues from the solver checkpoint; `finish=true`
-does not iterate: it restores the L-BFGS checkpoint and writes the outputs of its
+does not iterate: it restores the selected solver's checkpoint and writes the outputs of its
 parameters (a run that was stopped by the time limit before it wrote them).
 """
 function run_inversion!(config::RunConfig,root_inputs,
@@ -381,6 +383,9 @@ function run_inversion!(config::RunConfig,root_inputs,
         solver=if config.solver isa LBFGSSolverOptions
             resume=finish || restart || _resume_requested(config.solver,context)
             lbfgs_invert!(problem,layout,gradient_backend,context;options=config.solver,restart=resume,iterate=!finish)
+        elseif config.solver isa LMSolverOptions
+            resume=finish || restart || _resume_requested(config.solver,context)
+            lm_invert!(problem,layout,context;options=config.solver,restart=resume,iterate=!finish)
         else
             finish && throw(ArgumentError("finishing from a checkpoint needs solver.method = \"lbfgs\""))
             restart ? prototype_invert!(problem,layout,context;options=config.solver,restart=true) :
@@ -394,8 +399,9 @@ function run_inversion!(config::RunConfig,root_inputs,
         synthesis=gather_spectrum(workspace.output,distributed,context)
         atmosphere=gather_atmosphere(distributed,context)
         populations=_gather_populations(cartesian_populations(workspace),distributed,context)
-        provenance=parallel_provenance(context,distributed.tile;capabilities=["intensity","non_prd",
-            "matrix_free_vjp","lbfgs","fsdp_distributed_h_slab"])
+        solver_capabilities=config.solver isa LMSolverOptions ? ["analytic_jacobian","lm"] : ["matrix_free_vjp","lbfgs"]
+        provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(["intensity","non_prd",
+            "fsdp_distributed_h_slab"],solver_capabilities))
         _equilibrium_provenance!(provenance,model,objective.equilibrium)
         _end_log_section()
         InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)
@@ -445,7 +451,7 @@ end
 unless the configuration sets `solver.deadline` itself."""
 function _with_job_deadline(config::RunConfig,environment=ENV)
     solver=config.solver
-    solver isa LBFGSSolverOptions && isinf(solver.deadline) || return config
+    solver isa Union{LBFGSSolverOptions,LMSolverOptions} && isinf(solver.deadline) || return config
     raw=strip(get(environment,"FFNO_JOB_END_EPOCH",""))
     isempty(raw) && return config
     deadline=tryparse(Float64,raw)

@@ -493,9 +493,10 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 
 ### `[solver]`
 
-`method = "lbfgs"` (default) is the production solver. Options: `max_iterations`,
+`method = "lbfgs"` (default) selects bounded L-BFGS. `method = "lm"` selects the full analytic-Jacobian
+Levenberg–Marquardt solver described below. L-BFGS options: `max_iterations`,
 `history_length`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance` (an accepted step that changes the
-objective by at most this times max(|objective|, 1) counts towards convergence), `objective_patience` (default 1: the
+objective by at most this times max(|objective|, 1) counts towards the stagnation stop), `objective_patience` (default 1: the
 run stops on `objective_tolerance` only after this many consecutive accepted iterations each meet it, so one slow
 iteration does not end it; a failed line search resets the count, a restart continues it from the checkpoint's history),
 `preconditioner` (default `"none"`; `"adaptive"`: none until the run stalls (the `objective_patience` stop, or a line
@@ -503,21 +504,108 @@ search that fails along the gradient), then the per-node preconditioner below, a
 and a stall there ends the run; each switch clears the history and is logged, and the stage is kept beside the checkpoint
 (`<checkpoint_path>.preconditioner`) for a resume; `"gauss_newton_diagonal"`: L-BFGS starts its two-loop recursion from the inverse
 diagonal of the Gauss-Newton Hessian of the data term, estimated from random probes, each one forward model and one
-adjoint, so parameters the data see weakly, such as chromospheric nodes or velocities, take steps as large as the
-photosphere's. The probes are drawn one at a time until the estimate's relative standard error is at most
+adjoint, to rescale directions according to local sensitivity. This does not establish identifiability or guarantee
+larger useful steps for weakly observed variables. The probes are drawn one at a time until the estimate's relative standard error is at most
 `preconditioner_tolerance` (default 0.2), from `preconditioner_min_probes` (default 2) up to `preconditioner_max_probes`
 (default 32); the run log shows the error after each probe. `preconditioner_grouping` `"node"` (default: the mean over
 the columns of each variable and node; the error is the largest over them) or `"parameter"` (each parameter its own;
-the error is the 90th percentile over them); the curvature is the data's (probed) plus the regularization's (exact for its
-quadratic penalties, probed without a forward model), so a parameter the data barely see but a penalty holds is scaled
-by that penalty; `preconditioner_floor` (default 1e-3: the smallest curvature as a fraction of the largest, so no
-parameter steps more than 1000 times the stiffest one); `preconditioner_refresh` (iterations between new estimates, default 0: only at the start
-and after a history reset); the run log shows log10 of the curvature per variable and node),
+the error is the 90th percentile over them); the curvature is the data's (probed) plus a local finite-difference
+approximation to the regularization's curvature (without a forward model). Hermite controls and full-field clamps
+make this composition nonquadratic. `preconditioner_floor` (default 1e-3) bounds the inverse-diagonal ratio by 1000;
+it does not bound physical parameter-step ratios. `preconditioner_max_step` (default 1.0) caps the initial trial
+displacement in scaled controls by scaling the entire preconditioned direction; for a scale of 1000 K, 0.25 permits
+at most 250 K in that trial. `Inf` disables this cap. The same cap applies to the independent gradient recovery
+after a preconditioned search fails. `preconditioner_refresh` gives the iterations between new estimates (default
+0: only at stage initialization). History resets retain the diagonal and retry without diagonal scaling, avoiding
+repeated expensive probes at the same accepted point. Probe loops respect evaluation budgets and soft stops.
+Logs show raw data, raw regularization and floored curvature per variable/node, plus the fraction replaced by the floor),
 `initial_step`, `backtracking_factor`, `armijo_coefficient`,
 `maximum_line_search_trials`, `maximum_forward_evaluations`, `curvature_tolerance`,
 `checkpoint_every`, `checkpoint_path`, `active_set_tolerance` (default 1e-3 in scaled units: a parameter this close to
 a bound with the gradient pushing it out is held at the bound when the direction is formed, Bertsekas' ε-active set;
 0 is the old rule), and the stop and resume keys below.
+
+Only the projected-gradient condition sets `converged = true`. Objective patience and small-step stops retain
+their `objective_tolerance` and `step_tolerance` termination reasons but set `converged = false`: these are
+stagnation diagnostics, not proof of stationarity. Such checkpoints can be resumed. The unit-metric gradient
+mapping and physical step/gradient statistics are logged per variable; the mapping is not automatically
+normalized for domain size. Projected Armijo trials must have a strictly negative predicted directional change.
+
+For a one-rank, at-most-128-control reference experiment, `scripts/compare_global_solvers.jl` compares production
+L-BFGS (plain and diagonally preconditioned) with a globally accepted dense finite-difference LM step. It checks
+variable-block directional derivatives, includes every regularization residual and writes initial Jacobian singular
+values. The `self` mode synthesizes a reachable target from an exact control vector with regularization disabled;
+`observations` retains configured observations and priors. This is a development benchmark, not a production solver.
+
+#### Analytic LM, including full maps
+
+```toml
+[solver]
+method = "lm"                  # or "lbfgs"
+jacobian = "analytic"           # finite differences are rejected
+linear_solver = "krylov"        # "auto" (default), "dense", or "krylov"
+max_iterations = 40
+cg_max_iterations = 20
+cg_relative_tolerance = 0.1
+curvature_probes = 2
+initial_damping = 0.01
+maximum_scaled_step = 1.0
+checkpoint_path = "outputs/lm.checkpoint"
+resume = "if_present"
+```
+
+Use `krylov` for full maps. It applies the complete analytic residual operators `Jv` and `Jᵀw`
+without forming J or JᵀJ, solving `(2JᵀJ + λD) delta = -2Jᵀr` with preconditioned conjugate gradients.
+Data and regularization residuals remain rank-owned. Control/Krylov vectors are replicated as in the existing
+control-map runtime; dot products count those vectors once, while residual norms reduce distributed contributions.
+The FFNO's spatial coupling, pressure alignment/gauge and observation transforms remain in the operators.
+
+Every trial updates one global atmosphere. After the global step cap and box projection, actual/predicted
+**total** objective decrease determines acceptance. Truncated CG steps can be accepted by that test, but reaching
+its iteration limit is not convergence. Rejected trials retain the scaling diagonal and rebuild the accepted
+forward tape before further products. A configured number of adjoint probes estimates the full residual Gram
+diagonal, including regularization; `curvature_probes = 0` uses identity scaling. Logs count JVPs, adjoints,
+CG iterations, damping trials and full forward evaluations separately.
+
+`auto` chooses dense LM at or below `maximum_parameters` (default 256), otherwise Krylov. Dense LM is the
+small-problem oracle: it assembles globally coupled analytic adjoint rows on root and enforces
+`maximum_jacobian_bytes` (default 1 GB), with a data-only lower bound before any global gather. Dense mode
+performs an adjoint per active data residual and is unsuitable for millions of controls. Both backends use
+individual regularization residuals, not the square root of an aggregate penalty, and neither accepts columns
+independently.
+
+The full-map case [configs/bifrost_252_matrix_free_lm.toml](configs/bifrost_252_matrix_free_lm.toml) has 252 × 252
+independent control columns and ten nodes each in temperature, vx, vy, vz and vturb: **3,175,200 controls**.
+It references the existing local Bifrost joint H/Ca observations and FALC start. Its comments identify the existing
+model factory/asset directory. [docs/matrix-free-lm.md](docs/matrix-free-lm.md) describes the operators and validation.
+
+Krylov currently supports **column HSE on log-tau and column-mass grids**, through the new recorded HSEMHS tangent.
+It differentiates moving column heights, cubic population-mesh knots and back-mapping queries, deep/corona
+extensions, FFNO forward AD, Muspel line/continuum preparation and the formal solution. Spectral/spatial PSFs
+and vertical/horizontal regularization have matching tangents and pullbacks. The population mesh must be fixed.
+Native-z HSE tangents and inclined native-z footprint tangents remain unsupported by Krylov; dense LM and
+L-BFGS retain their existing supported paths.
+
+Both LM backends reject derivative backends without analytic support rather than falling back to numerical
+perturbations. Opaque Wittmann Kurucz opacities are excluded; simple analytic fixture lines and the production
+Muspel H/Ca path are supported. NLTE hydrogen analytic derivatives currently require states inside its EOS table.
+AD follows active branches: at flat Hermite nodes, quantile ties or other nonsmooth switches it is a branch
+linearization, not a classical derivative valid in every direction. Default node interpolation is unchanged.
+
+Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `acceptance_ratio`,
+`maximum_damping_trials`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance`, `objective_patience`,
+`maximum_forward_evaluations`, `checkpoint_every` and the shared stop/deadline/resume keys below. Only gradient
+tolerance marks convergence. Checkpoints retain accepted controls, damping, backend and patience state;
+LM/L-BFGS and dense/Krylov checkpoints cannot be interchanged. `--finish` supports either LM backend.
+
+This development branch uses the sibling source checkouts `../../HSEMHS/HSEMHS` and `../../WittBifrostEOS.jl`.
+They supply `tangent_embedded!` and native `WittDifferentialContext`/`hydrogen_with_derivatives`. Retain those
+checkouts when using this branch; a release should pin published revisions. Native AD libraries compile lazily
+on the executing node using `CXX` (the validation commands use `CXX=g++`).
+
+`scripts/validate_analytic_lm_mpi.jl` checks one/four-rank agreement and cross-topology restart; set
+`LM_VALIDATION_LINEAR_SOLVER=krylov` for matrix-free LM. `test/matrix_free_large_map_worker.jl` is an opt-in
+manufactured CPU check at the full control count, not a test of solar accuracy or the full-network memory cost.
 
 | Key | Meaning |
 |---|---|
@@ -1088,6 +1176,11 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
 - The equilibrium adjoint of the column modes is exact for the solver with its discrete choices fixed (substep counts,
   EOS cells, branches); at an EOS-table slope break it is one-sided. The MHS modes' adjoint (HSEMHS) is exact at a
   stationary state, which their `polish` option reaches; they are not yet runnable here (Phase 4 of the integration).
+- STiC Hermite node interpolation has a slope limiter. At flat node profiles its branch pullback need not equal
+  derivatives along joint perturbations of the nodes; a single linear gradient cannot represent every direction
+  there. `scripts/check_flat_node_derivative.jl` reproduces a 2.17% pairing mismatch in Float64 without the FFNO.
+  Check derivatives per variable and across perturbation sizes before attributing slow weak-variable updates to
+  conditioning alone. The default node interpolation remains unchanged.
 - The adaptive population mesh is rebuilt for each atmosphere; in an inversion the objective can jump slightly when the mesh
   changes between iterations, and the gradient treats the mesh as fixed. Not yet tested in an inversion.
 - FFNO lines are limited to H alpha and Ca II 8542, with the 6-level H and Ca II

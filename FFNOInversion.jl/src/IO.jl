@@ -109,7 +109,7 @@ struct RunConfig{T<:AbstractFloat}
     regularization::RegularizationSpec{T}
     parallel::ParallelOptions
     controls::Vector{ControlMapConfig{T}}
-    solver::Union{PrototypeSolverOptions,LBFGSSolverOptions}
+    solver::Union{PrototypeSolverOptions,LBFGSSolverOptions,LMSolverOptions}
     time_index::Int
     equilibrium::EquilibriumConfig
     population_mesh::Union{Nothing,PopulationMeshConfig{T}}
@@ -352,7 +352,8 @@ function _lbfgs_solver(section)
         preconditioner_tolerance=Float64(get(section,"preconditioner_tolerance",0.2)),
         preconditioner_grouping=Symbol(get(section,"preconditioner_grouping","node")),
         preconditioner_floor=Float64(get(section,"preconditioner_floor",1e-3)),
-        preconditioner_refresh=Int(get(section,"preconditioner_refresh",0))) |> _validate
+        preconditioner_refresh=Int(get(section,"preconditioner_refresh",0)),
+        preconditioner_max_step=Float64(get(section,"preconditioner_max_step",1.0))) |> _validate
 end
 
 # solver.resume: false/"never", true/"always", or "if_present" (resume when the checkpoint exists)
@@ -363,11 +364,24 @@ function _resume_mode(value)
     mode
 end
 
+function _lm_solver(section)
+    get(section,"jacobian","analytic")=="analytic" || throw(ArgumentError("LM requires jacobian = \"analytic\"; finite differences are not supported"))
+    defaults=LMSolverOptions()
+    options=Pair{Symbol,Any}[]
+    for name in fieldnames(LMSolverOptions)
+        raw=get(section,string(name),getfield(defaults,name))
+        value=name===:resume ? _resume_mode(raw) : name===:linear_solver ? Symbol(raw) : convert(fieldtype(LMSolverOptions,name),raw)
+        push!(options,name=>value)
+    end
+    _validate(LMSolverOptions(;options...))
+end
+
 function _solver(section)
     method=Symbol(lowercase(String(get(section,"method","lbfgs"))))
     method in (:lbfgs,:bounded_lbfgs) && return _lbfgs_solver(section)
+    method===:lm && return _lm_solver(section)
     method in (:prototype,:prototype_pattern_search) && return _prototype_solver(section)
-    throw(ArgumentError("solver.method must be lbfgs or prototype_pattern_search"))
+    throw(ArgumentError("solver.method must be lbfgs, lm or prototype_pattern_search"))
 end
 
 function _sample_control_field(atmosphere::Atmosphere3D{T},config::ControlMapConfig{T}) where T
@@ -658,7 +672,7 @@ function dry_run_summary(config::RunConfig)
     regvars = sort!(collect(union(vertical_vars,keys(config.regularization.horizontal))))
     nsources=sum(length(r.sources) for r in config.regions)
     controlvars=join(getfield.(config.controls,:variable),',')
-    solver_name=config.solver isa LBFGSSolverOptions ? "bounded_lbfgs" : "prototype_pattern_search"
+    solver_name=config.solver isa LBFGSSolverOptions ? "bounded_lbfgs" : config.solver isa LMSolverOptions ? "lm" : "prototype_pattern_search"
     "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file) atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=HSEMHS:$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
         (is_vertical(config.view) ? "" : " view_mu=$(config.view.mu) view_azimuth_deg=$(config.view.azimuth_deg) view_geometry=$(config.view.geometry)")*
         (config.given_populations===nothing ? "" : " given_populations=$(join(sort!(string.(collect(keys(config.given_populations.files)))),',')) given_format=$(config.given_populations.format) given_orientation=$(config.given_populations.orientation)")

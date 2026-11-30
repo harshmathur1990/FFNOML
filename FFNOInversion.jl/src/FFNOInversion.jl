@@ -26,6 +26,8 @@ include("PopulationModels.jl")
 include("PopulationMesh.jl")
 include("Barklem.jl")
 include("LinePhysics.jl")
+include("AnalyticScalars.jl")
+include("NativeEOSDerivatives.jl")
 include("AtomLines.jl")
 include("Synthesis.jl")
 include("Observations.jl")
@@ -40,6 +42,12 @@ include("Solvers.jl")
 include("Gradients.jl")
 include("ProductionGradients.jl")
 include("ScalableSolvers.jl")
+include("AnalyticJacobian.jl")
+include("ForwardTangents.jl")
+include("MeshTangents.jl")
+include("LevenbergMarquardt.jl")
+include("MatrixFreeResiduals.jl")
+include("MatrixFreeLM.jl")
 include("IO.jl")
 include("IrisAtmosphere.jl")
 include("Multi3dAtmosphere.jl")
@@ -113,6 +121,8 @@ export ControlMapConfig, build_control_layout
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line
 export load_config, dry_run_summary
 export checkpoint!, restore_checkpoint
+export analytic_residual_jacobian, spectrum_pullback, supports_analytic_derivatives
+export LMSolverOptions, LMSolverState, LMInversionResult, lm_invert!, write_lm_diagnostics
 export InversionInputBundle, InversionModelFactory, InversionRunResult
 export read_inversion_inputs, write_inversion_outputs, run_inversion!, run_inversion_files!
 

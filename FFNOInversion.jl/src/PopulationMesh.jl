@@ -18,8 +18,8 @@ the atmosphere's features need, from `bottom_m` to `top_m`), or fixed (`populati
   * below its bottom (log tau500 ~ 1.4, 0.1-0.3 Mm deep): hydrostatic equilibrium with d ln T/d ln P = `nabla`
     (the near-adiabatic convection zone), rho and ne from the HSEMHS EOS table, velocities held;
   * back: populations log-linear in z (`:cubic`: ln n a natural cubic spline in z over the mesh).
-The VJP is the transpose of these maps and the JVP their tangent map (finite differences for the three bottom
-values of the deep extension in both).
+The VJP is the transpose of these maps and the JVP their analytic tangent map, including the mesh extensions.
+The JVP accepts `z_direction` for motion of the column heights on a fixed population mesh.
 
 Inclined view (docs/viewing-angle/README.md §5): each column is a ray whose point at height z sits t·z off its
 footprint, so the network must see the features at their Cartesian positions. Every mesh level has one height, so
@@ -542,15 +542,15 @@ function _shear_log_transpose(pr_bar,pr,pc,plan)
 end
 
 function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulationModel,atmosphere::Atmosphere3D,
-        feature_dot::AbstractArray{<:Real,4}) where T
-    _mesh_active(model,atmosphere) || return population_jvp!(population_dot,model.inner,atmosphere,feature_dot)
+        feature_dot::AbstractArray{<:Real,4};z_direction=zeros(size(atmosphere.temperature))) where T
+    _mesh_active(model,atmosphere) || return population_jvp_geometry!(population_dot,model.inner,atmosphere,feature_dot,z_direction)
     _mesh_for!(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
     f=_mesh_features(model,atmosphere); pm=_mesh_populations(model,atmosphere,f,T,levels)
     fm_dot=zeros(Float32,6,nm,nx,ny)
     Threads.@threads for x in 1:nx
         for y in 1:ny
-            _mesh_column_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]))
+            _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
         end
     end
     pm_dot=zeros(T,nm,nx,ny,levels)
@@ -587,10 +587,11 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
                 j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
                 for l in 1:levels
                     population_dot[k,x,y,l]=if cubic && j0!=j1
-                        exp(_spline_value(mesh,L,M,l,j0,u))*_spline_value(mesh,Ld,Md,l,j0,u)
+                        exp(_spline_value(mesh,L,M,l,j0,u))*(_spline_value(mesh,Ld,Md,l,j0,u)+_spline_slope(mesh,L,M,l,j0,u)*z_direction[k,x,y])
                     else
                         p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
-                        p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l])
+                        p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l]+
+                            (j0==j1 ? 0.0 : (log(pm[j1,x,y,l])-log(pm[j0,x,y,l]))/(mesh[j1]-mesh[j0])*z_direction[k,x,y]))
                     end
                 end
             end
@@ -602,49 +603,7 @@ end
 """Tangent map of `_mesh_column!` for column (x, y), heights fixed: column feature tangents `fd` (6, nz) to the
 mesh-feature tangents `out` (6, nmesh)."""
 function _mesh_column_jvp!(out,model,atmosphere,x,y,f,fd)
-    zc=@view atmosphere.z[:,x,y]; mesh=model.mesh; nz=length(zc)
-    ad(c,k)=c==1 ? fd[1,k]/atmosphere.temperature[k,x,y] : fd[c,k]      # tangents of (ln T, v, log10 ne, log10 rho)
-    cubic=model.interpolation===:cubic                                    # the spline is linear in the values
-    D=cubic ? [ad(c,k) for c in 1:6, k in 1:nz] : nothing; MD=cubic ? _spline_second(zc,D) : nothing
-    k=1; deep=Int[]; top=Int[]
-    for m in eachindex(mesh)
-        kind,k,w=_mesh_locate(zc,mesh[m],k)
-        kind===:deep && (push!(deep,m); continue)
-        kind===:top && model.corona_temperature>0 && mesh[m]>zc[1] && (push!(top,m); continue)
-        for c in 1:6
-            out[c,m]=kind===:top ? ad(c,1) : cubic ? _spline_value(zc,D,MD,c,k,w) : (1-w)*ad(c,k)+w*ad(c,k+1)
-        end
-        out[1,m]*=f[1,m]
-    end
-    if !isempty(top)
-        top_a=_mesh_column_variables(atmosphere,x,y); top_z=mesh[top]
-        top_dT=ad(1,1); top_dr=ad(6,1)*_LN10; top_s=max(abs(top_dT),abs(top_dr)); top_d=zeros(3,length(top))
-        if top_s>0
-            top_h=1e-6/top_s
-            top_ext(e)=_mesh_corona!(Matrix{Float64}(undef,3,length(top)),model.eos,model.gravity,zc[1],top_a[1,1]+e*top_dT,
-                top_a[6,1]*_LN10+e*top_dr,model.corona_temperature,model.corona_transition,top_z)
-            top_d.=(top_ext(top_h).-top_ext(-top_h))./(2top_h)
-        end
-        for (i,m) in enumerate(top)
-            out[1,m]=f[1,m]*top_d[1,i]; out[2,m]=ad(2,1); out[3,m]=ad(3,1); out[4,m]=ad(4,1); out[5,m]=top_d[2,i]; out[6,m]=top_d[3,i]
-        end
-    end
-    if !isempty(deep)
-        a=_mesh_column_variables(atmosphere,x,y); zs=mesh[deep]
-        dT=ad(1,nz); dr=ad(6,nz)*_LN10; s=max(abs(dT),abs(dr))
-        d=zeros(3,length(deep))
-        if s>0
-            h=1e-6/s
-            ext(e)=_mesh_deep!(Matrix{Float64}(undef,3,length(deep)),model.eos,model.gravity,model.nabla,
-                zc[nz],a[1,nz]+e*dT,a[6,nz]*_LN10+e*dr,zs)
-            d.=(ext(h).-ext(-h))./(2h)
-        end
-        for (i,m) in enumerate(deep)
-            out[1,m]=f[1,m]*d[1,i]; out[2,m]=ad(2,nz); out[3,m]=ad(3,nz); out[4,m]=ad(4,nz)
-            out[5,m]=d[2,i]; out[6,m]=d[3,i]
-        end
-    end
-    out
+    _mesh_column_geometry_jvp!(out,model,atmosphere,x,y,f,fd,zeros(size(atmosphere.temperature,1)))
 end
 
 """Transpose of `_mesh_column!` for column (x, y): mesh-feature cotangents `fb` (6, nmesh) to the column's
@@ -673,25 +632,22 @@ function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
     isempty(inside) || _spline_vjp!(a_bar,z_bar,zc,a,_spline_second(zc,a),inside)
     if !isempty(deep)
         zs=mesh[deep]; zb=zc[nz]; lnT=a[1,nz]; lnrho=a[6,nz]*_LN10
-        ext(dz,dT,dr)=_mesh_deep!(Matrix{Float64}(undef,3,length(deep)),model.eos,model.gravity,model.nabla,
-            zb+dz,lnT+dT,lnrho+dr,zs)
-        project(d)=sum(fb[1,m]*exp(d[1,i])+fb[5,m]*d[2,i]+fb[6,m]*d[3,i] for (i,m) in enumerate(deep))
-        hT=1e-6; hz=1.0
-        dT=(project(ext(0.0,hT,0.0))-project(ext(0.0,-hT,0.0)))/(2hT)          # per d ln T_b
-        dr=(project(ext(0.0,0.0,hT))-project(ext(0.0,0.0,-hT)))/(2hT)          # per d ln rho_b
-        dz=(project(ext(hz,0.0,0.0))-project(ext(-hz,0.0,0.0)))/(2hz)
+        extension=_extension_differential(_mesh_deep!,model.eos,model.gravity,(model.nabla,),zb,lnT,lnrho,zs)
+        pairing=sum(fb[1,m]*exp(extension[1,i])+fb[5,m]*extension[2,i]+fb[6,m]*extension[3,i]
+            for (i,m) in enumerate(deep))
+        dz,dT,dr=pairing.partials
         a_bar[1,nz]+=dT; a_bar[6,nz]+=dr*_LN10; z_bar[nz]+=dz
         for m in deep, c in 2:4; a_bar[c,nz]+=fb[c,m]; end
     end
     if !isempty(top)
         top_z=mesh[top]; top_zt=zc[1]; top_lnT=a[1,1]; top_lnrho=a[6,1]*_LN10
-        top_ext(δz,δT,δr)=_mesh_corona!(Matrix{Float64}(undef,3,length(top)),model.eos,model.gravity,top_zt+δz,top_lnT+δT,top_lnrho+δr,
-            model.corona_temperature,model.corona_transition,top_z)
-        top_project(d)=sum(fb[1,m]*exp(d[1,i])+fb[5,m]*d[2,i]+fb[6,m]*d[3,i] for (i,m) in enumerate(top))
-        hT=1e-6; hz=1.0
-        a_bar[1,1]+=(top_project(top_ext(0.0,hT,0.0))-top_project(top_ext(0.0,-hT,0.0)))/(2hT)
-        a_bar[6,1]+=(top_project(top_ext(0.0,0.0,hT))-top_project(top_ext(0.0,0.0,-hT)))/(2hT)*_LN10
-        z_bar[1]+=(top_project(top_ext(hz,0.0,0.0))-top_project(top_ext(-hz,0.0,0.0)))/(2hz)
+        extension=(out,eos,g,z,t,r,heights)->_mesh_corona!(out,eos,g,z,t,r,
+            model.corona_temperature,model.corona_transition,heights)
+        differential=_extension_differential(extension,model.eos,model.gravity,(),top_zt,top_lnT,top_lnrho,top_z)
+        pairing=sum(fb[1,m]*exp(differential[1,i])+fb[5,m]*differential[2,i]+fb[6,m]*differential[3,i]
+            for (i,m) in enumerate(top))
+        dz,dT,dr=pairing.partials
+        a_bar[1,1]+=dT; a_bar[6,1]+=dr*_LN10; z_bar[1]+=dz
         for m in top, c in 2:4; a_bar[c,1]+=fb[c,m]; end
     end
     for k in 1:nz

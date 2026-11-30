@@ -1,0 +1,148 @@
+# Matrix-free LM for large coupled inversion maps
+
+## Status and purpose
+
+`method = "lm", linear_solver = "krylov"` selects the implemented matrix-free analytic LM backend.
+`linear_solver = "auto"` selects it when the control count exceeds the dense limit (256 by default).
+Dense analytic LM remains available as a small-problem reference. Neither production backend uses
+finite differences to assemble or apply its Jacobian.
+
+The full-map configuration is [bifrost_252_matrix_free_lm.toml](../configs/bifrost_252_matrix_free_lm.toml).
+The following describes the implementation, its validation gates and remaining limitations.
+
+Matrix-free refers to storage and linear algebra, not removal of spatial coupling. Every
+trial still updates one global atmosphere and receives one total-objective acceptance decision.
+Independent column acceptance is invalid when the FFNO or observation operator couples columns.
+
+For 252 × 252 columns with 50 controls each, n = 3,175,200. With 202 spectral samples per
+column, the data alone give m = 12,827,808 residuals. Float64 storage for the data Jacobian
+would require about 326 TB, and its dense normal matrix about 80.7 TB, before regularization
+or working storage. A control vector uses about 25.4 MB and a data residual vector 102.6 MB.
+An explicit Jacobian is therefore unsuitable regardless of how its entries are obtained.
+
+## One residual operator and its derivatives
+
+Use scaled controls x and the exact residual vector used by dense LM:
+
+```
+r(x) = [ w (I(x) - Iobs) / (sigma sqrt(Nactive)); individual regularization residuals ]
+Phi(x) = ||r(x)||^2
+```
+
+`coupled_residual_linearization` records one accepted state. `residual_jvp(linearization, dx)`
+and `residual_vjp(linearization, dr_bar)` apply its complete distributed residual derivative and
+transpose. Both include the same spectral normalization, individual regularization residuals,
+bound/clamp branches, geometry, PSFs and fixed network state.
+
+Implemented chain:
+
+1. Linear or STiC Hermite node expansion, horizontal bilinear controls, scaled control units,
+   vlos geometry and full-field clamps. The Hermite tangent and pullback select identical branches.
+2. HSEMHS `tangent_embedded!` on recorded log-tau/column-mass column HSE: top closure, both Heun
+   stages, state-dependent step lengths under recorded branch choices, thermodynamic fields,
+   pressure alignment with global median/tie weights and the global height gauge. It runs in
+   work proportional to recorded substeps; it does not emulate a tangent with output-basis adjoints.
+3. Population-mesh tangent with moving column heights, differentiated spline-knot systems,
+   interpolation brackets and back-map queries. Deep/corona extension tangents and pullbacks
+   share forward AD with analytic EOS-table derivatives. The Cartesian population mesh remains fixed.
+4. FFNO's forward AD on its feature inputs at the fixed mesh heights and its reverse AD for the
+   transpose. MPI root gathers/scatters through the existing GPU service, preserving spatial coupling.
+5. Analytic/AD opacity, continuum/hydrogen and broadening preparation, population caps and scalar
+   formal solution, including native-axis weights and geometric path lengths. No full atmosphere or
+   cell scalar is perturbed by the solver. Native hydrogen AD lives in WittBifrostEOS.
+6. Distributed spectral/spatial PSFs and individual vertical/horizontal regularization derivatives.
+   Horizontal terms use uniquely owned forward differences, global normalization and matching halo transposes.
+
+Current explicit restrictions: column HSE on native z and inclined native-z footprint tangents are not
+implemented; adaptive population meshes and opaque numerical opacity backends are rejected. NLTE hydrogen
+analytic derivatives require states inside its table. The requested Bifrost configuration uses LTE,
+column HSE on log tau and a fixed cubic population mesh, which are covered by this implementation.
+
+At flat Hermite profiles, global median ties and other nonsmooth switches, AD provides a selected branch
+linearization. It is not a classical derivative in every joint direction. This limitation remains visible
+in independent directional tests and must not be hidden by a successful transpose pairing or accepted step.
+
+## Global damped solve
+
+For consistency with the current objective convention:
+
+```
+g = 2 J' r
+A(v) = 2 J' (J v) + lambda D v
+A(delta) = -g
+```
+
+D is a positive scaling diagonal, with an explicit floor. Restrict the inner solve to one
+fixed free-control subspace, using the same bound test throughout that solve. The current implementation uses
+preconditioned conjugate gradients. Each operator application costs one complete JVP and VJP;
+it never forms J or J'J. A later alternative is LSMR/LSQR on the augmented residual operator
+`[J; sqrt(lambda D / 2)]`, which avoids explicitly squaring its condition number.
+
+After the linear solve, apply the global step cap and project to the box. With the **actual**
+projected displacement s, recompute:
+
+```
+predicted = -g' s - ||J s||^2
+actual = Phi(x) - Phi(x + s)
+ratio = actual / predicted
+```
+
+Require predicted > 0, actual > 0 and a sufficient ratio. The damping penalty is not part of
+the physical objective or its predicted decrease. Rejected trials increase lambda and reuse
+the same linearization. Never accept columns independently. Treat an infeasible atmosphere
+as a rejected global trial and restore the accepted state before checkpointing or returning.
+
+The implementation uses inexact inner solves with the configured `cg_relative_tolerance`
+(0.1 by default) and `cg_max_iterations`; it does not automatically tighten the tolerance.
+Tightening it near a stationary solution is a possible future improvement. Bound inner iterations and total derivative work.
+Record residual norms, JVP/VJP counts, time, damping, ratio and step size. A tiny inner step,
+maximum CG iterations or large damping is not proof of outer convergence. Nonpositive p'Ap
+or failed transpose tests should trigger a diagnostic; do not conceal derivative inconsistency
+behind a successful convergence flag.
+
+## Preconditioning and resource controls
+
+The implementation uses a diagonal of the full residual Gram matrix, estimated from fixed Rademacher
+residual seeds: `diag(J'J) = E[(J' z).^2]`. Include regularization-residual curvature, not the
+possibly indefinite Hessian of a nonlinear aggregate penalty. The existing L-BFGS curvature
+estimator provides infrastructure, but its regularization-Hessian approximation is not
+automatically the correct Gauss–Newton diagonal. Keep the diagonal across damping retries.
+Use the new step cap to prevent very weak directions from taking uncontrolled steps.
+
+Cap probes and inner iterations explicitly. Check stop files and deadlines between derivative
+actions and damping trials, reserving time for restoration and final outputs. Checkpoints need
+accepted controls, damping, patience state, scaling and operator provenance; Krylov vectors can
+be discarded and the linearization rebuilt on restart.
+
+Keep atmospheric and residual payloads distributed. The current replicated control vector is
+about 25.4 MB in the example; several Krylov vectors are plausible per rank, unlike dense J.
+If controls later become distributed, use global reductions for dot products and norms. Until
+then, do not allreduce replicated-vector dot products as though each rank owned a disjoint
+piece. Only the MPI-initializing thread performs collectives; Julia worker threads operate on
+local kernels. All ranks issue service calls and control decisions in the same order.
+
+The two GPU actions must use fixed checkpoints, GPU-rank topology and input normalization for
+one linearization. Existing FSDP outputs depend on GPU topology; CPU-MPI topology invariance
+does not establish invariance when changing the GPU decomposition. Record both topologies.
+
+## Acceptance gates and rollout
+
+1. Compare each module's JVP/VJP transpose pairing and its independent directional checks,
+   including temperature, weak velocities, microturbulence and height perturbations. Test
+   several step sizes in the oracle, branches and bounds; finite differences belong only
+   in validation, not in solver products.
+2. On manufactured coupled fixtures, compare Jv and J'w with the new full analytic matrix.
+   Verify regularization normalization, missing/zero spectral weights and spatial cross terms.
+3. With identical damping, free set and a tight inner tolerance, match the dense LM step,
+   predicted decrease, global acceptance and restart on a small model.
+4. Repeat using real H/Ca networks, first with a bounded active-residual subset and then all
+   spectra. Check adjoint precision per variable; a temperature-dominated cosine is insufficient.
+5. Test one/four CPU-MPI ranks, Julia threads, checkpoint restart and fixed GPU topology.
+   Verify interrupted inner solves return the accepted state and checkpoint without deadlock.
+6. Benchmark a 21 × 21 Bifrost crop with L-BFGS and matrix-free LM at equal wall-time and
+   derivative-call budgets. Include parameter recovery and line-core/wing behavior, not only
+   total objective. Measure peak CPU/GPU memory and communication.
+7. Keep `linear_solver = "dense"` as the small-problem oracle. Extend native-z and footprint
+   tangent support independently before enabling those configurations for Krylov.
+8. Production-scale Olivia validation requires explicit user approval, recorded before access
+   in the required approval/access log. No Olivia access is authorized by this design.
