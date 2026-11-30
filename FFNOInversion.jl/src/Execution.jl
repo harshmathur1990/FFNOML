@@ -358,8 +358,9 @@ function run_inversion!(config::RunConfig,root_inputs,
         if config.mode===:forward
             _log_section(context,"Forward model")
             result=forward!(workspace,model,distributed,context;reuse_prepared=true)
-            result.valid || throw(ArgumentError("equilibrium reconstruction failed: $(result.equilibrium.reason); "*
-                join(result.equilibrium.messages,"; ")))
+            result.valid || throw(ArgumentError(result.reason===:nonfinite_features ?
+                "the FFNO input of this atmosphere holds NaN or Inf" :
+                "equilibrium reconstruction failed: $(result.equilibrium.reason); "*join(result.equilibrium.messages,"; ")))
             provenance=parallel_provenance(context,distributed.tile;capabilities=["intensity","non_prd","forward","fsdp_distributed_h_slab"])
             _equilibrium_provenance!(provenance,model,result.equilibrium)
             given===nothing || provenance===nothing || (provenance["given_populations"]=given.provenance)

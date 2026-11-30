@@ -30,6 +30,14 @@ struct PopulationMetadata
     end
 end
 
+"""A trial atmosphere whose FFNO input (on the population mesh: column, transition region and corona, deep extension)
+holds NaN or Inf. The forward model reports it as an infeasible trial (objective Inf, rejected by the line search),
+not as an error."""
+struct NonFiniteFeaturesError <: Exception
+    message::String
+end
+Base.showerror(io::IO,e::NonFiniteFeaturesError)=print(io,"NonFiniteFeaturesError: ",e.message)
+
 """Create FFNO channels `(channel,nz,nx,ny)` in the training order."""
 function population_features(atmosphere::Atmosphere3D)
     atmosphere.ne===nothing && throw(ArgumentError("FFNO inference requires electron density"))
@@ -44,7 +52,7 @@ function population_features(atmosphere::Atmosphere3D)
     @views out[4,:,:,:].=atmosphere.vz
     @views out[5,:,:,:].=log10.(atmosphere.ne)
     @views out[6,:,:,:].=log10.(atmosphere.rho)
-    all(isfinite,out) || throw(ArgumentError("FFNO features contain NaN or Inf"))
+    all(isfinite,out) || throw(NonFiniteFeaturesError("FFNO features contain NaN or Inf"))
     out
 end
 
