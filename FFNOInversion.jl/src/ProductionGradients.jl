@@ -640,18 +640,18 @@ function _reconstruct_trial!(problem,layout,parameters,context)
 end
 
 function _force_regularization_vjp!(gradient,backend::HybridAdjointObjectiveGradient,
-        bar,problem,layout::ControlMapLayout{T},parameters,evaluation,context) where T
+        bar,problem,layout::ControlMapLayout{T},parameters,evaluation,context;regularization::Bool=true) where T
     center=scaled_parameters(layout,parameters); lower,upper=_scaled_bounds(layout)
     function functional(scaled)
         physical=_physical_from_scaled(layout,scaled)
         _reconstruct_trial!(problem,layout,physical,context)
         pairing=_derived_pairing(bar,problem.distributed.local_atmosphere,context)
-        regularization=distributed_regularization_penalty(problem.distributed,problem.regularization,
-            problem.dx_m,problem.dy_m,context).total
-        T(pairing+regularization)
+        penalty=regularization ? distributed_regularization_penalty(problem.distributed,problem.regularization,
+            problem.dx_m,problem.dy_m,context).total : zero(T)
+        T(pairing+penalty)
     end
     f0=T(_derived_pairing(bar,problem.distributed.local_atmosphere,context)+
-        evaluation.components.regularization)
+        (regularization ? evaluation.components.regularization : zero(T)))
     for coordinate in eachindex(center)
         hp=min(T(backend.force_balance_step),upper[coordinate]-center[coordinate])
         hm=min(T(backend.force_balance_step),center[coordinate]-lower[coordinate])
@@ -689,8 +689,12 @@ function _direct_bar(bar::AtmosphereCotangent,variable::Symbol,view::ViewGeometr
     throw(ArgumentError("unsupported direct control cotangent $variable"))
 end
 
+"""The objective's gradient by the hybrid adjoint. With `probe = k` it is instead Jᵀz, J the Jacobian of the weighted
+residuals w (I - I_obs)/σ and z the k-th Rademacher vector over the data (`probe_signs`), without the regularization:
+the curvature probe of the Gauss-Newton preconditioner (`curvature_diagonal`)."""
 function objective_gradient!(backend::HybridAdjointObjectiveGradient,
-        problem::DistributedInversionProblem,layout::ControlMapLayout{T},parameters,context) where T
+        problem::DistributedInversionProblem,layout::ControlMapLayout{T},parameters,context;
+        probe::Union{Nothing,Integer}=nothing) where T
     adjoint=backend.equilibrium===:adjoint && supports_equilibrium_adjoint(problem.model.equilibrium)
     set_equilibrium_record!(problem.model.equilibrium,adjoint)          # the reconstruction below keeps its tape
     # the factory's prepared equilibrium was solved without a tape: reconstruct (job 3175806 failed on the first gradient)
@@ -701,8 +705,13 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     isfinite(evaluation.components.total) || throw(ArgumentError("cannot differentiate an infeasible atmosphere"))
     synthetic=problem.workspace.output.data; observation=problem.observation
     output_bar=similar(synthetic)
-    @. output_bar=(T(2)/problem.active_residual_count)*observation.inversion_weights^2*
-        (synthetic-observation.spectrum.data)/observation.sigma^2
+    if probe===nothing
+        @. output_bar=(T(2)/problem.active_residual_count)*observation.inversion_weights^2*
+            (synthetic-observation.spectrum.data)/observation.sigma^2
+    else
+        signs=probe_signs(T,size(synthetic),probe,context)
+        @. output_bar=observation.inversion_weights*signs/observation.sigma
+    end
     intrinsic_bar=similar(problem.workspace.intrinsic.data)
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,
         problem.workspace.intrinsic,problem.distributed,context); lap!(2)
@@ -726,8 +735,8 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     predict_distributed_populations_vjp!(atmosphere_bar,problem.model.populations,
         problem.distributed,population_bar,context); lap!(4)
     if adjoint                      # regularization and equilibrium pulled back onto the fields, then the controls
-        distributed_regularization_vjp!(atmosphere_bar,problem.distributed,problem.regularization,problem.dx_m,
-            problem.dy_m,context); lap!(5)
+        probe===nothing && distributed_regularization_vjp!(atmosphere_bar,problem.distributed,problem.regularization,
+            problem.dx_m,problem.dy_m,context); lap!(5)
         status=equilibrium_vjp!(atmosphere_bar,problem.model.equilibrium,problem.distributed,context); lap!(6)
         _forward_stage(context,"gradient equilibrium adjoint status=$status")
     end
@@ -738,7 +747,8 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
         isempty(problem.control_reference) || (bar=bar.*_control_clamp_mask(problem,layout,spec,parameters))
         accumulate_control_vjp!(gradient,layout,spec.variable,bar,problem.distributed,context;parameters)
     end
-    adjoint || _force_regularization_vjp!(gradient,backend,atmosphere_bar,problem,layout,parameters,evaluation,context)
+    adjoint || _force_regularization_vjp!(gradient,backend,atmosphere_bar,problem,layout,parameters,evaluation,context;
+        regularization=probe===nothing)
     lap!(7)
     # the slowest rank's time for each part (one reduction)
     slowest=allreduce_max(seconds,context); r(x)=round(x;digits=1)

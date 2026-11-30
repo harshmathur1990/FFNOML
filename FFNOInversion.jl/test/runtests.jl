@@ -33,6 +33,7 @@ include("soft_stop_resume.jl")
 include("lbfgs_history_reset.jl")
 include("nonfinite_trial.jl")
 include("lbfgs_patience.jl")
+include("lbfgs_preconditioner.jl")
 include("run_log.jl")
 
 include("view_angle.jl")

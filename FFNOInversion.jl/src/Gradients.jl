@@ -165,12 +165,38 @@ function _scaled_bounds(layout::ControlMapLayout{T}) where T
     lower,upper
 end
 
+"""SplitMix64 finalizer: a well-mixed 64-bit value from a 64-bit key."""
+function _splitmix64(x::UInt64)
+    x+=0x9e3779b97f4a7c15
+    x=(x⊻(x>>30))*0xbf58476d1ce4e5b9
+    x=(x⊻(x>>27))*0x94d049bb133111eb
+    x⊻(x>>31)
+end
+
+"""Rademacher signs ±1, k-th probe, over this rank's data cube `shape`: the top bit of SplitMix64 of (probe, rank, index),
+no RNG state (the low bit of Base.hash of a tuple is not random: probes 1 and 2 came out identical, 3 their negation),
+for the curvature probes of the Gauss-Newton preconditioner."""
+function probe_signs(::Type{T},shape,probe::Integer,context::ParallelContext) where T
+    stream=_splitmix64(_splitmix64(UInt64(probe))⊻(UInt64(context.rank)<<32))
+    reshape([_splitmix64(stream⊻UInt64(i))>>63==1 ? one(T) : -one(T) for i in 1:prod(shape)],shape)
+end
+
+"""Σ w z (I - I_obs)/σ over the data of the last evaluated spectrum, z the k-th probe's signs (all ranks)."""
+function _probe_pairing(problem,probe::Integer,context)
+    synthetic=problem.workspace.output.data; observation=problem.observation; T=eltype(synthetic)
+    z=probe_signs(T,size(synthetic),probe,context)
+    allreduce_sum(sum(observation.inversion_weights.*z.*(synthetic.-observation.spectrum.data)./observation.sigma),context)
+end
+
+"""The objective's gradient by central differences; with `probe = k` the gradient of `_probe_pairing` (Jᵀz, the
+Gauss-Newton curvature probe) instead."""
 function objective_gradient!(backend::FiniteDifferenceObjectiveGradient,
         problem::DistributedInversionProblem,layout::ControlMapLayout{T},
-        parameters::AbstractVector,context::ParallelContext) where T
+        parameters::AbstractVector,context::ParallelContext;probe::Union{Nothing,Integer}=nothing) where T
     _check_parameter_length(layout,parameters)
     center=scaled_parameters(layout,parameters); lower,upper=_scaled_bounds(layout)
-    central=evaluate_objective!(problem,layout,parameters,context); f0=T(central.components.total)
+    value(evaluation)=probe===nothing ? T(evaluation.components.total) : T(_probe_pairing(problem,probe,context))
+    central=evaluate_objective!(problem,layout,parameters,context); f0=value(central)
     isfinite(f0) || throw(ArgumentError("cannot differentiate an infeasible atmosphere"))
     gradient=zeros(T,length(center)); evaluations=1
     for coordinate in eachindex(center)
@@ -182,17 +208,17 @@ function objective_gradient!(backend::FiniteDifferenceObjectiveGradient,
         if hp>tolerance && hm>tolerance
             plus=copy(center); plus[coordinate]+=hp
             minus=copy(center); minus[coordinate]-=hm
-            fp=evaluate_objective!(problem,layout,_physical_from_scaled(layout,plus),context).components.total
-            fm=evaluate_objective!(problem,layout,_physical_from_scaled(layout,minus),context).components.total
+            fp=value(evaluate_objective!(problem,layout,_physical_from_scaled(layout,plus),context))
+            fm=value(evaluate_objective!(problem,layout,_physical_from_scaled(layout,minus),context))
             gradient[coordinate]=(hm^2*T(fp)+(hp^2-hm^2)*f0-hp^2*T(fm))/(hp*hm*(hp+hm))
             evaluations+=2
         elseif hp>tolerance
             plus=copy(center); plus[coordinate]+=hp
-            fp=evaluate_objective!(problem,layout,_physical_from_scaled(layout,plus),context).components.total
+            fp=value(evaluate_objective!(problem,layout,_physical_from_scaled(layout,plus),context))
             gradient[coordinate]=(T(fp)-f0)/hp; evaluations+=1
         elseif hm>tolerance
             minus=copy(center); minus[coordinate]-=hm
-            fm=evaluate_objective!(problem,layout,_physical_from_scaled(layout,minus),context).components.total
+            fm=value(evaluate_objective!(problem,layout,_physical_from_scaled(layout,minus),context))
             gradient[coordinate]=(f0-T(fm))/hm; evaluations+=1
         else
             gradient[coordinate]=zero(T)

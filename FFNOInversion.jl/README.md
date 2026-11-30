@@ -498,6 +498,21 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 objective by at most this times max(|objective|, 1) counts towards convergence), `objective_patience` (default 1: the
 run stops on `objective_tolerance` only after this many consecutive accepted iterations each meet it, so one slow
 iteration does not end it; a failed line search resets the count, a restart continues it from the checkpoint's history),
+`preconditioner` (default `"none"`; `"adaptive"`: none until the run stalls (the `objective_patience` stop, or a line
+search that fails along the gradient), then the per-node preconditioner below, at the next stall the per-parameter one,
+and a stall there ends the run; each switch clears the history and is logged, and the stage is kept beside the checkpoint
+(`<checkpoint_path>.preconditioner`) for a resume; `"gauss_newton_diagonal"`: L-BFGS starts its two-loop recursion from the inverse
+diagonal of the Gauss-Newton Hessian of the data term, estimated from random probes, each one forward model and one
+adjoint, so parameters the data see weakly, such as chromospheric nodes or velocities, take steps as large as the
+photosphere's. The probes are drawn one at a time until the estimate's relative standard error is at most
+`preconditioner_tolerance` (default 0.2), from `preconditioner_min_probes` (default 2) up to `preconditioner_max_probes`
+(default 32); the run log shows the error after each probe. `preconditioner_grouping` `"node"` (default: the mean over
+the columns of each variable and node; the error is the largest over them) or `"parameter"` (each parameter its own;
+the error is the 90th percentile over them); the curvature is the data's (probed) plus the regularization's (exact for its
+quadratic penalties, probed without a forward model), so a parameter the data barely see but a penalty holds is scaled
+by that penalty; `preconditioner_floor` (default 1e-3: the smallest curvature as a fraction of the largest, so no
+parameter steps more than 1000 times the stiffest one); `preconditioner_refresh` (iterations between new estimates, default 0: only at the start
+and after a history reset); the run log shows log10 of the curvature per variable and node),
 `initial_step`, `backtracking_factor`, `armijo_coefficient`,
 `maximum_line_search_trials`, `maximum_forward_evaluations`, `curvature_tolerance`,
 `checkpoint_every`, `checkpoint_path`, `active_set_tolerance` (default 1e-3 in scaled units: a parameter this close to

@@ -345,7 +345,14 @@ function _lbfgs_solver(section)
         deadline=Float64(get(section,"deadline",Inf)),
         walltime_margin=Float64(get(section,"walltime_margin",1.5)),
         walltime_reserve_seconds=Float64(get(section,"walltime_reserve_seconds",600.0)),
-        resume=_resume_mode(get(section,"resume",false))) |> _validate
+        resume=_resume_mode(get(section,"resume",false)),
+        preconditioner=Symbol(get(section,"preconditioner","none")),
+        preconditioner_min_probes=Int(get(section,"preconditioner_min_probes",2)),
+        preconditioner_max_probes=Int(get(section,"preconditioner_max_probes",32)),
+        preconditioner_tolerance=Float64(get(section,"preconditioner_tolerance",0.2)),
+        preconditioner_grouping=Symbol(get(section,"preconditioner_grouping","node")),
+        preconditioner_floor=Float64(get(section,"preconditioner_floor",1e-3)),
+        preconditioner_refresh=Int(get(section,"preconditioner_refresh",0))) |> _validate
 end
 
 # solver.resume: false/"never", true/"always", or "if_present" (resume when the checkpoint exists)
