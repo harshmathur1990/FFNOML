@@ -1,6 +1,6 @@
-# FFNO3D uncertainty and targeted training: report on claude-next-steps-uq
+# FFNO3D uncertainty and targeted training: report on next-steps-uq
 
-Branch `uq-calibration`. Instructions: `docs/claude-next-steps-uq.txt`. Plan and earlier results:
+Branch `uq-calibration`. Instructions: `docs/next-steps-uq.txt`. Plan and earlier results:
 `docs/ffno3d-uncertainty-active-learning-plan.md`. All numbers are from 24 labelled H snapshots and
 23 labelled CA snapshots (ch024031_by200bz005/950 has no CA), predicted on eagle7 with the
 production full-domain operator (`scripts/uq_predict.py --route full`; 256² tiles for the 384³

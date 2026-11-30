@@ -83,7 +83,7 @@ lldb --batch -c core -o 'register read pc lr sp x0 x1 x2 x3 x29' -o 'thread info
 
 Core extraction strengthens the diagnosis of a native Python-service failure, but a symbolized backtrace remains necessary before choosing a corrective change to the inference runtime.
 
-## Addendum: the faulthandler watchdog as the crashing code (Claude, 25 October 2026)
+## Addendum: the faulthandler watchdog as the crashing code (25 October 2026)
 
 Combining the core with the service log points at the service's own periodic traceback dump rather than CUDA, NCCL or the model:
 

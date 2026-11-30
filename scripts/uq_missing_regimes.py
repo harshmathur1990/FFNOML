@@ -1,4 +1,4 @@
-"""Which atmospheric configurations carry the population errors? (claude-next-steps-uq step 2)
+"""Which atmospheric configurations carry the population errors? (next-steps-uq step 2)
 
 Pools the uq_error_atlas.py sample tables of all cases (an equal number of voxels per case, no case
 identity among the descriptors) and fits a shallow regression tree of |e| (mean over --levels) on

@@ -8,7 +8,7 @@ interpolation, fixed population mesh with cubic column↔mesh interpolation, L-B
 stated otherwise: 10 nodes per variable at log τ₅₀₀ = −8, −7, −6, −5, −4, −3, −2, −1, 0, 1.5 for T, vx, vy, vz, vturb,
 and all vertical regularization terms `[4, 1, 3, 0, 0, 0, 1]`.
 
-The same report as a page: `falc_report.html` (published at https://claude.ai/artifact/3aDQYtPMhZKv572xSgt2zY).
+The same report as a page: `falc_report.html`.
 Figures and `metrics.json` come from `report_falc.py`, run in `ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv`.
 
 ## Short answer
