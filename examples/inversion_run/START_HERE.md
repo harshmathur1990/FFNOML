@@ -110,7 +110,7 @@ How the run treats the atmosphere (details in the [package README](../../FFNOInv
 
 - **Pressure, density and electron density** come from HSEMHS: hydrostatic balance plus the EOS. An inversion always works this way.
 - **A forward run may supply them:** add any of `ne` (m⁻³), `rho` (kg m⁻³), `pgas` (Pa) and `hydrogen_populations` (m⁻³, file axes `(level,z,y,x)`, last level the protons), in any combination, to `[atmosphere.datasets]`. Then HSEMHS isn't used: what you give is used as given, and the Wittmann EOS supplies what's missing. For a simulation, `ne`, `rho` and `pgas` together are the most faithful. `[equilibrium]` is then optional and its column sections are ignored, but the population mesh still needs `eos_table_file`, or `[population.mesh] enabled = false`. On log tau the axis must fit what you give: take it from a z run with the same input.
-- **FFNO populations** are predicted on a height mesh from −1 to 14 Mm and interpolated back. This is on for every axis and in both modes, unless `[population.mesh] enabled = false`, and it needs `eos_table_file`. The mesh is adaptive by default (only the levels the atmosphere's T, nₑ, ρ and v need; `refinement = "fixed"` for the 452-level mesh); see the [package README](../../FFNOInversion.jl/README.md#the-adaptive-mesh).
+- **FFNO populations** are predicted on a height mesh from −1 to 14 Mm and interpolated back. This is on for every axis and in both modes, unless `[population.mesh] enabled = false`, and it needs `eos_table_file`. The mesh is adaptive by default (only the levels the atmosphere's T, nₑ, ρ and v need; `refinement = "fixed"` for the 452-level mesh); see the [package README](../../FFNOInversion.jl/README.md#the-adaptive-mesh). Inversions should use `refinement = "fixed"` with `interpolation = "cubic"`.
 - **Above a column's top**, if the mesh goes higher, a corona is built: T rises to `corona_temperature_k` (1 MK) over `corona_transition_m` (240 km), hydrostatic from the top, with ρ and nₑ from the EOS and velocities held. `corona_temperature_k = 0` holds the top values instead.
 - **Below a column's bottom**, the column is extended hydrostatically with d ln T / d ln P = `nabla` (0.13), with ρ and nₑ from the EOS and velocities held.
 - Both extensions are the same for every species and axis, and feed only the FFNO: synthesis uses your levels.
@@ -170,10 +170,22 @@ accepts the intensity/sigma arrays without time and weight arrays with time.
 Set `FFNO_INVERSION_CONFIG="$run/inversion.toml"` and use the same submission
 command. Choose distinct output paths if keeping the forward result.
 
-The first synthesis preserves the full starting atmosphere; nodes parameterize
-subsequent corrections. Setting `solver.max_iterations = 0` also selects forward
-mode and ignores observations/nodes. See [the full example configuration](inversion.toml)
-for fitting options.
+By default the nodes are the atmosphere, as in STiC (`[inversion] node_model = "value"`, cubic Hermite in depth): the
+starting atmosphere only gives the initial node values, so the first synthesis is of the node-sampled start, not of the
+full starting atmosphere. `node_model = "correction"` keeps the start and lets the nodes carry corrections. Setting
+`solver.max_iterations = 0` also selects forward mode and ignores observations/nodes. See [the full example
+configuration](inversion.toml) for fitting options. What worked on FALC:
+
+- **Mesh:** `[population.mesh] refinement = "fixed"` and `interpolation = "cubic"` (in `inversion.toml`); the adaptive mesh
+  breaks the gradient in an inversion.
+- **Nodes:** 10 per variable at log τ500 = −8, −7, −6, −5, −4, −3, −2, −1, 0, 1.5, with T allowed up to 150 kK at the top.
+- **Lines:** invert Hα together with Ca II 8542 (two `[[regions]]`, one observation file concatenated along wavelength);
+  Hα alone fits without fixing the atmosphere.
+- **Stopping:** a relative `objective_tolerance` of 1e-5 (≈ Δχ² < 1e-3 at χ² ≈ 100). `objective_patience` decides how many
+  slow iterations in a row end the run.
+- **Preconditioner:** `preconditioner = "adaptive"` with `objective_patience = 1` lets the run switch to the diagonal
+  Gauss-Newton preconditioner when plain L-BFGS stalls ([package README](../../FFNOInversion.jl/README.md#preconditioner)).
+- **Long runs:** the batch script stops before the time limit with the checkpoint saved; resubmit with `resume = true`.
 
 ## Off disk centre
 

@@ -39,11 +39,11 @@ runs the same phases in the same order on every MPI rank:
 
 ```text
 control maps (inversion only)
-   │  A = A_start + interpolate(p − p_initial) on each rank's tile
+   │  node values in depth (STiC cubic Hermite) on each rank's tile, or A_start + corrections
    ▼
 equilibrium                 Pgas, rho, ne, z (or log10 tau500) and chi500: HSEMHS from T (and B), or a given atmosphere (forward only)
    ▼
-population mesh             columns mapped onto a training-like height mesh (adaptive), extended above and below
+population mesh             columns mapped onto a training-like height mesh, extended above (TR + corona) and below
    ▼
 FFNO3D populations          persistent multi-GPU FSDP service, one model per species
    ▼
@@ -64,7 +64,7 @@ One-rank development runs and multi-rank production runs use the same
 | Area | State |
 | --- | --- |
 | Forward synthesis (`mode = "forward"`) | Production. Native log10 tau500, native log10 column mass or native z atmospheres. |
-| Inversion (`mode = "inversion"`) | Implemented: bounded L-BFGS with matrix-free gradients, checkpoints, restart across topologies. |
+| Inversion (`mode = "inversion"`) | Bounded L-BFGS with matrix-free gradients: STiC-style node model (node values, cubic Hermite in depth), ε-active set, history reset on a failed line search, patience-based convergence, an optional (or adaptive) diagonal Gauss-Newton preconditioner, soft stops, checkpoints and restart across topologies. Tested on FALC (RH Hα and Ca II 8542; [report](docs/reports/falc-inversion-experiments/README.md)) and on Bifrost en024048 385. |
 | Equilibrium | HSEMHS column HSE (`column-hse-ltau`, `column-hse-logm`, `column-hse-z`). MHS Poisson modes (`model = "mhs"`) are rejected until HSEMHS-integration Phase 4. |
 | Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or for forward runs on small GPUs or CPUs the [batched service](#batched-forward-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
 | Gradient | Matrix-free adjoint, including the HSEMHS equilibrium adjoint (cost independent of the number of controls). |
@@ -383,6 +383,11 @@ for them σ and α must be given or Unsöld is used.
 | `corona_transition_m` | 240 km | height over which the corona reaches that temperature |
 | `interpolation` | `"linear"` | column <-> mesh inside the column: `"linear"`, or `"cubic"` (natural cubic splines in z of ln T, v, log nₑ, log ρ and back of ln n). Linear has a kink in the objective wherever a column point crosses a mesh height, where L-BFGS can stall; cubic is smooth |
 
+**For inversions use `refinement = "fixed"` with `interpolation = "cubic"`.** The adaptive mesh is rebuilt from every trial
+atmosphere, so the objective jumps between iterations and the gradient (which holds the mesh fixed) disagrees with finite
+differences (cosine 0.20 on FALC, against 0.999997 on the fixed mesh); linear interpolation leaves kinks where L-BFGS stalls
+(found on FALC at mesh point 397 ↔ column point 63). The adaptive mesh remains the default for forward runs.
+
 The defaults lie inside the range of the training grids. See [Population mesh](#population-mesh). `PopulationMeshConfig()` called
 directly in Julia still builds the fixed mesh; only configurations read from TOML default to the adaptive one.
 
@@ -476,10 +481,15 @@ full recovered atmosphere, independent of the chi-square weights (ADR-007).
 
 ### `[inversion]` controls
 
-`node_model = "value"` (default, STiC's `depth_model = 0`): the node values are the model, interpolated in depth with
-`node_interpolation = "hermite"` (default for value; STiC's cubic Hermite, `depth_interpolation = 2`) or `"linear"`,
-constant outside the node range; the start atmosphere gives only the initial node values. `node_model = "correction"`:
-corrections at the nodes, linear in depth, added to the start atmosphere.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `node_model` | `"value"` | `"value"` (STiC's `depth_model = 0`): the node values are the atmosphere, interpolated in depth; the start atmosphere only gives the initial node values (sampled linearly at the nodes). `"correction"`: the nodes carry corrections, linear in depth, added to the start atmosphere |
+| `node_interpolation` | `"hermite"` (value), `"linear"` (correction) | `"hermite"`: STiC's monotone cubic Hermite (`hermpol`, `depth_interpolation = 2`), slope 0 at the first two and the last node, constant beyond the end nodes; or `"linear"` |
+
+With value nodes the column above the top node holds its value, and the population mesh adds the transition region and
+corona above the column top (`[population.mesh]`), so the top node also sets where the transition region starts. On FALC
+(RH Hα), 10 nodes per variable at log τ500 = −8, −7, −6, −5, −4, −3, −2, −1, 0, 1.5 fitted to χ² 0.125 where 6 nodes stopped at
+2.96 ([report](docs/reports/falc-inversion-experiments/README.md)).
 
 Repeat `[[inversion.controls]]` for each inverted variable:
 
@@ -493,31 +503,42 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 
 ### `[solver]`
 
-`method = "lbfgs"` (default) is the production solver. Options: `max_iterations`,
-`history_length`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance` (an accepted step that changes the
-objective by at most this times max(|objective|, 1) counts towards convergence), `objective_patience` (default 1: the
-run stops on `objective_tolerance` only after this many consecutive accepted iterations each meet it, so one slow
-iteration does not end it; a failed line search resets the count, a restart continues it from the checkpoint's history),
-`preconditioner` (default `"none"`; `"adaptive"`: none until the run stalls (the `objective_patience` stop, or a line
-search that fails along the gradient), then the per-node preconditioner below, at the next stall the per-parameter one,
-and a stall there ends the run; each switch clears the history and is logged, and the stage is kept beside the checkpoint
-(`<checkpoint_path>.preconditioner`) for a resume; `"gauss_newton_diagonal"`: L-BFGS starts its two-loop recursion from the inverse
-diagonal of the Gauss-Newton Hessian of the data term, estimated from random probes, each one forward model and one
-adjoint, so parameters the data see weakly, such as chromospheric nodes or velocities, take steps as large as the
-photosphere's. The probes are drawn one at a time until the estimate's relative standard error is at most
-`preconditioner_tolerance` (default 0.2), from `preconditioner_min_probes` (default 2) up to `preconditioner_max_probes`
-(default 32); the run log shows the error after each probe. `preconditioner_grouping` `"node"` (default: the mean over
-the columns of each variable and node; the error is the largest over them) or `"parameter"` (each parameter its own;
-the error is the 90th percentile over them); the curvature is the data's (probed) plus the regularization's (exact for its
-quadratic penalties, probed without a forward model), so a parameter the data barely see but a penalty holds is scaled
-by that penalty; `preconditioner_floor` (default 1e-3: the smallest curvature as a fraction of the largest, so no
-parameter steps more than 1000 times the stiffest one); `preconditioner_refresh` (iterations between new estimates, default 0: only at the start
-and after a history reset); the run log shows log10 of the curvature per variable and node),
-`initial_step`, `backtracking_factor`, `armijo_coefficient`,
-`maximum_line_search_trials`, `maximum_forward_evaluations`, `curvature_tolerance`,
-`checkpoint_every`, `checkpoint_path`, `active_set_tolerance` (default 1e-3 in scaled units: a parameter this close to
-a bound with the gradient pushing it out is held at the bound when the direction is formed, Bertsekas' ε-active set;
-0 is the old rule), and the stop and resume keys below.
+`method = "lbfgs"` (default) is the production solver ([L-BFGS](#l-bfgs) below explains each option).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_iterations` | 50 | iterations of this run (a resumed run counts from its checkpoint) |
+| `history_length` | 10 | L-BFGS pairs kept |
+| `gradient_tolerance` | 1e-6 | stop when the projected gradient's largest entry is below it |
+| `step_tolerance` | 1e-10 | stop when the accepted step (scaled units) is below it |
+| `objective_tolerance` | 1e-12 | an accepted step that changes the objective by at most this × max(\|objective\|, 1) counts towards convergence |
+| `objective_patience` | 1 | stop only after this many consecutive accepted iterations meet `objective_tolerance`; a failed line search resets the count, a resume rebuilds it from the checkpoint's history. With 1, one slow iteration ends the run (it stopped three Bifrost jobs far from a fit) |
+| `initial_step`, `backtracking_factor`, `armijo_coefficient`, `maximum_line_search_trials` | 1, 0.5, 1e-4, 20 | backtracking Armijo line search |
+| `reset_history` | true | a line search that fails along the L-BFGS direction clears the history and is retried once along the projected gradient; the run ends with `line_search_failed` only when that also fails |
+| `active_set_tolerance` | 1e-3 | scaled units: a parameter this close to a bound with the gradient pushing it out is held at the bound when the direction is formed (Bertsekas' ε-active set; 0 is the plain rule) |
+| `maximum_forward_evaluations`, `curvature_tolerance` | ∞, 1e-10 | evaluation budget; smallest sᵀy accepted into the history |
+| `checkpoint_every`, `checkpoint_path` | 1, "" | checkpoint interval and file |
+| `preconditioner` and `preconditioner_*` | `"none"` | [below](#preconditioner) |
+
+#### Preconditioner
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `preconditioner` | `"none"` | `"none"`: plain L-BFGS. `"gauss_newton_diagonal"`: the diagonal Gauss-Newton preconditioner from the start. `"adaptive"`: plain until the run stalls (the `objective_patience` stop, or a line search that fails along the gradient), then per node, at the next stall per parameter; a stall there ends the run |
+| `preconditioner_grouping` | `"node"` | for `"gauss_newton_diagonal"`: `"node"` (one curvature per variable and node, the mean over the columns) or `"parameter"` (each parameter its own) |
+| `preconditioner_min_probes`, `preconditioner_max_probes`, `preconditioner_tolerance` | 2, 32, 0.2 | probes are drawn one at a time until the curvature's relative standard error is at most the tolerance (node: the largest over the groups; parameter: the 90th percentile over the parameters) |
+| `preconditioner_floor` | 1e-3 | smallest curvature as a fraction of the largest: no parameter steps more than 1/floor times the stiffest one |
+| `preconditioner_refresh` | 0 | iterations between new estimates (0: at the start of a stage and after a history reset) |
+
+Each probe costs one forward model and one adjoint; the regularization's curvature needs no forward model. The run log
+shows the error after each probe, `LBFGS preconditioner probes=K seconds=... log10 curvature per node: temperature=[...]
+vz=[...] ...` and, in adaptive mode, `stalled (objective_patience) with preconditioner=none: switching to the diagonal
+Gauss-Newton preconditioner, grouping=node`. The adaptive stage is kept beside the checkpoint
+(`<checkpoint_path>.preconditioner`), so a resumed run continues at the stage it reached; combine `"adaptive"` with
+`objective_patience = 1`, or the switch may never come. Measured effect so far ([L-BFGS](#l-bfgs)): FALC joint Hα + Ca 8542
+data χ² 1.30 against 2.42 without it; on a 21 × 21 Bifrost crop it was slower than plain L-BFGS when on from the start.
+
+#### Stopping and resuming
 
 | Key | Meaning |
 |---|---|
@@ -830,19 +851,51 @@ a separate, separately reported term.
 
 ### Inversion mapping
 
-The optimizer parameters `p` are physical node values on coarse control maps. The
-atmosphere at each trial is
+The optimizer parameters `p` are physical node values on coarse control maps (`control_nx` × `control_ny`, interpolated
+horizontally to the grid). With `node_model = "value"` (default) the atmosphere at each trial is the nodes interpolated
+in depth (cubic Hermite, constant beyond the end nodes); the start atmosphere is sampled linearly at the nodes once, for
+the initial values, and nothing else of it is kept. With `node_model = "correction"`
 
 ```text
 A = A_start + interpolate(p − p_initial)
 ```
 
-so the first evaluation uses the unsmoothed input atmosphere and the nodes carry
-only corrections. Each trial is rebuilt from an immutable, rank-owned copy of the
-baseline, so updates do not accumulate. Full-grid bounds are checked before the
-expensive synthesis. Infeasible trials are rejected, not clipped.
-`refine_control_maps` starts a new stage from an accepted atmosphere with finer
+so the first evaluation uses the unsmoothed input atmosphere and the nodes carry only corrections. Each trial is rebuilt
+from an immutable, rank-owned copy of the baseline, so updates do not accumulate.
+
+Points of the full field carried past a physical bound are held at the bound (and their gradient masked), so a single
+point at a bound does not block every step. A trial whose equilibrium does not converge, or whose FFNO input contains
+NaN or Inf, is infeasible: its objective is infinite and the line search backtracks (`populations rejected
+reason=nonfinite_features` in the log). `refine_control_maps` starts a new stage from an accepted atmosphere with finer
 control maps; use it with fresh optimizer history.
+
+### L-BFGS
+
+`lbfgs_invert!` is a bounded (projected) L-BFGS with a backtracking Armijo line search. Rank 0 forms the direction and
+decides on each trial; all ranks run every forward model and adjoint.
+
+- **Bounds:** the direction is formed with the ε-active set: parameters within `active_set_tolerance` of a bound with
+  the gradient pushing them out are held there, so a parameter a hair above its bound does not shrink every step.
+- **Failed line search:** the history (built under earlier curvature) is cleared and the search is retried along the
+  projected gradient; only a second failure ends the run (`reset_history`).
+- **Convergence:** `gradient_tolerance`, `step_tolerance`, or `objective_patience` consecutive iterations below
+  `objective_tolerance`. With a relative tolerance the absolute threshold scales with χ²: 1e-5 is about Δχ² < 1e-3 at
+  χ² ≈ 100.
+- **Preconditioner:** the plain two-loop recursion scales every parameter alike (sᵀy/yᵀy). Curvatures differ by orders of
+  magnitude: on FALC photospheric T at log τ −1 had log10 curvature 3.4, most chromospheric nodes, velocities and vturb
+  −0.2 or less, so after 100 iterations on Bifrost the chromosphere, vz and vturb had hardly moved. The Gauss-Newton
+  preconditioner starts the recursion from D⁻¹ (scaled by sᵀy/yᵀD⁻¹y), D = diag(2/N JᵀJ) + diag(H_reg):
+  - the data part by Hutchinson's estimator: E[(Jᵀz)²] over Rademacher probes z in data space, each Jᵀz one adjoint
+    with the residual replaced by w z/σ (`objective_gradient!(...; probe = k)`, signs from SplitMix64);
+  - the regularization part exactly up to its probes: its penalties are quadratic in the control fields, so H z comes
+    from two regularization gradients (`regularization_curvature`), without a forward model. Without it a parameter the
+    data barely see but a penalty holds (T at the end nodes, vturb) looked free and took runaway steps;
+  - the floor (`preconditioner_floor` × the largest entry) bounds the step of parameters nothing holds (vx, vy).
+
+  `"adaptive"` spends the probes only when plain L-BFGS has stalled. Evidence so far: on FALC joint Hα + Ca 8542 the
+  preconditioned run reached data χ² 1.30 at iteration 115 (plain: 2.42 at its end, iteration 122), with Hα χ² 2.37 against
+  4.43, but T at log τ −5 was +605 K off FALC against +265 K; on a 21 × 21 Bifrost crop, on from the start, it was behind plain
+  L-BFGS (data χ² 34.0 against 25.0 at iteration 110).
 
 ### Gradients
 
@@ -862,6 +915,10 @@ control maps; use it with fresh optimizer history.
 `HybridAdjointObjectiveGradient(equilibrium = :finite_difference)` restores the earlier route (centred differences per
 control coordinate, two reconstructions each, one-sided near bounds) as a check; a backend without an adjoint (a given
 atmosphere, test stand-ins) uses it automatically.
+
+Both backends take `probe = k`: they return Jᵀz for the k-th Rademacher vector z over the weighted residuals instead of
+the objective's gradient, without the regularization (the preconditioner's curvature probes; the finite-difference one is
+the check).
 
 `FiniteDifferenceObjectiveGradient` is the validation oracle;
 `gradient_taylor_validation` and `dot_product_validation` check the adjoints.
@@ -945,6 +1002,15 @@ initial atmosphere and overwrites `checkpoint_path` after its first iteration.
 
 The scheduler chooses the rank count and Julia the threads per rank. For example, a
 256-core allocation can run 16 ranks × 16 threads.
+
+**GPUs on another host.** `scripts/ffno_fsdp_service_ssh.sh` (as `FFNO_FSDP_LAUNCHER`) starts the FSDP service over ssh
+on `FFNO_FSDP_SERVICE_HOST`'s GPUs (e.g. eagle7) while the MPI ranks run on CPU nodes (e.g. hyades), so the CPU work
+(equilibrium, mesh, synthesis) runs on many cores and the FFNO on the GPUs. Set `FFNO_FSDP_SERVICE_PORT` to a port free on
+the GPU host, `FFNO_GPU_CONTROL_HOST=127.0.0.1` for ranks on one node, and `FFNO_FSDP_REMOTE_SETUP` to what the GPU host
+needs first (e.g. `source ~/loadnvidia.sh` and the model environment); `CUDA_VISIBLE_DEVICES`, `FFNO_FSDP_PYTHON`,
+`FFNO_FSDP_NPROC` and `FFNO_FSDP_MASTER_PORT` are passed on. The manifest and checkpoints must be on a file system both
+hosts see. A 21 × 21 crop with 7 ranks × 4 threads on one hyades node and the service on two T4s took about 18 s per
+L-BFGS iteration.
 
 ### Batched forward service (small GPUs)
 
@@ -1039,7 +1105,10 @@ tests do). The full suite passed on hyades4 on 25 Nov 2026.
 and configuration, Wittmann and continuum opacity, population backends and the
 population mesh, synthesis and Muspel integration, the HSEMHS equilibrium, the
 Phase 5 and 6 solvers and gradients, the FSDP protocol, the correction mapping, and
-the Olivia setup and preflight scripts, the forward routes with a given density (`test/given_density.jl`), and the viewing angle (`test/view_angle.jl`: geometry, Doppler, shift and
+the Olivia setup and preflight scripts, the solver's stops and resume (`test/soft_stop_resume.jl`), the L-BFGS history
+reset and ε-active set (`test/lbfgs_history_reset.jl`), non-finite FFNO input as a rejected trial
+(`test/nonfinite_trial.jl`), the patience rule (`test/lbfgs_patience.jl`), the diagonal Gauss-Newton preconditioner and its
+adaptive stages (`test/lbfgs_preconditioner.jl`), the forward routes with a given density (`test/given_density.jl`), and the viewing angle (`test/view_angle.jl`: geometry, Doppler, shift and
 transpose, slanted path, footprint synthesis, inclined population mesh, configuration, gradients at μ = 0.8 and the
 μ = 1 identity), the native column-mass axis and given atmospheres (`test/log10m_mode.jl`), and the Muspel continuum
 (`test/muspel_eos_continuum.jl`). `test/mpi_view_worker.jl` checks an inclined height-grid run on 1, 2 and 3 ranks
@@ -1076,6 +1145,10 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   (HSEMHS `design/adjoint/`, Phase 7).
 - `docs/reports/`: validation reports for each phase, the hybrid runtime, the Olivia
   runtime-test guide and the job 2622023 crash investigation.
+- [`docs/reports/falc-inversion-experiments/`](docs/reports/falc-inversion-experiments/README.md): FALC (RH Hα and
+  Ca II 8542) inverted from a cool start: which lines constrain which layers, what regularization does, and the solver
+  changes that mattered (node model, cubic mesh, ε-active set, non-finite trials, the stopping rule).
+- ADR-014 STiC node model and ADR-015 diagonal Gauss-Newton preconditioner (`docs/adr/`).
 
 ## Known limitations
 
@@ -1088,8 +1161,14 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
 - The equilibrium adjoint of the column modes is exact for the solver with its discrete choices fixed (substep counts,
   EOS cells, branches); at an EOS-table slope break it is one-sided. The MHS modes' adjoint (HSEMHS) is exact at a
   stationary state, which their `polish` option reaches; they are not yet runnable here (Phase 4 of the integration).
-- The adaptive population mesh is rebuilt for each atmosphere; in an inversion the objective can jump slightly when the mesh
-  changes between iterations, and the gradient treats the mesh as fixed. Not yet tested in an inversion.
+- The adaptive population mesh is rebuilt for each atmosphere, so in an inversion the objective jumps between iterations
+  and the gradient (which treats the mesh as fixed) disagrees with finite differences. Use `refinement = "fixed"` and
+  `interpolation = "cubic"` for inversions.
+- Hα alone does not determine the atmosphere: on FALC every Hα-only run fitted to χ² 0.13–3 with T 1–3 kK off; the joint
+  Hα + Ca II 8542 fit recovered log τ −5 … 0 to within about 250 K. The forward model applied to FALC itself gives χ² ≈ 115
+  (Hα) and 108 (Ca) against RH, a floor no inversion can remove.
+- The diagonal Gauss-Newton preconditioner is diagonal: it does not capture the trade-off between neighbouring nodes, and on
+  a Bifrost crop it has not yet beaten plain L-BFGS.
 - FFNO lines are limited to H alpha and Ca II 8542, with the 6-level H and Ca II
   atoms used in training.
 - The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service works on one GPU or more, but is forward only.

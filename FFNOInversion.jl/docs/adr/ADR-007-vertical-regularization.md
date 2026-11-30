@@ -21,3 +21,11 @@ coordinate divided by a length scale, `regularization.vertical.length_scale_dex`
 historical log-tau penalty exactly) on log10tau500 grids and `regularization.vertical.length_scale_m` on height grids.
 `length_scale_m` has no default: types 1 or 4 on a height grid without it are a configuration error, because metres
 and dex are not interchangeable and a change of coordinate unit must not change the regularization strength.
+
+Defaults (30 November 2026): keys a TOML leaves out of `[regularization.vertical]` take the regularization of the FALC
+Hα + Ca II 8542 tests, `types = [4, 1, 3, 0, 0, 0, 1]`, `regularize = 0.1`, `weights = [1, 1, 1, 0.1, 0.1, 0.1, 1]`, and on
+height grids `length_scale_m = 1e5` (100 km), so a z-grid configuration without `[regularization]` loads. The Julia API
+(`VerticalRegularizationSpec`) keeps no default for `length_scale_m`; the rule above that a change of unit must not change
+the strength holds for every explicit value. `regularize = 0.0` (or all types 0) turns the vertical terms off. Forward
+runs carry no regularization. The vturb slot's type 3 pulls vturb towards zero; on FALC no regularized run recovered the
+chromospheric microturbulence ([report](../reports/falc-inversion-experiments/README.md)).
