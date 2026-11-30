@@ -23,9 +23,9 @@ regularization/halo transposes. No finite differences are used by either product
 Independent finite differences remain validation oracles only.
 
 The implementation spans the FFNO source, a new `HSEMHS/src/Tangent.jl` and the native
-hydrogen AD API in WittBifrostEOS. The project currently references the two sibling source
-checkouts. Existing unrelated HSEMHS working-tree changes were preserved. Published dependency
-revisions still need to be pinned before distributing this as a standalone release.
+hydrogen AD API in WittBifrostEOS. Validation initially used the two sibling source
+checkouts; the project now pins the published dependency revisions. Existing unrelated HSEMHS
+working-tree changes were preserved and excluded from those commits.
 
 ## Product, solver and MPI checks
 

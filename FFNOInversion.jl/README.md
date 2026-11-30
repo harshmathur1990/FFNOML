@@ -598,9 +598,8 @@ Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `a
 tolerance marks convergence. Checkpoints retain accepted controls, damping, backend and patience state;
 LM/L-BFGS and dense/Krylov checkpoints cannot be interchanged. `--finish` supports either LM backend.
 
-This development branch uses the sibling source checkouts `../../HSEMHS/HSEMHS` and `../../WittBifrostEOS.jl`.
-They supply `tangent_embedded!` and native `WittDifferentialContext`/`hydrogen_with_derivatives`. Retain those
-checkouts when using this branch; a release should pin published revisions. Native AD libraries compile lazily
+The project pins the published HSEMHS and WittBifrostEOS revisions supplying `tangent_embedded!` and native
+`WittDifferentialContext`/`hydrogen_with_derivatives`. Native AD libraries compile lazily
 on the executing node using `CXX` (the validation commands use `CXX=g++`).
 
 `scripts/validate_analytic_lm_mpi.jl` checks one/four-rank agreement and cross-topology restart; set
