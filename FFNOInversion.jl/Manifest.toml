@@ -724,8 +724,8 @@ version = "1.28.0"
 
 [[deps.WittBifrostEOS]]
 deps = ["HDF5", "Libdl", "Printf", "Random", "SHA", "Scratch", "Statistics"]
-git-tree-sha1 = "1493cfa0705890d6863ba3ac323793ac8bb68f89"
-repo-rev = "31ead267e67ae992d2dea890e445f88e885e0a51"
+git-tree-sha1 = "53361b156a3c24e0d129f27da4e134cca9e8d8c0"
+repo-rev = "7206ad5a8022b9c401eab3767e4acf240993653e"
 repo-url = "https://github.com/harshmathur1990/WittBifrostEOS.git"
 uuid = "ae47c4ec-14cd-4845-8eff-b40a9f32171b"
 version = "0.1.0"

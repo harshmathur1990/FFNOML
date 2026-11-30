@@ -26,6 +26,7 @@ const FFNO_INVERSION_ASSETS = Dict(
 )
 const FFNO_INVERSION_GENERATED_ASSETS = Dict("EOS library" => EOS_LIBRARY)
 
+const LEVELS = Dict(:H => 6)
 const LEVEL_NAMES = Dict(
     species => Tuple("$species level $index" for index in 1:count)
     for (species, count) in LEVELS
