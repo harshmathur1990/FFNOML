@@ -50,9 +50,43 @@ julia --project=. -t 16 test/run_equilibrium_adjoint.jl
 For any other file, write a small runner: `using Test, FFNOInversion` followed by `include("test/<file>.jl")`. Files
 that use the HSEMHS table need `include("test/hsemhs_equilibrium.jl")` first; it defines `HSEMHS_TABLE` and `H`.
 
+## Analytic LM and batched AD checks
+
+`runtests.jl` includes `analytic_lm.jl`, `matrix_free_lm.jl`, `equilibrium_tangent.jl`
+and `batched_service.jl`. They cover coupled analytic residual rows, matrix-free products,
+global acceptance, dense/Krylov dispatch, unsupported-backend rejection, checkpoint/finish
+and the batched service capability contract. Finite differences are validation oracles;
+production LM does not use them. Recorded results are in the
+[30 November validation report](../docs/reports/matrix-free-lm-validation-2026-11-30.md);
+the older dated counts below describe their original runs.
+
+From `FFNOInversion.jl`, run MPI parity and cross-topology restart separately using the
+project's MPI environment:
+
+```bash
+julia --project=. scripts/validate_analytic_lm_mpi.jl
+LM_VALIDATION_LINEAR_SOLVER=krylov julia --project=. scripts/validate_analytic_lm_mpi.jl
+```
+
+From the repository root, the batched derivative check is:
+
+```bash
+python tests/test_batched_derivatives.py
+# On Eagle7, after loading ~/loadnvidia.sh, use available GPUs:
+CUDA_VISIBLE_DEVICES=2,3 FFNO_TEST_BATCHED_DEVICES=cuda:0,cuda:1 \
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  "$HOME/nvidiaenv/bin/python" tests/test_batched_derivatives.py
+```
+
+The CPU/two-GPU checks compare predictions, JVP/VJP (including heights), transpose pairing,
+batch shapes, OOM subdivision and scratch cleanup against full-network AD. The opt-in
+`matrix_free_large_map_worker.jl` uses manufactured physics at 3,175,200 controls;
+it is not a full-network memory or solar-accuracy test. A physical batched smoke/inversion
+uses the [Hyades/Eagle7 guide](../docs/hyades-batched-lm.md). No Olivia access is needed.
+
 ## What the suite checks
 
-**Last full run:** 27 Nov 2026 on hyades, 8 threads, with the NLTE table. 78 test sets and 23 059 checks passed, with branch
+**Historical reference run:** 27 Nov 2026 on hyades, 8 threads, with the NLTE table. 78 test sets and 23 059 checks passed, with branch
 `eos-model-check` merged with main. The one skipped check is the optional comparison with STiC (STiC is not installed).
 
 The count column is the number of checks in that run.

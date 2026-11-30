@@ -1,3 +1,7 @@
+# Site-specific full-map case. Portable relative-path example: examples/inversion_run/inversion_lm.toml.
+# Launch / memory / restart guide: FFNOInversion.jl/docs/hyades-batched-lm.md.
+# Batched AD supports this inversion with CPU MPI on Hyades and GPUs on Eagle7; Olivia is optional.
+# These controls/settings are not evidence of full-map physical convergence.
 # H-alpha-only full-map run: 252 by 252 pixels, ten nodes each in T, vx, vy, vz, vturb.
 # Full execution on Olivia requires explicit approval and the approval/access log.
 # Observation: MULTI3D H-alpha synthesis of the Bifrost en024048_hion_385 snapshot.

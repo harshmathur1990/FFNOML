@@ -1,3 +1,5 @@
+# L-BFGS example including production Kurucz LTE lines. Analytic LM rejects those opaque kernels.
+# For LM use examples/inversion_run/inversion_lm.toml (H/Ca only, fixed cubic mesh).
 [inputs]
 observation_file = "inputs/observations.h5"
 initial_atmosphere_file = "inputs/initial_atmosphere.h5"

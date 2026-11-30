@@ -1,5 +1,12 @@
 # ADR-011: Matrix-free gradients and bounded L-BFGS
 
+Current solver scope (30 November 2026): L-BFGS remains available alongside
+[globally coupled analytic LM](../matrix-free-lm.md). The latter uses dense adjoint rows for
+tiny problems or matrix-free Krylov JVP/VJP for maps, with one global acceptance decision.
+It is distinct from the discarded per-column finite-difference LM approach and from the
+L-BFGS diagonal preconditioner described here. Both solvers can use the
+[batched AD service](../hyades-batched-lm.md); changing solvers requires a fresh checkpoint.
+
 ## Status
 
 Accepted locally. The production pullback chain and bounded L-BFGS implementation are complete. Olivia job 2072078 passed the target solver, recovery, layout-memory and CUDA/NCCL infrastructure gates. The corrected multi-GPU FSDP checkpoint/VJP and persistent Julia-to-FSDP service cases remain target-hardware acceptance gates.

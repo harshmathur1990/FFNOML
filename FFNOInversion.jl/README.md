@@ -45,7 +45,7 @@ equilibrium                 Pgas, rho, ne, z (or log10 tau500) and chi500: HSEMH
    ▼
 population mesh             columns mapped onto a training-like height mesh, extended above (TR + corona) and below
    ▼
-FFNO3D populations          persistent multi-GPU FSDP service, one model per species
+FFNO3D populations          persistent FSDP or batched AD service, one model per species
    ▼
 footprint columns (z, μ<1)  inclined view on a height grid: state and populations shifted onto the rays
    ▼
@@ -71,7 +71,7 @@ One-rank development runs and multi-rank production runs use the same
 | Spectral lines | FFNO: any line of the H and Ca II atoms, found from the region (Lyman, Balmer, Paschen and Brackett lines up to n = 5; Ca II H, K and the infrared triplet). Validated for H alpha and Ca II 8542 only. LTE: any Kurucz line list. |
 | Viewing angle | `[view]` μ, azimuth, `plane_parallel` or `inclined`, all native coordinates, forward and inversion (ADR-013). Validated against MULTI3D at μ = 0.8. |
 | Stokes / redistribution | Stokes I, non-PRD (Release 1). The type boundaries for PRD and full Stokes exist (ADR-004) but are not implemented. |
-| Clusters | Olivia (Slurm `accel` partition, NVIDIA GPUs) for production; any MPI machine for CPU tests. |
+| Clusters | Olivia (Slurm `accel` partition, NVIDIA GPUs), or [Hyades CPU MPI with Eagle7 batched GPUs](docs/hyades-batched-lm.md) for forward synthesis and inversion; any MPI machine for CPU tests. |
 
 The legacy native force-balance (HE3D/MHS) backend has been removed. HSEMHS is the
 only equilibrium backend (ADR-012).
@@ -593,6 +593,11 @@ small-problem oracle: it assembles globally coupled analytic adjoint rows on roo
 performs an adjoint per active data residual and is unsuitable for millions of controls. Both backends use
 individual regularization residuals, not the square root of an aggregate penalty, and neither accepts columns
 independently.
+
+A portable run-directory example is [inversion_lm.toml](../examples/inversion_run/inversion_lm.toml):
+H/Ca only, explicit LTE EOS, fixed cubic mesh, and five ten-node 8 × 8 control maps (3,200 controls).
+It defaults to one Julia process; enable MPI for the [Hyades/Eagle7 batched route](docs/hyades-batched-lm.md).
+The mixed Kurucz examples intentionally retain L-BFGS; replacing their solver method alone is insufficient.
 
 The full-map case [configs/bifrost_252_matrix_free_lm.toml](configs/bifrost_252_matrix_free_lm.toml) has 252 × 252
 independent control columns and ten nodes each in temperature, vx, vy, vz and vturb: **3,175,200 controls**.
@@ -1167,6 +1172,8 @@ final spectra with a reference and any comparison of the Ca predictions have not
 | `src/Gradients.jl` | matrix-free linearization, finite-difference oracle, Taylor checks |
 | `src/ProductionGradients.jl` | adjoint gradient of the full objective |
 | `src/ScalableSolvers.jl` | bounded L-BFGS and its diagnostics |
+| `src/LevenbergMarquardt.jl`, `src/AnalyticJacobian.jl` | dense analytic coupled LM, residuals, acceptance and checkpoints |
+| `src/MatrixFreeLM.jl`, `src/MatrixFreeResiduals.jl`, `src/ForwardTangents.jl` | Krylov LM, coupled JVP/VJP and analytic atmospheric tangents |
 | `src/IO.jl` | TOML configuration, dry-run summary |
 | `src/Execution.jl` | HDF5 inputs/outputs, `run_inversion!`, `run_inversion_files!` |
 | `ext/FFNOInversionMuspelExt.jl` | Muspel package extension |

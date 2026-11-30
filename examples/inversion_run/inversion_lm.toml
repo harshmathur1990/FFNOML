@@ -1,0 +1,241 @@
+# Portable joint H-alpha/Ca II analytic LM example. Supply observations on these two regions.
+# Uses the same model_factory.jl and input layout as inversion.toml, but excludes opaque Kurucz LTE lines.
+# 8 x 8 control maps, ten nodes each in T, vx, vy, vz and vturb: 3,200 controls.
+# For 252 x 252 independent columns set every control_nx/control_ny to 252 (3,175,200 controls).
+mode = "inversion"
+
+[inputs]
+observation_file = "inputs/observations.h5"
+initial_atmosphere_file = "inputs/initial_atmosphere.h5"
+time_index = 1
+
+[outputs]
+# wavelength_frame = "air"    # frame of the written wavelength_m, "air" or "vacuum"; a label only, synthesis is on the vacuum grid
+# per-frequency unit of the written spectra and of an observation file: "si" (J s^-1 m^-2 Hz^-1 sr^-1) or "cgs"
+# (erg s^-1 cm^-2 Hz^-1 sr^-1); each region's normalization then divides them (below: cgs disk-centre continua)
+intensity_units = "cgs"
+synthesis_file = "outputs/synthesis.h5"
+atmosphere_file = "outputs/inverted_atmosphere.h5"
+
+[atmosphere]
+# native vertical coordinate of the input: "log10tau500" (this file) or "z" (see forward_z.toml)
+vertical_coordinate = "log10tau500"
+storage_order = "python"
+
+# What a positive vz means in the input: "up" (default, as the FFNO's Bifrost training data) or "down" (vz negated on
+# input and output, vz control bounds mirrored). z is always positive upward; nothing else changes.
+# vz_positive = "up"
+
+[atmosphere.datasets]
+logtau500 = "logtau_500"
+temperature = "temperature"
+# vturb = "vturb" # optional; defaults to zero if not configured
+vx = "vx"
+vy = "vy"
+vz = "vz"
+# Bx = "Bx"
+# By = "By"
+# Bz = "Bz"
+
+
+# Viewing angle (docs/viewing-angle/README.md). Without this section, or with mu = 1, the view is vertical.
+# A native log-tau input at mu < 1 must already hold one line of sight per pixel: T and v on log10 tau500 counted
+# along the ray, on a regular deprojected footprint grid (dx, dy: footprint spacings), tagged with the HDF5
+# attributes view_mu, view_azimuth_deg and view_geometry equal to this section. "inclined" places every ray's points
+# at their 3-D positions for the FFNO (x = xi + tan(theta) cos(azimuth) z, ...); "plane_parallel" treats the columns
+# as vertical (the 1.5-D shortcut). Spatial PSF FWHMs are in sky metres and are stretched by 1/mu along the tilt.
+# [view]
+# mu = 0.8                     # cos(theta), 0 < mu <= 1
+# azimuth_deg = 0.0            # direction of the tilt, from +x toward +y; 0, 90, 180 or 270 with a spatial PSF
+# geometry = "inclined"        # or "plane_parallel"
+
+[equilibrium]
+# HSEMHS reconstructs Pgas, rho, ne and the derived coordinate (height here) in process. The mode follows from
+# atmosphere.vertical_coordinate and model:
+#   log10tau500 + column_hse -> column-hse-ltau   (this file)
+#   log10tau500 + mhs        -> mhs-poisson-ltau  (available from HSEMHS integration Phase 4; needs Bx, By, Bz)
+#   z           + column_hse -> column-hse-z      (see forward_z.toml / inversion_z.toml)
+#   z           + mhs        -> mhs-poisson-z     (Phase 4)
+backend = "HSEMHS"           # the only equilibrium backend
+model = "column_hse"
+eos_model = "lte"          # use an EOS table whose metadata also says lte
+# model = "mhs"              # Phase 4
+gravity_m_s2 = 274.0
+eos_table_file = "inputs/eos_table_fullz.h5"   # HSEMHS EOS table (copy or link HSEMHS/cache/eos_table_fullz.h5)
+on_nonconvergence = "reject_trial"             # or "abort"
+
+# Native log tau: no pressure anchor; HSEMHS's tau-hydrostatic top closure sets the pressure.
+[equilibrium.column_ltau]
+align = "ptot"               # "ptot": P + B^2/2mu0 equal at one height (B = 0 if no field is given); "none"
+[grid]
+dx_m = 48000.0
+dy_m = 48000.0
+
+[[regions]]
+start_angstrom = 6561.92
+step_angstrom = 0.020
+count = 88
+normalization = 4.323060e-05
+psf_type = "none"
+
+[[regions.sources]]
+mode = "ffno"    # every line of the FFNO atoms centred in this region: levels and species come from the atom files
+
+[[regions]]
+start_angstrom = 8540.23102
+step_angstrom = 0.04267
+count = 88
+normalization = 4.227725e-05
+psf_type = "none"
+
+[[regions.sources]]
+mode = "ffno"
+
+# FFNO was trained on simulation height grids: its populations are predicted on this height mesh, on every axis and in both modes (each
+# column interpolated onto it, extended above its top with a corona and below its bottom hydrostatically) and interpolated back. It needs
+# [equilibrium] eos_table_file. The values below are the defaults; uncomment to change them, or set enabled = false to feed FFNO the native grid.
+# [population.mesh]
+# enabled = true
+# bottom_m = -1.0e6            # mesh bottom [m] (training grids: -1 to -2.5 Mm)
+# top_m = 1.4e7                # mesh top [m]
+# spacing_m = 2.0e4            # spacing up to uniform_top_m [m] (training grids: 12-30 km)
+# uniform_top_m = 4.5e6
+# stretch = 1.01               # spacing growth per point above uniform_top_m
+# max_spacing_m = 1.0e5
+# nabla = 0.13                 # d ln T / d ln P of the deep extension (near-adiabatic convection zone)
+# corona_temperature_k = 1.0e6 # above a column's top: a corona in hydrostatic balance; 0 holds the top values
+# corona_transition_m = 2.4e5
+# For an inversion use the fixed mesh with cubic column <-> mesh interpolation: the adaptive mesh is rebuilt from every
+# trial atmosphere (the objective jumps and the gradient, which holds the mesh fixed, disagrees with finite differences),
+# and linear interpolation leaves kinks where L-BFGS stalls.
+[population.mesh]
+refinement = "fixed"
+interpolation = "cubic"
+
+[physics]
+redistribution = "non_prd"
+# line_center = "reference"   # FFNO lines at laboratory wavelengths; "atom": the atom file's level energies
+# Physical limits on the FFNO populations that synthesis reads, for Hα and Ca II; the populations written to the atmosphere file stay raw.
+# ffno_population_limit = 1.09  # largest total of a species' levels, as a multiple of what rho holds; 0 turns it off
+# ffno_no_inversion = true      # the upper level is capped where the line opacity would turn negative
+# The continuum is Muspel's with hydrogen from the EOS; FFNO populations never enter it.
+
+[observation]
+stokes = ["I"]
+
+[observation.datasets]
+intensity = "intensity"
+sigma = "sigma"
+wavelength_weights = "wavelength_weights"
+spatial_weights = "spatial_weights"
+
+[observation.gaussian_psf]
+spatial_fwhm_x_m = 96000.0
+spatial_fwhm_y_m = 96000.0
+
+[regularization]
+horizontal_order = 1
+
+[regularization.vertical]
+types = [4, 1, 3, 0, 0, 0, 1]
+regularize = 0.1
+weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]
+
+[regularization.horizontal]
+temperature = 1.0e-3
+vx = 1.0e-4
+vy = 1.0e-4
+vz = 1.0e-4
+
+[regularization.scales]
+temperature = 1000.0
+vlos = 1000.0
+vturb = 1000.0
+B = 0.1
+inc = 1.0
+azi = 1.0
+pgas_boundary = 0.1
+vx = 1000.0
+vy = 1000.0
+vz = 1000.0
+
+[inversion]
+# STiC's node model (the defaults): the node values are the atmosphere, a monotone cubic Hermite in depth, constant beyond
+# the end nodes; the start atmosphere only gives the initial node values. node_model = "correction" adds linear
+# corrections to the start atmosphere instead. On FALC (RH H-alpha) 10 nodes per variable fitted where 6 did not.
+node_model = "value"
+node_interpolation = "hermite"
+
+[[inversion.controls]]
+variable = "temperature"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 8
+control_ny = 8
+lower = 2500.0
+upper = 150000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vx"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 8
+control_ny = 8
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vy"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 8
+control_ny = 8
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vz"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 8
+control_ny = 8
+lower = -30000.0
+upper = 30000.0
+scale = 1000.0
+
+[[inversion.controls]]
+variable = "vturb"
+log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+control_nx = 8
+control_ny = 8
+lower = 0.0
+upper = 20000.0
+scale = 1000.0
+
+[solver]
+method = "lm"                    # "lbfgs" selects the existing gradient-based optimizer
+jacobian = "analytic"            # no finite-difference fallback
+linear_solver = "krylov"         # full coupled Jv/J^T w; no dense Jacobian or normal matrix
+max_iterations = 40
+cg_max_iterations = 20            # inner solve work limit; reaching it does not mean convergence
+cg_relative_tolerance = 0.1
+curvature_probes = 2               # estimates diagonal scaling; zero selects identity scaling
+initial_damping = 0.01
+maximum_scaled_step = 1.0
+gradient_tolerance = 1.0e-10
+objective_tolerance = 0.0
+checkpoint_every = 1
+checkpoint_path = "outputs/inversion_lm.checkpoint"
+stop_file = "outputs/STOP"
+# Checkpoints cannot be shared between L-BFGS/LM or dense/Krylov backends.
+resume = false
+
+# One Julia process with the local batched service by default. For CPU MPI workers,
+# set enabled = true and use the Hyades/Eagle7 launcher documented in docs/hyades-batched-lm.md.
+[parallel]
+enabled = false
+decomposition = "x_slabs"
+gpu_launcher_rank = 0
+gpu_connect_timeout_seconds = 180.0
+gpu_status_timeout_seconds = 300.0
+gpu_diagnostic_interval_seconds = 30.0
+gpu_diagnostics_directory = ""

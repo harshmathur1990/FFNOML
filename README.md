@@ -28,7 +28,7 @@ MULTI3D / Bifrost ──► pipeline.py --build ──► --train ──► chec
 log τ/log m/z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO service ── synthesis ──► spectra, atmosphere
    (any viewing angle μ)
                                   ▲                                             │
-                            observations ◄──────── L-BFGS (inversion mode) ◄────┘
+                            observations ◄──────── L-BFGS / LM (inversion) ◄────┘
 ```
 
 ## Contents
@@ -850,7 +850,11 @@ In brief:
   storing a dense Jacobian; see the [LM implementation and validation](FFNOInversion.jl/docs/matrix-free-lm.md).
 - **Runtime.** Hybrid MPI ranks × Julia threads on CPU, with rank 0 controlling the
   multi-GPU FFNO service, on the same nodes or, with `scripts/ffno_fsdp_service_ssh.sh`, on another host's GPUs (MPI
-  ranks on hyades, the service on eagle7). Production runs go on Olivia through
+  ranks on hyades, the service on eagle7). The batched AD service also supports analytic LM and L-BFGS:
+  [Hyades/Eagle7 launch instructions](FFNOInversion.jl/docs/hyades-batched-lm.md) and a
+  [portable LM TOML](examples/inversion_run/inversion_lm.toml) are provided. The GPU service remains on one host;
+  CPU MPI can span hosts. Reverse-mode host memory exceeds forward prediction memory, so size a crop first.
+  Olivia runs use
   `FFNOInversion.jl/scripts/submit_olivia_inversion.sh`, which runs a login-node
   preflight before `sbatch`.
 

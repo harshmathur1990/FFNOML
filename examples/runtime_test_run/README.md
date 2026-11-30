@@ -1,5 +1,11 @@
 # Olivia runtime-test run directory
 
+Analytic LM has additional [serial, CPU-MPI and batched-AD checks](../../FFNOInversion.jl/test/README.md#analytic-lm-and-batched-ad-checks).
+The historical Phase 1–6/FSDP workflow below does not by itself establish dense/Krylov LM
+parity or full-map convergence. Run the documented LM checks and crop integration case
+separately. CPU MPI with an Eagle7 batched GPU service supports inversions without Olivia;
+a production Olivia submission remains a separate, explicitly approved action.
+
 Run the complete workflow from an Olivia login node with one command:
 
 ```bash

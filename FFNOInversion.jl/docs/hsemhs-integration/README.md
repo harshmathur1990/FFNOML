@@ -3,6 +3,15 @@
 Parent specification: `../HSEMHS-integration-implementation-plan.md` (the "brief").
 Source baseline: FFNOML `07402ae` (branch `inversions`), HSEMHS `b2401a3` (branch `main`, `git@github.com:harshmathur1990/1DHSE3dMHS.git`), 24 October 2026.
 
+## Current derivative and solver extension (30 November 2026)
+
+Column HSE now has the recorded tangent/adjoint operations used by globally coupled analytic
+LM. See the [current solver reference](../../README.md#analytic-lm-including-full-maps),
+[implementation](../matrix-free-lm.md), and [batched Hyades/Eagle7 launch guide](../hyades-batched-lm.md).
+Krylov currently covers log-tau/column-mass column HSE; native-z and MHS tangents are not
+enabled. Existing native-z L-BFGS support is separate. The phase documents below retain their
+original planning context; their proposed milestones do not replace the current capability checks.
+
 ## Decision that changes the brief
 
 The native force-balance backend in `FFNOInversion.jl` does not work and is **removed, not preserved**. This supersedes brief §2 ("Preserve the legacy backend during migration with explicit selection and regression tests"). Specifically:
