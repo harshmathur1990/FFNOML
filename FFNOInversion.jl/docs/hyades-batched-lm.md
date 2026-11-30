@@ -27,8 +27,10 @@ From `FFNOInversion.jl` on Hyades:
 source ~/loadgcc.sh
 export CXX=g++ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 export FFNO_JULIA=/absolute/shared/path/to/julia
-export FFNO_CPU_HOSTS=hyades2,hyades3,hyades4,hyades5,hyades6,hyades7,hyades8,hyades9,hyades10,hyades11,hyades12,hyades13,hyades14,hyades15,hyades16,hyades17,hyades18,hyades19,hyades20,hyades21
-export FFNO_CPU_RANKS_PER_HOST=1 FFNO_CPU_THREADS=4
+# Example allocation: use only workers/cores that are available to you.
+# Select workers from hyades2 through hyades21; do not claim them all by default.
+export FFNO_CPU_HOSTS=hyades21
+export FFNO_CPU_RANKS_PER_HOST=8 FFNO_CPU_THREADS=16
 export CUDA_VISIBLE_DEVICES=0,1,2
 export FFNO_BATCHED_CHUNK_DEPTH=2 FFNO_BATCHED_CHUNK_ROWS=2
 export FFNO_FSDP_SERVICE_HOST=eagle7 FFNO_FSDP_SERVICE_PORT=29971
@@ -38,11 +40,24 @@ export FFNOML_RUN_DIR=/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoin
     configs/bifrost_252_matrix_free_lm.toml "$FFNOML_RUN_DIR/model_factory.jl"
 ```
 
+This 8-rank × 16-thread layout was used for the 21² validation on Hyades21; it is an example,
+not a reservation. Match ranks × threads to available physical cores on each selected node,
+and avoid mixing CPU architectures in one MPI run. If the configuration sets
+`parallel.threads_per_rank`, it must equal `FFNO_CPU_THREADS`.
+
 Use available worker/GPU resources and a free service port. This launcher restricts CPU
 hosts to `hyades2`–`hyades21` and the service to Eagle7. It uses the project's MPI launcher
 rather than assuming a system MPI ABI. The full-map configuration already enables MPI,
 all five 252 × 252 control maps and ten nodes per variable. Set `method = "lm"`,
 `linear_solver = "krylov"`, `jacobian = "analytic"` in other inversion configurations.
+
+The shared 252² configurations contain site-specific paths. The portable run-directory
+[`inversion_lm.toml`](../../examples/inversion_run/inversion_lm.toml) uses relative asset paths;
+point `FFNOML_RUN_DIR` to that prepared folder and set `[parallel] enabled = true` before
+passing it to the launcher. The Hα-only alternative is
+[`bifrost_252_halpha_matrix_free_lm.toml`](../configs/bifrost_252_halpha_matrix_free_lm.toml);
+use `scripts/model_factory_halpha.jl` and its documented H-only asset layout rather than the
+joint factory. In both cases, explicitly select `eos_model = "lte"` and verify the table metadata.
 
 For a short integration check, use `benchmarks/configs/falc_batched_lm_hyades_smoke.toml`
 and the FALC asset/factory directory instead. That configuration has 5 × 5 independent
@@ -93,3 +108,26 @@ of the physical 3.18-million-control inverse problem. See the
 [matrix-free LM validation report](reports/matrix-free-lm-validation-2026-11-30.md)
 for solver/MPI checks and real H/Ca fits. Native-z HSE/footprint tangents, adaptive population
 meshes and the other unsupported analytic backends remain excluded.
+
+## Progress, restart and scope of validation
+
+Read the existing run and service logs for `LM backend=krylov`, `data`, `regularization`,
+`total`, `accepted`, damping, CG iterations/relative residual, stage timings and memory.
+An accepted step must lower the total objective; data χ² alone omits regularization.
+A truncated CG solve can give an accepted step without solving the linear system to tolerance.
+An outer work limit likewise does not establish convergence or accurate atmospheric recovery.
+Use the printed measurements when following a running job.
+
+Set `resume = "if_present"` to continue accepted controls and damping. A new solver or a
+change between dense and Krylov requires a fresh checkpoint. The launcher's `--finish`
+only reconstructs outputs from an existing compatible checkpoint; it does not fit further.
+LM has CG/damping controls; L-BFGS has line-search/history and optional adaptive diagonal
+preconditioning. Those are distinct algorithms even though the service supports both.
+
+The real joint H/Ca 21² integration check used 8 ranks × 16 threads and two T4s:
+total objective **369.1795 → 254.9400**, final data **254.3733**, regularization **0.5667**,
+with one accepted step and `converged=false`. The requested 252² control count has a separate
+manufactured storage test. Neither establishes convergence of the full physical 252² map.
+The [validation report](reports/matrix-free-lm-validation-2026-11-30.md) and
+[recorded batched summary](../benchmarks/results/batched-lm-bifrost-crop21-20261130/summary.toml)
+keep those results separate.

@@ -1,8 +1,8 @@
-# Quick start on eagle7: forward synthesis with the batched service
+# Quick start on eagle7: forward synthesis and inversions with the batched service
 
 This guide runs `FFNOInversion.jl/scripts/invert.jl` on **eagle7** (6 × Tesla T4, 16 GB each, 64 cores, about 500 GB RAM, no Slurm). The batched service predicts a whole cube on GPUs too small to hold it: the hidden states stay in host RAM and the GPUs process batches. This is not tiling. See the [package README](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus) for how it works.
 
-**Forward runs only.** The service refuses the VJP and JVP requests an inversion needs. For inversions, use [Olivia](START_HERE.md). For other machines, see [any HPC with GPUs](start_here_general_hpc.md) or [a GPU host without a scheduler](start_here_local_cluster_gpu.md).
+**Forward synthesis and inversions are supported.** The current service advertises `BATCHED_AD` and supplies analytic JVP/VJP for LM and population VJP for L-BFGS. The recipes below begin with a single-host forward run; see [switch to inversion](#switch-to-inversion) for fitting. The GPU service runs on one host, while CPU MPI workers can run on other hosts via the [Hyades/Eagle7 launcher](../../FFNOInversion.jl/docs/hyades-batched-lm.md).
 
 ## 1. Make a run folder
 
@@ -46,7 +46,7 @@ CXX=g++ julia --startup-file=no "$repo/FFNOInversion.jl/scripts/build_wittmann_b
 
 Start from `forward.toml` (log tau), `forward_logm.toml` (log column mass) or `forward_z.toml` (height). The dataset table and every setting are described in [START_HERE.md, section 3](START_HERE.md#3-check-the-atmosphere-and-edit-forwardtoml).
 
-The batched service runs in one Julia process, so MPI must be off. This is the one change the templates need on eagle7:
+This direct single-process recipe uses `[parallel] enabled = false`. The GPU service being one process does not prevent a separate CPU MPI inversion:
 
 ```bash
 sed -i '/^\[parallel\]/,/^\[/ s/^enabled = true/enabled = false/' "$run/forward.toml"
@@ -75,7 +75,7 @@ nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
 free -g
 ```
 
-Use `CUDA_VISIBLE_DEVICES` in step 5 to list only free GPUs. More GPUs only make a run faster; a batch that runs out of GPU memory is split and retried.
+Use `CUDA_VISIBLE_DEVICES` in step 5 to list only free GPUs. Prediction and VJP can use multiple GPU workers; JVP GPU sections are serialized. A batch that runs out of GPU memory is split and retried while preserving whole horizontal FFT planes.
 
 Measured on 3 T4s, for the H model:
 
@@ -132,6 +132,21 @@ A successful run writes:
 
 [START_HERE.md, section 5](START_HERE.md#5-check-the-result-later-switch-to-inversion) describes both files.
 
+## Switch to inversion
+
+1. Supply `inputs/observations.h5` with spectra, uncertainties and weights matching the selected regions, units and normalizations. Use a fresh output/checkpoint location.
+2. For analytic LM, use the copied **`inversion_lm.toml`**: LTE column HSE on log tau, a fixed cubic population mesh, Hα/Ca II regions and ten nodes each in T, vx, vy, vz and vturb. Edit the data paths, region sampling, grid spacing, bounds and control-map sizes for your data. The default 8 × 8 maps have 3,200 controls; 252 × 252 maps have 3,175,200.
+3. Replace `forward.toml` by `inversion_lm.toml` in the run command above; retain `[parallel] enabled = false` for a direct single-process launch. The same model factory and batched launcher support derivatives. Use `method = "lbfgs"` for L-BFGS; its line-search and preconditioner options are separate from LM's CG and damping options.
+4. Confirm the EOS table metadata is LTE, load the compiler environment, and set `CXX=g++` for the native derivative library built on the executing CPU. Analytic LM currently excludes production Kurucz LTE opacity kernels and adaptive meshes. Krylov additionally excludes native-z and MHS equilibrium tangents; do not switch `inversion_z.toml` to Krylov LM.
+
+For CPU MPI on **Hyades2–21** and the batched GPU service on **Eagle7**, enable `[parallel]` and follow the [complete launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). It explains SSH/shared paths, ranks, threads, the service port and scratch checkpoints. The same remote service can support other allocated CPU hosts through `ffno_batched_service_ssh.sh`; the convenience Julia launcher itself validates Hyades/Eagle7 host names. Follow your site's allocation rules.
+
+LM applies the full spatially coupled Jacobian through `Jv` and `Jᵀw`, without finite differences or independent column fits. Dense LM is for tiny validation problems. Inspect `LM ... data=... regularization=... total=...`, `accepted`, damping and inner CG residuals, plus the timing and memory lines already printed in the run/service logs. Reaching a CG or outer iteration limit is not convergence. Checkpoints can resume with the same solver/backend using `resume = "if_present"` and can be finalized with `invert.jl CONFIG FACTORY --finish`; switching solvers requires a fresh checkpoint.
+
+**Inversion memory differs from prediction memory.** The forward timing/RAM measurements above do not cover JVP/VJP. Reverse mode needs checkpoints, recomputation states and cotangents in host RAM. At width 96, depth 452 and 252² pixels one hidden field alone is about 10.27 GiB; derivatives can require hundreds of GiB. Start with a small crop. `FFNO_BATCHED_CHECKPOINT_DIR` can offload block boundaries to sufficiently large scratch on the GPU host, but live block states still need RAM. It is not a remedy for arbitrary map sizes.
+
+A real 21 × 21 joint H/Ca run with 8 CPU MPI ranks × 16 threads and two Eagle7 GPUs accepted one global step, total objective 369.1795 → 254.9400 (data 254.3733, regularization 0.5667). This was a one-iteration integration check, not a converged inversion or evidence that the full 252² physical problem has converged. See the [validation report](../../FFNOInversion.jl/docs/reports/matrix-free-lm-validation-2026-11-30.md).
+
 ## If something goes wrong
 
 | Symptom | Cause and fix |
@@ -139,7 +154,7 @@ A successful run writes:
 | `libpython3.12.so.1.0: cannot open shared object file` | `~/nvidiaenv/bin/python` was started without `source ~/loadnvidia.sh`. |
 | `failed to map segment` from Julia | Julia was started from stornext. Put `/tmp/julia-1.12.3/bin` first on `PATH`, as above. |
 | `FSDP launcher exited before the service became ready` | Read `diagnostics/ffno-fsdp-service-*.log`. |
-| The service refuses VJP or JVP | The configuration is an inversion. This service is forward only. |
+| The service refuses VJP or JVP | An older service may advertise `BATCHED_FORWARD`. Restart using the current checkout and verify `BATCHED_AD` in the service handshake/log. |
 | GPUs stay busy after you killed a run | Check `nvidia-smi` and stop your own leftover process: `pkill -u $USER -f ffno_batched_service.py`. |
 
 `diagnostics/ffno-fsdp-service-*.toml` contains the service's auth token. Don't commit it.

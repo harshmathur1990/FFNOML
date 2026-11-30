@@ -1,3 +1,7 @@
+# L-BFGS example including production Kurucz LTE lines. Analytic LM rejects those opaque kernels.
+# For LM use examples/inversion_run/inversion_lm.toml (H/Ca only, fixed cubic mesh).
+# Native-z input and z nodes remain supported here. Krylov LM currently requires column HSE
+# on log10tau500 or log10_column_mass; changing only method to lm is insufficient.
 [inputs]
 observation_file = "inputs/observations.h5"
 initial_atmosphere_file = "inputs/initial_atmosphere_z.h5"

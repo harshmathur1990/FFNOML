@@ -1,5 +1,12 @@
 # ADR-015: Diagonal Gauss-Newton preconditioner for L-BFGS
 
+Current solver scope (30 November 2026): L-BFGS remains available alongside
+[globally coupled analytic LM](../matrix-free-lm.md). The latter uses dense adjoint rows for
+tiny problems or matrix-free Krylov JVP/VJP for maps, with one global acceptance decision.
+It is distinct from the discarded per-column finite-difference LM approach and from the
+L-BFGS diagonal preconditioner described here. Both solvers can use the
+[batched AD service](../hyades-batched-lm.md); changing solvers requires a fresh checkpoint.
+
 ## Status
 
 Accepted (PR #80, 30 November 2026). Off by default (`preconditioner = "none"`).

@@ -1,5 +1,11 @@
 # Matrix-free LM for large coupled inversion maps
 
+For runnable settings and launch commands, see the [solver reference](../README.md#analytic-lm-including-full-maps),
+[portable LM example](../../examples/inversion_run/inversion_lm.toml), and
+[Hyades CPU MPI / Eagle7 batched AD guide](hyades-batched-lm.md). Batched FFNO supplies analytic
+JVP/VJP and supports both LM and L-BFGS; it is no longer restricted to prediction.
+The [validation report](reports/matrix-free-lm-validation-2026-11-30.md) records what was actually run.
+
 ## Status and purpose
 
 `method = "lm", linear_solver = "krylov"` selects the implemented matrix-free analytic LM backend.
@@ -88,8 +94,8 @@ ratio = actual / predicted
 ```
 
 Require predicted > 0, actual > 0 and a sufficient ratio. The damping penalty is not part of
-the physical objective or its predicted decrease. Rejected trials increase lambda and reuse
-the same linearization. Never accept columns independently. Treat an infeasible atmosphere
+the physical objective or its predicted decrease. Rejected trials increase lambda and retain the scaling diagonal. If a trial forward changed
+mutable workspaces, rebuild the accepted-state linearization before further products. Never accept columns independently. Treat an infeasible atmosphere
 as a rejected global trial and restore the accepted state before checkpointing or returning.
 
 The implementation uses inexact inner solves with the configured `cg_relative_tolerance`
@@ -111,8 +117,8 @@ Use the new step cap to prevent very weak directions from taking uncontrolled st
 
 Cap probes and inner iterations explicitly. Check stop files and deadlines between derivative
 actions and damping trials, reserving time for restoration and final outputs. Checkpoints need
-accepted controls, damping, patience state, scaling and operator provenance; Krylov vectors can
-be discarded and the linearization rebuilt on restart.
+accepted controls, damping, patience state, backend and layout/capability provenance. The scaling
+diagonal and linearization are rebuilt; Krylov vectors are not serialized.
 
 Keep atmospheric and residual payloads distributed. The current replicated control vector is
 about 25.4 MB in the example; several Krylov vectors are plausible per rank, unlike dense J.
@@ -121,9 +127,11 @@ then, do not allreduce replicated-vector dot products as though each rank owned 
 piece. Only the MPI-initializing thread performs collectives; Julia worker threads operate on
 local kernels. All ranks issue service calls and control decisions in the same order.
 
-The two GPU actions must use fixed checkpoints, GPU-rank topology and input normalization for
-one linearization. Existing FSDP outputs depend on GPU topology; CPU-MPI topology invariance
-does not establish invariance when changing the GPU decomposition. Record both topologies.
+The two GPU actions use fixed checkpoints and input normalization for one linearization.
+The final model uses whole-volume normalization in both FSDP and batched routes, preserving the
+operator across GPU counts up to floating-point reduction differences. Historical paper-model
+checkpoints had slab-dependent statistics; do not generalize final-model parity to those networks.
+Record CPU/GPU topologies and checkpoint identities for reproducibility.
 
 ## Acceptance gates and rollout
 

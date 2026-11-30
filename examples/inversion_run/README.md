@@ -1,7 +1,9 @@
 # FFNOInversion.jl run directory
 
 **Start here:** [Short forward/inversion starter guide](START_HERE.md), including
-the folder layout, scientific inputs, Olivia setup, submission, and outputs.
+the folder layout, scientific inputs, LM/L-BFGS selection, Olivia setup, and outputs.
+For batched inversion on campus, use the [Eagle7 guide](start_here_eagle7.md) or
+[Hyades CPU MPI / Eagle7 guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md).
 
 This is the per-run layout for a production inversion. The checked-in files are
 a template; the scientific inputs must be symlinked from permanent storage.
@@ -84,12 +86,26 @@ the equilibrium (HSEMHS, or a given atmosphere) followed by FFNO populations and
 with no optimization or gradient work. The example factory currently loads both
 H and Ca assets even when only one species contributes to the configured lines.
 
+## Solver examples
+
+| Configuration | Use |
+| --- | --- |
+| [`inversion.toml`](inversion.toml) | L-BFGS with mixed H/Ca and Kurucz LTE regions |
+| [`inversion_z.toml`](inversion_z.toml) | Native-z input and z nodes, L-BFGS |
+| [`inversion_lm.toml`](inversion_lm.toml) | Portable analytic Krylov LM, LTE column HSE on log tau, H/Ca only, five ten-node control maps; one Julia process by default |
+| [Joint full-map LM](../../FFNOInversion.jl/configs/bifrost_252_matrix_free_lm.toml), [Hα-only full-map LM](../../FFNOInversion.jl/configs/bifrost_252_halpha_matrix_free_lm.toml) | 252² columns and 3,175,200 controls; edit site-specific asset paths |
+
+Enable MPI in the LM example for the [Hyades/Eagle7 route](../../FFNOInversion.jl/docs/hyades-batched-lm.md).
+Changing only `method` in a mixed Kurucz or native-z example does not make it Krylov-compatible;
+see the [solver limits](../../FFNOInversion.jl/README.md#analytic-lm-including-full-maps).
+Use a fresh checkpoint when changing solver or dense/Krylov backend.
+
 ## How the atmosphere is treated
 
 - **P, ρ, nₑ:** from HSEMHS, by hydrostatic balance and the EOS. An inversion always works this way.
 - **A given atmosphere:** in a forward run only, any of `ne`, `rho`, `pgas` and `hydrogen_populations` in `[atmosphere.datasets]`, in any combination and on any axis, replaces HSEMHS: what is given is used as given, and the Wittmann EOS supplies the rest. `[equilibrium]` is then optional and its column sections are ignored. The mesh still needs `eos_table_file`, or `[population.mesh] enabled = false`.
 - **Population mesh:** the FFNO predicts on a height mesh, on every axis and in both modes, unless `[population.mesh] enabled = false`. It is adaptive by default; inversions use `refinement = "fixed"` with `interpolation = "cubic"` (as `inversion.toml` does).
-- **Inversion:** STiC-style nodes (`[inversion] node_model = "value"`, cubic Hermite in depth), bounded L-BFGS with the patience rule and an optional or adaptive diagonal Gauss-Newton preconditioner; see the [package README](../../FFNOInversion.jl/README.md#solver) and the [FALC report](../../FFNOInversion.jl/docs/reports/falc-inversion-experiments/README.md).
+- **Inversion:** STiC-style nodes (`[inversion] node_model = "value"`, cubic Hermite in depth), a choice of bounded L-BFGS (patience rule and optional/adaptive diagonal preconditioning) or globally coupled analytic LM (dense for tiny cases, matrix-free Krylov for maps); see the [package README](../../FFNOInversion.jl/README.md#solver) and the [FALC report](../../FFNOInversion.jl/docs/reports/falc-inversion-experiments/README.md).
 - **Above a column's top:** where the mesh goes higher, a corona: T rises to `corona_temperature_k` (1 MK) over `corona_transition_m` (240 km), hydrostatic from the top, ρ and nₑ from the EOS, velocities held. `corona_temperature_k = 0` holds the top values.
 - **Below a column's bottom:** a hydrostatic extension with d ln T / d ln P = `nabla` (0.13), ρ and nₑ from the EOS, velocities held.
 - **Continuum:** Muspel's, with hydrogen from the EOS (a given atmosphere's own, when given). FFNO populations never enter it.
@@ -106,7 +122,7 @@ The rules are also written out in `forward.toml`, `forward_z.toml` and `forward_
 For a cube whose activations don't fit on the GPUs, such as 504 × 504 on eagle7, use the
 [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus). It is full-domain prediction from host RAM, not tiling,
 and needs about 90 GB of RAM at that size. It supports forward runs and analytic JVP/VJP for inversion; reverse mode needs additional host memory.
-For MPI inversion on Hyades with GPUs on Eagle7, see the [LM launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Step-by-step forward guides: [eagle7](start_here_eagle7.md),
+For MPI inversion on Hyades with GPUs on Eagle7, see the [LM launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Step-by-step forward/inversion guides: [eagle7](start_here_eagle7.md),
 [any HPC with GPUs](start_here_general_hpc.md) and [a GPU host without a scheduler](start_here_local_cluster_gpu.md).
 
 ## Viewing angle (off disk centre)

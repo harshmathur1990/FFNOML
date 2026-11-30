@@ -161,7 +161,17 @@ A successful forward run writes:
 - `outputs/synthesis.h5`: `intensity` with axes `(time,Stokes,wavelength,y,x)`, `wavelength_m` (air unless `[outputs] wavelength_frame = "vacuum"`; attribute `wavelength_frame`), and provenance. Spectra include the `[observation.gaussian_psf]` blur and are in `[outputs] intensity_units` (attribute `units`) divided by the region `normalization` (dataset `normalization`).
 - `outputs/forward_atmosphere.h5`: atmospheric fields including `pgas`, `rho`, `ne`, `z` (and `column_mass` when you supplied thermodynamics), and `populations/H` and `populations/CA` (population axes `(level,z,y,x)`). Both files record `execution_mode = "forward"`.
 
-For **inversion**, add `inputs/observations.h5`, edit `inversion.toml` to match the
+For analytic **LM inversion**, start with [`inversion_lm.toml`](inversion_lm.toml):
+`method = "lm"`, `jacobian = "analytic"`, `linear_solver = "krylov"`.
+It uses LTE column HSE on log tau, H/Ca only, five ten-node control maps, and the fixed cubic mesh.
+Adapt observations, regions, grid spacing and map sizes. Enable `[parallel]` for MPI;
+the template defaults to a single Julia process. Krylov currently excludes native-z and MHS tangents;
+production Kurucz LTE lines and adaptive meshes are excluded from analytic LM.
+Use fresh checkpoints when switching solver/backend. The [solver reference](../../FFNOInversion.jl/README.md#analytic-lm-including-full-maps)
+and [Hyades/Eagle7 guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md) describe damping, CG, memory and restart.
+Inversion is also available through the batched GPU service; Olivia is not required.
+
+For **L-BFGS inversion**, add `inputs/observations.h5`, edit `inversion.toml` to match the
 same atmosphere, wavelength grid and Gaussian PSF, then set controls,
 bounds and a positive `solver.max_iterations`. Observations are in `[outputs] intensity_units` divided by the region `normalization`, and need `intensity`
 and positive `sigma` with `(time,Stokes,wavelength,y,x)`, `wavelength_weights`

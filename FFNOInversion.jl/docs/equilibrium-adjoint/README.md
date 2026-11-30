@@ -5,6 +5,17 @@ HSEMHS #16, WittBifrostEOS #1; status at the end). The HSEMHS side is in HSEMHS 
 (`docs/physics/common/adjoint.tex`, `docs/technical/common/adjoint.tex`); this file covers what changed here. The sections
 "Today" and "Change" are the plan as written before the implementation.
 
+## Analytic LM extension (30 November 2026)
+
+The recorded column-HSE solve now supplies an analytic forward tangent as well as its
+adjoint, through HSEMHS's tangent API. The [matrix-free LM path](../matrix-free-lm.md)
+uses both to apply the full coupled residual Jacobian and transpose, including pressure
+alignment and moving heights, without finite differences. Current Krylov support covers
+log-tau and column-mass column HSE; native-z and MHS equilibrium tangents remain excluded.
+Dense analytic LM uses adjoint rows and has separate memory/control limits.
+The [Hyades/Eagle7 guide](../hyades-batched-lm.md) covers the batched FFNO derivative service.
+The historical plan and its original validation below are retained for context.
+
 ## Today
 
 `objective_gradient!(::HybridAdjointObjectiveGradient, …)` (`src/ProductionGradients.jl`) assembles the gradient with

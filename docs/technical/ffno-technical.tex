@@ -1,6 +1,6 @@
 \input{../preamble.tex}
 \begin{document}
-\doctitle{FFNOML: technical reference}{Implementation of the Python training and inference code, the GPU service and the FFNOInversion.jl synthesis and inversion package. Written from the source at commit \code{3cb9c14} on \code{main}, 4 November 2026; the configuration, network, training and inference sections updated on 23 November 2026 for the final model (zaug) on branch \code{level-fractions-capacity}; the dependencies, equilibrium adjoint, population mesh, batched service and cluster sections updated on 25 November 2026 (branch \code{adaptive-population-mesh}); the controls, regularization, gradient, optimizer, configuration and cluster sections updated on 30 November 2026 for the STiC node model, the cubic mesh interpolation, non-finite trials, the regularization defaults, the patience rule and the diagonal Gauss-Newton preconditioner (\code{main} at \code{88d37d3}). The physics is in \code{docs/physics/ffno-physics.pdf}.}
+\doctitle{FFNOML: technical reference}{Implementation of the Python training and inference code, the GPU service and the FFNOInversion.jl synthesis and inversion package. Written from the source at commit \code{3cb9c14} on \code{main}, 4 November 2026; the configuration, network, training and inference sections updated on 23 November 2026 for the final model (zaug) on branch \code{level-fractions-capacity}; the dependencies, equilibrium adjoint, population mesh, batched service and cluster sections updated on 25 November 2026 (branch \code{adaptive-population-mesh}); the controls, regularization, gradient, optimizer, configuration and cluster sections updated on 30 November 2026 for the STiC node model, the cubic mesh interpolation, non-finite trials, the regularization defaults, the patience rule and the diagonal Gauss-Newton preconditioner (\code{main} at \code{88d37d3}). Also updated on 30 November 2026 for analytic dense/Krylov LM and batched inversion derivatives. The physics is in \code{docs/physics/ffno-physics.pdf}.}
 
 \tableofcontents
 
@@ -351,8 +351,10 @@ Variable&Effect\\\midrule
 \end{tabularx}
 \end{table}
 
-\subsection{Batched forward service}
-\code{ffno_batched_service.py} with \code{ffno_batched_backend.py} speaks the same protocol from one process without torchrun, for forward runs on GPUs too small for a cube's activations: hidden states in host RAM, batches through the visible GPUs (kernel-1 layers anywhere, 2D FFTs by plane, the vertical branch by column, GroupNorm by streaming statistics), a batch that runs out of memory split and retried. VJP and JVP are refused. Launcher \code{scripts/ffno_batched_service_local.sh}; \code{CUDA_VISIBLE_DEVICES} picks the GPUs, or \code{FFNO_BATCHED_DEVICES} names torch devices (\code{cpu}, \code{cuda:0}, \dots), one model replica per distinct device. FFNOInversion requires a service of at least two ranks, so one device is named twice (\code{cpu,cpu}). CPU and GPU give the same spectra on FAL-C.
+\subsection{Batched AD service}
+\code{ffno_batched_service.py}, \code{ffno_batched_backend.py} and \code{ffno_batched_derivatives.py} speak the service protocol from one process without torchrun. The backend advertises \code{BATCHED_AD} and supplies prediction, analytic JVP, VJP and memory reporting for both LM and L-BFGS inversion. Hidden states remain in host RAM while kernel-1 layers, horizontal FFT planes, vertical columns and pointwise layers pass through the selected GPUs in batches. GroupNorm uses global streaming moments and their derivatives, preserving the full-domain operator. OOM retries subdivide batches without splitting horizontal FFT planes. One GPU or CPU device is sufficient; the two-rank minimum applies to the FSDP route, not batched AD. The launcher is \code{scripts/ffno_batched_service_local.sh}; \code{CUDA_VISIBLE_DEVICES} or \code{FFNO_BATCHED_DEVICES} selects devices.
+
+JVP carries primal/tangent fields; VJP saves block boundaries, recomputes one block and reverses batch-local AD graphs. \code{FFNO_BATCHED_CHECKPOINT_DIR} offloads block boundaries to sufficiently large GPU-host scratch; live block states and cotangents still require host RAM. At width 96, depth 452 and $252^2$ pixels one float32 hidden field occupies about 10.27\,GiB, and reverse mode may require hundreds of GiB. Forward prediction measurements are not inversion memory estimates. GPU JVP critical sections are serialized because PyTorch forward-AD levels are process-wide; additional GPUs need not accelerate them. Older \code{BATCHED_FORWARD} services cannot run analytic LM.
 
 \section{FFNOInversion.jl: structure}
 
@@ -550,7 +552,7 @@ Vertical slots, in order: \code{temperature, vlos, vturb, B, inc, azi, pgas_boun
 \item \code{distributed_regularization_vjp!} (analytic, with the transpose of the halo exchange) and \code{equilibrium_vjp!} (the HSEMHS adjoint) before the control accumulation: the cotangents of the derived fields pulled back to $T$ and $\mathbf B$ at a cost independent of the number of controls. \code{HybridAdjointObjectiveGradient(equilibrium = :finite_difference)} keeps the earlier route (\code{_force_regularization_vjp!}: centred differences per scaled coordinate, two equilibrium solves each, \code{force_balance_step} $10^{-4}$) as a check, and a backend without an adjoint uses it. \code{test/equilibrium_adjoint.jl}: the regularization gradient against differences $<10^{-7}$; the equilibrium VJP for column-hse-ltau, -logm, -z $<10^{-6}$; the objective gradient against the finite-difference route $2\times10^{-10}$.
 \end{enumerate}
 
-Opacity pullbacks: Muspel by a centred difference in eight quantities ($T,\nel,\vlos,n_{\rm H\,I},n_{\rm p},n_u,n_l,\vturb$) at each cell against the cotangents, in \code{_cell_pairing}; continuum by local relative differences, including EOS hydrogen derivatives in $T$ and $P$; Wittmann by \code{_local_wittmann_vjp!}, perturbing one level at a time, since the kernels are opaque C++.
+Opacity pullbacks for the production Muspel H/Ca path now use analytic/forward-AD local primitives for line profiles, continuum and hydrogen EOS quantities, shared with the corresponding tangents. The native WittBifrostEOS derivative library is built on the executing CPU using \code{CXX}. The opaque production Kurucz LTE opacity path retains its numerical pullback for existing L-BFGS use and is rejected by analytic LM. No production LM Jacobian row or product may fall back to finite differences.
 
 \textbf{Curvature probes.} \code{objective_gradient!(...; probe = k)} replaces step 1 by $\bar I_{\rm out}=w\,z_k/\sigma$, $z_k$ Rademacher over the data (\code{probe_signs}: SplitMix64 of probe, rank and index), and skips the regularization: the result is $J^{\mathsf T}z_k$ of the weighted residuals, for the preconditioner. \code{FiniteDifferenceObjectiveGradient} supports the same probe as its check.
 
@@ -559,7 +561,10 @@ A given atmosphere has no adjoint: the continuum VJP throws. Checks: \code{Finit
 \subsection{Column response}
 \code{scripts/column_response.jl} gives $R_v(\lambda,k;x,y)=\partial I/\partial v(k)$ with populations and hydrostatic structure fixed, one adjoint per wavelength. \code{scripts/ffno_population_tangents.jl} obtains $\dot n(k,x,y;k_0)=\sum_{x',y'}\partial n(k,x,y)/\partial T(k_0,x',y')$ by one JVP per depth seeded in every column; this is 55\,GB for H on $504^2$. With \code{--population-tangents}, \code{column_response.jl} adds the population response.
 
-\section{Optimizer}
+\section{Optimizers}
+Select \code{[solver] method = "lbfgs"} (default) or \code{method = "lm"}. Both update one global atmosphere.
+
+\subsection{L-BFGS}
 \code{lbfgs_invert!}, in scaled coordinates. Rank 0 forms directions and decides; all ranks evaluate.
 \begin{enumerate}
 \item Projected gradient: components pushing outward at an active bound are zeroed. Stop if its $\infty$-norm $\le$ \code{gradient_tolerance}.
@@ -579,6 +584,34 @@ The direction uses Bertsekas' $\epsilon$-active set: parameters within $\epsilon
 \end{itemize}
 \code{preconditioner = adaptive} starts without $D$ and escalates when the run stalls (the patience stop, or a line search failing along the gradient): none $\to$ node $\to$ parameter; a stall at parameter ends the run. Each switch clears the history; the stage is written to \code{checkpoint_path} plus \code{.preconditioner} and read back on resume. The log shows each probe's error and \code{log10 curvature per node}. On FALC the curvatures spanned more than three decades (photospheric $T$ at $\log\tau=-1$: $10^{3.4}$; most chromospheric nodes, velocities and vturb $\le10^{-0.2}$). Measured: FALC joint H$\alpha$ + Ca\,8542 data $\chi^2$ 1.30 at iteration 115 against 2.42 at the plain run's end; a 21$\times$21 Bifrost crop with the preconditioner on from the start was behind plain L-BFGS (34.0 against 25.0 at iteration 110).
 A rejected trial leaves mutable workspaces at that trial, so they are re-established before continuing. \code{write_lbfgs_diagnostics} writes the iteration record.
+
+\subsection{Analytic Levenberg--Marquardt}
+Let $r$ contain the weighted data residuals (including active-sample normalization) and each individual normalized regularization residual; $\Phi=\|r\|^2$. Write $J_r=\partial r/\partial x$ in scaled controls. Set \code{jacobian = "analytic"}. No finite differences are used. The \code{dense} backend builds coupled adjoint rows on root; \code{maximum_parameters} (default 256) and \code{maximum_jacobian_bytes} (default $10^9$) guard the allocation. It is a small-problem reference, not a full-map method. \code{linear_solver = "auto"} chooses dense at or below the control limit and Krylov above it.
+
+For maps, \code{linear_solver = "krylov"} applies the complete $J_r v$ and $J_r^{\mathsf T}w$ through controls, recorded HSEMHS tangents/adjoints, moving mesh heights, FFNO, synthesis and observation transforms. Preconditioned CG solves
+\[
+(2J_r^{\mathsf T}J_r+\lambda D)\,\delta=-2J_r^{\mathsf T}r
+\]
+on the free-control subspace, without storing $J_r$ or the normal matrix. \code{curvature_probes} estimates the full residual Gram diagonal, including regularization; zero uses identity scaling. Rank-local residual products reduce over MPI, while replicated control dot products are counted once. A global scaled step cap and box projection precede one actual/predicted \emph{total} decrease test; columns are never accepted independently. Rejected trials restore the accepted-state tape before further products.
+
+\begin{lstlisting}
+[solver]
+method = "lm"
+jacobian = "analytic"
+linear_solver = "krylov"
+max_iterations = 40
+cg_max_iterations = 20
+cg_relative_tolerance = 0.1
+curvature_probes = 2
+initial_damping = 0.01
+maximum_scaled_step = 1.0
+checkpoint_path = "outputs/lm.checkpoint"
+resume = false
+\end{lstlisting}
+
+Krylov currently supports column HSE on log tau and log column mass, with a fixed population mesh (cubic interpolation recommended). Native-$z$ and MHS equilibrium tangents and native-$z$ inclined footprints are excluded. Both analytic LM backends reject adaptive meshes and opaque production Kurucz opacity kernels. The portable \code{examples/inversion_run/inversion_lm.toml} explicitly selects LTE EOS and H/Ca regions. The two \code{configs/bifrost_252*matrix_free_lm.toml} cases have ten nodes in each of $T,v_x,v_y,v_z,v_{\rm turb}$ at every pixel: 3,175,200 controls. These settings do not establish physical identifiability or convergence.
+
+Logs distinguish data, regularization and total objective, damping trials/acceptance, CG residuals and JVP/adjoint/full-forward counts. A CG iteration limit can still give a globally accepted truncated step; it is not convergence. Only the projected-gradient tolerance marks convergence. Work limits, objective patience and soft stops terminate without that claim. LM checkpoints preserve accepted controls, damping and backend; they cannot be interchanged with L-BFGS or a different LM backend. \code{--finish} reconstructs outputs without further fitting.
 
 \subsection{Checkpoints}
 \code{checkpoint!} serializes atomically. A file is bound to the capability manifest, layout signature, control mapping (configuration, baseline atmosphere checksum, node initialization, correction representation), and history length. An incompatible one is refused. Restart works across MPI and thread layouts, because only replicated controls and history are stored.
@@ -618,6 +651,11 @@ Environment variable&Effect\\\midrule
 \end{table}
 
 \section{Running}
+
+\subsection{Hyades CPU MPI with Eagle7 batched AD}
+The checked-in \code{scripts/run_hyades_batched_lm.jl} accepts a config and model factory, validates Hyades2--21 CPU workers and Eagle7 service host, and uses the project's MPI launcher. Set \code{FFNO_CPU_HOSTS}, \code{FFNO_CPU_RANKS_PER_HOST}, \code{FFNO_CPU_THREADS} and \code{FFNO_JULIA}; enable \code{[parallel]} and keep \code{threads_per_rank}, if specified, consistent. Choose available cores and GPUs, shared asset/repository/executable paths, a free service port and a reachable \code{FFNO_GPU_CONTROL_HOST}. Each CPU worker loads \code{~/loadgcc.sh}; the remote GPU service loads \code{~/loadnvidia.sh}. Rank zero alone contacts the persistent GPU service. The detailed recipe is \code{FFNOInversion.jl/docs/hyades-batched-lm.md}; it requires no Olivia allocation.
+
+A real joint H/Ca $21^2$ integration check used eight MPI ranks with sixteen threads each and two T4 GPUs. One global step reduced total objective 369.1795 to 254.9400 (data 254.3733, regularization 0.5667); the one-iteration budget ended without convergence. Full-map manufactured storage tests and small physical fits are separate from a converged physical $252^2$ inversion. See \code{FFNOInversion.jl/docs/reports/matrix-free-lm-validation-2026-11-30.md}.
 
 \subsection{Python}
 \begin{lstlisting}
@@ -705,5 +743,5 @@ These come from reading the source. Unless a measurement is mentioned, they have
 \end{longtable}
 
 \section{Limits}
-Stokes $I$ and non-PRD only. \code{model = "mhs"} rejected until HSEMHS-integration Phase 4. Equilibrium derivatives by the HSEMHS adjoint (column modes exact for the solver's discrete choices; one-sided at EOS-table slope breaks). FFNO lines limited to \Halpha{} and Ca\,\textsc{ii} 854.2\,nm. The service needs NVIDIA GPUs and at least two GPU ranks. One viewing angle per run. No calibrated uncertainty. Every labelled snapshot has been used in development, so there is no pristine test set.
+Stokes $I$ and non-PRD only. \code{model = "mhs"} rejected until HSEMHS-integration Phase 4. Equilibrium derivatives by the HSEMHS adjoint (column modes exact for the solver's discrete choices; one-sided at EOS-table slope breaks). FFNO lines limited to \Halpha{} and Ca\,\textsc{ii} 854.2\,nm. The FSDP service needs NVIDIA GPUs and at least two GPU ranks; batched AD supports one GPU or more, or CPU, with substantial host-memory requirements. One viewing angle per run. No calibrated uncertainty. Every labelled snapshot has been used in development, so there is no pristine test set.
 \end{document}
