@@ -168,6 +168,9 @@ Regression evidence added for this route:
   `88d37d3`: stale atomic-training checkpoint tests, missing `compute_line_source_function_batched` and
   `ZScaleBucketBatchSampler`, and the forced-expand validation-baseline assertion. No new
   failure was introduced by the batched derivative changes; these unrelated failures remain.
+- The login submission preflight explicitly calls `Pkg.instantiate` with `allow_build=false`;
+  native package build hooks remain inside the allocated accelerator initializer. The focused
+  environment/submission regressions pass 86 checks after this guard was added.
 
 Launch instructions and memory estimates are in [hyades-batched-lm.md](../hyades-batched-lm.md).
 
@@ -189,6 +192,8 @@ No completed real 252 × 252 solar inversion has been established by this valida
 must measure physical-data progress, peak CPU/GPU memory and communication at fixed GPU
 topology. All scientific validation above ran on Hyades/Eagle7. Subsequent explicit user approval
 authorized preparation and submission of one H-alpha-only Olivia LM run; login preparation
-accesses are logged. Submission remains gated on the touched packages' full regression suites.
+accesses are logged. The user subsequently required passing regressions and their own merge
+before submission. No unmerged checkout will be deployed. An additional local full-map pilot
+was cancelled before its first LM iteration when this workflow was clarified.
 Access or execution there requires explicit approval recorded before access in
 `/mn/stornext/d9/data/harshm/ffnoml_data/analysis/olivia_actions.md`, with each access logged.

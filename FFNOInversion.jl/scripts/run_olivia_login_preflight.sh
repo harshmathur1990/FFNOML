@@ -47,7 +47,9 @@ echo "Preflight Julia depot: ${JULIA_DEPOT_PATH}"
 echo "Ensuring login-node preflight dependencies are installed..."
 "${julia_executable}" --project="${preflight_project}" --startup-file=no -e '
 using Pkg
-Pkg.instantiate(; allow_autoprecomp=false)
+# Metadata validation loads Julia sources only. Native EOS build hooks belong
+# to initialize_olivia_environment.sh inside the accelerator allocation.
+Pkg.instantiate(; allow_build=false, allow_autoprecomp=false)
 '
 exec "${julia_executable}" --project="${preflight_project}" --startup-file=no \
   "${preflight_script}" "$@"
