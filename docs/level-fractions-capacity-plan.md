@@ -1,6 +1,6 @@
 # FFNO level fractions, cbh24 data and capacity: plan
 
-Written 2026-11-13, updated 2026-11-16. Living copy: https://claude.ai/artifact/5qMZnySRnLHVWUqSubHykT
+Written 2026-11-13, updated 2026-11-16.
 
 **Outcome (2026-11-23).** The plan has ended in the final model, **zaug**, for H and Ca II: the level-fraction head,
 width 96, the height operator (`vertical_operator`, l004p settings), lam_total 0.3, trained without height augmentation

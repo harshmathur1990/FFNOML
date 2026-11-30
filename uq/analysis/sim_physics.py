@@ -1,4 +1,4 @@
-"""Simulation-physics diagnostics for the ch024031/helium offsets (step 3 of claude-next-steps-uq)."""
+"""Simulation-physics diagnostics for the ch024031/helium offsets (step 3 of next-steps-uq)."""
 import sys
 import numpy as np
 from helita.sim.multi3d import Multi3dOut

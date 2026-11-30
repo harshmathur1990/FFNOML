@@ -1,4 +1,4 @@
-# Implementation brief for Claude: native z inversions and HSEMHS integration
+# Implementation brief: native z inversions and HSEMHS integration
 
 ## Objective and scope
 
@@ -205,4 +205,4 @@ Required meaningful validation:
 - Exercise EOS out-of-envelope states, nonconvergence, rejected line-search trials, restored caches, and restart equivalence.
 - Complete end-to-end forward and short inversion runs for all four modes. Run the existing MPI/GPU-service regression checks affected by the new phase integration.
 
-Final Claude handoff should list actual changes in each repository, dependency revisions, runnable commands and example TOMLs, checks executed and results, measured reconstruction/gradient costs, and any remaining limits. Do not mark native z support complete while any active scientific path still interprets native height as logtau.
+The final handoff should list actual changes in each repository, dependency revisions, runnable commands and example TOMLs, checks executed and results, measured reconstruction/gradient costs, and any remaining limits. Do not mark native z support complete while any active scientific path still interprets native height as logtau.

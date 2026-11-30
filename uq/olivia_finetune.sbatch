@@ -1,5 +1,5 @@
 #!/bin/bash
-# Full fine-tuning branch of the controlled experiment (claude-next-steps-uq step 4) on Olivia GH200.
+# Full fine-tuning branch of the controlled experiment (next-steps-uq step 4) on Olivia GH200.
 # Not submitted automatically. Before submitting:
 #   1. sync the uq-calibration branch to the Olivia checkout and copy the branch run dir
 #      uq/retrain/<ATOM>_<BRANCH>/ (manifest, production checkpoint) plus uq/retrain/data/*.hdf5;

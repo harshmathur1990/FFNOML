@@ -1,4 +1,4 @@
-"""Set up one branch of the controlled fine-tuning experiment (claude-next-steps-uq step 4).
+"""Set up one branch of the controlled fine-tuning experiment (next-steps-uq step 4).
 
 A branch is a run directory for `FFNOML_RUN_DIR=<dir> torchrun pipeline.py --train --resume --bestpath`:
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Controlled fine-tuning experiment (claude-next-steps-uq step 4/5) on eagle7. Usage: bash uq/retrain_run.sh ATOM E
+# Controlled fine-tuning experiment (next-steps-uq step 4/5) on eagle7. Usage: bash uq/retrain_run.sh ATOM E
 # Branch dirs come from scripts/uq_retrain_setup.py. A trains round(1.2 E) epochs (805 patches/epoch),
 # B and C train E epochs (966 patches/epoch), so optimizer steps match. Checkpoint selection is the
 # pipeline's best validation loss on the fixed VAL_SPLIT; evaluation snapshots never enter training,

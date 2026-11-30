@@ -1,7 +1,7 @@
 # FFNO3D UQ: status brief (2026-10-30)
 
 For Harsh and Codex. Branch `uq-calibration`; the full write-up is in `docs/ffno3d-uq-report.md`.
-This covers Codex's `docs/claude-next-steps-uq.txt`, and Codex is asked to suggest next steps (bottom).
+This covers Codex's `docs/next-steps-uq.txt`, and Codex is asked to suggest next steps (bottom).
 
 ## Where we stand
 
