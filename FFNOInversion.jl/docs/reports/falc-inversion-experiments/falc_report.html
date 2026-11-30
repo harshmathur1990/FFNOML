@@ -1,0 +1,192 @@
+<title>FALC Inversion Experiments</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&family=Public+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column (~68ch) for the argument; figures and tables break out to a wider measure. */
+:root {
+  --bg: #f6f7f9; --surface: #ffffff; --fg: #1b2430; --muted: #5b6676; --rule: #d9dee6;
+  --accent: #1d5f8a; --good: #1f7a4d; --bad: #a23b2c; --chip: #e8eef5;
+  --display: "Newsreader", "Georgia", serif;
+  --body: "Public Sans", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #11161d; --surface: #18202a; --fg: #e4e9f0; --muted: #9aa6b6; --rule: #2c3644;
+  --accent: #7fb6dd; --good: #6cc59a; --bad: #e88f80; --chip: #223040; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #11161d; --surface: #18202a; --fg: #e4e9f0; --muted: #9aa6b6; --rule: #2c3644;
+  --accent: #7fb6dd; --good: #6cc59a; --bad: #e88f80; --chip: #223040; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font: 16px/1.6 var(--body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 40px 64px; }
+main { max-width: 1080px; margin: 0 auto; display: grid; gap: 40px; }
+.prose { max-width: 68ch; display: grid; gap: 14px; min-width: 0; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: clamp(2rem, 4vw, 2.75rem); }
+h2 { font-size: 1.6rem; padding-top: 8px; border-top: 1px solid var(--rule); }
+h3 { font-size: 1.2rem; }
+p, ul, ol { margin: 0; }
+ul, ol { padding-left: 1.3em; display: grid; gap: 6px; }
+.eyebrow { font: 500 0.78rem/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 1.12rem; color: var(--fg); }
+.meta { color: var(--muted); font-size: 0.92rem; }
+code, .num { font-family: var(--mono); font-size: 0.88em; }
+.num { font-variant-numeric: tabular-nums; }
+section { display: grid; gap: 18px; min-width: 0; }
+.verdicts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.verdict { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 16px; display: grid; gap: 8px; align-content: start; }
+.verdict h3 { font-size: 1.05rem; }
+.verdict .score { font: 500 1.35rem/1.2 var(--mono); font-variant-numeric: tabular-nums; }
+.verdict p { color: var(--muted); font-size: 0.93rem; }
+.tag { display: inline-block; font: 500 0.72rem/1 var(--mono); letter-spacing: 0.04em; text-transform: uppercase; padding: 5px 7px; border-radius: 4px; background: var(--chip); color: var(--fg); justify-self: start; }
+.tag.good { color: var(--good); } .tag.bad { color: var(--bad); }
+figure { margin: 0; display: grid; gap: 10px; min-width: 0; }
+figure .frame { background: #ffffff; border: 1px solid var(--rule); border-radius: 6px; padding: 8px; overflow-x: auto; }
+figure img { display: block; width: 100%; min-width: 640px; height: auto; }
+figcaption { color: var(--muted); font-size: 0.92rem; max-width: 80ch; }
+.table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
+th, td { padding: 8px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+th { font: 500 0.75rem/1.3 var(--mono); letter-spacing: 0.03em; text-transform: uppercase; color: var(--muted); background: var(--chip); }
+td { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; font-family: var(--body); }
+tr:last-child td { border-bottom: 0; }
+td.ok { color: var(--good); } td.off { color: var(--bad); }
+tr.best td { font-weight: 600; }
+.note { border-left: 3px solid var(--accent); padding: 4px 0 4px 14px; color: var(--fg); }
+a { color: var(--accent); }
+@media (max-width: 520px) { body { font-size: 15px; } h2 { font-size: 1.35rem; } }
+</style>
+
+<main>
+  <header class="prose">
+    <span class="eyebrow">FFNOInversion · FALC test · 28–30 Nov 2026</span>
+    <h1>FALC inversion experiments</h1>
+    <p class="lede">Can the FFNO-based inversion recover a known atmosphere? We synthesized Hα and Ca II 8542 from FALC with RH, then inverted those profiles on eagle7 from a cool FALC start. This page collects what we tried, what each line combination recovers, and what regularization did.</p>
+    <p class="meta">Setup: one control column on a 5 × 5 grid, σ = 5×10⁻³ in normalized units, STiC-style value nodes with Hermite interpolation, fixed population mesh with cubic column↔mesh interpolation, L-BFGS with the ε-active set. Unless stated otherwise: 10 nodes per variable at log τ₅₀₀ = −8, −7, −6, −5, −4, −3, −2, −1, 0, 1.5 for T, v<sub>x</sub>, v<sub>y</sub>, v<sub>z</sub>, v<sub>turb</sub>, and all vertical regularization terms <code>[4, 1, 3, 0, 0, 0, 1]</code>.</p>
+  </header>
+
+  <section>
+    <h2>Short answer</h2>
+    <div class="verdicts">
+      <div class="verdict">
+        <span class="tag bad">Hα alone</span>
+        <h3>Fits the line, misses the atmosphere</h3>
+        <div class="score">χ² 0.13–3.0 · T rms 660–1600 K</div>
+        <p>Every Hα-only run fits RH to within a few σ, yet the temperature is 1–3 kK off somewhere between log τ −6 and −1. No regularization strength fixes it.</p>
+      </div>
+      <div class="verdict">
+        <span class="tag bad">Ca 8542 alone</span>
+        <h3>Good photosphere, wrong chromosphere</h3>
+        <div class="score">χ² 5.4 · T rms 2230 K</div>
+        <p>Recovers log τ −3 … 0 to within about 300 K, but puts the transition region at log τ ≈ −4.7 (+9 kK at −5) and cannot fit the core peaks.</p>
+      </div>
+      <div class="verdict">
+        <span class="tag good">Hα + Ca 8542</span>
+        <h3>Recovers FALC from −5 to 0</h3>
+        <div class="score">T rms 83 K · Ca χ² 0.41</div>
+        <p>The joint fit holds T within about 250 K at every level from log τ −5 to 0. With the Hα core weighted ×3 it reaches 79 K rms and fits both lines (Hα 0.54, Ca 1.25).</p>
+      </div>
+    </div>
+    <p class="note">The two lines constrain different heights and break each other's degeneracies. Regularization alone did not do that: it shapes the solution (velocities, smoothness) but did not move any Hα-only run toward FALC.</p>
+  </section>
+
+  <section>
+    <h2>All runs</h2>
+    <p class="prose meta">χ² is the mean over wavelength points of ((fit − RH)/σ)², recomputed from each run's synthesis. "Hα core" is 6562.80 ± 0.5 Å. ΔT is inverted minus FALC; rms ΔT is over log τ −5 … 0. Green: within ±200 K; red: worse than ±1000 K.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Run</th><th>Nodes</th><th>Reg.</th><th>Iter.</th><th>Stop</th><th>χ² Hα</th><th>χ² Hα core</th><th>χ² Ca</th><th>rms ΔT</th><th>ΔT −6</th><th>ΔT −5</th><th>ΔT −4</th><th>ΔT −3</th><th>ΔT −2</th><th>ΔT −1</th><th>ΔT 0</th><th>v<sub>turb</sub> −5</th></tr></thead>
+        <tbody>
+          <tr><td>Hα, 6 nodes</td><td>6/6/4</td><td>0</td><td>79</td><td>line search</td><td>2.96</td><td>3.94</td><td>–</td><td>1599</td><td class="off">−1844</td><td class="off">−1693</td><td class="off">−2050</td><td class="off">−1952</td><td>−949</td><td class="off">+1630</td><td class="ok">−82</td><td>1.04</td></tr>
+          <tr><td>Hα</td><td>10</td><td>0</td><td>54</td><td>line search</td><td>0.125</td><td>0.35</td><td>–</td><td>658</td><td class="off">−3087</td><td class="off">−1521</td><td>+674</td><td>+633</td><td>−961</td><td>+974</td><td>−431</td><td>1.02</td></tr>
+          <tr><td>Hα</td><td>10</td><td>0.01</td><td>48</td><td>tolerance</td><td>0.265</td><td>0.63</td><td>–</td><td>915</td><td class="off">−2107</td><td class="off">−3109</td><td>+535</td><td>+580</td><td>−426</td><td class="off">+1066</td><td>−473</td><td>1.14</td></tr>
+          <tr><td>Hα</td><td>10</td><td>0.1</td><td>152</td><td>tolerance</td><td>0.829</td><td>2.24</td><td>–</td><td>1605</td><td class="off">+7137</td><td class="off">−1943</td><td class="off">−2050</td><td class="off">−1860</td><td class="off">−1814</td><td class="off">+1034</td><td>−307</td><td>1.20</td></tr>
+          <tr><td>Hα</td><td>10</td><td>1</td><td>62</td><td>tolerance</td><td>3.00</td><td>7.61</td><td>–</td><td>1254</td><td class="off">+5121</td><td>−266</td><td class="off">−1503</td><td class="off">−1941</td><td>−893</td><td class="off">+1269</td><td>−308</td><td>0.00</td></tr>
+          <tr><td>Ca 8542</td><td>10</td><td>0.1</td><td>113</td><td>tolerance</td><td>–</td><td>–</td><td>5.39</td><td>2227</td><td class="off">+14961</td><td class="off">+8986</td><td>−618</td><td>+450</td><td class="ok">−151</td><td class="ok">+14</td><td>−289</td><td>2.46</td></tr>
+          <tr><td>Hα + Ca</td><td>10</td><td>0.1</td><td>122</td><td>tolerance</td><td>4.43</td><td>10.9</td><td>0.41</td><td>83</td><td class="off">+8779</td><td>+265</td><td>−201</td><td class="ok">+58</td><td class="ok">+5</td><td class="ok">−44</td><td class="ok">+40</td><td>3.20</td></tr>
+          <tr class="best"><td>Hα + Ca, Hα core ×3</td><td>10</td><td>0.1</td><td>224</td><td>tolerance</td><td>0.539</td><td>1.31</td><td>1.25</td><td>79</td><td class="off">+7477</td><td class="ok">−102</td><td class="ok">+18</td><td class="ok">+104</td><td class="ok">−23</td><td class="ok">−14</td><td class="ok">−25</td><td>3.11</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="prose meta">FALC's own v<sub>turb</sub> is about 5 km/s at log τ −5. "line search" = stopped on a failed line search; "tolerance" = Δχ² below 10⁻⁵·max(χ², 1) (10⁻³ for the 0.01 and 1 runs). Every run started from <code>start_cool.h5</code>.</p>
+  </section>
+
+  <section>
+    <h2>1 · Which lines</h2>
+    <figure>
+      <div class="frame"><img src="fig3_lines.png" alt="Temperature, microturbulence and vertical velocity against log tau for Hα alone, Ca 8542 alone, both lines, and both with the Hα core weighted three times, all at regularization 0.1, with the Hα and Ca profiles and residuals and the convergence histories."></div>
+      <figcaption>Regularization 0.1 and 10 nodes throughout; grey is FALC and the RH profiles. Bottom right: data χ² (solid) and regularization (dashed) per accepted iteration.</figcaption>
+    </figure>
+    <figure>
+      <div class="frame"><img src="fig4_temperature_error.png" alt="Inverted minus FALC temperature against log tau for five runs; the joint runs stay inside the ±200 K band from log tau −5 to 0."></div>
+      <figcaption>Temperature error against depth. The grey band is ±200 K.</figcaption>
+    </figure>
+    <div class="prose">
+      <h3>Hα alone</h3>
+      <p>At regularization 0.1 Hα fits RH to χ² 0.83, but the atmosphere has a 2 kK-too-cold plateau from log τ −5 to −2, a +1 kK bump at −1, and its transition region at −5.5. The Hα core is formed over a wide height range and the line responds to the combination of temperature and density along it, so a colder middle chromosphere and a hotter photosphere can produce the same profile.</p>
+      <h3>Ca II 8542 alone</h3>
+      <p>Ca anchors the photosphere and lower chromosphere: from log τ −3 to 0 the error is under about 300 K, and −2 to −1 is within 150 K. Above that it fails. The run builds its transition region at log τ ≈ −4.7, digs a cold pit to 3900 K at −4 under it, and cannot reproduce the two small emission peaks in the 8542 core (χ² 5.4). This matches the earlier 6-node Ca test (photosphere within ~100 K, chromosphere +3.5–5.5 kK at −5).</p>
+      <h3>Both lines</h3>
+      <p>Together the lines pin T from log τ −5 to 0 to within 265 K (rms 83 K), including the 4500 K minimum. Hα also helps Ca: the joint fit reproduces the 8542 core peaks and reaches Ca χ² 0.41, better than Ca alone (5.4). Hα constrains the upper chromosphere that Ca alone gets wrong, and Ca constrains the photosphere that Hα alone trades away.</p>
+      <h3>Weighting the Hα core</h3>
+      <p>In the joint fit the Hα core was left too shallow (core χ² 10.9). Weighting 6562.80 ± 0.5 Å by 3 (×9 in χ²) brought the core to 1.3 and the whole line to 0.54, at a modest cost in Ca (0.41 → 1.25). Temperature improved slightly (rms 79 K; every level from −5 to 0 within about 100 K) and the minimum became flat at FALC's value.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>2 · Regularization</h2>
+    <figure>
+      <div class="frame"><img src="fig2_ha_regularization.png" alt="Hα-only inversions at regularization 0, 0.01, 0.1 and 1: temperature, microturbulence and vertical velocity against log tau, the Hα profile and residuals, and convergence histories."></div>
+      <figcaption>Hα alone at regularize = 0, 0.01, 0.1 and 1, same nodes and start.</figcaption>
+    </figure>
+    <div class="prose">
+      <ul>
+        <li><strong>It does not cure the Hα degeneracy.</strong> The temperature rms over log τ −5 … 0 goes 658 K (0), 915 K (0.01), 1605 K (0.1), 1254 K (1). Each strength finds a different smooth atmosphere that fits Hα, none of them FALC.</li>
+        <li><strong>It trades fit for smoothness, as intended.</strong> Data χ² rises from 0.13 (0) to 0.27, 0.83 and 3.0, and the Hα residual grows to ±4σ at regularize 1.</li>
+        <li><strong>It tames the velocities.</strong> At 0.01 v<sub>z</sub> swings to ±1.3 km/s around log τ −3 to −2; at 0.1 it stays within ±0.26 km/s.</li>
+        <li><strong>It removes the start's transition region.</strong> <code>start_cool.h5</code> has 53.6 kK at the −8 node, which made the initial regularization 676; every regularized run removed or moved that feature first.</li>
+        <li><strong>It biases v<sub>turb</sub> low.</strong> The v<sub>turb</sub> slot uses type 3 (deviation from zero), which pulls v<sub>turb</sub> toward 0. Combined with Hα's weak sensitivity, no run recovers FALC's 5–8 km/s above log τ −5, and the regularized runs reach 0.03–0.06 km/s at log τ −1, where FALC has about 1 km/s.</li>
+        <li>The joint runs all used regularize 0.1; a joint run without regularization was not done, so this test cannot say how much of the joint result depends on it.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>3 · Code changes that mattered</h2>
+    <figure>
+      <div class="frame"><img src="fig1_nodes.png" alt="Hα-only inversions with 6 and 10 nodes per variable, no regularization: atmospheres, profiles and convergence."></div>
+      <figcaption>Hα alone, no regularization: the earlier 6/6/4-node layout against 10 nodes for every variable.</figcaption>
+    </figure>
+    <div class="prose">
+      <ul>
+        <li><strong>10 nodes per variable.</strong> χ² went from 2.96 (6 nodes for T and v<sub>z</sub>, 4 for v<sub>turb</sub>) to 0.125, and the 2500 K floor at log τ −4 disappeared. The atmosphere is still not FALC with Hα alone, but the residual pattern is gone.</li>
+        <li><strong>Cubic column↔mesh interpolation.</strong> With linear interpolation the objective had a kink wherever a column point crossed a mesh height (found at mesh point 397 ↔ column point 63), which stalled L-BFGS. Natural cubic splines with an exact adjoint removed it.</li>
+        <li><strong>Fixed population mesh.</strong> The adaptive mesh, rebuilt for every trial, made the objective jump: the adjoint and finite-difference gradients agreed with cosine 0.20, against 0.999997 on the fixed mesh.</li>
+        <li><strong>ε-active set and the bound clamp.</strong> A node sitting a fraction of a kelvin above its bound blocked every step; treating near-bound nodes as active fixed it.</li>
+        <li><strong>Non-finite trials rejected.</strong> A trial atmosphere that produced NaN/Inf FFNO inputs crashed the first regularize 0.1 run; it is now an infeasible trial the line search backs away from (PR #75).</li>
+        <li><strong>Stopping rule.</strong> A relative tolerance of 10⁻³ stopped runs after one slow iteration (the first Hα reg 0.1 run quit at iteration 22 with χ² 146, and the first joint run quit at iteration 34). The runs above use 10⁻⁵, which is about Δχ² &lt; 10⁻³ at χ² ≈ 100.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>Caveats</h2>
+    <div class="prose">
+      <ul>
+        <li><strong>Forward model vs RH.</strong> Our forward model applied to FALC itself gives χ² ≈ 115 against RH in Hα and ≈ 108 in Ca. A fit near χ² 1 therefore needs an atmosphere that differs from FALC somewhere, which limits how closely any run can recover it.</li>
+        <li><strong>The transition region sits too low in every run</strong> (log τ ≈ −5.5 instead of −7.5, hence ΔT of +7 to +15 kK at −6). With nodes 1 dex apart, a FALC-sharp rise cannot be represented between −8 and −6.</li>
+        <li><strong>One column, one start.</strong> These are horizontally homogeneous 1-column tests from a single cool start; the Bifrost runs have 63 504 independent columns.</li>
+        <li><strong>Different start from the Bifrost runs.</strong> <code>start_cool.h5</code> keeps FALC's transition region inside the column (53.6 kK at the −8 node); the Bifrost FALC start is cut at log τ −8 (9.8 kK). The mesh adds a transition region and 1 MK corona above every column in both cases.</li>
+      </ul>
+    </div>
+  </section>
+
+  <section>
+    <h2>What this means for Bifrost</h2>
+    <div class="prose">
+      <p>Hα alone should not be expected to recover the Bifrost atmosphere, however well it fits. The joint Hα + Ca II 8542 inversion is the configuration that recovered FALC, and weighting the Hα core helps further. Three Bifrost runs (Hα, Ca 8542, joint; regularize 0.1, from FALC) are running on Olivia as jobs 3220517, 3220531 and 3220533. The Hα-only job already stopped at iteration 15 with χ² 84, which fits this picture.</p>
+      <p class="meta">Files: <code>ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/</code> — runs in <code>outputs/&lt;case&gt;/</code>, figures and <code>metrics.json</code> from <code>report_falc.py</code> in <code>figures/report/</code>.</p>
+    </div>
+  </section>
+</main>
