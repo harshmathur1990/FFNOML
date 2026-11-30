@@ -10,7 +10,7 @@ Derivatives (types 1 and 4) are taken with respect to the native vertical
 coordinate divided by a length scale, so the penalty does not depend on the
 coordinate's unit: `length_scale_dex` (default 1, the historical log-tau
 behaviour) on log10tau500 and log10m grids and `length_scale_m` on height grids, which has
-no default because metres and dex are not interchangeable.
+no default here because metres and dex are not interchangeable (a TOML run defaults it to 100 km, IO.jl).
 """
 struct VerticalRegularizationSpec{T<:AbstractFloat}
     types::NTuple{7,Int}

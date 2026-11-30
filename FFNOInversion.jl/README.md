@@ -180,7 +180,7 @@ from it:
 | Formal solution | optical depth integrated on the native log tau500 grid using chi500 | optical depth integrated on the native log m grid using rho, dτ = (χ/ρ) dm | optical depth integrated in geometric height |
 | Above and below the column | on the mesh: corona above, hydrostatic extension below ([Population mesh](#population-mesh)) | as log tau | as log tau |
 | Control nodes | `log_tau_nodes` | `log_m_nodes` | `z_nodes_m` |
-| Regularization length | `length_scale_dex` (default 1) | `length_scale_dex` (default 1) | `length_scale_m` (required for derivative types 1 and 4) |
+| Regularization length | `length_scale_dex` (default 1) | `length_scale_dex` (default 1) | `length_scale_m` (default 1e5 m = 100 km) |
 
 A native height axis is never treated as log tau, and a column-dependent derived log
 tau is never collapsed into one shared vector.
@@ -465,12 +465,12 @@ The PSF applies to forward runs too: set the FWHM values to 0 for unblurred spec
 | `horizontal_order` | 1 or 2 (derivative order of the horizontal penalty) |
 | `[regularization.vertical] types` | seven types for the slots `(Temp, Vlos, vturb, B, inc, azi, pgas_boundary)`: 0 none, 1 first derivative, 2 deviation from the depth mean, 3 deviation from zero, 4 second derivative (default `[4, 1, 3, 0, 0, 0, 1]`) |
 | `[regularization.vertical] regularize`, `weights` | global multiplier (default 0.1) and seven relative weights (default `[1, 1, 1, 0.1, 0.1, 0.1, 1]`) |
-| `[regularization.vertical] length_scale_dex` / `length_scale_m` | vertical length unit for derivatives |
+| `[regularization.vertical] length_scale_dex` / `length_scale_m` | vertical length unit for derivatives (defaults 1 dex / 1e5 m) |
 | `[regularization.horizontal]` | per-variable strengths (`temperature`, `vx`, `vy`, `vz`, ...) |
 | `[regularization.scales]` | per-variable scales the fields are divided by before penalizing |
 
 Without `[regularization]` an inversion is fully regularized with these defaults; set `regularize = 0.0`
-(or all types to 0) for none. On a z grid the default derivative types need `length_scale_m`.
+(or all types to 0) for none. On a z grid the derivatives are per `length_scale_m`, 100 km unless given.
 Temperature types 2 and 3 are normalized to 0. Regularization is evaluated on the
 full recovered atmosphere, independent of the chi-square weights (ADR-007).
 
@@ -494,7 +494,10 @@ Repeat `[[inversion.controls]]` for each inverted variable:
 ### `[solver]`
 
 `method = "lbfgs"` (default) is the production solver. Options: `max_iterations`,
-`history_length`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance`,
+`history_length`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance` (an accepted step that changes the
+objective by at most this times max(|objective|, 1) counts towards convergence), `objective_patience` (default 1: the
+run stops on `objective_tolerance` only after this many consecutive accepted iterations each meet it, so one slow
+iteration does not end it; a failed line search resets the count, a restart continues it from the checkpoint's history),
 `initial_step`, `backtracking_factor`, `armijo_coefficient`,
 `maximum_line_search_trials`, `maximum_forward_evaluations`, `curvature_tolerance`,
 `checkpoint_every`, `checkpoint_path`, `active_set_tolerance` (default 1e-3 in scaled units: a parameter this close to
