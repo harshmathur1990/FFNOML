@@ -114,6 +114,12 @@ linelist_file = "inputs/kurucz_6302.list"
 # nabla = 0.13                 # d ln T / d ln P of the deep extension (near-adiabatic convection zone)
 # corona_temperature_k = 1.0e6 # above a column's top: a corona in hydrostatic balance; 0 holds the top values
 # corona_transition_m = 2.4e5
+# For an inversion use the fixed mesh with cubic column <-> mesh interpolation: the adaptive mesh is rebuilt from every
+# trial atmosphere (the objective jumps and the gradient, which holds the mesh fixed, disagrees with finite differences),
+# and linear interpolation leaves kinks where L-BFGS stalls.
+[population.mesh]
+refinement = "fixed"
+interpolation = "cubic"
 
 [physics]
 redistribution = "non_prd"
@@ -164,6 +170,11 @@ vy = 1000.0
 vz = 1000.0
 
 [inversion]
+# STiC's node model (the defaults): the node values are the atmosphere, a monotone cubic Hermite in depth, constant beyond
+# the end nodes; the start atmosphere only gives the initial node values. node_model = "correction" adds linear
+# corrections to the start atmosphere instead. On FALC (RH H-alpha) 10 nodes per variable fitted where 6 did not.
+node_model = "value"
+node_interpolation = "hermite"
 
 [[inversion.controls]]
 variable = "temperature"
@@ -192,6 +203,15 @@ history_length = 10
 gradient_tolerance = 1.0e-6
 step_tolerance = 1.0e-10
 objective_tolerance = 1.0e-12
+# stop only after this many consecutive accepted iterations each change the objective by less than
+# objective_tolerance x max(objective, 1); with a looser tolerance (e.g. 1e-5) one slow iteration can otherwise end the run
+objective_patience = 1
+# a parameter this close to a bound (scaled units) with the gradient pushing it out is held there (epsilon-active set)
+active_set_tolerance = 1.0e-3
+# "adaptive": plain L-BFGS until it stalls, then the diagonal Gauss-Newton preconditioner per variable and node, then per
+# parameter (curvature probes, one forward model + adjoint each, drawn until the relative error <= preconditioner_tolerance).
+# Use with objective_patience = 1. "gauss_newton_diagonal" switches it on from the start; "none" is plain L-BFGS.
+preconditioner = "none"
 initial_step = 1.0
 backtracking_factor = 0.5
 armijo_coefficient = 1.0e-4

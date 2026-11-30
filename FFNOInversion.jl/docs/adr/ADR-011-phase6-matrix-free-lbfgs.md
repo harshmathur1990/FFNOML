@@ -27,3 +27,18 @@ The complete mixed objective is tested against the centered oracle and by
 Taylor remainder. GPU checkpoint behavior remains guarded by the bounded Olivia
 production-FSDP directional regression and the end-to-end persistent-service
 probe.
+
+## Later changes (November 2026)
+
+- Physical bounds are applied to the full field: points carried past a bound are held at it and their cotangent masked
+  (the run had stalled on one point at a bound). The direction uses Bertsekas' ε-active set (`active_set_tolerance`).
+- A failed line search clears the history and retries along the projected gradient before the run ends
+  (`reset_history`).
+- A trial whose FFNO input is non-finite is infeasible (objective Inf), like a non-converged equilibrium.
+- Stopping on `objective_tolerance` needs `objective_patience` consecutive small iterations; the count is rebuilt
+  from the checkpoint's history on resume. This and `step_tolerance` are stagnation stops (`converged = false`);
+  only the projected-gradient tolerance marks convergence.
+- The node model is STiC's (ADR-014). The two-loop recursion can start from a diagonal Gauss-Newton preconditioner,
+  fixed or adaptive (ADR-015).
+- Soft stops (stop file, job deadline) end at an iteration boundary with the outputs written; `resume` continues from
+  the checkpoint.

@@ -12,7 +12,7 @@ The repository has two halves:
    [`FFNOInversion.jl`](FFNOInversion.jl/README.md) takes an atmosphere, reconstructs
    its hydrostatic structure with HSEMHS unless a forward run supplies its thermodynamics, gets populations from the trained networks
    through a persistent multi-GPU service, synthesizes spectra (H alpha, Ca II 8542 and
-   Kurucz LTE lines), and fits the whole 3D volume to observations with bounded L-BFGS.
+   Kurucz LTE lines), and fits the whole 3D volume to observations with bounded L-BFGS or globally coupled analytic LM.
    The networks predict on a height mesh spanning the training range (adaptive by default: as fine as the atmosphere's
    features need): above a column's top the atmosphere is extended
    with a hydrostatic corona, below its bottom hydrostatically with a fixed gradient, and the
@@ -62,7 +62,7 @@ log τ/log m/z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO serv
 | `train_utils.py`, `normalize_utils.py` | checkpoints, resume, model expansion, normalization |
 | `distributed_inference.py` | H-slab distributed FFTs and collectives for full-volume inference |
 | `ffno_fsdp_service.py`, `ffno_fsdp_runtime.py`, `ffno_fsdp_diagnostics.py` | persistent multi-GPU prediction/VJP service used by the inversion |
-| `ffno_batched_service.py`, `ffno_batched_backend.py` | forward-only service for small GPUs: whole-cube prediction from host RAM, in batches |
+| `ffno_batched_service.py`, `ffno_batched_backend.py` | service for small GPUs: whole-cube prediction and analytic JVP/VJP from host RAM, in batches |
 | `Forward.jl` | standalone Julia synthesis from predicted (or MULTI3D) populations |
 | `FFNOInversion.jl/` | Julia forward-synthesis and inversion package ([README](FFNOInversion.jl/README.md)) |
 | `examples/` | run-directory templates for Python jobs, inversions and Olivia runtime tests |
@@ -799,10 +799,10 @@ feeds log10 T and velocities in km/s, the same as training.
 `scripts/run_olivia_service_vs_ffnonet.sbatch`) checks that the service and a direct
 `FFNONet.py` prediction agree to float32 round-off on the same atmosphere.
 
-For forward runs on GPUs too small for a cube's activations, such as eagle7's T4s at 504 × 504,
+For runs on GPUs too small for a cube's activations, such as eagle7's T4s at 504 × 504,
 `ffno_batched_service.py` speaks the same protocol from one process, keeps hidden states in host RAM and
 sends batches through the GPUs (or the CPU: `FFNO_BATCHED_DEVICES=cpu,cpu`). It is not tiled prediction: it reproduces the
-full-domain operator, to float32 rounding against FSDP on the same machine, and cannot compute gradients. See the
+full-domain operator, to float32 rounding against FSDP on the same machine, and supports analytic JVP/VJP for inversion. See the
 [package README](FFNOInversion.jl/README.md#batched-forward-service-small-gpus).
 
 ## 3D Forward Synthesis And Inversion
@@ -835,13 +835,22 @@ In brief:
   inputs must already be lines of sight at that angle; height-grid cubes are used as they
   are, with the synthesis along slanted rays. Validated against MULTI3D at μ = 0.8. See
   [`FFNOInversion.jl/docs/viewing-angle/`](FFNOInversion.jl/docs/viewing-angle/README.md).
-- **Inversion.** Temperature, velocity, microturbulence and magnetic-field
-  corrections on coarse node maps, weighted chi-square plus vertical and horizontal
-  regularization, and bounded L-BFGS with matrix-free adjoint gradients, including the adjoint of the HSEMHS
-  equilibrium (its cost does not depend on the number of controls).
-  Checkpoints restart on a different MPI/thread layout.
+- **Inversion.** Temperature, velocity, microturbulence and magnetic field on coarse node maps, with STiC's node
+  model by default (the node values are the atmosphere, cubic Hermite in depth; `node_model = "correction"` for
+  corrections to the start), weighted chi-square plus vertical and horizontal regularization (default: all vertical
+  terms at strength 0.1), and bounded L-BFGS with matrix-free adjoint gradients, including the adjoint of the HSEMHS
+  equilibrium (its cost does not depend on the number of controls). The solver holds parameters at their bounds with
+  an ε-active set, retries a failed line search along the gradient, rejects trials whose FFNO input is not finite,
+  stops after `objective_patience` slow iterations, and can rescale its steps with a diagonal Gauss-Newton
+  preconditioner, fixed or switched on when it stalls (`preconditioner = "adaptive"`). Soft stops before the time
+  limit write the outputs; checkpoints resume on a different MPI/thread layout. Inversions use the fixed population
+  mesh with cubic interpolation. The [FALC report](FFNOInversion.jl/docs/reports/falc-inversion-experiments/README.md)
+  shows what Hα, Ca II 8542 and both together recover.
+  `method = "lm"`, `jacobian = "analytic"`, `linear_solver = "krylov"` selects full-map LM without
+  storing a dense Jacobian; see the [LM implementation and validation](FFNOInversion.jl/docs/matrix-free-lm.md).
 - **Runtime.** Hybrid MPI ranks × Julia threads on CPU, with rank 0 controlling the
-  multi-GPU FFNO service. Production runs go on Olivia through
+  multi-GPU FFNO service, on the same nodes or, with `scripts/ffno_fsdp_service_ssh.sh`, on another host's GPUs (MPI
+  ranks on hyades, the service on eagle7). Production runs go on Olivia through
   `FFNOInversion.jl/scripts/submit_olivia_inversion.sh`, which runs a login-node
   preflight before `sbatch`.
 
