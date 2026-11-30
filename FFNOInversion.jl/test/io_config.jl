@@ -32,8 +32,15 @@ using TOML
     @test occursin("spectral_regions=2",summary)
     @test cfg.weights.spatial_dataset == "spatial_weights"
     @test cfg.regularization.vertical.types == (4,1,3,0,0,0,1)
-    @test cfg.regularization.vertical.regularize == 1.0
+    @test cfg.regularization.vertical.regularize == 0.1
     @test cfg.regularization.vertical.weights[4] == 0.1
+    mktempdir() do dir                                  # no types, regularize, weights: the full defaults
+        p = joinpath(dir,"noregularize.toml")
+        write(p,replace(read(path,String),"regularize = 0.1\n"=>"","types = [4, 1, 3, 0, 0, 0, 1]\n"=>"",
+            "weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]\n"=>""))
+        v = load_config(p).regularization.vertical
+        @test v.regularize == 0.1 && v.types == (4,1,3,0,0,0,1) && v.weights == (1.0,1.0,1.0,0.1,0.1,0.1,1.0)
+    end
     @test cfg.parallel.decomposition == :x_slabs
     @test cfg.parallel.gpu_launcher_rank == 0
     @test cfg.parallel.gpu_connect_timeout_seconds == 30.0
