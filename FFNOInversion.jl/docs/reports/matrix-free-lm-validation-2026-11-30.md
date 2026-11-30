@@ -164,6 +164,12 @@ Regression evidence added for this route:
 - The full FFNOInversion suite passes on Hyades18 with 72 threads. The earlier full suite
   on Hyades17 also passed. Native EOS tests pass 417 core, 13 derivative and six concurrent
   compiler/cache checks. The cache uses unique staging directories and atomic library publication.
+- The complete HSEMHS runner also exits successfully on Hyades15, including all eleven MPI
+  subprocess launches over two, three, four and six ranks. No test failure markers occur.
+  Existing unrelated HSEMHS working-tree edits were preserved; only the new tangent, module
+  include/export and API documentation were committed for this integration.
+- Focused checks after the output-provenance update pass seven service-capability/provenance
+  assertions, four production-backend assertions and 24 executable input/output assertions.
 - The full Python suite reports one failure and seven errors, reproduced on base revision
   `88d37d3`: stale atomic-training checkpoint tests, missing `compute_line_source_function_batched` and
   `ZScaleBucketBatchSampler`, and the forced-expand validation-baseline assertion. No new
@@ -195,5 +201,7 @@ authorized preparation and submission of one H-alpha-only Olivia LM run; login p
 accesses are logged. The user subsequently required passing regressions and their own merge
 before submission. No unmerged checkout will be deployed. An additional local full-map pilot
 was cancelled before its first LM iteration when this workflow was clarified.
+The three touched Julia packages' full runners have now completed successfully. No Olivia job
+has been submitted; submission awaits the user's merge of the inversion branch.
 Access or execution there requires explicit approval recorded before access in
 `/mn/stornext/d9/data/harshm/ffnoml_data/analysis/olivia_actions.md`, with each access logged.
