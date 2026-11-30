@@ -463,12 +463,14 @@ The PSF applies to forward runs too: set the FWHM values to 0 for unblurred spec
 | Key | Meaning |
 | --- | --- |
 | `horizontal_order` | 1 or 2 (derivative order of the horizontal penalty) |
-| `[regularization.vertical] types` | seven types for the slots `(Temp, Vlos, vturb, B, inc, azi, pgas_boundary)`: 0 none, 1 first derivative, 2 deviation from the depth mean, 3 deviation from zero, 4 second derivative |
-| `[regularization.vertical] regularize`, `weights` | global multiplier and seven relative weights |
+| `[regularization.vertical] types` | seven types for the slots `(Temp, Vlos, vturb, B, inc, azi, pgas_boundary)`: 0 none, 1 first derivative, 2 deviation from the depth mean, 3 deviation from zero, 4 second derivative (default `[4, 1, 3, 0, 0, 0, 1]`) |
+| `[regularization.vertical] regularize`, `weights` | global multiplier (default 0.1) and seven relative weights (default `[1, 1, 1, 0.1, 0.1, 0.1, 1]`) |
 | `[regularization.vertical] length_scale_dex` / `length_scale_m` | vertical length unit for derivatives |
 | `[regularization.horizontal]` | per-variable strengths (`temperature`, `vx`, `vy`, `vz`, ...) |
 | `[regularization.scales]` | per-variable scales the fields are divided by before penalizing |
 
+Without `[regularization]` an inversion is fully regularized with these defaults; set `regularize = 0.0`
+(or all types to 0) for none. On a z grid the default derivative types need `length_scale_m`.
 Temperature types 2 and 3 are normalized to 0. Regularization is evaluated on the
 full recovered atmosphere, independent of the chi-square weights (ADR-007).
 

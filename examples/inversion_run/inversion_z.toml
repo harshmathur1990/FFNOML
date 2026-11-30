@@ -141,7 +141,7 @@ horizontal_order = 1
 
 [regularization.vertical]
 types = [4, 1, 3, 0, 0, 0, 1]
-regularize = 1.0
+regularize = 0.1
 weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]
 length_scale_m = 1.0e5        # derivative types 1/4 on a z grid need a length scale [m]
 
