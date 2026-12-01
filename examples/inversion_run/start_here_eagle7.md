@@ -4,6 +4,12 @@ This guide runs `FFNOInversion.jl/scripts/invert.jl` on **eagle7** (6 × Tesla T
 
 **Forward synthesis and inversions are supported.** The current service advertises `BATCHED_AD` and supplies analytic JVP/VJP for LM and population VJP for L-BFGS. The recipes below begin with a single-host forward run; see [switch to inversion](#switch-to-inversion) for fitting. The GPU service runs on one host, while CPU MPI workers can run on other hosts via the [Hyades/Eagle7 launcher](../../FFNOInversion.jl/docs/hyades-batched-lm.md).
 
+The service now defaults to [automatic full-graph execution](../../FFNOInversion.jl/docs/adaptive-gpu-execution.md):
+a small cube stays on the GPU as the original unbatched network; streaming is used only
+when memory requires it. `FFNO_BATCHED_MODE=full` explicitly forbids batching and
+`stream` forces it for comparisons. Historical timing/RAM tables below describe streaming.
+The GPU service defaults to one CPU thread; this does not limit Julia's inversion threads.
+
 ## 1. Make a run folder
 
 Use a new folder for each experiment, because output files with the same names are overwritten. Run this on eagle7, in bash:

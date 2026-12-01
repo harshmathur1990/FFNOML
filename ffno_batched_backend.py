@@ -62,6 +62,8 @@ class _GPUPool:
     def __init__(self, model, devices):
         self.replicas = {device: copy.deepcopy(model).eval().to(device) for device in devices}
         self.splits = 0
+        self.context = None
+        self.memory_limits = {}
 
     def run(self, total, step, work):
         tasks = queue.Queue()
@@ -70,6 +72,17 @@ class _GPUPool:
         lock = threading.Lock()
         pending = [tasks.qsize()]
         failures = []
+        context = self.context
+        nested_codes = []
+        if context is not None:
+            for cell in (getattr(work, "__closure__", None) or ()):
+                try:
+                    value = cell.cell_contents
+                except ValueError:  # a later-defined reverse closure is not bound yet
+                    continue
+                nested_codes.append(getattr(value, "__code__", None))
+        nested_codes = tuple(nested_codes)
+        code = getattr(work, "__code__", type(work))
 
         def worker(device):
             replica = self.replicas[device]
@@ -81,6 +94,17 @@ class _GPUPool:
                     try:
                         a, b = tasks.get(timeout=0.05)
                     except queue.Empty:
+                        continue
+                    key = (device, context, code, nested_codes)
+                    with lock:
+                        limit = self.memory_limits.get(key) if context is not None else None
+                    if limit is not None and b - a > limit:
+                        middle = a + limit
+                        with lock:
+                            pending[0] += 1
+                            self.splits += 1
+                        tasks.put((a, middle))
+                        tasks.put((middle, b))
                         continue
                     try:
                         work(replica, device, a, b)
@@ -99,6 +123,8 @@ class _GPUPool:
                         with lock:
                             pending[0] += 1
                             self.splits += 1
+                            if context is not None:
+                                self.memory_limits[key] = min(self.memory_limits.get(key, b-a), (b-a)//2)
                         tasks.put((a, middle))
                         tasks.put((middle, b))
                         continue

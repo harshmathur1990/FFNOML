@@ -10,5 +10,10 @@ manifest=$(realpath "${1:?usage: ffno_batched_service_local.sh MANIFEST.toml}")
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 python=${FFNO_FSDP_PYTHON:-python3}
 echo "Launching batched FFNO service on $(hostname), CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}"
+# GPU-service CPU pools are independent of the Julia worker threads.
+export OMP_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
+export MKL_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
+export NUMEXPR_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
 cd "${repository}"
 exec "${python}" "${repository}/ffno_batched_service.py" "${manifest}"

@@ -14,7 +14,8 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
          magnetic=root_atmosphere.magnetic_field!==nothing,pgas=root_atmosphere.pgas!==nothing,
          rho=root_atmosphere.rho!==nothing,ne=root_atmosphere.ne!==nothing,z=root_atmosphere.z!==nothing,
          logtau500=root_atmosphere.logtau500!==nothing,chi500=root_atmosphere.chi500!==nothing,
-         h_neutral=root_atmosphere.h_neutral!==nothing,h_proton=root_atmosphere.h_proton!==nothing)
+         h_neutral=root_atmosphere.h_neutral!==nothing,h_proton=root_atmosphere.h_proton!==nothing,
+         column_heights=root_atmosphere.column_heights)
     else nothing end,context)
     shape=metadata.shape; tile=local_tile(context,shape[2],shape[3])
     getroot(name)=isroot(context) ? getfield(root_atmosphere,name) : nothing
@@ -38,7 +39,7 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     local_grid=Grid3D(metadata.grid.vertical,copy(metadata.grid.x[tile.xrange]),copy(metadata.grid.y[tile.yrange]),
         metadata.grid.view)
     local_atmos=Atmosphere3D(local_grid,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton)
+        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=metadata.column_heights)
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
 end
 
@@ -64,7 +65,7 @@ function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelC
         isroot(context) ? MagneticField3D(bx,by,bz) : nothing
     end
     isroot(context) ? Atmosphere3D(g,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton) : nothing
+        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights) : nothing
 end
 
 abstract type AbstractDistributedPopulationModel end

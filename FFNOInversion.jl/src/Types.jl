@@ -148,11 +148,12 @@ mutable struct Atmosphere3D{T<:AbstractFloat,A<:AbstractArray{T,3},BM}
     chi500::Union{Nothing,A}
     h_neutral::Union{Nothing,A}   # a given atmosphere's neutral hydrogen and protons (m^-3): the continuum and broadening use them
     h_proton::Union{Nothing,A}
+    column_heights::Bool
 end
 
 function Atmosphere3D(grid::Grid3D{T}, temperature::A, vx::A, vy::A, vz::A, vturb::A;
                       magnetic_field=nothing, pgas=nothing, rho=nothing, ne=nothing, z=nothing,
-                      logtau500=nothing, chi500=nothing, h_neutral=nothing, h_proton=nothing) where {T<:AbstractFloat,A<:AbstractArray{T,3}}
+                      logtau500=nothing, chi500=nothing, h_neutral=nothing, h_proton=nothing, column_heights::Bool=false) where {T<:AbstractFloat,A<:AbstractArray{T,3}}
     expected = (nlevels(grid), length(grid.x), length(grid.y))
     for (name, value) in ((:temperature,temperature),(:vx,vx),(:vy,vy),(:vz,vz),(:vturb,vturb))
         size(value) == expected || throw(DimensionMismatch("$name has size $(size(value)); expected $expected"))
@@ -165,7 +166,7 @@ function Atmosphere3D(grid::Grid3D{T}, temperature::A, vx::A, vy::A, vz::A, vtur
         size(value) == expected || throw(DimensionMismatch("$name shape differs from grid"))
         all(isfinite, value) || throw(ArgumentError("$name must be finite"))
     end
-    Atmosphere3D{T,A,typeof(magnetic_field)}(grid, temperature, vx, vy, vz, vturb, magnetic_field, pgas, rho, ne, z, logtau500, chi500, h_neutral, h_proton)
+    Atmosphere3D{T,A,typeof(magnetic_field)}(grid, temperature, vx, vy, vz, vturb, magnetic_field, pgas, rho, ne, z, logtau500, chi500, h_neutral, h_proton, column_heights)
 end
 
 """Throw unless the 3-D coordinate field of the native kind (`z` for a height
@@ -173,6 +174,13 @@ grid, `logtau500` for an optical-depth grid) is absent or equals the native axis
 broadcast over every column. A column-mass grid has no such field."""
 function check_coordinate_consistency(atmosphere::Atmosphere3D)
     grid = atmosphere.grid; kind = vertical_coordinate(grid); axis = native_depth(grid)
+    if atmosphere.column_heights
+        kind === :z_m || throw(ArgumentError("column heights require a height axis"))
+        atmosphere.z === nothing && throw(ArgumentError("column heights require z"))
+        all(isfinite,atmosphere.z) && all(<(0),diff(atmosphere.z;dims=1)) ||
+            throw(ArgumentError("column heights must be finite and strictly decreasing in each column"))
+        return true
+    end
     kind === :log10m && return true
     field = kind === :z_m ? atmosphere.z : atmosphere.logtau500
     field === nothing && return true

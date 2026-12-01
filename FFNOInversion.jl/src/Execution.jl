@@ -158,9 +158,13 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         is_slanted(config.view) && warn_view_travel(grid,kind===:z_m ? T.(vertical) : T[0],"input")
         magnetic=magnetic===nothing ? nothing : MagneticField3D(flip(magnetic.Bx),flip(magnetic.By),flip(magnetic.Bz))
         # a native height axis is also the atmosphere's (column-independent) z field
-        zfield=kind===:z_m ? repeat(reshape(T.(vertical),:,1,1),1,nx,ny) : nothing
+        column_heights=config.atmosphere.column_z_dataset!==nothing
+        zfield=column_heights ? flip(T.(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
+            _read_dataset(file,config.atmosphere.column_z_dataset),storage_order),config.time_index,3,"column heights")))) :
+            kind===:z_m ? repeat(reshape(T.(vertical),:,1,1),1,nx,ny) : nothing
         atmosphere=Atmosphere3D(grid,flip(T.(temperature)),flip(T.(vx)),flip(T.(vy)),flip(T.(vz)),flip(vturb);
-            magnetic_field=magnetic,z=zfield,ne=ne===nothing ? nothing : flip(ne))
+            magnetic_field=magnetic,z=zfield,ne=ne===nothing ? nothing : flip(ne),column_heights=column_heights)
+        check_coordinate_consistency(atmosphere)
         config.equilibrium.backend=="given" && set_given_inputs!(atmosphere;rho=rho===nothing ? nothing : flip(rho),
             pgas=pgas===nothing ? nothing : flip(pgas),hydrogen=hydrogen===nothing ? nothing : flip(hydrogen))
         (atmosphere=atmosphere,)
@@ -240,6 +244,7 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     atmosphere=result.atmosphere
     h5open(config.outputs.atmosphere_file,"w") do file
         kind=vertical_coordinate(atmosphere.grid)
+        attributes(file)["column_heights"]=Int(atmosphere.column_heights)
         file[_native_axis_dataset(kind)]=native_depth(atmosphere.grid)
         file["x_m"]=atmosphere.grid.x; file["y_m"]=atmosphere.grid.y
         for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
