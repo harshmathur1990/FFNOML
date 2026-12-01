@@ -6,6 +6,12 @@ This guide runs `FFNOInversion.jl/scripts/invert.jl` on a GPU host you log in to
 
 Other guides: [eagle7](start_here_eagle7.md), which has this machine's paths filled in, and [any HPC with GPUs](start_here_general_hpc.md), for a batch system.
 
+The service now defaults to [automatic full-graph execution](../../FFNOInversion.jl/docs/adaptive-gpu-execution.md):
+a small cube stays on the GPU as the original unbatched network; streaming is used only
+when memory requires it. `FFNO_BATCHED_MODE=full` explicitly forbids batching and
+`stream` forces it for comparisons. Historical timing/RAM tables below describe streaming.
+The GPU service defaults to one CPU thread; this does not limit Julia's inversion threads.
+
 ## 1. What the machine needs
 
 | Need | Notes |
@@ -111,7 +117,7 @@ EOF
 nohup bash "$run/run_local.sh" > "$run/run.log" 2>&1 &
 ```
 
-`FFNO_BATCHED_CHUNK_DEPTH` and `FFNO_BATCHED_CHUNK_ROWS` (16, 16) set the batch sizes. They change memory use and speed but not the result, which, as an FSDP run's, does not depend on the number of GPUs. A batch that runs out of GPU memory is split and retried, Prediction and VJP can use multiple GPU workers; JVP GPU sections are serialized, so more GPUs need not speed up an LM iteration. Lower the batch sizes if someone else's job leaves too little GPU memory.
+`FFNO_BATCHED_CHUNK_DEPTH` and `FFNO_BATCHED_CHUNK_ROWS` (optional streaming caps) set the batch sizes. They change memory use and speed but not the result, which, as an FSDP run's, does not depend on the number of GPUs. A batch that runs out of GPU memory is split and retried, Prediction and VJP can use multiple GPU workers; JVP GPU sections are serialized, so more GPUs need not speed up an LM iteration. Lower the batch sizes if someone else's job leaves too little GPU memory.
 
 Measured on 3 T4s, for the H model:
 

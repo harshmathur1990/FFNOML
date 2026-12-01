@@ -1109,14 +1109,21 @@ L-BFGS iteration.
 
 <a id="batched-forward-service-small-gpus"></a>
 
-### Batched service (small GPUs)
+### Memory-aware service (small and large cubes)
 
-[`../ffno_batched_service.py`](../ffno_batched_service.py) and [`../ffno_batched_backend.py`](../ffno_batched_backend.py) answer `PREDICT`, analytic `JVP` and `VJP` for
-cubes whose activations do not fit on the GPUs, such as 504 × 504 on eagle7's T4s. They speak the FSDP service's protocol from one process with no
-torchrun, and hold the hidden states in host RAM (about 90 GB at 504 × 504 × 467) while the visible GPUs process batches. This is not tiling. The
-layers are batched only where the operator allows it: kernel-1 layers anywhere, the 2D FFT by depth plane, the vertical branch by column, pointwise fusion by depth, and GroupNorm through streaming whole-volume statistics. A batch that runs out of GPU memory is
-split and retried. Reverse mode uses block checkpoints in host RAM (optionally disk) and recomputes each block with batch-local GPU graphs.
-[Hyades/Eagle7 analytic LM instructions](docs/hyades-batched-lm.md) cover full-map inversion and memory requirements.
+[`ffno_adaptive_backend.py`](../ffno_adaptive_backend.py) chooses the original complete
+network when it fits on one GPU, including analytic JVP/VJP. If memory requires it,
+[`ffno_batched_backend.py`](../ffno_batched_backend.py) streams the same whole-domain
+operator from host RAM. The local/SSH service defaults to `FFNO_BATCHED_MODE=auto`;
+`full` forbids fallback and `stream` forces the reference streaming route.
+
+Streaming preserves complete horizontal FFT planes, the global vertical period and
+whole-volume normalization. It starts with full independent-axis chunks unless explicit
+limits are set, subdivides OOM batches, and learns limits per operation/device. Reverse
+mode checkpoints block boundaries in RAM or optional scratch and recomputes local graphs.
+Large streamed inversions still need substantial host RAM. The
+[execution contract](docs/adaptive-gpu-execution.md) describes memory admission, mode logs,
+floating-point tolerances and the shared-height derivative regression.
 
 Use it by setting `FFNO_FSDP_LAUNCHER` to `scripts/ffno_batched_service_local.sh`, which the template `model_factory.jl` passes to the launch call,
 with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with CUDA torch. For CPU MPI workers and a remote GPU host, use
@@ -1126,7 +1133,10 @@ with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | 16, 16 | batch sizes: memory and speed only |
+| `FFNO_BATCHED_MODE` | `auto` | whole graph when possible; `full` forbids fallback; `stream` forces streaming |
+| `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | unset | optional streaming chunk caps; otherwise subdivide only on OOM |
+| `FFNO_BATCHED_MEMORY_FRACTION` | 0.75 | memory-admission headroom; actual allocation failure triggers streaming |
+| `FFNO_BATCHED_CPU_THREADS` | 1 | CPU pools in the GPU service, separate from Julia worker threads |
 | `FFNO_BATCHED_CHECKPOINT_DIR` | host RAM | scratch directory for reverse-mode block checkpoints; intermediate block states remain in RAM |
 | `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; one GPU or CPU device is sufficient) |
 
