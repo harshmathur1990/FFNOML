@@ -1,5 +1,9 @@
 # Analytic LM with Hyades CPU workers and an Eagle7 batched GPU service
 
+The service now [chooses a whole GPU graph when possible](adaptive-gpu-execution.md).
+Set `FFNO_BATCHED_MODE=stream` for an explicit streaming comparison. CPU pools in the
+GPU service default to one thread; Julia MPI workers keep their configured thread counts.
+
 ## What runs where
 
 MPI partitions the atmosphere, equilibrium, synthesis and residuals across Hyades workers.
@@ -37,7 +41,8 @@ export FFNO_JULIA=/absolute/shared/path/to/julia
 export FFNO_CPU_HOSTS=hyades21
 export FFNO_CPU_RANKS_PER_HOST=8 FFNO_CPU_THREADS=16
 export CUDA_VISIBLE_DEVICES=0,1,2
-export FFNO_BATCHED_CHUNK_DEPTH=2 FFNO_BATCHED_CHUNK_ROWS=2
+# Automatic whole-graph execution is the default.
+# Optional streaming caps: export FFNO_BATCHED_CHUNK_DEPTH=2 FFNO_BATCHED_CHUNK_ROWS=2
 export FFNO_FSDP_SERVICE_HOST=eagle7 FFNO_FSDP_SERVICE_PORT=29971
 export FFNO_FSDP_PYTHON="$HOME/nvidiaenv/bin/python"
 export FFNOML_RUN_DIR=/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21
@@ -50,6 +55,10 @@ not a reservation. Match ranks × threads to available physical cores on each se
 and avoid mixing CPU architectures in one MPI run. If the configuration sets
 `parallel.threads_per_rank`, it must equal `FFNO_CPU_THREADS`.
 
+Runtime paths must be absolute: the CPU rank wrapper starts in the package directory.
+Each x slab must contain at least two columns, so a 5×5 FALC grid supports at most two
+x-slab MPI ranks. Use threads for the remaining CPU parallelism.
+
 Use available worker/GPU resources and a free service port. This launcher restricts CPU
 hosts to `hyades2`–`hyades21` and the service to Eagle7. It uses the project's MPI launcher
 rather than assuming a system MPI ABI. The full-map configuration already enables MPI,
@@ -58,7 +67,7 @@ all five 252 × 252 control maps and ten nodes per variable. Set `method = "lm"`
 
 The shared 252² configurations contain site-specific paths. The portable run-directory
 [`inversion_lm.toml`](../../examples/inversion_run/inversion_lm.toml) uses relative asset paths;
-point `FFNOML_RUN_DIR` to that prepared folder and set `[parallel] enabled = true` before
+point `FFNOML_RUN_DIR` to that prepared folder, make runtime input/output/checkpoint paths absolute, and set `[parallel] enabled = true` before
 passing it to the launcher. The Hα-only alternative is
 [`bifrost_252_halpha_matrix_free_lm.toml`](../configs/bifrost_252_halpha_matrix_free_lm.toml);
 use `scripts/model_factory_halpha.jl` and its documented H-only asset layout rather than the

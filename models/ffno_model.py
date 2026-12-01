@@ -265,8 +265,13 @@ class HeightSpectralConv(nn.Module):
         modes = k.numel()
         x = x * self.input_gate(x) + self.z_proj(z_scale)
         z = z_scale - z_scale.amin(dim=2, keepdim=True)              # a shift of z changes nothing but rounding
-        shared = bool((z == z[..., :1, :1]).all())                   # one grid for every column (simulations, mesh)
-        shared = shared and bool((z == z[:1]).all())                 # ... and of every sample in the batch
+        # Sharing quadrature through one column is valid for fixed heights,
+        # but would concentrate independent height cotangents in that column.
+        # Forward AD can carry a height tangent without requires_grad=True.
+        height_ad = ((torch.is_grad_enabled() and z_scale.requires_grad)
+                     or torch.autograd.forward_ad.unpack_dual(z_scale).tangent is not None)
+        shared = not height_ad and bool((z == z[..., :1, :1]).all())
+        shared = shared and bool((z == z[:1]).all())
         if shared:
             column = z[0, 0, :, 0, 0]
             q_re, q_im = height_fourier_weights(column, k)           # [D, M]

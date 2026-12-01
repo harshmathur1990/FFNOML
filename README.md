@@ -62,7 +62,7 @@ log τ/log m/z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO serv
 | `train_utils.py`, `normalize_utils.py` | checkpoints, resume, model expansion, normalization |
 | `distributed_inference.py` | H-slab distributed FFTs and collectives for full-volume inference |
 | `ffno_fsdp_service.py`, `ffno_fsdp_runtime.py`, `ffno_fsdp_diagnostics.py` | persistent multi-GPU prediction/VJP service used by the inversion |
-| `ffno_batched_service.py`, `ffno_batched_backend.py` | service for small GPUs: whole-cube prediction and analytic JVP/VJP from host RAM, in batches |
+| `ffno_batched_service.py`, `ffno_adaptive_backend.py`, `ffno_batched_backend.py` | memory-aware whole-network prediction/JVP/VJP; stream the same operator only when GPU memory requires it |
 | `Forward.jl` | standalone Julia synthesis from predicted (or MULTI3D) populations |
 | `FFNOInversion.jl/` | Julia forward-synthesis and inversion package ([README](FFNOInversion.jl/README.md)) |
 | `examples/` | run-directory templates for Python jobs, inversions and Olivia runtime tests |
@@ -799,11 +799,12 @@ feeds log10 T and velocities in km/s, the same as training.
 `scripts/run_olivia_service_vs_ffnonet.sbatch`) checks that the service and a direct
 `FFNONet.py` prediction agree to float32 round-off on the same atmosphere.
 
-For runs on GPUs too small for a cube's activations, such as eagle7's T4s at 504 × 504,
-`ffno_batched_service.py` speaks the same protocol from one process, keeps hidden states in host RAM and
-sends batches through the GPUs (or the CPU: `FFNO_BATCHED_DEVICES=cpu,cpu`). It is not tiled prediction: it reproduces the
-full-domain operator, to float32 rounding against FSDP on the same machine, and supports analytic JVP/VJP for inversion. See the
-[package README](FFNOInversion.jl/README.md#batched-forward-service-small-gpus).
+The memory-aware `ffno_batched_service.py` defaults to automatic execution: use the original
+whole FFNO graph when it fits on a GPU, otherwise stream the same globally coupled operator
+through the available GPUs. Prediction, JVP and VJP are checked separately. Explicit `full`
+and `stream` modes support reproducible comparisons. GPU-service CPU pools default to one
+thread, independently of Julia's inversion workers. See the
+[execution policy and numerical tests](FFNOInversion.jl/docs/adaptive-gpu-execution.md).
 
 ## 3D Forward Synthesis And Inversion
 

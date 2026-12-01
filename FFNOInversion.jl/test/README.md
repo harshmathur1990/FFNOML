@@ -91,6 +91,25 @@ batch shapes, OOM subdivision and scratch cleanup against full-network AD. The o
 it is not a full-network memory or solar-accuracy test. A physical batched smoke/inversion
 uses the [Hyades/Eagle7 guide](../docs/hyades-batched-lm.md). No Olivia access is needed.
 
+## Automatic full-graph/streaming execution
+
+`test_adaptive_backend.py` compares the original full network, forced streaming and automatic
+selection for prediction, feature JVP and feature/height VJP. It covers OOM fallback, learned
+per-operation chunk limits, non-memory error propagation, full-mode enforcement, input
+validation and shared-height derivative regressions. `test_adaptive_service.py` exercises
+the actual socket protocol and CPU thread defaults. These are CPU-capable unittest tests.
+
+On available GPUs only, after loading the GPU environment:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 FFNO_TEST_ADAPTIVE_DEVICES=cuda:0,cuda:1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONPATH=tests \
+  python -m unittest test_adaptive_backend
+```
+
+Select free devices; do not overlap an active scientific fit. The
+[execution policy](../docs/adaptive-gpu-execution.md) defines the numerical contract.
+
 ## What the suite checks
 
 **Historical reference run:** 27 Nov 2026 on hyades, 8 threads, with the NLTE table. 78 test sets and 23 059 checks passed, with branch

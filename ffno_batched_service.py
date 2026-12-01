@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Whole-cube batched FFNO service: PREDICT, analytic JVP and VJP from host RAM.
-One process, no torchrun. GPU graphs are limited to individual batches.
+"""Memory-aware FFNO service: PREDICT and analytic JVP/VJP.
 
-Environment: CUDA_VISIBLE_DEVICES picks the GPUs; FFNO_BATCHED_DEVICES (comma-separated torch devices, e.g. "cpu") replaces
-them. FFNO_BATCHED_CHUNK_DEPTH (16) and FFNO_BATCHED_CHUNK_ROWS (16) set the batches and do not change the result."""
+Use the original full GPU graph when it fits; otherwise stream the same global
+operator with complete FFT planes and global normalization. No torchrun.
+
+CUDA_VISIBLE_DEVICES or FFNO_BATCHED_DEVICES chooses devices.
+FFNO_BATCHED_MODE selects auto (default), full, or stream. Optional CHUNK_DEPTH
+and CHUNK_ROWS cap streaming batches. CPU pools default to one thread.
+"""
 
 import argparse
 import importlib
@@ -16,7 +20,7 @@ import tomllib
 import numpy as np
 import torch
 
-from ffno_batched_backend import BatchedFFNOBackend
+from ffno_adaptive_backend import AdaptiveFFNOBackend
 from ffno_fsdp_service import PROTOCOL_VERSION, read_array, write_array
 
 
@@ -29,13 +33,15 @@ def build_backends(configuration):
     for model in sorted(configuration["models"], key=lambda item: item["name"]):
         factory = getattr(importlib.import_module(model.get("factory_module", "ffno_model_factory")),
                           model.get("factory_name", "create_ffno3d"))
-        backends[str(model["name"])] = BatchedFFNOBackend(
+        backends[str(model["name"])] = AdaptiveFFNOBackend(
             str(Path(model["checkpoint_path"]).resolve()),
             lambda Cin, Cout, device, kwargs=dict(model.get("factory_kwargs", {})), make=factory: make(
                 Cin=Cin, Cout=Cout, device=device, **kwargs),
             devices=[d for d in os.environ.get("FFNO_BATCHED_DEVICES", "").split(",") if d] or None,
-            chunk_depth=int(os.environ.get("FFNO_BATCHED_CHUNK_DEPTH", 16)),
-            chunk_rows=int(os.environ.get("FFNO_BATCHED_CHUNK_ROWS", 16)),
+            chunk_depth=int(os.environ["FFNO_BATCHED_CHUNK_DEPTH"]) if "FFNO_BATCHED_CHUNK_DEPTH" in os.environ else None,
+            chunk_rows=int(os.environ["FFNO_BATCHED_CHUNK_ROWS"]) if "FFNO_BATCHED_CHUNK_ROWS" in os.environ else None,
+            mode=os.environ.get("FFNO_BATCHED_MODE", "auto"),
+            memory_fraction=float(os.environ.get("FFNO_BATCHED_MEMORY_FRACTION", "0.75")),
             log=_log,
         )
     return backends
@@ -115,6 +121,11 @@ def main():
     manifest = Path(parser.parse_args().manifest).resolve()
     with manifest.open("rb") as stream:
         configuration = tomllib.load(stream)
+    threads = int(os.environ.get("FFNO_BATCHED_CPU_THREADS", "1"))
+    if threads < 1:
+        raise ValueError("FFNO_BATCHED_CPU_THREADS must be positive")
+    torch.set_num_threads(threads)
+    _log(f"FFNO_SERVICE_CPU_THREADS={threads}")
     serve(configuration, build_backends(configuration))
 
 

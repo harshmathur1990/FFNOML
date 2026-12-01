@@ -21,7 +21,9 @@ struct AtmosphereInputConfig{T<:AbstractFloat}
     pgas_dataset::Union{Nothing,String}
     model_format::Symbol                   # :hdf5; :iris, FITS cubes in the directory `file` (IrisAtmosphere.jl); or :multi3d, mesh and atm3d in the directory `file` (Multi3dAtmosphere.jl); the last two forward only
     temperature_floor_k::T                 # :iris, :multi3d: colder cells are raised to this; 0 keeps the file's temperatures
+    column_z_dataset::Union{Nothing,String}
 end
+AtmosphereInputConfig{T}(args::Vararg{Any,18}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,nothing)
 
 struct ObservedDataConfig
     file::String
@@ -544,6 +546,11 @@ function load_config(path::AbstractString)
     given || haskey(cfg,"equilibrium") || throw(ArgumentError("missing required configuration section [equilibrium] (backend = \"HSEMHS\", model, eos_table_file, ...)"))
     equilibrium = given ? _given_equilibrium_config(get(cfg,"equilibrium",Dict{String,Any}()),vertical_coordinate,dirname(abspath(path))) :
         _equilibrium_config(cfg["equilibrium"],vertical_coordinate,dirname(abspath(path)))
+    if haskey(datasets,"z_columns_m")
+        forward_only && given && vertical_coordinate===:z_m || throw(ArgumentError(
+            "datasets.z_columns_m requires a given-atmosphere forward run on z"))
+        Float64(get(get(cfg,"view",Dict()),"mu",1.0)) < 1 && throw(ArgumentError("column-height input currently requires a vertical viewing angle"))
+    end
     atmosphere = AtmosphereInputConfig{Float64}(atmosphere_source,storage_order,
         vertical_coordinate,vertical_dataset,x_dataset,y_dataset,
         String(_required(datasets,"temperature")),String(_required(datasets,"vx")),String(_required(datasets,"vy")),
@@ -553,7 +560,7 @@ function load_config(path::AbstractString)
         haskey(datasets,"hydrogen_populations") ? String(datasets["hydrogen_populations"]) : nothing,
         haskey(datasets,"rho") ? String(datasets["rho"]) : nothing,
         haskey(datasets,"pgas") ? String(datasets["pgas"]) : nothing,
-        model_format,temperature_floor_k)
+        model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing)
 
     forward_only || !has_populations || throw(ArgumentError(
         "atmosphere.datasets.hydrogen_populations is for forward synthesis only: an inversion always takes the density from the EOS"))

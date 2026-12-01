@@ -375,7 +375,8 @@ function _given_columns!(a)
     kind=vertical_coordinate(a.grid); axis=native_depth(a.grid); mu=a.grid.view.mu; _,nx,ny=size(a.temperature)
     Threads.@threads for y in 1:ny
         for x in 1:nx
-            @views given_geometry!(a.z[:,x,y],a.logtau500[:,x,y],kind,axis,a.rho[:,x,y],a.chi500[:,x,y],mu)
+            column_axis=a.column_heights ? copy(@view(a.z[:,x,y])) : axis
+            @views given_geometry!(a.z[:,x,y],a.logtau500[:,x,y],kind,column_axis,a.rho[:,x,y],a.chi500[:,x,y],mu)
         end
     end
     check_coordinate_consistency(a)

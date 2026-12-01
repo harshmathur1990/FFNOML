@@ -50,6 +50,25 @@ Shared validation logs are under
 MPI and storage checks use the resolved package-test environment copied into `env/` there.
 No Olivia access or GPU use was needed.
 
+## Integration with current main
+
+The branch was combined with main commit `5fd7e21`, which contains adaptive GPU batching
+and column-height forward inputs. Runtime sources and LaTeX sources merged without
+conflicts. The two generated PDF manuals conflicted and were rebuilt from the combined
+LaTeX text. This integration was prepared in a separate checkout; the running FALC
+experiment continues to use its original `a8cd97a` source.
+
+- Combined Python CPU backend/service/derivative/height tests: **28 passed**.
+- Mocked launcher regression: **1 passed**, without Slurm, GPU or Olivia access.
+- Combined MPI topology/restart validation: **passed**, exit code 0; one-rank,
+  four-rank and cross-topology resumed runs agree at objective `2.029371497022519e-5`.
+- Combined full Julia package regression suite: **passed**, exit code 0, on
+  Hyades20 with 48 threads, including both block-preconditioner and column-height tests.
+- Both merged PDF manuals rebuilt successfully; no unresolved Git conflicts remain.
+
+Integration logs:
+`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/lm_block_merge_validation_20261201/`.
+
 ## Limits
 
 These are stochastic block estimates, not exact per-column Jacobian blocks. Two probes

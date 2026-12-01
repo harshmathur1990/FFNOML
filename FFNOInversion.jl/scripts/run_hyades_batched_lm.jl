@@ -28,8 +28,6 @@ ENV["FFNO_FSDP_SERVICE_PORT"]=get(ENV,"FFNO_FSDP_SERVICE_PORT","29971")
 ENV["FFNO_FSDP_LAUNCHER"]=joinpath(@__DIR__,"ffno_batched_service_ssh.sh")
 ENV["FFNO_FSDP_REMOTE_SETUP"]=get(ENV,"FFNO_FSDP_REMOTE_SETUP","source ~/loadnvidia.sh >/dev/null 2>&1")
 ENV["FFNO_FSDP_PYTHON"]=get(ENV,"FFNO_FSDP_PYTHON",joinpath(homedir(),"nvidiaenv","bin","python"))
-ENV["FFNO_BATCHED_CHUNK_DEPTH"]=get(ENV,"FFNO_BATCHED_CHUNK_DEPTH","2")
-ENV["FFNO_BATCHED_CHUNK_ROWS"]=get(ENV,"FFNO_BATCHED_CHUNK_ROWS","2")
 rank_script=joinpath(@__DIR__,"run_hyades_inversion_rank.sh")
 finish=length(ARGS)==3 ? ["--finish"] : String[]
 command=`$(MPI.mpiexec()) -hosts $(join(hosts,',')) -ppn $ranks -n $(ranks*length(hosts)) bash -l $rank_script $julia $project $threads $config $factory $finish`
