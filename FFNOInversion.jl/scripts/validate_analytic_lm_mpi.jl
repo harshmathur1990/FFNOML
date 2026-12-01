@@ -5,7 +5,9 @@ function launch_lm(ranks,name;iterations=4,checkpoint="",restart=false)
     path=joinpath(directory,name*".bin")
     command=`$(MPI.mpiexec()) -n $ranks $(Base.julia_cmd()) --project=$project --threads=2 $worker`
     run(addenv(command,"LM_RESULT"=>path,"LM_ITERATIONS"=>string(iterations),"LM_CHECKPOINT"=>checkpoint,
-        "LM_RESTART"=>(restart ? "1" : "0"),"LM_LINEAR_SOLVER"=>get(ENV,"LM_VALIDATION_LINEAR_SOLVER","dense"),"OMPI_MCA_pml"=>"ob1","OMPI_MCA_btl"=>"sm,self"))
+        "LM_RESTART"=>(restart ? "1" : "0"),"LM_LINEAR_SOLVER"=>get(ENV,"LM_VALIDATION_LINEAR_SOLVER","dense"),
+        "LM_PRECONDITIONER"=>get(ENV,"LM_VALIDATION_PRECONDITIONER","block_diagonal"),
+        "OMPI_MCA_pml"=>"ob1","OMPI_MCA_btl"=>"sm,self"))
     open(deserialize,path)
 end
 one=launch_lm(1,"one"); four=launch_lm(4,"four")

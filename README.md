@@ -847,7 +847,9 @@ In brief:
   mesh with cubic interpolation. The [FALC report](FFNOInversion.jl/docs/reports/falc-inversion-experiments/README.md)
   shows what Hα, Ca II 8542 and both together recover.
   `method = "lm"`, `jacobian = "analytic"`, `linear_solver = "krylov"` selects full-map LM without
-  storing a dense Jacobian; see the [LM implementation and validation](FFNOInversion.jl/docs/matrix-free-lm.md).
+  storing a dense Jacobian. Krylov defaults to a compact block-diagonal preconditioner grouping parameter nodes
+  within each control column; scalar Jacobi remains selectable. See the
+  [LM implementation and validation](FFNOInversion.jl/docs/matrix-free-lm.md).
 - **Runtime.** Hybrid MPI ranks × Julia threads on CPU, with rank 0 controlling the
   multi-GPU FFNO service, on the same nodes or, with `scripts/ffno_fsdp_service_ssh.sh`, on another host's GPUs (MPI
   ranks on hyades, the service on eagle7). The batched AD service also supports analytic LM and L-BFGS:

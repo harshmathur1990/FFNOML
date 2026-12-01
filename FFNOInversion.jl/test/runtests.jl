@@ -1,5 +1,6 @@
 using Test
 using FFNOInversion
+include("lm_block_preconditioner.jl")
 
 include("olivia_environment_setup.jl")
 include("submission_preflight.jl")

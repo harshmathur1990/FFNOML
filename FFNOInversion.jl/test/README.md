@@ -60,6 +60,13 @@ production LM does not use them. Recorded results are in the
 [30 November validation report](../docs/reports/matrix-free-lm-validation-2026-11-30.md);
 the older dated counts below describe their original runs.
 
+`lm_block_preconditioner.jl` checks control-column grouping and splitting, mixed control grids,
+the compact inverse against explicit SPD blocks, active-bound elimination, scalar compatibility,
+configuration validation and CG improvement on a correlated manufactured system. The optional
+`test/lm_block_large_map_worker.jl` checks storage and inverse application at 3,175,200 controls
+without allocating an atmosphere or neural network. MPI parity/restart defaults to the block mode
+when `LM_VALIDATION_LINEAR_SOLVER=krylov`; set `LM_VALIDATION_PRECONDITIONER=diagonal` for Jacobi.
+
 From `FFNOInversion.jl`, run MPI parity and cross-topology restart separately using the
 project's MPI environment:
 

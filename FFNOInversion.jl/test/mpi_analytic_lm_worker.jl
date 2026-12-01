@@ -10,6 +10,7 @@ context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_ran
 try
     f=analytic_lm_fixture(context)
     options=LMSolverOptions(linear_solver=Symbol(backend),max_iterations=parse(Int,get(ENV,"LM_ITERATIONS","4")),
+        preconditioner=Symbol(get(ENV,"LM_PRECONDITIONER","block_diagonal")),
         cg_relative_tolerance=1e-9,cg_max_iterations=20,
         gradient_tolerance=1e-12,objective_tolerance=0.0,checkpoint_path=get(ENV,"LM_CHECKPOINT",""))
     result=lm_invert!(f.problem,f.layout,context;options,restart=get(ENV,"LM_RESTART","0")=="1")

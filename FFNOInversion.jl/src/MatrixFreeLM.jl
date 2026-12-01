@@ -1,9 +1,99 @@
 """Dot product for replicated controls: root decides, without an erroneous MPI sum over copies."""
 _control_dot(a,b,context)=mpi_broadcast(isroot(context) ? dot(a,b) : nothing,context)
 
+"""Group all variables and vertical nodes at each control column.
+
+Different spatial control grids form separate families. Oversized columns split
+in deterministic packing order, bounding the work for each block.
+"""
+function _lm_control_blocks(layout::ControlMapLayout,limit::Int)
+    limit>0 || throw(ArgumentError("block size must be positive"))
+    grids=unique((size(s.initial,2),size(s.initial,3)) for s in layout.specs)
+    blocks=Vector{Int}[]
+    for (nx,ny) in grids
+        members=findall(s->size(s.initial)[2:3]==(nx,ny),layout.specs)
+        for column in 0:nx*ny-1
+            indices=Int[]
+            for member in members
+                nz=size(layout.specs[member].initial,1)
+                offset=first(layout.ranges[member])+column*nz
+                append!(indices,offset:offset+nz-1)
+            end
+            for start in 1:limit:length(indices)
+                push!(blocks,indices[start:min(start+limit-1,length(indices))])
+            end
+        end
+    end
+    blocks
+end
+
+"""SPD block curvature sketch, stored with small Woodbury inverse factors.
+
+`sketch[:,k] = sqrt(2/K) J' z_k`. Each free-control block represents
+`(1 + damping - shrinkage) D + shrinkage * sketch * sketch'`.
+The actual normal operator remains `2 J'J + damping D`.
+"""
+struct LMBlockPreconditioner{T}
+    blocks::Vector{Vector{Int}}
+    inverse_diagonal::Vector{T}
+    sketch::Matrix{T}
+    inverse_small::Array{T,3}
+    shrinkage::T
+end
+
+function _lm_block_preconditioner(blocks,diagonal::Vector{T},sketch::Matrix{T},active,damping,shrinkage) where T
+    length(active)==length(diagonal)==size(sketch,1) || throw(DimensionMismatch("LM preconditioner controls differ"))
+    damping>=0 && 0<=shrinkage<1 || throw(ArgumentError("invalid block preconditioner damping/shrinkage"))
+    all(d->isfinite(d) && d>0,diagonal) || throw(ArgumentError("block diagonal must be finite and positive"))
+    all(isfinite,sketch) || throw(ArgumentError("nonfinite LM curvature sketch"))
+    rho=T(shrinkage); inverse=inv.((1+T(damping)-rho).*diagonal);inverse[active].=0
+    k=size(sketch,2);small=zeros(T,k,k,length(blocks))
+    Threads.@threads for b in eachindex(blocks)
+        gram=Matrix{T}(I,k,k)
+        for j in 1:k, l in 1:j
+            value=zero(T)
+            for i in blocks[b]
+                value+=sketch[i,j]*inverse[i]*sketch[i,l]
+            end
+            gram[j,l]+=rho*value
+            j!=l && (gram[l,j]+=rho*value)
+        end
+        if k>0
+            small[:,:,b].=cholesky!(Hermitian(gram))\Matrix{T}(I,k,k)
+        end
+    end
+    LMBlockPreconditioner(blocks,inverse,sketch,small,rho)
+end
+
+_lm_precondition!(out,diagonal::AbstractVector,rhs)=(out.=rhs./diagonal)
+function _lm_precondition!(out,m::LMBlockPreconditioner{T},rhs) where T
+    out.=m.inverse_diagonal.*rhs
+    k=size(m.sketch,2);k==0 && return out
+    # Each task owns its scratch; disjoint blocks write disjoint controls.
+    chunks=min(Threads.nthreads(),length(m.blocks))
+    Threads.@threads for chunk in 1:chunks
+        v=zeros(T,k);w=similar(v)
+        for b in chunk:chunks:length(m.blocks)
+            fill!(v,0)
+            for j in 1:k, i in m.blocks[b]
+                v[j]+=m.sketch[i,j]*out[i]
+            end
+            mul!(w,@view(m.inverse_small[:,:,b]),v)
+            for i in m.blocks[b]
+                correction=zero(T)
+                for j in 1:k
+                    correction+=m.sketch[i,j]*w[j]
+                end
+                out[i]-=m.shrinkage*m.inverse_diagonal[i]*correction
+            end
+        end
+    end
+    out
+end
+
 """Preconditioned CG on a fixed free subspace, returning a usable truncated step at its work limit."""
-function lm_pcg(action,rhs,diagonal,context;relative_tolerance=0.1,max_iterations=20,stop=()->:none)
-    x=zeros(eltype(rhs),length(rhs));r=copy(rhs);z=r./diagonal;p=copy(z)
+function lm_pcg(action,rhs,preconditioner,context;relative_tolerance=0.1,max_iterations=20,stop=()->:none)
+    x=zeros(eltype(rhs),length(rhs));r=copy(rhs);z=similar(r);_lm_precondition!(z,preconditioner,r);p=copy(z)
     rr=_control_dot(r,r,context);initial=sqrt(rr)
     initial==0 && return (step=x,iterations=0,relative_residual=0.0,reason=:tolerance)
     rz=_control_dot(r,z,context)
@@ -17,7 +107,7 @@ function lm_pcg(action,rhs,diagonal,context;relative_tolerance=0.1,max_iteration
         rr=_control_dot(r,r,context);relative=sqrt(rr)/initial
         isfinite(relative) || return (step=x,iterations=iteration,relative_residual=relative,reason=:nonfinite)
         relative<=relative_tolerance && return (step=x,iterations=iteration,relative_residual=relative,reason=:tolerance)
-        z.=r./diagonal;next=_control_dot(r,z,context)
+        _lm_precondition!(z,preconditioner,r);next=_control_dot(r,z,context)
         p.=z.+(next/rz).*p;rz=next
     end
     (step=x,iterations=max_iterations,relative_residual=sqrt(rr)/initial,reason=:maximum_iterations)
@@ -76,6 +166,10 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         _end_log_section();return LMInversionResult(state,current)
     end
     state.converged || (state.termination=:running);longest=0.0
+    use_blocks=options.preconditioner===:block_diagonal && options.curvature_probes>0
+    blocks=use_blocks ? _lm_control_blocks(layout,options.preconditioner_block_size) : Vector{Int}[]
+    _log_line(context,"LM preconditioner=$(options.preconditioner) blocks=$(length(blocks)) block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
+    options.curvature_probes==0 && _log_line(context,"LM curvature_probes=0: using identity curvature and scalar preconditioning")
     for iteration in (state.converged ? (1:0) : state.iteration+1:options.max_iterations)
         reason=_soft_stop(common,longest,context)
         if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
@@ -93,11 +187,13 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         end
         stop=()->_soft_stop(common,max(longest,time()-started),context)
         diagonal=options.curvature_probes==0 ? ones(T,length(x)) : zeros(T,length(x))
+        sketch=Matrix{T}(undef,length(x),use_blocks ? options.curvature_probes : 0)
         for probe in 1:options.curvature_probes
             reason=stop()
             if reason!==:none;state.termination=reason;break;end
             value=residual_vjp(linear,_coupled_probe_signs(linear,probe));state.adjoint_evaluations+=1
             diagonal.+=2 .*value.^2 ./options.curvature_probes
+            use_blocks && (sketch[:,probe].=sqrt(T(2)/options.curvature_probes).*value)
         end
         state.termination===:running || break
         floor=max(maximum(diagonal)*options.damping_floor,eps(T));diagonal.=max.(diagonal,floor)
@@ -121,7 +217,9 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
                 result=2 .*residual_vjp(linear,jv);state.adjoint_evaluations+=1
                 result.+=state.damping.*diagonal.*v;result[active].=0;result
             end
-            cg=lm_pcg(normal,rhs,(1+state.damping).*diagonal,context;
+            preconditioner=use_blocks ? _lm_block_preconditioner(blocks,diagonal,sketch,active,
+                state.damping,options.preconditioner_shrinkage) : (1+state.damping).*diagonal
+            cg=lm_pcg(normal,rhs,preconditioner,context;
                 relative_tolerance=options.cg_relative_tolerance,max_iterations=options.cg_max_iterations,stop=stop)
             _log_line(context,"LM cg_iterations=$(cg.iterations) relative_residual=$(cg.relative_residual) reason=$(cg.reason) damping=$(state.damping)")
             if cg.reason in (:walltime,:stop_requested)
