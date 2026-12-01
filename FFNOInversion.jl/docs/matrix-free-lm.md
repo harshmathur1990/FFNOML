@@ -5,6 +5,8 @@ For runnable settings and launch commands, see the [solver reference](../README.
 [Hyades CPU MPI / Eagle7 batched AD guide](hyades-batched-lm.md). Batched FFNO supplies analytic
 JVP/VJP and supports both LM and L-BFGS; it is no longer restricted to prediction.
 The [validation report](reports/matrix-free-lm-validation-2026-11-30.md) records what was actually run.
+The [block-preconditioner validation](reports/lm-block-preconditioner-validation-2026-12-01.md)
+records inverse, MPI/restart and full-map storage checks for the default preconditioner.
 
 ## Status and purpose
 
@@ -108,12 +110,42 @@ behind a successful convergence flag.
 
 ## Preconditioning and resource controls
 
-The implementation uses a diagonal of the full residual Gram matrix, estimated from fixed Rademacher
-residual seeds: `diag(J'J) = E[(J' z).^2]`. Include regularization-residual curvature, not the
+The damping diagonal D is estimated from fixed Rademacher residual seeds:
+`D = max((2/K) sum_k (J' z_k).^2, floor)`, using `diag(J'J) = E[(J' z).^2]`.
+Include regularization-residual curvature, not the
 possibly indefinite Hessian of a nonlinear aggregate penalty. The existing L-BFGS curvature
 estimator provides infrastructure, but its regularization-Hessian approximation is not
 automatically the correct Gauss–Newton diagonal. Keep the diagonal across damping retries.
 Use the new step cap to prevent very weak directions from taking uncontrolled steps.
+
+Krylov defaults to `preconditioner = "block_diagonal"`. All variables and vertical nodes
+at a spatial control column share a block (50 controls for five ten-node variables).
+Different `(control_nx, control_ny)` grids form separate families. Blocks larger than
+`preconditioner_block_size` (default 64) split deterministically in variable/node packing order.
+Cross-column correlations remain in the exact normal operator, but are omitted from this
+preconditioner. Let `V[:,k] = sqrt(2/K) J' z_k`, using the same K curvature probes:
+
+```
+M_b = (1 + lambda - rho) D_b + rho V_b V_b'
+rho = preconditioner_shrinkage       # default 0.5; 0 <= rho < 1
+```
+
+The diagonal floor and positive diagonal contribution make each block SPD even when K is
+much smaller than its number of controls. This is a shrinkage estimate of the block Gram
+matrix, not an exactly assembled block Jacobian. It includes regularization residuals.
+Active-bound rows are removed from each block inverse, so they cannot re-enter the CG search.
+Setup and application are threaded over disjoint blocks on each rank; replicated-control
+dot products still count once. No new communication or GPU requests are added by block setup.
+
+Woodbury inversion stores `V` plus a K-by-K inverse per block, with storage
+`O(n K + n + nblocks K^2)` including block indices. With 3,175,200 controls and K=2,
+the sketch is 50.8 MB and the small inverses 2.0 MB per rank, rather than 1.27 GB for
+50-by-50 dense blocks. Inverse-diagonal and index storage add about 50.8 MB plus metadata.
+Factors are rebuilt when damping changes; probes are reused through rejected trials.
+The normal equation, objective and acceptance rule are unchanged. Two probes give a noisy
+low-rank estimate; reduced CG work on physical inversions must be measured, not assumed.
+Use `preconditioner = "diagonal"` for the previous Jacobi path. With zero probes, both
+modes use identity curvature and scalar preconditioning. Dense LM ignores these Krylov settings.
 
 Cap probes and inner iterations explicitly. Check stop files and deadlines between derivative
 actions and damping trials, reserving time for restoration and final outputs. Checkpoints need

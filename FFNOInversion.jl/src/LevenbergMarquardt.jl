@@ -17,6 +17,9 @@ Base.@kwdef struct LMSolverOptions
     cg_max_iterations::Int=20
     cg_relative_tolerance::Float64=0.1
     curvature_probes::Int=2
+    preconditioner::Symbol=:block_diagonal
+    preconditioner_block_size::Int=64
+    preconditioner_shrinkage::Float64=0.5
     maximum_forward_evaluations::Int=typemax(Int)
     checkpoint_every::Int=1
     checkpoint_path::String=""
@@ -38,6 +41,9 @@ _resume_requested(o::LMSolverOptions,context)=_resume_requested(_lm_common(o),co
 function _validate(o::LMSolverOptions)
     _validate(_lm_common(o))
     o.linear_solver in (:auto,:dense,:krylov) || throw(ArgumentError("LM linear_solver must be auto, dense or krylov"))
+    o.preconditioner in (:diagonal,:block_diagonal) || throw(ArgumentError("LM preconditioner must be diagonal or block_diagonal"))
+    o.preconditioner_block_size>0 || throw(ArgumentError("LM preconditioner_block_size must be positive"))
+    0<=o.preconditioner_shrinkage<1 || throw(ArgumentError("LM preconditioner_shrinkage must be in [0,1)"))
     o.cg_max_iterations>0 && 0<o.cg_relative_tolerance<1 && o.curvature_probes>=0 ||
         throw(ArgumentError("invalid LM Krylov iteration, tolerance or probe options"))
     0<o.minimum_damping<=o.initial_damping<=o.maximum_damping<Inf || throw(ArgumentError("LM damping bounds must be finite, positive and ordered"))

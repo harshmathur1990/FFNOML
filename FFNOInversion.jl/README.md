@@ -568,6 +568,9 @@ max_iterations = 40
 cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
+preconditioner = "block_diagonal" # Krylov default; "diagonal" retains Jacobi
+preconditioner_block_size = 64   # maximum controls per block
+preconditioner_shrinkage = 0.5   # off-diagonal sketch weight, in [0,1)
 initial_damping = 0.01
 maximum_scaled_step = 1.0
 checkpoint_path = "outputs/lm.checkpoint"
@@ -584,7 +587,15 @@ Every trial updates one global atmosphere. After the global step cap and box pro
 **total** objective decrease determines acceptance. Truncated CG steps can be accepted by that test, but reaching
 its iteration limit is not convergence. Rejected trials retain the scaling diagonal and rebuild the accepted
 forward tape before further products. A configured number of adjoint probes estimates the full residual Gram
-diagonal, including regularization; `curvature_probes = 0` uses identity scaling. Logs count JVPs, adjoints,
+diagonal, including regularization. The default block preconditioner also retains probe correlations
+between all variables and depth nodes in each spatial control column. Different spatial control grids
+form separate families; columns larger than `preconditioner_block_size` split in packing order.
+The blocks are estimated from the same probes, so no extra GPU derivative calls are needed.
+Positive diagonal shrinkage keeps the blocks SPD even with only two probes. This is an approximate
+block Gram matrix, not exact column response functions; more probes can improve the estimate at extra
+VJP cost. Compact Woodbury factors avoid storing dense blocks. `preconditioner = "diagonal"` restores
+Jacobi; `curvature_probes = 0` uses identity scaling and scalar preconditioning. These options affect
+Krylov only; dense LM uses its direct factorization. Logs count JVPs, adjoints,
 CG iterations, damping trials and full forward evaluations separately.
 
 `auto` chooses dense LM at or below `maximum_parameters` (default 256), otherwise Krylov. Dense LM is the
