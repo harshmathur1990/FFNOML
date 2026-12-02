@@ -393,6 +393,7 @@ mutable struct GivenAtmosphereBackend <: AbstractEquilibriumBackend
     config::EquilibriumConfig
     provenance::Dict{String,Any}
     hydrogen::Any                     # the NLTE table's NLTEHydrogenState for the synthesis (eos_model = "nlte", no given hydrogen populations), else nothing
+    charge::Any                       # charge_conservation!: this rank's starting nₑ and per-cell outcome, else nothing
     function GivenAtmosphereBackend(eq::EquilibriumConfig,distributed::DistributedAtmosphere;synthesis_eos=nothing)
         a=distributed.local_atmosphere
         hydrogen_given=a.h_neutral!==nothing; ne_input=a.ne!==nothing
@@ -416,7 +417,7 @@ mutable struct GivenAtmosphereBackend <: AbstractEquilibriumBackend
             "a given atmosphere needs ne, rho, pgas and chi500 (read_inversion_inputs and this constructor fill them from what is given)"))
         new(eq,Dict{String,Any}("mode"=>hsemhs_mode_name(eq.mode),"ne_given"=>ne_input,"hydrogen_populations_given"=>hydrogen_given,
             "total_abundance"=>_GIVEN_TOTAL_ABUNDANCE,"mass_per_H_kg"=>_GIVEN_MASS_PER_H_KG,"eos_model"=>eq.eos_model),
-            nlte===nothing||hydrogen_given ? nothing : nlte)
+            nlte===nothing||hydrogen_given ? nothing : nlte,nothing)
     end
 end
 

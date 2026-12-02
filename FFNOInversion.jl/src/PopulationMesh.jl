@@ -432,12 +432,18 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
     f=_mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(out,4)
     pm=_mesh_predict!(model,atmosphere,f,T,levels)
-    cubic=model.interpolation===:cubic; mesh=model.mesh
+    _mesh_to_columns!(out,model.mesh,pm,atmosphere.z,model.interpolation===:cubic)
+end
+
+"""Populations `out` (nz, nx, ny, levels) at the column heights `z` (nz, nx, ny) from the mesh populations `pm` (nmesh, nx, ny,
+levels): ln n linear in z, or a natural cubic spline (`cubic`), between mesh points. Each column on its own, threaded."""
+function _mesh_to_columns!(out,mesh,pm,z,cubic::Bool)
+    nz,nx,ny=size(z); levels=size(out,4)
     Threads.@threads for x in 1:nx
         for y in 1:ny
             L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
             for k in 1:nz
-                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                j0,j1,u=_mesh_bracket(mesh,z[k,x,y])
                 for l in 1:levels
                     out[k,x,y,l]=cubic && j0!=j1 ? exp(_spline_value(mesh,L,M,l,j0,u)) :
                         exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
@@ -446,6 +452,27 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
         end
     end
     out
+end
+
+"""Update channel 5 (log10 nₑ) of the mesh features `f` (6, nmesh, nx, ny) from the atmosphere's nₑ, as `_mesh_column!` sets it:
+inside each column only; the corona and deep extensions keep the nₑ of the EOS table they were built with. The other
+channels, which do not depend on nₑ, are left as they are."""
+function _mesh_update_ne!(f,model,atmosphere)
+    nz,nx,ny=size(atmosphere.temperature); mesh=model.mesh; cubic=model.interpolation===:cubic
+    Threads.@threads for x in 1:nx
+        a=Matrix{Float64}(undef,1,nz)
+        for y in 1:ny
+            for k in 1:nz; a[1,k]=log10(atmosphere.ne[k,x,y]); end
+            zc=@view atmosphere.z[:,x,y]; M=cubic ? _spline_second(zc,a) : nothing; k=1
+            for m in eachindex(mesh)
+                kind,k,w=_mesh_locate(zc,mesh[m],k)
+                kind===:deep && continue
+                kind===:top && model.corona_temperature>0 && mesh[m]>zc[1] && continue
+                f[5,m,x,y]=kind===:top ? a[1,1] : cubic ? _spline_value(zc,a,M,1,k,w) : (1-w)*a[1,k]+w*a[1,k+1]
+            end
+        end
+    end
+    f
 end
 
 """ln of the mesh populations of column (x, y), (levels, nmesh), and their spline second derivatives."""

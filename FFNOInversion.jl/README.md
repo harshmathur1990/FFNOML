@@ -428,6 +428,33 @@ does not is refused.
 
 `scripts/preflight_given_populations.jl CONFIG.toml MODEL_FACTORY.jl` runs the checks alone, with `--read` also reading the populations.
 
+### `[charge_conservation]` (forward only)
+
+The electron density of a given atmosphere (ρ, or nₑ with ρ or P, or an IRIS/MURaM or MULTI3D snapshot) iterated to charge
+conservation with the FFNO's hydrogen, as Bjørgen et al. (2019, A&A 631, A33) do with non-LTE hydrogen in Multi3D:
+nₑ = n(H⁺) − n(H⁻) + n(H₂⁺) + metal electrons, with the FFNO's ionization n(H⁺)/n(H I), H⁻, H₂, H₂⁺ and He to Ni in LTE,
+and all hydrogen held at ρ/(mass per H). Each iteration predicts H at the current nₑ (one `PREDICT`); the per-cell balance
+is the Wittmann library's (`charge_balance`, rebuild it with `scripts/build_wittmann_backend.jl`), and log10 nₑ moves by a
+damped or safeguarded secant step. At the end nₑ, P, χ₅₀₀, log τ₅₀₀ and the continuum's hydrogen are the converged ones, the
+H levels are rescaled to the balance's H I and H⁺, and Ca is predicted at that nₑ.
+
+```toml
+[charge_conservation]
+max_iterations = 15
+tolerance_dex = 1.0e-3       # stop when every cell moved by less than this in log10 nₑ
+damping = 0.5
+acceleration = "secant"      # or "none"
+max_step_dex = 0.5
+checkpoint_directory = ""    # one file per rank per finished iteration; a rerun on the same atmosphere resumes
+```
+
+A given nₑ is only the starting point. Refused: inversions, the HSEMHS equilibrium, an inclined view, H in
+`[population.given]`. The model factory builds its first populations with `predict_initial_populations!(workspace,
+populations, equilibrium, distributed, context, config, eos)` (as `examples/inversion_run/model_factory.jl`); a factory that
+does not is refused. The atmosphere file gains `ne_initial`, `charge_conservation_converged` and
+`charge_conservation_last_step_dex`, and the provenance the per-iteration statistics. Design, parallel layout and tests:
+[`docs/charge-conservation/README.md`](docs/charge-conservation/README.md).
+
 ### `[view]` (viewing angle)
 
 `mu` (cos θ, 0 < μ ≤ 1, default 1), `azimuth_deg` (φ from +x toward +y, default 0) and `geometry`

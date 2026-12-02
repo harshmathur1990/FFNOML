@@ -38,6 +38,7 @@ include("DistributedForward.jl")
 include("GivenPopulations.jl")
 include("Equilibrium.jl")
 include("FSDPService.jl")
+include("ChargeConservation.jl")
 include("Solvers.jl")
 include("Gradients.jl")
 include("ProductionGradients.jl")
@@ -95,6 +96,7 @@ export AbstractDistributedPopulationModel
 export LocalDistributedPopulationModel, RootDistributedPopulationModel, CompositeDistributedPopulationModel, predict_distributed_populations!
 export HybridForwardWorkspace, HybridForwardModel, HybridForwardTimings, gather_spectrum, distributed_chi2, distributed_regularization_penalty, distributed_regularization_vjp!
 export cartesian_populations, synthesis_atmosphere, footprint_state!
+export ChargeConservationConfig, charge_balance, charge_conservation!, charge_conservation_enabled, predict_initial_populations!
 export distributed_memory_report
 export FSDPModelSpec, FSDPServiceClient, FSDPFFNOModel
 export launch_fsdp_service, close_fsdp_service!, launch_fsdp_population_models

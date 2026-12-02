@@ -21,14 +21,17 @@ struct InversionModelFactory{L,B}
     build_model::B
 end
 
-struct InversionRunResult{S,Y,A,P,O,V}
+struct InversionRunResult{S,Y,A,P,O,V,E}
     solver::S
     synthesis::Y
     atmosphere::A
     populations::P
     objective::O
     provenance::V
+    extra::E                  # further per-cell atmosphere datasets (name => (nz, nx, ny)), or nothing
 end
+InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)=
+    InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,nothing)
 
 function _read_dataset(file,path)
     haskey(file,path) || throw(ArgumentError("HDF5 dataset not found: $path"))
@@ -264,6 +267,9 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         elseif result.populations!==nothing
             file["populations"]=permutedims(result.populations,(4,1,3,2))
         end
+        if result.extra isa AbstractDict
+            for (name,value) in result.extra; file[string(name)]=_with_time_zyx(value); end
+        end
         if config.equilibrium.backend=="given"
             file["column_mass"]=_with_time_zyx(given_column_mass(atmosphere,config.equilibrium.gravity_m_s2))
             attributes(file["column_mass"])["units"]="kg m^-2"
@@ -286,6 +292,16 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         end
     end
     (synthesis=config.outputs.synthesis_file,atmosphere=config.outputs.atmosphere_file)
+end
+
+"""The per-cell charge-conservation fields (starting nₑ, convergence flag, last step) on rank 0, or `nothing`."""
+function _gather_charge_fields(equilibrium,distributed,context)
+    equilibrium isa GivenAtmosphereBackend && equilibrium.charge!==nothing || return nothing
+    g=distributed.global_grid; shape=(nlevels(g),length(g.x),length(g.y)); c=equilibrium.charge
+    gather(value,tag)=gather_field(_field(value,distributed.tile,shape),context;tag=tag)
+    fields=Dict("ne_initial"=>gather(c.ne_initial,383),"charge_conservation_converged"=>gather(c.converged,384),
+        "charge_conservation_last_step_dex"=>gather(c.last_step_dex,385))
+    isroot(context) ? fields : nothing
 end
 
 _factory_levels(factory::InversionModelFactory,config)=factory.population_levels isa Function ?
@@ -362,6 +378,9 @@ function run_inversion!(config::RunConfig,root_inputs,
             used || throw(ArgumentError("[population.given]: the model factory did not use the given populations of "*
                 "$(join(given.species,", ")); build its populations with launch_fsdp_population_models"))
         end
+        charge_conservation_enabled(config) && !(model.equilibrium isa GivenAtmosphereBackend && model.equilibrium.charge!==nothing) &&
+            throw(ArgumentError("[charge_conservation]: the model factory did not run it; build the populations with "*
+                "predict_initial_populations!(workspace, populations, equilibrium, distributed, context, config, eos)"))
         if config.mode===:forward
             _log_section(context,"Forward model")
             result=forward!(workspace,model,distributed,context;reuse_prepared=true)
@@ -375,7 +394,7 @@ function run_inversion!(config::RunConfig,root_inputs,
             _forward_stage(context,"gather begin")
             gathered=InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
                 gather_atmosphere(distributed,context),_gather_populations(cartesian_populations(workspace),distributed,context),
-                nothing,provenance)
+                nothing,provenance,_gather_charge_fields(model.equilibrium,distributed,context))
             _forward_stage(context,"gather done")
             log_memory(context,model.populations); _end_log_section()
             return gathered

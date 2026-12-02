@@ -73,7 +73,8 @@ function build_production_model(config, distributed, workspace, context)
             "the initial atmosphere has no valid equilibrium: $(outcome.reason); $(join(outcome.messages, "; "))"))
         # The FFNO predicts on the Cartesian atmosphere. With an inclined view on a native height grid the synthesis
         # reads footprint columns (rays), built from it; otherwise both are the atmosphere and its populations.
-        predict_distributed_populations!(cartesian_populations(workspace), populations, distributed, context)
+        # With [charge_conservation] the electron density is first iterated to charge conservation with the FFNO's hydrogen.
+        predict_initial_populations!(workspace, populations, equilibrium, distributed, context, config, eos)
         footprint_state!(workspace, distributed, context)
         synthesizer = build_synthesis_setup(
             config,

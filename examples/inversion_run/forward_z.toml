@@ -143,6 +143,16 @@ linelist_file = "inputs/kurucz_6302.list"
 # corona_temperature_k = 1.0e6 # above a column's top: a corona in hydrostatic balance; 0 holds the top values
 # corona_transition_m = 2.4e5
 
+# Charge conservation (forward, given atmosphere only; docs/charge-conservation/README.md): nₑ iterated to
+# n(H⁺) − n(H⁻) + n(H₂⁺) + metal electrons with the FFNO's hydrogen ionization, one H prediction per iteration.
+# [charge_conservation]
+# max_iterations = 15
+# tolerance_dex = 1.0e-3
+# damping = 0.5
+# acceleration = "secant"
+# max_step_dex = 0.5
+# checkpoint_directory = ""
+
 [physics]
 redistribution = "non_prd"
 # line_center = "reference"   # FFNO lines at laboratory wavelengths; "atom": the atom file's level energies
