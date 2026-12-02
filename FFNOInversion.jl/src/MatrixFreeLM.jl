@@ -1,26 +1,85 @@
 """Dot product for replicated controls: root decides, without an erroneous MPI sum over copies."""
 _control_dot(a,b,context)=mpi_broadcast(isroot(context) ? dot(a,b) : nothing,context)
 
-"""Group all variables and vertical nodes at each control column.
+struct LMBlockFamily
+    members::Vector{Int}
+    nx::Int
+    ny::Int
+    node_groups::Vector{Vector{Vector{Int}}} # depth tiles -> members -> original node indices
+end
 
-Different spatial control grids form separate families. Oversized columns split
-in deterministic packing order, bounding the work for each block.
+"""Split `1:n` into the fewest ranges of at most `step` items, with sizes differing by at most one."""
+function _balanced_ranges(n::Int,step::Int)
+    parts=cld(n,step);small,extra=divrem(n,parts)
+    stops=cumsum(i<=extra ? small+1 : small for i in 1:parts)
+    [(i==1 ? 1 : stops[i-1]+1):stops[i] for i in 1:parts]
+end
+
+"""Plan tiles from metadata alone, also used by configuration/preflight validation.
+
+Variables on different horizontal control grids or native coordinate kinds form
+separate families. Within each family the sorted union of native node positions
+defines depth planes, so unequal node lists are grouped by position, not index.
+A dimension the shape does not divide is balanced rather than given a small remainder tile.
 """
-function _lm_control_blocks(layout::ControlMapLayout,limit::Int)
+function _lm_block_families(metadata,shape,limit::Int)
+    shape=_lm_block_shape(shape);bx,by,bz=shape
     limit>0 || throw(ArgumentError("block size must be positive"))
-    grids=unique((size(s.initial,2),size(s.initial,3)) for s in layout.specs)
-    blocks=Vector{Int}[]
-    for (nx,ny) in grids
-        members=findall(s->size(s.initial)[2:3]==(nx,ny),layout.specs)
-        for column in 0:nx*ny-1
-            indices=Int[]
-            for member in members
-                nz=size(layout.specs[member].initial,1)
-                offset=first(layout.ranges[member])+column*nz
-                append!(indices,offset:offset+nz-1)
+    grids=unique((s.kind,s.nx,s.ny) for s in metadata)
+    families=LMBlockFamily[]
+    for (kind,nx,ny) in grids
+        members=findall(s->(s.kind,s.nx,s.ny)==(kind,nx,ny),metadata)
+        coordinate(v)=iszero(v) ? zero(v) : v
+        planes=sort!(unique(coordinate.(vcat([metadata[m].nodes for m in members]...))))
+        ordinal=Dict(v=>i for (i,v) in enumerate(planes))
+        depth_step=bz==0 ? length(planes) : bz
+        groups=Vector{Vector{Int}}[]
+        tile_x=maximum(length,_balanced_ranges(nx,bx));tile_y=maximum(length,_balanced_ranges(ny,by))
+        for plane_range in _balanced_ranges(length(planes),depth_step)
+            nodes=[findall(v->ordinal[coordinate(v)] in plane_range,metadata[m].nodes) for m in members]
+            count=sum(length,nodes)*tile_x*tile_y
+            # Keep the previous column splitting only in explicit legacy mode.
+            if shape!=(1,1,0) && count>limit
+                throw(ArgumentError("LM spatial tile $(shape) contains up to $count controls, exceeding preconditioner_block_size=$limit; increase the cap or reduce the tile shape"))
             end
-            for start in 1:limit:length(indices)
-                push!(blocks,indices[start:min(start+limit-1,length(indices))])
+            push!(groups,nodes)
+        end
+        push!(families,LMBlockFamily(members,nx,ny,groups))
+    end
+    families
+end
+
+"""Pack non-overlapping control-grid tiles, including all variables at their nodes.
+
+Shape is `(x, y, depth planes)`. The two-argument form preserves legacy whole-column
+grouping; production passes its configured shape (default `(7,7,7)`). Spatial tiles
+are never silently flattened or split to meet the size cap.
+"""
+function _lm_control_blocks(layout::ControlMapLayout,limit::Int;shape=(1,1,0))
+    shape=_lm_block_shape(shape);bx,by,_=shape
+    metadata=[(kind=s.kind,nx=size(s.initial,2),ny=size(s.initial,3),nodes=s.nodes) for s in layout.specs]
+    families=_lm_block_families(metadata,shape,limit)
+    blocks=Vector{Int}[]
+    for family in families
+        nx,ny=family.nx,family.ny
+        for nodes in family.node_groups, ys in _balanced_ranges(ny,by), xs in _balanced_ranges(nx,bx)
+            count=sum(length,nodes)*length(xs)*length(ys)
+            indices=Vector{Int}(undef,count);cursor=0
+            for y in ys, x in xs
+                for (j,member) in enumerate(family.members)
+                    nz=length(layout.specs[member].nodes)
+                    offset=first(layout.ranges[member])+nz*((x-1)+nx*(y-1))-1
+                    for k in nodes[j]
+                        cursor+=1;indices[cursor]=offset+k
+                    end
+                end
+            end
+            if shape==(1,1,0) && length(indices)>limit
+                for start in 1:limit:length(indices)
+                    push!(blocks,indices[start:min(start+limit-1,length(indices))])
+                end
+            else
+                push!(blocks,indices)
             end
         end
     end
@@ -139,6 +198,9 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         initial=initial_parameters(layout),options=LMSolverOptions(linear_solver=:krylov),restart=false,iterate=true,
         manifest=problem.model.capabilities) where T
     _validate(options);common=_lm_common(options);lower,upper=_scaled_bounds(layout)
+    use_blocks=iterate && options.preconditioner===:block_diagonal && options.curvature_probes>0
+    blocks=use_blocks ? _lm_control_blocks(layout,options.preconditioner_block_size;
+        shape=options.preconditioner_block_shape) : Vector{Int}[]
     require_analytic_jacobian(problem)
     set_equilibrium_record!(problem.model.equilibrium,true)
     problem.prepared_initial_available[]=false
@@ -166,9 +228,9 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         _end_log_section();return LMInversionResult(state,current)
     end
     state.converged || (state.termination=:running);longest=0.0
-    use_blocks=options.preconditioner===:block_diagonal && options.curvature_probes>0
-    blocks=use_blocks ? _lm_control_blocks(layout,options.preconditioner_block_size) : Vector{Int}[]
-    _log_line(context,"LM preconditioner=$(options.preconditioner) blocks=$(length(blocks)) block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
+    block_min=isempty(blocks) ? 0 : minimum(length,blocks)
+    block_max=isempty(blocks) ? 0 : maximum(length,blocks)
+    _log_line(context,"LM preconditioner=$(options.preconditioner) block_shape=$(options.preconditioner_block_shape) blocks=$(length(blocks)) block_controls_min=$block_min block_controls_max=$block_max block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
     options.curvature_probes==0 && _log_line(context,"LM curvature_probes=0: using identity curvature and scalar preconditioning")
     for iteration in (state.converged ? (1:0) : state.iteration+1:options.max_iterations)
         reason=_soft_stop(common,longest,context)

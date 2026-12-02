@@ -596,11 +596,11 @@ For maps, \code{linear_solver = "krylov"} applies the complete $J_r v$ and $J_r^
 \]
 on the free-control subspace, without storing $J_r$ or the normal matrix. \code{curvature_probes} estimates the full residual Gram diagonal, including regularization; zero uses identity scaling. Rank-local residual products reduce over MPI, while replicated control dot products are counted once. A global scaled step cap and box projection precede one actual/predicted \emph{total} decrease test; columns are never accepted independently. Rejected trials restore the accepted-state tape before further products.
 
-The Krylov default is \code{preconditioner = "block_diagonal"}. All variable and depth nodes within a spatial control column share a block; different control-grid dimensions form separate block families. Columns larger than \code{preconditioner_block_size} (64 by default) split deterministically. With the same $K$ adjoint probes, set $V_{:,k}=\sqrt{2/K}\,J_r^{\mathsf T}z_k$ and use
+The Krylov default is \code{preconditioner = "block_diagonal"} with \code{preconditioner_block_shape = [7,7,7]}, ordered as x, y and native-depth node planes. Each tile groups all variables and therefore couples neighbouring columns and depth nodes in its inverse. Five variables on ten matching planes give 1225-by-1225 blocks. Depth planes are the sorted union of actual native node positions, so unequal node lists are grouped by coordinate rather than array index. Different horizontal control grids or coordinate kinds form separate families. These are control-grid tiles, not necessarily cubes in metres. A dimension the shape does not divide is balanced: the fewest tiles within the shape, with sizes differing by at most one (ten planes at depth 7 give 5+5, not 7+3). Preflight rejects tiles exceeding \code{preconditioner_block_size} (default 2048), preserving the requested geometry. \code{[1,1,0]} restores legacy whole-column blocks and their flat size-cap splitting; depth 0 means all node planes. For all ten planes across a 2-by-2 patch, use \code{[2,2,0]} and a cap of at least 200. With the same $K$ adjoint probes, set $V_{:,k}=\sqrt{2/K}\,J_r^{\mathsf T}z_k$ and use
 \[
 M_b=(1+\lambda-\rho)D_b+\rho V_bV_b^{\mathsf T},\qquad 0\leq\rho<1.
 \]
-The default \code{preconditioner_shrinkage} is $\rho=0.5$. Positive diagonal shrinkage keeps each block SPD despite a low probe count; active-bound rows are removed from its inverse. Woodbury factors require $O(nK+n+n_bK^2)$ storage for $n_b$ blocks, rather than dense block storage, and setup/application use Julia threads. Probes are reused across damping trials, adding no GPU derivative requests. These are estimated block correlations; improved CG performance on physical inversions must be measured. The exact normal operator retains all spatial coupling. \code{preconditioner = "diagonal"} restores Jacobi. Zero probes use scalar identity curvature; dense LM retains its direct solve.
+The default \code{preconditioner_shrinkage} is $\rho=0.5$. Positive diagonal shrinkage keeps each block SPD despite a low probe count; active-bound rows are removed from its inverse. Woodbury factors require $O(nK+n+n_bK^2)$ storage for $n_b$ blocks, rather than dense block storage, and setup/application use Julia threads. Tiles may cross MPI atmosphere partitions because controls are replicated; no new collectives are needed. Probes are reused across damping trials, adding no GPU derivative requests. These are estimated block correlations; improved CG performance on physical inversions must be measured, especially with only two probes. The exact normal operator retains couplings between different tiles. \code{preconditioner = "diagonal"} restores Jacobi. Zero probes use scalar identity curvature; dense LM retains its direct solve.
 
 \begin{lstlisting}
 [solver]
@@ -612,7 +612,8 @@ cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
 preconditioner = "block_diagonal"
-preconditioner_block_size = 64
+preconditioner_block_shape = [7, 7, 7]
+preconditioner_block_size = 2048
 preconditioner_shrinkage = 0.5
 initial_damping = 0.01
 maximum_scaled_step = 1.0

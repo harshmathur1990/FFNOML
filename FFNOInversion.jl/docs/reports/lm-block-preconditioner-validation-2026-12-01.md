@@ -1,5 +1,9 @@
 # Krylov LM block preconditioner validation — 1 December 2026
 
+This report records the earlier whole-column implementation (`a8cd97a`) and its
+integration with main. The newer spatial control-grid tiling is described in the
+[spatial-block validation report](lm-spatial-block-validation-2026-12-01.md).
+
 ## Change
 
 Krylov LM now defaults to a block-diagonal curvature preconditioner. All variables and

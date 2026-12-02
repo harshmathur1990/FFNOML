@@ -67,6 +67,12 @@ configuration validation and CG improvement on a correlated manufactured system.
 without allocating an atmosphere or neural network. MPI parity/restart defaults to the block mode
 when `LM_VALIDATION_LINEAR_SOLVER=krylov`; set `LM_VALIDATION_PRECONDITIONER=diagonal` for Jacobi.
 
+`lm_spatial_blocks.jl` verifies x/y/depth tiling, uneven edges, unequal/descending node
+lists, balancing of undivided dimensions, native-coordinate separation, actual cross-column inverse entries, active bounds,
+the configured size-cap preflight guard, and CG against an explicitly assembled spatially
+correlated system. `[7,7,7]` tiles are the production default; `[1,1,0]` reproduces the
+earlier whole-column grouping. The large-map worker now exercises the production spatial shape.
+
 From `FFNOInversion.jl`, run MPI parity and cross-topology restart separately using the
 project's MPI environment:
 

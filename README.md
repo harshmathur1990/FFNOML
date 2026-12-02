@@ -849,7 +849,7 @@ In brief:
   shows what Hα, Ca II 8542 and both together recover.
   `method = "lm"`, `jacobian = "analytic"`, `linear_solver = "krylov"` selects full-map LM without
   storing a dense Jacobian. Krylov defaults to a compact block-diagonal preconditioner grouping parameter nodes
-  within each control column; scalar Jacobi remains selectable. See the
+  in neighbouring x/y/depth control-grid tiles; whole-column blocks and scalar Jacobi remain selectable. See the
   [LM implementation and validation](FFNOInversion.jl/docs/matrix-free-lm.md).
 - **Runtime.** Hybrid MPI ranks × Julia threads on CPU, with rank 0 controlling the
   multi-GPU FFNO service, on the same nodes or, with `scripts/ffno_fsdp_service_ssh.sh`, on another host's GPUs (MPI

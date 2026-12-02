@@ -569,7 +569,8 @@ cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
 preconditioner = "block_diagonal" # Krylov default; "diagonal" retains Jacobi
-preconditioner_block_size = 64   # maximum controls per block
+preconditioner_block_shape = [7, 7, 7] # x, y, native-depth node planes
+preconditioner_block_size = 2048 # maximum controls per block
 preconditioner_shrinkage = 0.5   # off-diagonal sketch weight, in [0,1)
 initial_damping = 0.01
 maximum_scaled_step = 1.0
@@ -588,11 +589,18 @@ Every trial updates one global atmosphere. After the global step cap and box pro
 its iteration limit is not convergence. Rejected trials retain the scaling diagonal and rebuild the accepted
 forward tape before further products. A configured number of adjoint probes estimates the full residual Gram
 diagonal, including regularization. The default block preconditioner also retains probe correlations
-between all variables and depth nodes in each spatial control column. Different spatial control grids
-form separate families; columns larger than `preconditioner_block_size` split in packing order.
+between variables and neighbouring columns/depth nodes in each control-grid tile. The default
+`preconditioner_block_shape = [7,7,7]` gives 1225-control blocks for five variables on ten matching node planes.
+A dimension the shape does not divide is balanced: the fewest tiles within the shape, with sizes differing
+by at most one (ten planes at depth 7 give 5+5, not 7+3).
+The depth coordinate is the native inversion coordinate, not necessarily geometrical height.
+Different horizontal control grids or coordinate kinds form separate families; unequal variable node
+lists use the sorted union of native node positions. A tile exceeding `preconditioner_block_size`
+is rejected during preflight rather than silently split. Use `[1,1,0]` for the previous whole-column
+grouping (0 means all depth planes); only that legacy mode retains flat size-cap splitting.
 The blocks are estimated from the same probes, so no extra GPU derivative calls are needed.
 Positive diagonal shrinkage keeps the blocks SPD even with only two probes. This is an approximate
-block Gram matrix, not exact column response functions; more probes can improve the estimate at extra
+block Gram matrix, not exact local response functions; more probes can improve the estimate at extra
 VJP cost. Compact Woodbury factors avoid storing dense blocks. `preconditioner = "diagonal"` restores
 Jacobi; `curvature_probes = 0` uses identity scaling and scalar preconditioning. These options affect
 Krylov only; dense LM uses its direct factorization. Logs count JVPs, adjoints,
