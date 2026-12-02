@@ -94,6 +94,37 @@ Each iteration logs and records, from reductions only (nothing is gathered):
 The loop stops at `tolerance_dex` or at `max_iterations`; then it warns and the results are still written, with the
 per-cell flag below.
 
+## Rate equations (`method = "rate_equations"`)
+
+The paper's own scheme, App. A, without M-ALI: the hydrogen ionization is not taken from the FFNO but solved per cell from
+the rate equations, with radiative rates from the radiation field of the FFNO's populations.
+
+```
+for k = 0, 1, …
+    P_H   = FFNO_H(nₑᵏ)
+    J     = one formal solution per column through P_H (1.5D: plane-parallel columns, Gauss-Legendre μ × azimuths, both
+            hemispheres; lines in CRD with Doppler shifts n·v; continua with Muspel's background without H bound-free)
+    rates = radiative from J (J̄ per line; photoionization and radiative recombination integrals per continuum), held fixed
+    per cell: for a trial nₑ the rate equations with Σ nᵢ = n_H in place of one level's equation are linear (6 × 6 solve);
+              G(nₑ) = nₑ − n(H⁺)(nₑ) − n_H m(nₑ) rises with nₑ, so its root is unique and bracketed: Illinois in ln nₑ
+    update log nₑ (damped / secant, as the balance method) until it moves less than tolerance_dex
+final   H populations = the rate equations' (all hydrogen in atoms, eq. A.3); nₑ, P, χ₅₀₀, log τ₅₀₀ and the continuum's
+        hydrogen from them; other species at that nₑ
+```
+
+- Atom data from the YAML atom (`hydrogen_atom_file`): levels, A from f, bound-free tables (pieces of one transition
+  merged), Ω and CI collisional data (RH conventions); collisional rates and three-body and radiative recombination follow nₑ.
+- J is computed once per FFNO prediction and never iterated by itself. `j_mu` (default 3) and `j_azimuths` (4) set the rays.
+- The equations are those of the paper's Newton-Raphson (A.1–A.5); solving the linear part exactly and the nₑ equation by
+  a bracketed root is the same solution, reached in every cell (a direct 7-unknown Newton diverged in cool cells from FFNO
+  starting populations).
+- Parallel: J per column, threaded over each rank's own columns, no communication; the solve threaded over cells, the metal
+  electrons in one library call per step. A 3D J (short characteristics across the slabs) is the next step.
+
+FALC (fixed mesh, zaug H): converges in 4 iterations; chromospheric nₑ +0.252 dex above FALC (the balance method: +0.251),
+Hα core +8.7 % against RH (balance −5.3 %), rms within ±1.5 Å 4.0 % (balance 4.8 %). With RH's populations, one solve gives
+back RH's n₁–n₃ within 0–4 % below 1.6 Mm.
+
 ## Parallel layout
 
 The atmosphere is split into x slabs over the MPI ranks; each rank threads over its columns.
@@ -129,6 +160,10 @@ damping = 0.5                # ω of the damped step
 acceleration = "secant"      # or "none" (damped only)
 max_step_dex = 0.5           # largest secant step
 checkpoint_directory = ""    # nₑ of each finished iteration, one file per rank; relative to the configuration
+method = "balance"           # or "rate_equations" (below)
+# hydrogen_atom_file = "…/atom.h6_tiago2.yaml"   # rate_equations: the H model atom of the rates
+# j_mu = 3                   # rate_equations: Gauss-Legendre μ per hemisphere of J
+# j_azimuths = 4             # rate_equations: azimuths of J
 ```
 
 Refused, with an explanation:
@@ -156,6 +191,9 @@ The atmosphere file gains `ne_initial` (nₑ⁰), `charge_conservation_converged
 statistics.
 
 ## Tests
+
+- `test/rate_equations.jl`: the atom against Muspel's; a Planck radiation field gives LTE exactly from a perturbed start
+  and any start; the 1.5D J in a thick isothermal column (J → B deep, J < B at the top, identical columns identical).
 
 - WittBifrostEOS `test/charge_balance.jl`: the metal electrons against two-stage Saha recomputed from the library's
   partition functions; the LTE state recovered with the LTE ratio; hydrogen and charge conserved; the hot limit; no

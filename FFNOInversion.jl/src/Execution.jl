@@ -296,7 +296,7 @@ end
 
 """The per-cell charge-conservation fields (starting nₑ, convergence flag, last step) on rank 0, or `nothing`."""
 function _gather_charge_fields(equilibrium,distributed,context)
-    equilibrium isa GivenAtmosphereBackend && equilibrium.charge!==nothing || return nothing
+    hasproperty(equilibrium,:charge) && equilibrium.charge!==nothing || return nothing
     g=distributed.global_grid; shape=(nlevels(g),length(g.x),length(g.y)); c=equilibrium.charge
     gather(value,tag)=gather_field(_field(value,distributed.tile,shape),context;tag=tag)
     fields=Dict("ne_initial"=>gather(c.ne_initial,383),"charge_conservation_converged"=>gather(c.converged,384),
@@ -378,7 +378,7 @@ function run_inversion!(config::RunConfig,root_inputs,
             used || throw(ArgumentError("[population.given]: the model factory did not use the given populations of "*
                 "$(join(given.species,", ")); build its populations with launch_fsdp_population_models"))
         end
-        charge_conservation_enabled(config) && !(model.equilibrium isa GivenAtmosphereBackend && model.equilibrium.charge!==nothing) &&
+        charge_conservation_enabled(config) && !(hasproperty(model.equilibrium,:charge) && model.equilibrium.charge!==nothing) &&
             throw(ArgumentError("[charge_conservation]: the model factory did not run it; build the populations with "*
                 "predict_initial_populations!(workspace, populations, equilibrium, distributed, context, config, eos)"))
         if config.mode===:forward

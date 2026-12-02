@@ -14,14 +14,22 @@ include(joinpath(@__DIR__,"charge_conservation_setup.jl"))
         @test F._charge_conservation(Dict{String,Any}("checkpoint_directory"=>"cc"),true,"/base").checkpoint_directory=="/base/cc"
         @test_throws ArgumentError F._charge_conservation(Dict{String,Any}(),false,"/")                 # inversion
         @test_throws ArgumentError F._charge_conservation(Dict{String,Any}("tolerance"=>1e-3),true,"/")  # unknown key
+        @test cc.method===:balance
+        atomfile=joinpath(get(ENV,"FFNO_ATOM_DIR","/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms"),"atom.h6_tiago2.yaml")
+        re=F._charge_conservation(Dict{String,Any}("method"=>"rate_equations","hydrogen_atom_file"=>atomfile,"j_mu"=>2),true,"/")
+        @test re.method===:rate_equations && re.hydrogen_atom_file==atomfile && re.j_mu==2 && re.j_azimuths==4
+        @test_throws ArgumentError F._charge_conservation(Dict{String,Any}("method"=>"rate_equations"),true,"/")     # no atom
         for (k,v) in (("max_iterations",0),("tolerance_dex",0.0),("damping",0.0),("damping",1.5),("max_step_dex",-1.0),
-                      ("acceleration","anderson"))
+                      ("acceleration","anderson"),("method","mali"),("j_mu",0))
             @test_throws ArgumentError F._charge_conservation(Dict{String,Any}(k=>v),true,"/")
         end
         given=F._given_equilibrium_config(Dict{String,Any}(),:z_m,"")
         @test F._check_charge_conservation(cc,given,ViewGeometry(),nothing)===cc
-        hsemhs=(backend="HSEMHS",)
-        @test_throws ArgumentError F._check_charge_conservation(cc,hsemhs,ViewGeometry(),nothing)
+        # HSEMHS: its column HSE on heights sets ρ once (T alone given); other HSEMHS modes are refused
+        @test F._check_charge_conservation(cc,(backend="HSEMHS",model=:column_hse,mode=:column_hse_z),ViewGeometry(),nothing)===cc
+        for (model,mode) in ((:column_hse,:column_hse_ltau),(:column_hse,:column_hse_logm),(:mhs,:mhs_poisson_z))
+            @test_throws ArgumentError F._check_charge_conservation(cc,(backend="HSEMHS",model=model,mode=mode),ViewGeometry(),nothing)
+        end
         @test_throws ArgumentError F._check_charge_conservation(cc,given,ViewGeometry(mu=0.8),nothing)
         @test_throws ArgumentError F._check_charge_conservation(cc,given,ViewGeometry(),(files=Dict("H"=>"x"),))
         @test F._check_charge_conservation(cc,given,ViewGeometry(),(files=Dict("CA"=>"x"),))===cc
@@ -136,6 +144,21 @@ include(joinpath(@__DIR__,"charge_conservation_setup.jl"))
         charge_conservation!(other[3],local_models(hydrogen),other[2],other[1],context,
             charge_test_config(checkpoint_directory=directory),eos)
         @test other[2].provenance["charge_conservation"]["history"][1]["iteration"]==0
+    end
+
+    @testset "rate equations in the loop" begin
+        atomfile=joinpath(get(ENV,"FFNO_ATOM_DIR","/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms"),"atom.h6_tiago2.yaml")
+        cc=ChargeConservationConfig(15,1e-3,0.5,:secant,0.5,"",:rate_equations,atomfile,2,2)
+        distributed,backend,workspace=charge_test_state(charge_test_atmosphere(nx=3,ny=2),eos,context)
+        a=distributed.local_atmosphere; ne0=copy(a.ne)
+        out=charge_conservation!(workspace,local_models(ChargeTestHydrogen(30.0,1.0,1.3)),backend,distributed,context,cc,eos)
+        summary=backend.provenance["charge_conservation"]
+        @test summary["converged"] && all(h["newton_failed_cells"]==0 for h in summary["history"])
+        nh=a.rho./F._GIVEN_MASS_PER_H_KG
+        @test dropdims(sum(out[:H];dims=4);dims=4)≈nh rtol=1e-10            # the rate equations' populations hold n_H
+        @test vec(a.ne)≈vec(out[:H][:,:,:,6]).+vec(nh).*metal_electrons(eos,vec(a.temperature),vec(a.ne)) rtol=1e-8   # charge
+        @test a.h_proton==out[:H][:,:,:,6] && maximum(abs.(log10.(a.ne./ne0)))>0.01
+        @test out[:CA][:,:,:,1]≈a.ne.*0.1 rtol=1e-14
     end
 
     @testset "the factory must run it" begin

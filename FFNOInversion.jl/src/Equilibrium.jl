@@ -454,6 +454,7 @@ mutable struct HSEMHSBackend <: AbstractEquilibriumBackend
     closed::Bool
     ne_given::Bool                    # the input supplies nₑ: HSEMHS derives P and rho from it on every reconstruction
     record::Bool                      # reconstructions keep what HSEMHS.adjoint_embedded! needs (set_equilibrium_record!)
+    charge::Any                       # charge_conservation!: this rank's starting nₑ and per-cell outcome, else nothing
 end
 
 function _backend_comm(context::ParallelContext)
@@ -539,7 +540,7 @@ function _prepare_hsemhs(eq,distributed,context,synthesis_eos)
     provenance["eos_table_file"]=abspath(eq.eos_table_file); provenance["hsemhs_version"]=string(pkgversion(HSEMHS))
     ne_given=distributed.local_atmosphere.ne!==nothing
     ne_given && (provenance["ne_given"]=true)
-    HSEMHSBackend(eq,ws,provenance,false,ne_given,false)
+    HSEMHSBackend(eq,ws,provenance,false,ne_given,false,nothing)
 end
 
 _zxy_to_zyx(a)=permutedims(a,(1,3,2))

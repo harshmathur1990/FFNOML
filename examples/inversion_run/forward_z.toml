@@ -152,6 +152,8 @@ linelist_file = "inputs/kurucz_6302.list"
 # acceleration = "secant"
 # max_step_dex = 0.5
 # checkpoint_directory = ""
+# method = "balance"            # or "rate_equations": the paper's rate equations, radiative rates from a 1.5D J (no M-ALI)
+# hydrogen_atom_file = "inputs/atoms/atom.h6_tiago2.yaml"
 
 [physics]
 redistribution = "non_prd"

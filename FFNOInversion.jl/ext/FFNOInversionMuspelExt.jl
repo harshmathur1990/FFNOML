@@ -273,4 +273,6 @@ function FFNOInversion.formal_solve!(out,::MuspelFormalSolver,chi,eta,z)
     out
 end
 
+include("RateRadiation.jl")
+
 end

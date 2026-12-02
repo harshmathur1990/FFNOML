@@ -10,9 +10,16 @@ struct ChargeConservationConfig
     acceleration::Symbol         # :secant or :none
     max_step_dex::Float64        # largest secant step
     checkpoint_directory::String # nₑ of each finished iteration, one file per rank; "" none
+    method::Symbol               # :balance (charge balance at the FFNO's ionization) or :rate_equations (Bjørgen et al. App. A)
+    hydrogen_atom_file::String   # :rate_equations: the H model atom (YAML) of its rates
+    j_mu::Int                    # :rate_equations: Gauss-Legendre μ per hemisphere of the radiation field
+    j_azimuths::Int              # :rate_equations: azimuths of the radiation field
 end
+ChargeConservationConfig(iterations,tolerance,damping,acceleration,step,directory)=
+    ChargeConservationConfig(iterations,tolerance,damping,acceleration,step,directory,:balance,"",3,4)
 
-const _CHARGE_KEYS=("enabled","max_iterations","tolerance_dex","damping","acceleration","max_step_dex","checkpoint_directory")
+const _CHARGE_KEYS=("enabled","max_iterations","tolerance_dex","damping","acceleration","max_step_dex","checkpoint_directory",
+    "method","hydrogen_atom_file","j_mu","j_azimuths")
 
 function _charge_conservation(raw,forward_only::Bool,base::AbstractString)
     raw===nothing && return nothing
@@ -32,13 +39,25 @@ function _charge_conservation(raw,forward_only::Bool,base::AbstractString)
     acceleration in (:secant,:none) || throw(ArgumentError("charge_conservation.acceleration must be \"secant\" or \"none\""))
     directory=String(get(raw,"checkpoint_directory",""))
     directory=isempty(directory)||isabspath(directory) ? directory : normpath(joinpath(base,directory))
-    ChargeConservationConfig(iterations,tolerance,damping,acceleration,step,directory)
+    method=Symbol(get(raw,"method","balance"))
+    method in (:balance,:rate_equations) || throw(ArgumentError("charge_conservation.method must be \"balance\" or \"rate_equations\""))
+    atom=String(get(raw,"hydrogen_atom_file",""))
+    atom=isempty(atom)||isabspath(atom) ? atom : normpath(joinpath(base,atom))
+    method===:rate_equations && !isfile(atom) && throw(ArgumentError(
+        "charge_conservation.method = \"rate_equations\" needs hydrogen_atom_file (the H model atom, YAML); not found: \"$atom\""))
+    nmu=Int(get(raw,"j_mu",3)); nphi=Int(get(raw,"j_azimuths",4))
+    nmu>=1 && nphi>=1 || throw(ArgumentError("charge_conservation.j_mu and j_azimuths must be positive"))
+    ChargeConservationConfig(iterations,tolerance,damping,acceleration,step,directory,method,atom,nmu,nphi)
 end
 
 """Refuse what charge conservation cannot be combined with; called once the whole configuration is read."""
 function _check_charge_conservation(cc::ChargeConservationConfig,equilibrium,view,given)
-    equilibrium.backend=="given" || throw(ArgumentError("[charge_conservation] is for a given atmosphere (ρ, or nₑ with ρ or P, "*
-        "or an IRIS/MURaM or MULTI3D snapshot): the HSEMHS equilibrium sets nₑ itself"))
+    # As Bjørgen et al. (2019) with MURaM: the model's T and density are kept and only nₑ is solved. A given atmosphere has its
+    # ρ; with only T on heights, HSEMHS's column HSE sets P and ρ once and they stay (no hydrostatic feedback).
+    equilibrium.backend=="given" || (equilibrium.backend=="HSEMHS" && equilibrium.model===:column_hse && equilibrium.mode===:column_hse_z) ||
+        throw(ArgumentError("[charge_conservation] is for a given atmosphere (ρ, or nₑ with ρ or P, an IRIS/MURaM or MULTI3D "*
+            "snapshot) or for T on heights with HSEMHS's column HSE (column-hse-z), which sets ρ once; not for $(equilibrium.backend) "*
+            "$(equilibrium.mode)"))
     is_vertical(view) || throw(ArgumentError("[charge_conservation] needs a vertical view ([view] mu = 1)"))
     given===nothing || !(haskey(given.files,"H") || haskey(given.files,:H)) || throw(ArgumentError(
         "[charge_conservation] needs the FFNO's hydrogen: remove H from [population.given.files]"))
@@ -211,14 +230,15 @@ end
 """
     charge_conservation!(workspace, populations, equilibrium, distributed, context, cc, eos)
 
-Iterate the electron density of a given atmosphere (`GivenAtmosphereBackend`, after `reconstruct_equilibrium!`) to charge
-conservation with the FFNO's hydrogen (docs/charge-conservation/README.md). Each iteration predicts H at the current nₑ, takes
+Iterate the electron density of a given atmosphere (`GivenAtmosphereBackend`), or of T on heights after HSEMHS's column HSE
+(`HSEMHSBackend`, column-hse-z), after `reconstruct_equilibrium!`, to charge conservation; T and ρ stay fixed, as in
+Bjørgen et al. (2019), with the FFNO's hydrogen (docs/charge-conservation/README.md). Each iteration predicts H at the current nₑ, takes
 its ionization ratio n(H⁺)/n(H I) to `charge_balance` with the total hydrogen ρ/(mass per H), and moves log10 nₑ toward the
 balance's (damped, or a safeguarded per-cell secant step). At the end the H levels are rescaled to the balance's H I and H⁺,
 nₑ, P, the continuum hydrogen, χ₅₀₀ and log τ₅₀₀ are the balance's, and every other species is predicted at that nₑ. Returns
 the workspace populations; the summary is in `equilibrium.provenance["charge_conservation"]`.
 """
-function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphereBackend,distributed,context,
+function charge_conservation!(workspace,populations,equilibrium::Union{GivenAtmosphereBackend,HSEMHSBackend},distributed,context,
         cc::ChargeConservationConfig,eos::WittmannEOS)
     started=time()
     a=distributed.local_atmosphere; S=eltype(a.temperature)
@@ -240,6 +260,7 @@ function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphere
     _forward_stage(context,"charge_conservation begin max_iterations=$(cc.max_iterations) tolerance_dex=$(cc.tolerance_dex) "*
         "acceleration=$(cc.acceleration) predictor=$(predictor isa _ChargeMeshPredictor ? "mesh_cached" : "generic")")
     history=Dict{String,Any}[]; balance=nothing; converged=false; last_step=zeros(size(x)); iteration=first_iteration-1
+    rate_atom=cc.method===:rate_equations ? read_rate_atom(cc.hydrogen_atom_file) : nothing; newton_failed=0
     cold=temperature.<1.0e4
     for k in first_iteration:cc.max_iterations-1
         iteration=k; t0=time()
@@ -248,8 +269,9 @@ function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphere
             "charge conservation: the FFNO input holds NaN or Inf at iteration $k"))
         predicted=time()-t0
         p=out[:H]; bound=dropdims(sum(@view(p[:,:,:,1:end-1]);dims=4);dims=4); protons=Array{Float64}(p[:,:,:,end])
-        ratio=protons./bound
-        balance=charge_balance(eos,temperature,ratio,nh;ne_guess=exp10.(x))
+        balance=cc.method===:rate_equations ? _charge_rate_step(rate_atom,a,p,temperature,nh,x,eos,cc) :
+            charge_balance(eos,temperature,protons./bound,nh;ne_guess=exp10.(x))
+        cc.method===:rate_equations && (newton_failed=allreduce_sum(balance.failed,context))
         h=log10.(balance.ne).-x; habs=abs.(h); last_step.=habs
         # statistics over all ranks
         max_step=_charge_max(habs,context); median_step=_charge_global_median(habs,context)
@@ -264,6 +286,7 @@ function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphere
             "change_from_initial_dex_max_below_1e4K"=>_charge_max(change[cold],context),
             "hydrogen_rescaling_min"=>_charge_min(scale,context),"hydrogen_rescaling_max"=>_charge_max(scale,context),
             "proton_fraction_min"=>_charge_min(fraction,context),"proton_fraction_max"=>_charge_max(fraction,context))
+        cc.method===:rate_equations && (record["newton_failed_cells"]=newton_failed)
         converged=max_step<=cc.tolerance_dex
         damped=0
         if !converged && k<cc.max_iterations-1
@@ -305,15 +328,21 @@ function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphere
     balance===nothing && throw(ArgumentError("charge conservation: no iteration ran (checkpoint at max_iterations?)"))
     converged || (isroot(context) && @warn "charge conservation did not reach $(cc.tolerance_dex) dex in $(cc.max_iterations) "*
         "iterations: the last step is written per cell (charge_conservation_last_step_dex)")
-    # the final state: the last H prediction rescaled to the balance's H I and H⁺, and the balance's nₑ, P and hydrogen
-    p=out[:H]; bound=sum(@view(p[:,:,:,1:end-1]);dims=4)
-    p[:,:,:,1:end-1].*=reshape(S.(balance.neutral),size(bound))./bound
-    p[:,:,:,end].=S.(balance.protons)
+    # the final state: the rate equations' populations, or the last H prediction rescaled to the balance's H I and H⁺; and the
+    # nₑ, P and hydrogen of that solution
+    p=out[:H]
+    if cc.method===:rate_equations
+        p.=S.(balance.levels)
+    else
+        bound=sum(@view(p[:,:,:,1:end-1]);dims=4)
+        p[:,:,:,1:end-1].*=reshape(S.(balance.neutral),size(bound))./bound
+        p[:,:,:,end].=S.(balance.protons)
+    end
     a.ne.=S.(balance.ne); a.pgas.=S.(balance.pgas)
     a.h_neutral=S.(balance.neutral); a.h_proton=S.(balance.protons)
     a.chi500=S.(given_chi500(a.temperature,a.ne,a.h_neutral,a.h_proton))
     _given_columns!(a)
-    equilibrium.hydrogen=nothing                    # the synthesis reads the atmosphere's hydrogen
+    equilibrium isa GivenAtmosphereBackend && (equilibrium.hydrogen=nothing)   # the synthesis reads the atmosphere's hydrogen
     equilibrium.charge=(ne_initial=ne_initial,converged=UInt8.(last_step.<=cc.tolerance_dex),last_step_dex=Float32.(last_step))
     for species in keys(out)
         species===:H && continue
@@ -329,4 +358,27 @@ function charge_conservation!(workspace,populations,equilibrium::GivenAtmosphere
     _forward_stage(context,"charge_conservation done converged=$converged iterations=$(iteration+1) "*
         "seconds=$(round(time()-started;digits=1))")
     out
+end
+
+"""
+One iteration's solution with the rate equations (Bjørgen et al. 2019, App. A, without M-ALI): the radiative rates from a
+1.5D radiation field through the FFNO's populations `p` (nz, nx, ny, K) at the current nₑ, then per cell the Newton-Raphson
+on the rate equations, particle conservation (all hydrogen in atoms, eq. A.3) and charge conservation with LTE metals
+(eq. A.5), started from the FFNO's populations scaled to n_H and the current nₑ. Returns the fields of a charge balance
+(nₑ, H I, H⁺, P) and the level populations, and the cells whose Newton step did not converge (`failed`; they keep the
+last iterate).
+"""
+function _charge_rate_step(atom,a,p,temperature,nh,x,eos,cc)
+    K=nlevels(atom); dims=size(temperature); n=prod(dims)
+    size(p,4)==K || throw(DimensionMismatch("the FFNO's H has $(size(p,4)) levels; the rate atom $(atom.file) has $K"))
+    rates=radiative_rates_1p5d(atom,a,p;nmu=cc.j_mu,nphi=cc.j_azimuths)
+    P=Matrix{Float64}(reshape(permutedims(Float64.(p),(4,1,2,3)),K,n))
+    total=vec(sum(P;dims=1)); P.*=reshape(vec(nh)./total,1,n)
+    ne=vec(exp10.(x))
+    its=solve_rate_equations!(P,ne,atom,rates,vec(temperature),vec(nh),(t,e)->metal_electrons(eos,t,e))
+    levels=permutedims(reshape(P,K,dims...),(2,3,4,1))
+    neutral=reshape(vec(sum(@view(P[1:K-1,:]);dims=1)),dims); protons=reshape(P[K,:],dims)
+    ne=reshape(ne,dims)
+    pgas=(nh.*_GIVEN_TOTAL_ABUNDANCE.+ne).*_KB_SI.*temperature          # all hydrogen in atoms (eq. A.3)
+    (ne=ne,neutral=neutral,protons=protons,pgas=pgas,levels=levels,failed=count(<(0),its))
 end

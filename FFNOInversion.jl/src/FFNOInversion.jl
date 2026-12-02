@@ -38,6 +38,7 @@ include("DistributedForward.jl")
 include("GivenPopulations.jl")
 include("Equilibrium.jl")
 include("FSDPService.jl")
+include("RateEquations.jl")
 include("ChargeConservation.jl")
 include("Solvers.jl")
 include("Gradients.jl")
@@ -96,6 +97,7 @@ export AbstractDistributedPopulationModel
 export LocalDistributedPopulationModel, RootDistributedPopulationModel, CompositeDistributedPopulationModel, predict_distributed_populations!
 export HybridForwardWorkspace, HybridForwardModel, HybridForwardTimings, gather_spectrum, distributed_chi2, distributed_regularization_penalty, distributed_regularization_vjp!
 export cartesian_populations, synthesis_atmosphere, footprint_state!
+export RateAtom, read_rate_atom, RadiativeRates, planck_radiative_rates, solve_rate_equations!, lte_populations, metal_electrons, radiative_rates_1p5d
 export ChargeConservationConfig, charge_balance, charge_conservation!, charge_conservation_enabled, predict_initial_populations!
 export distributed_memory_report
 export FSDPModelSpec, FSDPServiceClient, FSDPFFNOModel

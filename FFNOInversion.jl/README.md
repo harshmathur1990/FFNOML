@@ -446,6 +446,8 @@ damping = 0.5
 acceleration = "secant"      # or "none"
 max_step_dex = 0.5
 checkpoint_directory = ""    # one file per rank per finished iteration; a rerun on the same atmosphere resumes
+method = "balance"           # "rate_equations": the paper's rate equations with a 1.5D J of the FFNO's populations (no M-ALI)
+# hydrogen_atom_file = "…/atom.h6_tiago2.yaml"; j_mu = 3; j_azimuths = 4   (rate_equations)
 ```
 
 A given nₑ is only the starting point. Refused: inversions, the HSEMHS equilibrium, an inclined view, H in
