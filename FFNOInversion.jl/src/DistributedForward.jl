@@ -72,9 +72,14 @@ abstract type AbstractDistributedPopulationModel end
 struct LocalDistributedPopulationModel{M<:AbstractPopulationModel} <: AbstractDistributedPopulationModel
     model::M; levels::Int
 end
+"""The FFNO prediction on rank 0. With `mesh`, the population mesh on every rank (on rank 0 `root_model` itself), each
+rank builds the mesh features of its own columns and maps the mesh populations back to them; without it, rank 0 does
+both for the gathered atmosphere."""
 struct RootDistributedPopulationModel{M} <: AbstractDistributedPopulationModel
     root_model::M; levels::Int
+    mesh::Any
 end
+RootDistributedPopulationModel(root_model,levels::Integer)=RootDistributedPopulationModel(root_model,Int(levels),nothing)
 struct CompositeDistributedPopulationModel{M<:AbstractDict} <: AbstractDistributedPopulationModel
     models::M
     function CompositeDistributedPopulationModel(models::M) where {M<:AbstractDict}
@@ -97,7 +102,10 @@ function predict_distributed_populations!(out,backend::LocalDistributedPopulatio
 end
 
 function predict_distributed_populations!(out,backend::RootDistributedPopulationModel,distributed,context)
+    _rank_mesh_features(backend,distributed) && return _predict_from_rank_meshes!(out,backend,distributed,context)
+    started=time()
     global_atmosphere=gather_atmosphere(distributed,context)
+    gathered=time()
     shape=(nlevels(distributed.global_grid),length(distributed.global_grid.x),length(distributed.global_grid.y))
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
@@ -112,9 +120,64 @@ function predict_distributed_populations!(out,backend::RootDistributedPopulation
     end;launcher_rank=context.root)
     global_populations=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
+    predicted=time()
     packed=isroot(context) ? permutedims(global_populations,(1,4,2,3)) : nothing
     field=distribute_field(eltype(out),packed,(shape[1],backend.levels,shape[2],shape[3]),context;tag=350)
-    out.=permutedims(field.values,(1,3,4,2)); out
+    out.=permutedims(field.values,(1,3,4,2))
+    r(t)=round(t;digits=1)
+    _forward_stage(context,"populations root seconds gather=$(r(gathered-started)) predict=$(r(predicted-gathered)) "*
+        "scatter=$(r(time()-predicted))")
+    out
+end
+
+_rank_mesh_features(backend,distributed)=backend.mesh!==nothing && distributed.local_atmosphere.z!==nothing &&
+    _mesh_active(backend.mesh,distributed.local_atmosphere)
+
+"""Population-mesh prediction with the column work on every rank: each rank builds the mesh features of its own columns
+(interpolation onto the mesh, corona and deep extensions; for an adaptive mesh the spacing its columns need, reduced
+over the ranks), rank 0 gathers only those features and predicts on the mesh, and each rank maps the mesh populations
+back to its own column heights. Bit for bit what rank 0 computes for the gathered atmosphere."""
+function _predict_from_rank_meshes!(out,backend,distributed,context)
+    model=backend.mesh; a=distributed.local_atmosphere; grid=distributed.global_grid
+    nx,ny=length(grid.x),length(grid.y); levels=backend.levels
+    started=time()
+    _distributed_mesh_for!(model,a,context)
+    f=_mesh_features(model,a)
+    features=allreduce_max(time()-started,context)
+    built=time(); nm=length(model.mesh)
+    global_features=gather_field(_field(f,distributed.tile,(6,nm,nx,ny)),context;tag=351)
+    gathered=time()
+    coordinator=RootGPUCoordinator(() -> begin
+        backend.root_model===nothing && error("rank 0 has no FFNO population model")
+        try
+            _mesh_predict!(backend.root_model,grid,global_features,eltype(out),levels)
+        catch e
+            e isa NonFiniteFeaturesError || rethrow()
+            nothing                              # rejected before anything reached the GPU service
+        end
+    end;launcher_rank=context.root)
+    pm=launch_gpu!(coordinator,context)
+    mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
+    predicted=time()
+    packed=isroot(context) ? permutedims(pm,(1,4,2,3)) : nothing
+    local_pm=permutedims(distribute_field(eltype(out),packed,(nm,levels,nx,ny),context;tag=352).values,(1,3,4,2))
+    scattered=time()
+    _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic)
+    columns=allreduce_max(time()-scattered,context)
+    r(t)=round(t;digits=1)
+    _forward_stage(context,"populations rank-mesh seconds features=$(r(features)) gather=$(r(gathered-built)) "*
+        "predict=$(r(predicted-gathered)) scatter=$(r(scattered-predicted)) columns=$(r(columns))")
+    out
+end
+
+"""`_mesh_for!` over the ranks: the adaptive mesh from the extent and needed spacing of every rank's columns."""
+function _distributed_mesh_for!(model,atmosphere,context)
+    model.adaptive===nothing && return model.mesh
+    top,bottom=_adaptive_extent(model.adaptive,atmosphere)
+    top=allreduce_max(top,context); bottom=-allreduce_max(-bottom,context)
+    probe=_adaptive_probe(model.adaptive,top,bottom)
+    need=allreduce_min(_adaptive_need(model,atmosphere,probe),context)
+    _set_mesh!(model,_adaptive_mesh(model,top,bottom,probe,need);log=isroot(context))
 end
 
 """Species request order: alphabetical unless `FFNO_POPULATION_MODEL_ORDER` (comma-separated, naming every

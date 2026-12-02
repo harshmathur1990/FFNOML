@@ -109,15 +109,21 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     adaptive::Union{Nothing,PopulationMeshConfig}   # set: the mesh follows each atmosphere (adaptive_population_mesh)
     interpolation::Symbol     # column <-> mesh: :linear or :cubic (PopulationMeshConfig)
 end
-function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false)
+function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false,
+        log::Bool=true)
     gravity>0 || throw(ArgumentError("population mesh gravity must be positive"))
-    config.adaptive || _log_mesh("fixed",population_mesh(config))
+    log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,nothing,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
         config.interpolation)
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
+
+"""Inner model of the mesh away from rank 0, where a rank only builds its own columns' mesh features and maps the mesh
+populations back to them (`RootDistributedPopulationModel`); the prediction itself stays on rank 0."""
+struct MeshFeaturesOnly <: AbstractPopulationModel end
+predict_populations!(out,::MeshFeaturesOnly,atmosphere,cache=nothing)=error("population mesh: this rank only builds mesh features")
 
 const _LN10=log(10.0)
 
@@ -312,10 +318,19 @@ every column, as the fixed one does. With `extend = false` the mesh spans only t
 lowest bottom to the highest top over all columns: points are added between them, never outside.
 """
 function adaptive_population_mesh(model::MeshPopulationModel,atmosphere)
-    c=model.adaptive
-    top,bottom=c.extend ? (Float64(c.top_m),Float64(c.bottom_m)) :
-        (Float64(maximum(@view atmosphere.z[1,:,:])),Float64(minimum(@view atmosphere.z[end,:,:])))
-    n=max(2,ceil(Int,2(top-bottom)/c.min_spacing_m)+1); probe=collect(range(top,bottom;length=n)); dz=probe[1]-probe[2]
+    top,bottom=_adaptive_extent(model.adaptive,atmosphere); probe=_adaptive_probe(model.adaptive,top,bottom)
+    _adaptive_mesh(model,top,bottom,probe,_adaptive_need(model,atmosphere,probe))
+end
+
+"""Top and bottom of the adaptive mesh: the configured ones, or with `extend = false` those of the columns."""
+_adaptive_extent(c,atmosphere)=c.extend ? (Float64(c.top_m),Float64(c.bottom_m)) :
+    (Float64(maximum(@view atmosphere.z[1,:,:])),Float64(minimum(@view atmosphere.z[end,:,:])))
+_adaptive_probe(c,top,bottom)=collect(range(top,bottom;length=max(2,ceil(Int,2(top-bottom)/c.min_spacing_m)+1)))
+
+"""Spacing each probe interval needs, the smallest over the columns of `atmosphere` (a minimum: any partition of the
+columns, reduced with min, gives the same values)."""
+function _adaptive_need(model,atmosphere,probe)
+    c=model.adaptive; n=length(probe); dz=probe[1]-probe[2]
     nx,ny=size(atmosphere.temperature)[2:3]; columns=vec(CartesianIndices((nx,ny)))
     tasks=map(Iterators.partition(columns,max(1,cld(length(columns),4Threads.nthreads())))) do chunk
         Threads.@spawn begin
@@ -332,7 +347,12 @@ function adaptive_population_mesh(model::MeshPopulationModel,atmosphere)
             need
         end
     end
-    least=reduce((a,b)->min.(a,b),fetch.(tasks))
+    reduce((a,b)->min.(a,b),fetch.(tasks))
+end
+
+"""The adaptive mesh from the spacing `least` that the probe intervals need."""
+function _adaptive_mesh(model,top,bottom,probe,least)
+    c=model.adaptive; n=length(probe); dz=probe[1]-probe[2]
     # spacing at the probe heights, linear between them, graded: slope at most growth - 1, so one step is at most
     # growth times its neighbour
     h=clamp.([least[1];min.(least[1:end-1],least[2:end]);least[end]],c.min_spacing_m,c.max_spacing_m)
@@ -355,10 +375,13 @@ end
 changes)."""
 function _mesh_for!(model,atmosphere)
     model.adaptive===nothing && return model.mesh
-    mesh=adaptive_population_mesh(model,atmosphere)
+    _set_mesh!(model,adaptive_population_mesh(model,atmosphere))
+end
+
+function _set_mesh!(model,mesh;log::Bool=true)
     mesh==model.mesh && return mesh
     model.mesh=mesh; model.last_features=nothing; model.last_populations=nothing; model.last_cartesian=nothing
-    _log_mesh("adaptive",mesh)
+    log && _log_mesh("adaptive",mesh)
     mesh
 end
 
@@ -368,19 +391,23 @@ function _log_mesh(kind,mesh)
         "median=$(round(sort(d)[cld(length(d),2)]/1e3;digits=1)) max=$(round(maximum(d)/1e3;digits=1))")
 end
 
-function _mesh_atmosphere(model,atmosphere,f)
-    T=eltype(atmosphere.temperature); nm=length(model.mesh); nx,ny=size(atmosphere.temperature)[2:3]
-    grid=Grid3D(VerticalAxis(:z_m,T.(model.mesh)),atmosphere.grid.x,atmosphere.grid.y)
+# The prediction on the mesh needs only the global grid (x, y and the view), not the atmosphere: rank 0 runs it from the
+# gathered mesh features alone (RootDistributedPopulationModel).
+_mesh_atmosphere(model,atmosphere::Atmosphere3D,f)=_mesh_atmosphere(model,atmosphere.grid,f)
+function _mesh_atmosphere(model,grid::Grid3D{T},f) where T
+    nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
+    grid=Grid3D(VerticalAxis(:z_m,T.(model.mesh)),grid.x,grid.y)
     c(i)=T.(f[i,:,:,:]); z=repeat(reshape(T.(model.mesh),nm,1,1),1,nx,ny)
     Atmosphere3D(grid,c(1),c(2),c(3),c(4),zeros(T,nm,nx,ny);rho=T.(exp10.(f[6,:,:,:])),ne=T.(exp10.(f[5,:,:,:])),z=z)
 end
 
-_mesh_slanted(atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m && is_slanted(atmosphere.grid.view)
+_mesh_slanted(atmosphere)=_mesh_slanted(atmosphere.grid)
+_mesh_slanted(grid::Grid3D)=vertical_coordinate(grid)!==:z_m && is_slanted(grid.view)
 
 """Cartesian mesh features from the ray features `f` (6, nmesh, nx, ny): ln T, v, log10 nₑ and log10 ρ shifted by
 −t z_m on every mesh level (T exponentiated back)."""
 function _rays_to_cartesian_features(model,atmosphere,f)
-    plan=ShearPlan(atmosphere.grid,model.mesh,-1); fc=similar(f)
+    plan=ShearPlan(_grid(atmosphere),model.mesh,-1); fc=similar(f)
     buffer=Array{eltype(f)}(undef,size(f)[2:4]); out=similar(buffer)
     for c in 1:6
         c==1 ? (buffer.=log.(@view f[1,:,:,:])) : (buffer.=@view f[c,:,:,:])
@@ -392,18 +419,22 @@ end
 
 """Ray mesh populations from the Cartesian ones `pc` (nmesh, nx, ny, levels): ln n shifted by +t z_m."""
 function _cartesian_to_ray_populations(model,atmosphere,pc)
-    plan=ShearPlan(atmosphere.grid,model.mesh,1); pr=similar(pc); out=Array{eltype(pc)}(undef,size(pc)[1:3])
+    plan=ShearPlan(_grid(atmosphere),model.mesh,1); pr=similar(pc); out=Array{eltype(pc)}(undef,size(pc)[1:3])
     for l in axes(pc,4)
         shear_levels!(out,log.(@view pc[:,:,:,l]),plan); pr[:,:,:,l].=exp.(out)
     end
     pr
 end
 
-"""Predict the mesh populations of the ray features `f` (inclined: through the Cartesian mesh) and cache them."""
+_grid(atmosphere::Atmosphere3D)=atmosphere.grid
+_grid(grid::Grid3D)=grid
+
+"""Predict the mesh populations of the ray features `f` (inclined: through the Cartesian mesh) and cache them;
+`atmosphere` may be the global grid alone."""
 function _mesh_predict!(model,atmosphere,f,::Type{T},levels) where T
-    nm=length(model.mesh); nx,ny=size(atmosphere.temperature)[2:3]
-    if _mesh_slanted(atmosphere)
-        warn_view_travel(atmosphere.grid,model.mesh,"population mesh")
+    grid=_grid(atmosphere); nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
+    if _mesh_slanted(grid)
+        warn_view_travel(grid,model.mesh,"population mesh")
         fc=_rays_to_cartesian_features(model,atmosphere,f)
         pc=zeros(T,nm,nx,ny,levels); predict_populations!(pc,model.inner,_mesh_atmosphere(model,atmosphere,fc))
         pm=_cartesian_to_ray_populations(model,atmosphere,pc)
@@ -432,12 +463,18 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
     f=_mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(out,4)
     pm=_mesh_predict!(model,atmosphere,f,T,levels)
-    cubic=model.interpolation===:cubic; mesh=model.mesh
+    _mesh_to_columns!(out,model.mesh,pm,atmosphere.z,model.interpolation===:cubic)
+end
+
+"""The populations at the column heights `z` (nz, nx, ny) from the mesh populations `pm` (nmesh, nx, ny, levels): ln n
+linear or a natural cubic spline in height."""
+function _mesh_to_columns!(out,mesh,pm,z,cubic)
+    nz,nx,ny=size(z); levels=size(out,4)
     Threads.@threads for x in 1:nx
         for y in 1:ny
             L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
             for k in 1:nz
-                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                j0,j1,u=_mesh_bracket(mesh,z[k,x,y])
                 for l in 1:levels
                     out[k,x,y,l]=cubic && j0!=j1 ? exp(_spline_value(mesh,L,M,l,j0,u)) :
                         exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
@@ -666,9 +703,9 @@ end
 
 """Wrap `model` for prediction on the population mesh (`options` from `population_mesh_options`; `eos` the loaded
 HSEMHS table, shared between species)."""
-wrap_population_mesh(model,::Nothing,eos=nothing)=model
-wrap_population_mesh(model,options,eos=WittBifrostEOS.load_table(options.eos_table_file;model=options.eos_model))=
-    MeshPopulationModel(model,options.config,eos,options.gravity;native_z=options.native_z)
+wrap_population_mesh(model,::Nothing,eos=nothing;log::Bool=true)=model
+wrap_population_mesh(model,options,eos=WittBifrostEOS.load_table(options.eos_table_file;model=options.eos_model);log::Bool=true)=
+    MeshPopulationModel(model,options.config,eos,options.gravity;native_z=options.native_z,log=log)
 
 _unwrap_population_model(model)=model
 _unwrap_population_model(model::MeshPopulationModel)=_unwrap_population_model(model.inner)

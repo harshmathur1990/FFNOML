@@ -852,6 +852,13 @@ The rule is the same for every species and both axes:
 The VJP is the transpose of these maps and the JVP their tangent (finite differences of the top and bottom values in
 the corona and the deep extension). The extensions exist only for the FFNO: synthesis uses the column's own levels.
 
+Under MPI (`launch_fsdp_population_models`) every rank builds the mesh features of its own columns, including the
+extensions and, for the adaptive mesh, the spacing its columns need (the minimum over the ranks gives the mesh). Rank 0
+gathers only these mesh features, predicts, and scatters the mesh populations, which each rank interpolates back to its
+own heights. The result is the same, bit for bit, as rank 0 doing the column work for the gathered atmosphere, which a
+`RootDistributedPopulationModel` built without `mesh` still does. The run log times the stages:
+`FORWARD stage=populations rank-mesh seconds features=… gather=… predict=… scatter=… columns=…`.
+
 The corona matters because the FFNO is not local in height: its deep populations respond to what fills the mesh above. For
 FALC, which stops at 2.16 Mm, holding the 100,000 K top values to 14 Mm made total H up to 15× too high in the photosphere, and
 changing a corona from 1 MK to 0.5 MK doubled it at 250 km. Columns that already reach the mesh top, like Bifrost cubes on log τ,
