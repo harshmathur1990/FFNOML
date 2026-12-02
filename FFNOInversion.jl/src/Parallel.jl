@@ -112,6 +112,7 @@ barrier(context::ParallelContext) = context.enabled ? (_assert_mpi_thread(contex
 mpi_broadcast(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.bcast(value,context.comm;root=context.root)) : value
 allreduce_sum(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.SUM,context.comm)) : value
 allreduce_max(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MAX,context.comm)) : value
+allreduce_min(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MIN,context.comm)) : value
 
 """Collect reproducibility metadata for the active MPI/thread topology.
 

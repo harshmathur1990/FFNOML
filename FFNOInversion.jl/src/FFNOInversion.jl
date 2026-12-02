@@ -75,7 +75,7 @@ export StokesSet, SpectralCube, ObservationCube, CapabilityManifest
 export NodeField, expand_nodes
 export AbstractPopulationModel, predict_populations!, population_vjp!, population_jvp!, MockPopulationModel
 export FFNO_INPUT_CHANNELS, PopulationMetadata, population_features, RecordedPopulationModel, NonFiniteFeaturesError
-export PopulationMeshConfig, MeshPopulationModel, population_mesh, population_mesh_options, wrap_population_mesh
+export PopulationMeshConfig, MeshPopulationModel, MeshFeaturesOnly, population_mesh, population_mesh_options, wrap_population_mesh
 export save_population_record, load_population_record
 export GivenPopulationsConfig, GivenPopulationModel, GIVEN_ORIENTATIONS, preflight_given_populations, read_given_populations
 export AbstractRedistributionModel, NonPRD, MockPRD

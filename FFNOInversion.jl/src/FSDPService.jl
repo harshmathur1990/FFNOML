@@ -369,11 +369,14 @@ function launch_fsdp_population_models(specs::AbstractVector{FSDPModelSpec},cont
     isempty(predicted) && return CompositeDistributedPopulationModel(models)
     client=launch_gpu!(RootGPUCoordinator(() -> launch_fsdp_service(predicted;kwargs...);
         launcher_rank=context.root),context)
-    eos=isroot(context) && population_mesh!==nothing ? WittBifrostEOS.load_table(population_mesh.eos_table_file;model=population_mesh.eos_model) : nothing
+    # every rank: each builds the mesh features of its own columns
+    eos=population_mesh!==nothing ? WittBifrostEOS.load_table(population_mesh.eos_table_file;model=population_mesh.eos_model) : nothing
     for spec in predicted
         root_model=isroot(context) ? wrap_population_mesh(FSDPFFNOModel(client,spec.name,spec.metadata,0),
             population_mesh,eos) : nothing
-        models[spec.name]=RootDistributedPopulationModel(root_model,length(spec.metadata.level_names))
+        mesh=population_mesh===nothing ? nothing : isroot(context) ? root_model :
+            wrap_population_mesh(MeshFeaturesOnly(),population_mesh,eos;log=false)
+        models[spec.name]=RootDistributedPopulationModel(root_model,length(spec.metadata.level_names),mesh)
     end
     CompositeDistributedPopulationModel(models)
 end
