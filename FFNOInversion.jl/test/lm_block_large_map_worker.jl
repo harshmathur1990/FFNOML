@@ -8,9 +8,12 @@ for variable in (:temperature,:vx,:vy,:vz,:vturb)
         lower=0.1,upper=20000.,scale=1000.))
 end
 layout=ControlMapLayout(specs);n=layout.parameter_count
-blocks=F._lm_control_blocks(layout,64)
-@test length(blocks)==nx*ny
-@test all(b->length(b)==50,blocks)
+shape=LMSolverOptions().preconditioner_block_shape
+blocks=F._lm_control_blocks(layout,64;shape)
+@test length(blocks)==5cld(nx,2)*cld(ny,2)
+@test maximum(length,blocks)==10min(2,nx)*min(2,ny)
+@test sum(length,blocks)==n
+@test length(unique(vcat(blocks...)))==n
 sketch=Matrix{Float64}(undef,n,2)
 for i in 1:n
     sketch[i,1]=sin(i);sketch[i,2]=cos(i)
@@ -26,4 +29,4 @@ matrix=0.51I+0.5.*sketch[b,:]*sketch[b,:]'
 @test out[b]≈matrix\rhs[b] rtol=1e-11
 bytes=Base.summarysize(m)
 @test bytes<64n # Includes sketch, indices, inverse diagonal, small factors and metadata.
-println("LM_BLOCK_LARGE_MAP_OK controls=$n blocks=$(length(blocks)) storage_bytes=$bytes setup_seconds=$elapsed apply_seconds=$apply_seconds")
+println("LM_BLOCK_LARGE_MAP_OK controls=$n shape=$shape blocks=$(length(blocks)) storage_bytes=$bytes setup_seconds=$elapsed apply_seconds=$apply_seconds")

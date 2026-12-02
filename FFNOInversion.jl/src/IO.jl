@@ -372,7 +372,8 @@ function _lm_solver(section)
     options=Pair{Symbol,Any}[]
     for name in fieldnames(LMSolverOptions)
         raw=get(section,string(name),getfield(defaults,name))
-        value=name===:resume ? _resume_mode(raw) : name in (:linear_solver,:preconditioner) ? Symbol(raw) : convert(fieldtype(LMSolverOptions,name),raw)
+        value=name===:resume ? _resume_mode(raw) : name in (:linear_solver,:preconditioner) ? Symbol(raw) :
+            name===:preconditioner_block_shape ? _lm_block_shape(raw) : convert(fieldtype(LMSolverOptions,name),raw)
         push!(options,name=>value)
     end
     _validate(LMSolverOptions(;options...))
@@ -602,6 +603,12 @@ function load_config(path::AbstractString)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
+    if solver isa LMSolverOptions && solver.preconditioner===:block_diagonal && solver.curvature_probes>0 &&
+            (solver.linear_solver===:krylov || (solver.linear_solver===:auto &&
+             sum(length(c.nodes)*c.control_nx*c.control_ny for c in controls)>solver.maximum_parameters))
+        metadata=[(kind=c.kind,nx=c.control_nx,ny=c.control_ny,nodes=c.nodes) for c in controls]
+        _lm_block_families(metadata,solver.preconditioner_block_shape,solver.preconditioner_block_size)
+    end
     parallel_raw = get(cfg,"parallel",Dict{String,Any}())
     decomposition = Symbol(lowercase(String(get(parallel_raw,"decomposition","cartesian_2d"))))
     decomposition in (:cartesian_2d,:x_slabs) || throw(ArgumentError("parallel.decomposition must be cartesian_2d or x_slabs"))

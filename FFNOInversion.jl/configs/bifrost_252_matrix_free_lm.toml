@@ -178,6 +178,7 @@ cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
 preconditioner = "block_diagonal"
+preconditioner_block_shape = [2, 2, 2] # x, y, native-depth node planes; five variables give 40 controls per tile
 preconditioner_block_size = 64
 preconditioner_shrinkage = 0.5
 initial_damping = 0.01

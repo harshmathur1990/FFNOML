@@ -15,8 +15,11 @@ The analytic Krylov LM solver keeps the complete spatially coupled residual deri
 It applies `Jv` and `Jᵀw` and accepts one global atmospheric step. Neither the FFT nor
 normalization is approximated by independent tiles. No finite differences are used.
 
-Krylov uses a block-diagonal preconditioner by default, grouping all parameter nodes in
-each spatial control column. Its compact curvature sketch reuses the configured adjoint
+Krylov uses a block-diagonal preconditioner by default, grouping all parameters in
+2-by-2-by-2 control-grid tiles across x, y and native-depth node planes. Set
+`preconditioner_block_shape = [1,1,0]` for legacy whole-column blocks. Spatial tiles
+can cross MPI atmosphere partitions because control vectors are replicated.
+The compact curvature sketch reuses the configured adjoint
 probes and adds no GPU requests. Set `preconditioner = "diagonal"` to compare against
 Jacobi. See [block definitions and memory scaling](matrix-free-lm.md#preconditioning-and-resource-controls).
 

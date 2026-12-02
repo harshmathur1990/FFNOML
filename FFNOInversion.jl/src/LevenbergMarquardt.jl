@@ -18,6 +18,7 @@ Base.@kwdef struct LMSolverOptions
     cg_relative_tolerance::Float64=0.1
     curvature_probes::Int=2
     preconditioner::Symbol=:block_diagonal
+    preconditioner_block_shape::NTuple{3,Int}=(2,2,2) # x, y, native-depth node planes; 0 depth means all
     preconditioner_block_size::Int=64
     preconditioner_shrinkage::Float64=0.5
     maximum_forward_evaluations::Int=typemax(Int)
@@ -38,11 +39,21 @@ _lm_common(o::LMSolverOptions)=LBFGSSolverOptions(max_iterations=o.max_iteration
     walltime_margin=o.walltime_margin,walltime_reserve_seconds=o.walltime_reserve_seconds,resume=o.resume)
 _with_options(o::LMSolverOptions;changes...)=LMSolverOptions(;(n=>getfield(o,n) for n in fieldnames(LMSolverOptions))...,changes...)
 _resume_requested(o::LMSolverOptions,context)=_resume_requested(_lm_common(o),context)
+function _lm_block_shape(raw)
+    (raw isa Tuple || raw isa AbstractVector) && length(raw)==3 &&
+        all(v->v isa Integer && !(v isa Bool),raw) || throw(ArgumentError(
+        "LM preconditioner_block_shape must be three integers [x, y, depth]"))
+    shape=(Int(raw[1]),Int(raw[2]),Int(raw[3]))
+    shape[1]>0 && shape[2]>0 && shape[3]>=0 || throw(ArgumentError(
+        "LM preconditioner_block_shape needs positive x/y and non-negative depth (0 means all planes)"))
+    shape
+end
 function _validate(o::LMSolverOptions)
     _validate(_lm_common(o))
     o.linear_solver in (:auto,:dense,:krylov) || throw(ArgumentError("LM linear_solver must be auto, dense or krylov"))
     o.preconditioner in (:diagonal,:block_diagonal) || throw(ArgumentError("LM preconditioner must be diagonal or block_diagonal"))
     o.preconditioner_block_size>0 || throw(ArgumentError("LM preconditioner_block_size must be positive"))
+    _lm_block_shape(o.preconditioner_block_shape)
     0<=o.preconditioner_shrinkage<1 || throw(ArgumentError("LM preconditioner_shrinkage must be in [0,1)"))
     o.cg_max_iterations>0 && 0<o.cg_relative_tolerance<1 && o.curvature_probes>=0 ||
         throw(ArgumentError("invalid LM Krylov iteration, tolerance or probe options"))
