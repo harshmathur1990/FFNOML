@@ -27,6 +27,22 @@ using Test, FFNOInversion, LinearAlgebra, Random
     whole=F._lm_control_blocks(layout,64;shape=(2,2,0))
     @test length(whole)==4 && length(first(whole))==32
 
+    # Undivided dimensions are balanced: fewest tiles within the shape, sizes differ by one.
+    @test F._balanced_ranges(10,7)==[1:5,6:10]
+    @test F._balanced_ranges(7,3)==[1:3,4:5,6:7]
+    @test F._balanced_ranges(252,7)==[7i-6:7i for i in 1:36]
+    @test sort(length.(F._balanced_ranges(250,7)))==vcat(fill(6,2),fill(7,34))
+    @test F._balanced_ranges(4,100)==[1:4]
+    ten=collect(range(-8.,1.;length=10))
+    deep=ControlMapLayout(spec(:temperature,ten,7,1),spec(:vz,ten,7,1))
+    tiles=F._lm_control_blocks(deep,100;shape=(3,1,7)) # 10 controls per column-plane pair
+    @test length(tiles)==6
+    @test length.(tiles)==[30,20,20,30,20,20] # x 3,2,2 and depth 5,5
+    @test sort(vcat(tiles...))==collect(1:140)
+    # The cap applies to the balanced tile (3*10=30), not the nominal 3*14.
+    @test length(F._lm_control_blocks(deep,30;shape=(3,1,7)))==6
+    @test_throws ArgumentError F._lm_control_blocks(deep,29;shape=(3,1,7))
+
     # Unequal variable node lists use physical native-coordinate planes.
     mixed=ControlMapLayout(spec(:temperature,[-8.,-4.,0.],2,1),spec(:vz,[-8.,0.],2,1))
     @test F._lm_control_blocks(mixed,64;shape=(2,1,2))==[[1,2,7,4,5,9],[3,8,6,10]]

@@ -569,8 +569,8 @@ cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
 preconditioner = "block_diagonal" # Krylov default; "diagonal" retains Jacobi
-preconditioner_block_shape = [2, 2, 2] # x, y, native-depth node planes
-preconditioner_block_size = 64   # maximum controls per block
+preconditioner_block_shape = [7, 7, 7] # x, y, native-depth node planes
+preconditioner_block_size = 2048 # maximum controls per block
 preconditioner_shrinkage = 0.5   # off-diagonal sketch weight, in [0,1)
 initial_damping = 0.01
 maximum_scaled_step = 1.0
@@ -590,7 +590,9 @@ its iteration limit is not convergence. Rejected trials retain the scaling diago
 forward tape before further products. A configured number of adjoint probes estimates the full residual Gram
 diagonal, including regularization. The default block preconditioner also retains probe correlations
 between variables and neighbouring columns/depth nodes in each control-grid tile. The default
-`preconditioner_block_shape = [2,2,2]` gives 40-control blocks for five variables on matching node planes.
+`preconditioner_block_shape = [7,7,7]` gives 1225-control blocks for five variables on ten matching node planes.
+A dimension the shape does not divide is balanced: the fewest tiles within the shape, with sizes differing
+by at most one (ten planes at depth 7 give 5+5, not 7+3).
 The depth coordinate is the native inversion coordinate, not necessarily geometrical height.
 Different horizontal control grids or coordinate kinds form separate families; unequal variable node
 lists use the sorted union of native node positions. A tile exceeding `preconditioner_block_size`

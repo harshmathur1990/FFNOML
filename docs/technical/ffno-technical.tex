@@ -596,7 +596,7 @@ For maps, \code{linear_solver = "krylov"} applies the complete $J_r v$ and $J_r^
 \]
 on the free-control subspace, without storing $J_r$ or the normal matrix. \code{curvature_probes} estimates the full residual Gram diagonal, including regularization; zero uses identity scaling. Rank-local residual products reduce over MPI, while replicated control dot products are counted once. A global scaled step cap and box projection precede one actual/predicted \emph{total} decrease test; columns are never accepted independently. Rejected trials restore the accepted-state tape before further products.
 
-The Krylov default is \code{preconditioner = "block_diagonal"} with \code{preconditioner_block_shape = [2,2,2]}, ordered as x, y and native-depth node planes. Each tile groups all variables and therefore couples neighbouring columns and depth nodes in its inverse. Five variables on matching planes give 40-by-40 blocks. Depth planes are the sorted union of actual native node positions, so unequal node lists are grouped by coordinate rather than array index. Different horizontal control grids or coordinate kinds form separate families. These are control-grid tiles, not necessarily cubes in metres. Edge tiles may be smaller. Preflight rejects tiles exceeding \code{preconditioner_block_size} (default 64), preserving the requested geometry. \code{[1,1,0]} restores legacy whole-column blocks and their flat size-cap splitting; depth 0 means all node planes. For all ten planes across a 2-by-2 patch, use \code{[2,2,0]} and a cap of at least 200. With the same $K$ adjoint probes, set $V_{:,k}=\sqrt{2/K}\,J_r^{\mathsf T}z_k$ and use
+The Krylov default is \code{preconditioner = "block_diagonal"} with \code{preconditioner_block_shape = [7,7,7]}, ordered as x, y and native-depth node planes. Each tile groups all variables and therefore couples neighbouring columns and depth nodes in its inverse. Five variables on ten matching planes give 1225-by-1225 blocks. Depth planes are the sorted union of actual native node positions, so unequal node lists are grouped by coordinate rather than array index. Different horizontal control grids or coordinate kinds form separate families. These are control-grid tiles, not necessarily cubes in metres. A dimension the shape does not divide is balanced: the fewest tiles within the shape, with sizes differing by at most one (ten planes at depth 7 give 5+5, not 7+3). Preflight rejects tiles exceeding \code{preconditioner_block_size} (default 2048), preserving the requested geometry. \code{[1,1,0]} restores legacy whole-column blocks and their flat size-cap splitting; depth 0 means all node planes. For all ten planes across a 2-by-2 patch, use \code{[2,2,0]} and a cap of at least 200. With the same $K$ adjoint probes, set $V_{:,k}=\sqrt{2/K}\,J_r^{\mathsf T}z_k$ and use
 \[
 M_b=(1+\lambda-\rho)D_b+\rho V_bV_b^{\mathsf T},\qquad 0\leq\rho<1.
 \]
@@ -612,8 +612,8 @@ cg_max_iterations = 20
 cg_relative_tolerance = 0.1
 curvature_probes = 2
 preconditioner = "block_diagonal"
-preconditioner_block_shape = [2, 2, 2]
-preconditioner_block_size = 64
+preconditioner_block_shape = [7, 7, 7]
+preconditioner_block_size = 2048
 preconditioner_shrinkage = 0.5
 initial_damping = 0.01
 maximum_scaled_step = 1.0

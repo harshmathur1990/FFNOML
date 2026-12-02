@@ -121,18 +121,19 @@ automatically the correct Gauss–Newton diagonal. Keep the diagonal across damp
 Use the new step cap to prevent very weak directions from taking uncontrolled steps.
 
 Krylov defaults to `preconditioner = "block_diagonal"` and
-`preconditioner_block_shape = [2,2,2]`, ordered as x, y and native-depth node planes.
+`preconditioner_block_shape = [7,7,7]`, ordered as x, y and native-depth node planes.
 Each non-overlapping tile groups all variables on those planes, so its inverse couples
 different columns as well as depth nodes and parameters. Five variables on matching
-node planes give 40-by-40 blocks. The dimensions count control-grid locations, not
+ten node planes give 1225-by-1225 blocks. The dimensions count control-grid locations, not
 metres: a log-tau inversion tiles log-tau node planes, while a native-z inversion would
 tile z node planes if its tangent backend is supported.
 
 Different `(kind, control_nx, control_ny)` grids form separate families. Within a family,
 the sorted union of actual native node coordinates defines depth planes; node index 2
-of one variable is not assumed colocated with node index 2 of another. Edge tiles may
-be smaller. Preflight rejects a requested tile exceeding `preconditioner_block_size`
-(default 64), preserving its requested geometry. `[1,1,0]` restores the previous
+of one variable is not assumed colocated with node index 2 of another. A dimension the
+shape does not divide is balanced: it uses the fewest tiles within the shape, with sizes
+differing by at most one, so ten planes at depth 7 form 5+5 rather than 7+3. Preflight rejects a requested tile exceeding `preconditioner_block_size`
+(default 2048), preserving its requested geometry. `[1,1,0]` restores the previous
 whole-column mode (0 depth selects all planes), including its legacy flat size-cap splitting.
 To group all ten planes across 2-by-2 columns, use `[2,2,0]` and a cap of at least 200
 for five variables. Couplings between different tiles remain in the exact normal operator.
@@ -153,8 +154,8 @@ dot products still count once. No new communication or GPU requests are added by
 Woodbury inversion stores `V` plus a K-by-K inverse per block, with storage
 `O(n K + n + nblocks K^2)` including block indices. With 3,175,200 controls and K=2,
 the sketch is 50.8 MB. With ten shared node planes on 252-by-252 maps, the default shape
-produces 79,380 blocks of 40 controls; small inverses take 2.54 MB per rank, rather than
-1.02 GB for dense 40-by-40 blocks. Inverse-diagonal and index storage add about 50.8 MB
+produces 2,592 blocks of 1225 controls; small inverses take 0.08 MB per rank, rather than
+31.1 GB for dense 1225-by-1225 blocks. Inverse-diagonal and index storage add about 50.8 MB
 plus metadata. Since control vectors are replicated, tiles can cross MPI atmosphere
 partition boundaries without adding preconditioner communication.
 Factors are rebuilt when damping changes; probes are reused through rejected trials.

@@ -18,8 +18,8 @@ Base.@kwdef struct LMSolverOptions
     cg_relative_tolerance::Float64=0.1
     curvature_probes::Int=2
     preconditioner::Symbol=:block_diagonal
-    preconditioner_block_shape::NTuple{3,Int}=(2,2,2) # x, y, native-depth node planes; 0 depth means all
-    preconditioner_block_size::Int=64
+    preconditioner_block_shape::NTuple{3,Int}=(7,7,7) # x, y, native-depth node planes; 0 depth means all
+    preconditioner_block_size::Int=2048
     preconditioner_shrinkage::Float64=0.5
     maximum_forward_evaluations::Int=typemax(Int)
     checkpoint_every::Int=1

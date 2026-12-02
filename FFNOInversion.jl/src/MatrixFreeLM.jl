@@ -8,11 +8,19 @@ struct LMBlockFamily
     node_groups::Vector{Vector{Vector{Int}}} # depth tiles -> members -> original node indices
 end
 
+"""Split `1:n` into the fewest ranges of at most `step` items, with sizes differing by at most one."""
+function _balanced_ranges(n::Int,step::Int)
+    parts=cld(n,step);small,extra=divrem(n,parts)
+    stops=cumsum(i<=extra ? small+1 : small for i in 1:parts)
+    [(i==1 ? 1 : stops[i-1]+1):stops[i] for i in 1:parts]
+end
+
 """Plan tiles from metadata alone, also used by configuration/preflight validation.
 
 Variables on different horizontal control grids or native coordinate kinds form
 separate families. Within each family the sorted union of native node positions
 defines depth planes, so unequal node lists are grouped by position, not index.
+A dimension the shape does not divide is balanced rather than given a small remainder tile.
 """
 function _lm_block_families(metadata,shape,limit::Int)
     shape=_lm_block_shape(shape);bx,by,bz=shape
@@ -26,10 +34,10 @@ function _lm_block_families(metadata,shape,limit::Int)
         ordinal=Dict(v=>i for (i,v) in enumerate(planes))
         depth_step=bz==0 ? length(planes) : bz
         groups=Vector{Vector{Int}}[]
-        for first_plane in 1:depth_step:length(planes)
-            last_plane=min(first_plane+depth_step-1,length(planes))
-            nodes=[findall(v->first_plane<=ordinal[coordinate(v)]<=last_plane,metadata[m].nodes) for m in members]
-            count=sum(length,nodes)*min(bx,nx)*min(by,ny)
+        tile_x=maximum(length,_balanced_ranges(nx,bx));tile_y=maximum(length,_balanced_ranges(ny,by))
+        for plane_range in _balanced_ranges(length(planes),depth_step)
+            nodes=[findall(v->ordinal[coordinate(v)] in plane_range,metadata[m].nodes) for m in members]
+            count=sum(length,nodes)*tile_x*tile_y
             # Keep the previous column splitting only in explicit legacy mode.
             if shape!=(1,1,0) && count>limit
                 throw(ArgumentError("LM spatial tile $(shape) contains up to $count controls, exceeding preconditioner_block_size=$limit; increase the cap or reduce the tile shape"))
@@ -44,7 +52,7 @@ end
 """Pack non-overlapping control-grid tiles, including all variables at their nodes.
 
 Shape is `(x, y, depth planes)`. The two-argument form preserves legacy whole-column
-grouping; production passes its configured shape (default `(2,2,2)`). Spatial tiles
+grouping; production passes its configured shape (default `(7,7,7)`). Spatial tiles
 are never silently flattened or split to meet the size cap.
 """
 function _lm_control_blocks(layout::ControlMapLayout,limit::Int;shape=(1,1,0))
@@ -54,10 +62,10 @@ function _lm_control_blocks(layout::ControlMapLayout,limit::Int;shape=(1,1,0))
     blocks=Vector{Int}[]
     for family in families
         nx,ny=family.nx,family.ny
-        for nodes in family.node_groups, y0 in 1:by:ny, x0 in 1:bx:nx
-            count=sum(length,nodes)*min(bx,nx-x0+1)*min(by,ny-y0+1)
+        for nodes in family.node_groups, ys in _balanced_ranges(ny,by), xs in _balanced_ranges(nx,bx)
+            count=sum(length,nodes)*length(xs)*length(ys)
             indices=Vector{Int}(undef,count);cursor=0
-            for y in y0:min(y0+by-1,ny), x in x0:min(x0+bx-1,nx)
+            for y in ys, x in xs
                 for (j,member) in enumerate(family.members)
                     nz=length(layout.specs[member].nodes)
                     offset=first(layout.ranges[member])+nz*((x-1)+nx*(y-1))-1
