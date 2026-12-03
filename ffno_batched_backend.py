@@ -186,9 +186,10 @@ class BatchedFFNOBackend:
         from ffno_batched_derivatives import jvp_si
         return jvp_si(self, features, z_m, dx, dy, direction)
 
-    def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None):
+    def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None, fixed_heights=False):
         from ffno_batched_derivatives import vjp_si
-        return vjp_si(self, features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory)
+        return vjp_si(self, features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory,
+                      fixed_heights=fixed_heights)
 
     # ------------------------------------------------ streaming pieces
 

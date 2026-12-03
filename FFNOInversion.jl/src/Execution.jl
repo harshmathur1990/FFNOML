@@ -399,7 +399,10 @@ function run_inversion!(config::RunConfig,root_inputs,
         end
         final_parameters=solver.state.parameters
         _log_section(context,"Final evaluation (the outputs)")
-        objective=evaluate_objective!(problem,layout,final_parameters,context)
+        # the solver usually leaves the workspace at its final parameters: no second forward run
+        held=last_evaluation(problem,final_parameters)
+        held===nothing || _log_line(context,"FORWARD event=reuse_evaluation (the workspace holds the final parameters)")
+        objective=held===nothing ? evaluate_objective!(problem,layout,final_parameters,context) : held
         _forward_stage(context,"final total=$(objective.components.total) data=$(objective.components.data) "*
             "regularization=$(objective.components.regularization)")
         synthesis=gather_spectrum(workspace.output,distributed,context)

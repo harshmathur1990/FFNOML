@@ -369,8 +369,8 @@ for them σ and α must be given or Unsöld is used.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | true | predict the FFNO populations on the mesh, on every axis and in both modes; `false` feeds the FFNO the native grid |
-| `refinement` | `"adaptive"` (`"fixed"` when `heights_m` is given) | `adaptive`: the mesh is built for each atmosphere ([below](#the-adaptive-mesh)); `fixed`: the generated mesh, or `heights_m` |
+| `enabled` | true | predict the FFNO populations on the mesh, on every axis and in both modes; `false` feeds the FFNO the native grid (forward runs only) |
+| `refinement` | forward: `"adaptive"` (`"fixed"` when `heights_m` is given); inversion: `"fixed"` | `adaptive`: the mesh is built for each atmosphere ([below](#the-adaptive-mesh)), forward runs only; `fixed`: the generated mesh, or `heights_m` |
 | `bottom_m`, `top_m` | −1 Mm, 14 Mm | mesh limits |
 | `extend` | true | adaptive: from `bottom_m` to `top_m`; `false`: only between the columns' own lowest and highest point (no corona or deep extension) |
 | `lnT_step`, `log_ne_step`, `log_rho_step`, `velocity_step_m_s` | 0.05, 0.1, 0.1, 1000 | adaptive: largest change per mesh step of ln T, log10 nₑ, log10 ρ and each velocity component |
@@ -383,10 +383,15 @@ for them σ and α must be given or Unsöld is used.
 | `corona_transition_m` | 240 km | height over which the corona reaches that temperature |
 | `interpolation` | `"linear"` | column <-> mesh inside the column: `"linear"`, or `"cubic"` (natural cubic splines in z of ln T, v, log nₑ, log ρ and back of ln n). Linear has a kink in the objective wherever a column point crosses a mesh height, where L-BFGS can stall; cubic is smooth |
 
-**For inversions use `refinement = "fixed"` with `interpolation = "cubic"`.** The adaptive mesh is rebuilt from every trial
-atmosphere, so the objective jumps between iterations and the gradient (which holds the mesh fixed) disagrees with finite
-differences (cosine 0.20 on FALC, against 0.999997 on the fixed mesh); linear interpolation leaves kinks where L-BFGS stalls
-(found on FALC at mesh point 397 ↔ column point 63). The adaptive mesh remains the default for forward runs.
+**An inversion runs the FFNO only on a fixed mesh**: `load_config` refuses `enabled = false` and `refinement = "adaptive"`
+when the run is an inversion, and `"fixed"` is the default there; use it with `interpolation = "cubic"`. On the fixed mesh
+every column has the same heights and the heights are no control, so the FFNO VJP is asked without a height cotangent
+(`VJP ... FIXED_HEIGHTS`) and the height operator keeps one shared quadrature. Asking for the height cotangent builds
+per-column Fourier weights, about three times the GPU memory (Olivia job 3239365 ran out of its 95 GB per GPU that way).
+The adaptive mesh is rebuilt from every trial atmosphere, so the objective jumps between iterations and the gradient (which
+holds the mesh fixed) disagrees with finite differences (cosine 0.20 on FALC, against 0.999997 on the fixed mesh); linear
+interpolation leaves kinks where L-BFGS stalls (found on FALC at mesh point 397 ↔ column point 63). The adaptive mesh
+remains the default for forward runs, and forward runs may also switch the mesh off.
 
 The defaults lie inside the range of the training grids. See [Population mesh](#population-mesh). `PopulationMeshConfig()` called
 directly in Julia still builds the fixed mesh; only configurations read from TOML default to the adaptive one.
@@ -780,7 +785,17 @@ preferences, compiles the Wittmann library natively, and prints
 `FFNO_OLIVIA_JULIA_ENVIRONMENT_READY` before launching the distributed ranks. Do not
 compile the library on the login node: login and accelerator nodes have different
 CPU architectures. The default allocation is 8 nodes × 4 GPUs with two threaded
-Julia ranks per node.
+Julia ranks per node. Any other layout is given as sbatch options to the submit
+helper; the Julia ranks per node and the GPU service's torchrun processes per node
+then follow the allocation, and the preflight checks that layout (x slabs per Julia
+rank, an FSDP world of nodes × GPUs per node no wider than nx or ny÷2+1, CPUs per
+node). For example, one GPU on each of 32 nodes (useful when whole nodes are busy;
+the FSDP traffic then all crosses the network):
+
+```bash
+bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh" \
+  --nodes=32 --ntasks=32 --ntasks-per-node=1 --gpus-per-node=1 --cpus-per-task=64
+```
 
 For inversion, add `inputs/observations.h5`, use `inversion.toml` (or
 `inversion_z.toml`), and choose new output names if you want to keep the forward
@@ -1164,6 +1179,7 @@ with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with 
 | `FFNO_BATCHED_MEMORY_FRACTION` | 0.75 | memory-admission headroom; actual allocation failure triggers streaming |
 | `FFNO_BATCHED_CPU_THREADS` | 1 | CPU pools in the GPU service, separate from Julia worker threads |
 | `FFNO_BATCHED_CHECKPOINT_DIR` | host RAM | scratch directory for reverse-mode block checkpoints; intermediate block states remain in RAM |
+| `FFNO_BATCHED_VJP_CACHE` | 1 | keep the forward pass of the last VJP (block boundaries and last block output, n_blocks + 1 hidden fields in host RAM, per model) for the next VJP at identical inputs: an LM iteration takes all its VJPs at one atmosphere. 0 frees it after every request; ignored with `FFNO_BATCHED_CHECKPOINT_DIR` |
 | `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; one GPU or CPU device is sufficient) |
 
 Every GroupNorm of the final model takes whole-volume statistics in both routes (the FSDP route all-reduces them over

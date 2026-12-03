@@ -5,6 +5,7 @@ inputs in host RAM (or a configured scratch directory) and rematerializes one bl
 Volume normalization includes derivatives of its global, height-weighted moments.
 """
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -25,6 +26,8 @@ _JVP_LOCK = threading.Lock()
 class _Value:
     data: torch.Tensor
     dot: torch.Tensor | None = None
+    # reverse mode: no cotangent (fixed heights); the batch graphs then keep the height operator's shared quadrature
+    constant: bool = False
 
 
 class _Stream:
@@ -49,10 +52,21 @@ class _Stream:
             sl = selection(a, b)
             inputs = tuple(p.data[sl].to(device)[None] for p in parents)
             if self.mode == 'jvp':
-                dots = tuple((p.dot[sl].to(device) if p.dot is not None else torch.zeros_like(x[0]))[None]
-                             for p, x in zip(parents, inputs))
+                # Parents without a tangent (fixed heights) enter as constants, not as zero-tangent duals: a dual height
+                # makes HeightSpectralConv build per-column Fourier weights instead of the shared column's.
+                moving = [i for i, p in enumerate(parents) if p.dot is not None]
+                dots = tuple(parents[i].dot[sl].to(device)[None] for i in moving)
+                def along(*xs):
+                    full = list(inputs)
+                    for i, x in zip(moving, xs):
+                        full[i] = x
+                    return function(replica, *full)
                 with _JVP_LOCK:
-                    result, tangent = torch.func.jvp(lambda *xs: function(replica, *xs), inputs, dots)
+                    if moving:
+                        result, tangent = torch.func.jvp(along, tuple(inputs[i] for i in moving), dots)
+                    else:
+                        result = function(replica, *inputs)
+                        tangent = torch.zeros_like(result)
                     result, tangent = result[0].detach().cpu(), tangent[0].detach().cpu()
                 value.dot[sl] = tangent
             else:
@@ -66,9 +80,12 @@ class _Stream:
                 def work(replica, device, a, b):
                     sl = selection(a, b)
                     with torch.enable_grad():
-                        inputs = tuple(p.data[sl].to(device)[None].detach().requires_grad_(True) for p in parents)
+                        inputs = tuple(p.data[sl].to(device)[None].detach().requires_grad_(not p.constant)
+                                       for p in parents)
                         result = function(replica, *inputs)
-                        bars = torch.autograd.grad(result, inputs, seed[sl].to(device)[None], allow_unused=True)
+                        varying = [x for p, x in zip(parents, inputs) if not p.constant]
+                        found = iter(torch.autograd.grad(result, varying, seed[sl].to(device)[None], allow_unused=True))
+                        bars = [None if p.constant else next(found) for p in parents]
                     # No writes until the complete batch succeeds, so OOM subdivision is safe.
                     bars = [torch.zeros_like(p.data[sl]) if bar is None else bar[0].detach().cpu()
                             for p, bar in zip(parents, bars)]
@@ -284,20 +301,58 @@ def jvp_si(backend,features,z_m,dx,dy,direction):
     return result
 
 
-def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None):
-    """SI-feature and SI-height cotangents, with block checkpoint recomputation."""
-    original,normalized,z=_inputs(backend,features,z_m)
-    seed=torch.as_tensor(np.asarray(seed,dtype=np.float32))
-    if seed.shape!=(*z.shape,backend.levels) or not torch.isfinite(seed).all():
-        raise ValueError('invalid population cotangent')
-    features=_Value(normalized);heights=_Value(z[None]);weights=_Value(depth_weights(z[None,None])[0])
-    checkpoints=_Checkpoints(checkpoint_directory)
+class _ForwardCache:
+    """The forward pass of the last VJP: its exact inputs, block boundaries and last block output. An LM iteration takes
+    all its VJPs at one atmosphere, so each later VJP skips the forward pass. Holds n_blocks + 1 hidden fields."""
+    def __init__(self,features,z_m,dx,dy,checkpoints,last):
+        self.features,self.z_m,self.spacing=np.array(features,dtype=np.float32),np.array(z_m,dtype=np.float32),(dx,dy)
+        self.checkpoints,self.last=checkpoints,last
+    def matches(self,features,z_m,dx,dy):
+        return (self.spacing==(dx,dy) and np.array_equal(self.features,np.asarray(features,dtype=np.float32))
+                and np.array_equal(self.z_m,np.asarray(z_m,dtype=np.float32)))
+    def close(self):
+        self.checkpoints.close();self.last=None
+
+
+def forget_forward(backend):
+    """Release the cached VJP forward pass (FFNO_BATCHED_VJP_CACHE=1, the default)."""
+    cache=getattr(backend,'_vjp_forward',None)
+    if cache is not None:
+        cache.close()
+    backend._vjp_forward=None
+
+
+def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_heights=False):
+    """SI-feature and SI-height cotangents, with block checkpoint recomputation. fixed_heights: the caller discards the
+    height cotangent (population mesh), so heights and level weights are constants and the height cotangent is zero.
+    The forward pass (block boundaries, in host RAM) is kept for the next VJP at identical inputs unless
+    FFNO_BATCHED_VJP_CACHE=0; boundaries in a checkpoint directory are removed after every request, as before."""
+    keep=os.environ.get('FFNO_BATCHED_VJP_CACHE','1')!='0' and not checkpoint_directory
+    cache=getattr(backend,'_vjp_forward',None)
+    reuse=keep and cache is not None and cache.matches(features,z_m,float(dx),float(dy))
+    if not reuse:
+        forget_forward(backend)
+    features_in=features
+    checkpoints=cache.checkpoints if reuse else _Checkpoints(checkpoint_directory)
     try:
-        stream=_Stream(backend,'forward')
-        x=_lift(stream,features,weights)
-        for index in range(backend.n_blocks):
-            checkpoints.save(x.data)
-            x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+        original,normalized,z=_inputs(backend,features,z_m)
+        seed=torch.as_tensor(np.asarray(seed,dtype=np.float32))
+        if seed.shape!=(*z.shape,backend.levels) or not torch.isfinite(seed).all():
+            raise ValueError('invalid population cotangent')
+        features=_Value(normalized);heights=_Value(z[None],constant=fixed_heights)
+        weights=_Value(depth_weights(z[None,None])[0],constant=fixed_heights)
+        if reuse:
+            x=_Value(cache.last)
+            backend.log('BATCHED VJP forward pass reused (same inputs as the previous VJP)')
+        else:
+            stream=_Stream(backend,'forward')
+            x=_lift(stream,features,weights)
+            for index in range(backend.n_blocks):
+                checkpoints.save(x.data)
+                x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+            if keep:
+                backend._vjp_forward=_ForwardCache(features_in,z_m,float(dx),float(dy),checkpoints,x.data)
+                x=_Value(x.data)
         stream=_Stream(backend,'vjp')
         y=_head(stream,x,features)
         xb,feature_bar=stream.backward(y,seed.permute(3,0,1,2),(x,features))
@@ -312,16 +367,24 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None):
             backend.log(f'BATCHED VJP block {index+1}/{backend.n_blocks}')
         stream=_Stream(backend,'vjp');y=_lift(stream,features,weights)
         fb,wd=stream.backward(y,xb,(features,weights));feature_bar.add_(fb);wb.add_(wd)
-        # This small CPU graph only differentiates the level weights, never hidden activations.
-        with torch.enable_grad():
-            zz=z.detach().requires_grad_(True)
-            zw=torch.autograd.grad(depth_weights(zz[None,None])[0],zz,wb)[0]
-        zb=(zb[0]+zw)/Z_METRES_PER_MODEL_UNIT
+        if fixed_heights:
+            zb=torch.zeros_like(z)
+        else:
+            # This small CPU graph only differentiates the level weights, never hidden activations.
+            with torch.enable_grad():
+                zz=z.detach().requires_grad_(True)
+                zw=torch.autograd.grad(depth_weights(zz[None,None])[0],zz,wb)[0]
+            zb=(zb[0]+zw)/Z_METRES_PER_MODEL_UNIT
         feature_bar/=backend.std_x
         feature_bar[0]/=original[0]*np.log(10.0)
         feature_bar[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
         if not torch.isfinite(feature_bar).all() or not torch.isfinite(zb).all():
             raise RuntimeError('non-finite batched VJP')
         return {'features':feature_bar.numpy(),'z_scale':zb.numpy()}
+    except BaseException:
+        forget_forward(backend)
+        raise
     finally:
-        checkpoints.close()
+        held=getattr(backend,'_vjp_forward',None)
+        if held is None or held.checkpoints is not checkpoints:
+            checkpoints.close()

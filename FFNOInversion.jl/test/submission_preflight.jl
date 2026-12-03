@@ -83,6 +83,10 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
                 file[name]=python_stored_values
             end
         end
+        # the default 8 nodes × 4 GPUs is a 32-wide FSDP world: too wide for 4 × 3 columns
+        @test_throws ArgumentError run_submission_preflight(config_path,factory_path,run_dir,batch_path;io=devnull)
+        # sbatch options given to the submit helper replace the batch script's layout
+        ENV["FFNO_SBATCH_ARGUMENTS"]="--time=00:10:00 --nodes=1 --ntasks=2 --ntasks-per-node=2 --gpus-per-node=h200:2 --cpus-per-task=4"
         output=IOBuffer()
         config=run_submission_preflight(config_path,factory_path,run_dir,batch_path;io=output)
         report=String(take!(output))
@@ -96,7 +100,7 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
         @test occursin("fixture line list",report)
         @test occursin("Generated inside allocated job:",report)
         @test occursin("generated fixture",report)
-        @test occursin("nodes=8 ranks=16 ranks/node=2 CPUs/rank=128 GPUs/node=4",report)
+        @test occursin("nodes=1 ranks=2 ranks/node=2 CPUs/rank=4 GPUs/node=2 FSDP world=2 walltime=00:10:00",report)
         @test occursin("Sanity check OK",report)
         @test isdir(joinpath(run_dir,"outputs"))
         # the configuration as the run will use it, and the file itself
@@ -152,7 +156,29 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
             "    temperature: nodes [-1.0, 0.0] (log10tau500)",inversion_report)
         @test occursin("  Solver:         ",inversion_report)
         @test occursin("  Observed data:  file=",inversion_report)
+        @test occursin("  Population mesh:\n    fixed: ",inversion_report)     # an inversion's mesh stays fixed
+        delete!(ENV,"FFNO_SBATCH_ARGUMENTS")
     end
+end
+
+@testset "Olivia job layouts from the submit options" begin
+    batch=joinpath(@__DIR__,"..","scripts","run_olivia_inversion.sbatch")
+    default=_batch_resources(batch;arguments=String[])
+    @test (default["nodes"],default["ntasks"],default["ntasks-per-node"],default["gpus"])==("8","16","2","4")
+    # 32 nodes with one GPU each, one Julia rank of 64 threads per node
+    spread=_batch_resources(batch;arguments=["--time=06:00:00","--nodes=32","--ntasks=32","--ntasks-per-node=1",
+        "--gpus-per-node=1","--cpus-per-task=64"])
+    @test (spread["nodes"],spread["ntasks"],spread["gpus"],spread["cpus-per-task"],spread["time"])==("32","32","1","64","06:00:00")
+    # options that leave the batch script's ntasks=16 against 32 nodes × 1 rank are refused
+    @test_throws ArgumentError _batch_resources(batch;arguments=["--nodes=32","--ntasks-per-node=1"])
+    @test_throws ArgumentError _batch_resources(batch;arguments=["--gpus-per-node=0"])
+    parallel(enabled)=(parallel=ParallelOptions(enabled=enabled,decomposition=:x_slabs),)
+    @test _check_layout(spread,parallel(true),(452,252,252))===nothing
+    @test _check_layout(default,parallel(true),(452,252,252))===nothing
+    @test_throws ArgumentError _check_layout(spread,parallel(true),(452,252,40))     # 32 ranks on 40 x columns
+    @test_throws ArgumentError _check_layout(spread,parallel(false),(452,40,252))    # 32 GPUs, 40 y columns: 21 rfft bins
+    wide=_batch_resources(batch;arguments=["--nodes=8","--ntasks=16","--ntasks-per-node=2","--cpus-per-task=160"])
+    @test_throws ArgumentError _check_layout(wide,parallel(true),(452,252,252))       # 320 CPUs on a 288-CPU node
 end
 
 @testset "Olivia submission keeps the preflight report in the run directory" begin

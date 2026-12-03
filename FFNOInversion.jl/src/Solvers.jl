@@ -200,6 +200,9 @@ struct DistributedInversionProblem{M,W,D,O,R,T,A}
     reference_id::String
     correction_signature::String
     prepared_initial_available::Base.RefValue{Bool}
+    # what the workspace holds: the parameters of the last complete `evaluate_objective!`, whether the equilibrium
+    # recorded, and that evaluation; cleared by every change of the controls (`apply_control_maps!`)
+    evaluated::Base.RefValue{Any}
 end
 
 function DistributedInversionProblem(model,workspace,distributed::DistributedAtmosphere,
@@ -235,7 +238,15 @@ function DistributedInversionProblem(model,workspace,distributed::DistributedAtm
         typeof(regularization),T,typeof(reference)}(model,workspace,distributed,observation,regularization,
         T(dx_m),T(dy_m),reference,active,controls,String(reference_id),signature,
         Ref(control_layout!==nothing && hasproperty(model,:prepared_equilibrium) &&
-            model.prepared_equilibrium[]!==nothing))
+            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing))
+end
+
+"""The evaluation the workspace still holds at `parameters`: that of the last complete `evaluate_objective!`, when no
+control changed since and, with `recorded`, the equilibrium recorded its adjoint state. `nothing` otherwise. The same
+on every rank (the parameters are replicated)."""
+function last_evaluation(problem::DistributedInversionProblem,parameters;recorded::Bool=false)
+    held=problem.evaluated[]
+    held===nothing || held.parameters!=parameters || (recorded && !held.recorded) ? nothing : held.evaluation
 end
 
 function _restore_trial_reference!(problem::DistributedInversionProblem)
@@ -263,6 +274,7 @@ The bounds bind the nodes and also every point of the interpolated field: a poin
 bound never blocks the step of every other control.
 """
 function apply_control_maps!(problem::DistributedInversionProblem,layout::ControlMapLayout,parameters)
+    problem.evaluated[]=nothing
     isempty(problem.control_reference) && return apply_control_maps!(problem.distributed,layout,parameters)
     problem.correction_signature=="corrections-v1:" * _layout_signature(layout) || throw(ArgumentError(
         "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
@@ -348,8 +360,10 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
     end
     reuse_prepared=problem.prepared_initial_available[] && trial==initial_parameters(layout)
     problem.prepared_initial_available[]=false
+    # a recording solver (LM) needs the equilibrium's adjoint record: redo the equilibrium, keep the prepared populations
     forward_result=forward!(problem.workspace,problem.model,problem.distributed,context;
-        reuse_prepared=reuse_prepared)
+        reuse_prepared=reuse_prepared,
+        reconstruct_prepared=reuse_prepared && equilibrium_recording(problem.model.equilibrium))
     # a trial whose FFNO input is not finite is infeasible: Inf, which every line search rejects (collective)
     if !forward_result.valid && forward_result.reason===:nonfinite_features
         T=eltype(parameters)
@@ -367,7 +381,10 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
     components=ObjectiveComponents(T(data+reg.total),T(data),T(reg.total),terms)
     all(isfinite,(components.total,components.data,components.regularization)) ||
         throw(ErrorException("objective contains NaN or Inf"))
-    ObjectiveEvaluation(components,forward_result.equilibrium,forward_result.timings)
+    evaluation=ObjectiveEvaluation(components,forward_result.equilibrium,forward_result.timings)
+    problem.evaluated[]=(parameters=copy(trial),recorded=equilibrium_recorded(problem.model.equilibrium),
+        evaluation=evaluation)
+    evaluation
 end
 
 Base.@kwdef struct PrototypeSolverOptions

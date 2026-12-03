@@ -85,9 +85,12 @@ def serve(configuration, backends):
             for index, peak, reserved, total in entries:
                 stream.sendall(f"{socket.gethostname()} {index} {peak} {reserved} {total}\n".encode())
             continue
-        if len(command) != 8 or operation not in ("PREDICT", "VJP", "JVP"):
+        # VJP may carry a ninth field, FIXED_HEIGHTS: the caller discards the height cotangent, so it is not computed
+        # (zeros are sent) and the height operator keeps its shared quadrature
+        fixed_heights = operation == "VJP" and len(command) == 9 and command[8] == "FIXED_HEIGHTS"
+        if len(command) != 8 + fixed_heights or operation not in ("PREDICT", "VJP", "JVP"):
             raise RuntimeError(f"invalid service command: {command}")
-        _, name, nz, nx, ny, levels, dx, dy = command
+        _, name, nz, nx, ny, levels, dx, dy = command[:8]
         nz, nx, ny, levels = map(int, (nz, nx, ny, levels))
         # the request's arrays are on the wire whatever the answer: read them to keep the stream in step
         features = read_array(stream, (6, nz, nx, ny))
@@ -100,7 +103,8 @@ def serve(configuration, backends):
         _log(f"FFNO_BATCHED_SERVICE_COMMAND_START operation={operation} model={name} shape={nz}x{nx}x{ny}")
         if operation == "VJP":
             result = backend.vjp_si(features, z, float(dx), float(dy), seed,
-                                    checkpoint_directory=os.environ.get("FFNO_BATCHED_CHECKPOINT_DIR") or None)
+                                    checkpoint_directory=os.environ.get("FFNO_BATCHED_CHECKPOINT_DIR") or None,
+                                    fixed_heights=fixed_heights)
         else:
             result = backend.predict_si(features, z, float(dx), float(dy)) if operation == "PREDICT" else backend.jvp_si(features, z, float(dx), float(dy), seed)
         stream.sendall(f"OK {operation} {nz} {nx} {ny} {levels}\n".encode("utf-8"))

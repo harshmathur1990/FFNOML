@@ -202,8 +202,8 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     blocks=use_blocks ? _lm_control_blocks(layout,options.preconditioner_block_size;
         shape=options.preconditioner_block_shape) : Vector{Int}[]
     require_analytic_jacobian(problem)
+    # recording on: iteration 0 may still reuse the factory's prepared populations (the equilibrium is redone)
     set_equilibrium_record!(problem.model.equilibrium,true)
-    problem.prepared_initial_available[]=false
     supports_equilibrium_tangent(problem.model.equilibrium) || throw(ArgumentError("Krylov LM requires an analytic equilibrium tangent"))
     iterate || restart || throw(ArgumentError("LM finish requires a checkpoint"))
     _log_section(context,restart ? "Restart matrix-free LM" : "Matrix-free LM iteration 0")

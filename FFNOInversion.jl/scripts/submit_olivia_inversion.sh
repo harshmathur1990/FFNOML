@@ -68,7 +68,8 @@ mkdir -p "${preflight_dir}"
 preflight_log=${preflight_dir}/preflight-$(date +%Y%m%d-%H%M%S).log
 echo "Checking submission inputs before requesting an allocation..."
 echo "Preflight report: ${preflight_log}"
-FFNOML_RUN_DIR="${run_dir}" "${preflight_runner}" \
+# the preflight checks the layout the job will get: the batch script's defaults with these sbatch options
+FFNOML_RUN_DIR="${run_dir}" FFNO_SBATCH_ARGUMENTS="$*" "${preflight_runner}" \
   "${config_file}" "${factory_file}" "${run_dir}" "${batch_script}" 2>&1 | tee "${preflight_log}"
 
 {

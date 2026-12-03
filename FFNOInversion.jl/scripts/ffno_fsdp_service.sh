@@ -11,7 +11,13 @@ manifest=${1:?usage: ffno_fsdp_service.sh MANIFEST.toml}
 : "${SLURM_JOB_NODELIST:?SLURM_JOB_NODELIST is not set}"
 : "${OLIVIA_REPO_DIR:?OLIVIA_REPO_DIR is not set}"
 
-gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${OLIVIA_GPUS_PER_NODE:-4}}
+# GPUs per node: explicit setting, else the allocation's --gpus-per-node (Slurm may write it as type:count)
+allocated_gpus=${SLURM_GPUS_PER_NODE:-}
+gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${OLIVIA_GPUS_PER_NODE:-${allocated_gpus##*:}}}
+[[ "${gpus_per_node}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "GPUs per node unknown: set FFNO_FSDP_GPUS_PER_NODE or submit with --gpus-per-node (got '${gpus_per_node}')" >&2
+    exit 2
+}
 cpus_per_node=${FFNO_FSDP_CPUS_PER_NODE:-${OLIVIA_GPU_CPUS_PER_NODE:-8}}
 python_executable=${OLIVIA_PYTHON:-python3}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)

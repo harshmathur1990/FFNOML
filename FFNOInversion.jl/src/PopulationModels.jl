@@ -8,6 +8,10 @@ layout.  Production FFNO implementations execute this action on the same
 persistent backend used for inference.
 """
 function population_vjp! end
+"""`population_vjp!` for a caller that discards `z_bar` (the population mesh, whose heights are fixed): a model may
+then skip the height cotangent and leave `z_bar` as zeros. By default the full VJP."""
+population_vjp_fixed_heights!(feature_bar,z_bar,model,atmosphere,population_bar)=
+    population_vjp!(feature_bar,z_bar,model,atmosphere,population_bar)
 """Forward-mode derivative of one population inference along `feature_dot` (`FFNO_INPUT_CHANNELS` layout,
 `(6,nz,nx,ny)`), heights fixed, into `population_dot` `(nz,nx,ny,nlevel)`. The FFNO evaluates it with dual
 tensors on the persistent backend; only the tangent cube is returned, never the Jacobian."""

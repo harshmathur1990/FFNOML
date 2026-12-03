@@ -216,9 +216,11 @@ def serve(configuration, backends, command_group, diagnostics):
                 lines = "".join(" ".join(str(v) for v in entry) + "\n" for entry in gathered)
                 stream.sendall(f"OK MEMORY {world}\n{lines}".encode())
             continue
-        if operation not in ("PREDICT", "VJP", "JVP") or len(command) != 8:
+        # VJP may carry a ninth field, FIXED_HEIGHTS: the caller discards the height cotangent
+        fixed_heights = operation == "VJP" and len(command) == 9 and command[8] == "FIXED_HEIGHTS"
+        if operation not in ("PREDICT", "VJP", "JVP") or len(command) != 8 + fixed_heights:
             raise RuntimeError(f"invalid FSDP service command: {command}")
-        _, name, nz_raw, nx_raw, ny_raw, levels_raw, dx_raw, dy_raw = command
+        _, name, nz_raw, nx_raw, ny_raw, levels_raw, dx_raw, dy_raw = command[:8]
         if name not in backends:
             raise KeyError(f"unknown FSDP model {name!r}")
         nz, nx, ny, levels = map(int, (nz_raw, nx_raw, ny_raw, levels_raw))
@@ -306,6 +308,7 @@ def serve(configuration, backends, command_group, diagnostics):
                 dx,
                 dy,
                 population_bar_tensor.cpu().numpy(),
+                fixed_heights=fixed_heights,
             )
             diagnostics.record("vjp_end", model=name)
             diagnostics.record("gather_begin")

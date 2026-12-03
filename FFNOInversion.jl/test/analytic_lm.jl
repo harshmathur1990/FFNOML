@@ -15,7 +15,12 @@ function FFNOInversion.equilibrium_vjp!(bar,::AnalyticFixtureEquilibrium,distrib
 end
 struct CoupledAnalyticPopulation <: AbstractPopulationModel end
 FFNOInversion.supports_analytic_derivatives(::CoupledAnalyticPopulation)=true
+# population predictions so far: the tests count the forward runs that reach the population model
+if !isdefined(@__MODULE__,:ANALYTIC_PREDICTIONS)
+    const ANALYTIC_PREDICTIONS=Ref(0)
+end
 function FFNOInversion.predict_populations!(out,::CoupledAnalyticPopulation,a,cache=nothing)
+    ANALYTIC_PREDICTIONS[]+=1
     # Every output column depends on every input column; a block-diagonal Jacobian is incorrect.
     out[:,:,:,1].=a.temperature./1000 .+ sum(a.temperature)/(2000length(a.temperature))
     out

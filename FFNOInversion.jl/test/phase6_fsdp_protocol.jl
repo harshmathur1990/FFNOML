@@ -23,6 +23,16 @@ using Sockets
         FFNOInversion._write_float32_array(peer,fill(4f0,6,nz,nx,ny))
         FFNOInversion._write_float32_array(peer,fill(5f0,nz,nx,ny)); flush(peer)
 
+        # the population mesh's VJP: the ninth field tells the service to skip the height cotangent
+        fields=split(readline(peer)); @test fields[1:2]==["VJP","H"] && length(fields)==9 && fields[9]=="FIXED_HEIGHTS"
+        nz,nx,ny,levels=parse.(Int,fields[3:6])
+        FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
+        FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+        FFNOInversion._read_float32_array(peer,(nz,nx,ny,levels))
+        println(peer,"OK VJP $nz $nx $ny $levels")
+        FFNOInversion._write_float32_array(peer,fill(6f0,6,nz,nx,ny))
+        FFNOInversion._write_float32_array(peer,zeros(Float32,nz,nx,ny)); flush(peer)
+
         strip(readline(peer))=="SHUTDOWN" || error("missing service shutdown")
         println(peer,"BYE"); flush(peer); close(peer); close(listener)
     end
@@ -45,7 +55,9 @@ using Sockets
     feature_bar=zeros(Float64,6,shape...); z_bar=zeros(Float64,shape)
     population_vjp!(feature_bar,z_bar,model,atmosphere,fill(3.0,shape...,1))
     @test all(feature_bar.==4) && all(z_bar.==5)
-    @test model.calls==2
+    FFNOInversion.population_vjp_fixed_heights!(feature_bar,z_bar,model,atmosphere,fill(3.0,shape...,1))
+    @test all(feature_bar.==6) && all(z_bar.==0)
+    @test model.calls==3
     # Exercise the probe's composite cleanup path, including models sharing
     # one persistent service. The server expects exactly one SHUTDOWN.
     composite=CompositeDistributedPopulationModel(Dict(
