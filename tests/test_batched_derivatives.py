@@ -94,6 +94,40 @@ class StreamingDerivatives(unittest.TestCase):
                 self.assertLess(np.linalg.norm(fixed['features']-full['features'])/scale,4e-4)
                 self.assertTrue(np.all(fixed['z_scale']==0))
 
+    def test_fixed_heights_jvp_uses_shared_column(self):
+        # Heights carry no tangent: the vertical transform must take the shared-column quadrature, not the per-column
+        # one (that needs D x M weights per column and ran out of a T4's memory for one row at 452 x 252 x 252).
+        import models.ffno_model as ffno_model
+        features = torch.randn_like(self.x)
+        features[0] = 5500 + 200*features[0]
+        features[1:4] *= 500
+        features[4] = 16 + 0.2*features[4]
+        features[5] = -7 + 0.2*features[5]
+        heights = (self.z[:,:1,:1]*1e6).expand_as(self.z).contiguous()
+        direction = torch.randn_like(features)
+        direction[0] *= 100
+        direction[1:4] *= 200
+        direction[4:6] *= 0.1
+        def whole(x):
+            inputs = torch.cat((x[0:1].log10(),x[1:4]/1000,x[4:6]),0)
+            return linear_populations(self.model(inputs[None],heights[None]/1e6,48e3,48e3)[0]).permute(1,2,3,0)
+        self.model.requires_grad_(False)
+        self.model.checkpoint_blocks = False
+        _, expected = torch.func.jvp(whole,(features,),(direction,))
+        backend = BatchedFFNOBackend(self.path,lambda **_:FFNO3D(**CONFIG),devices=['cpu'],chunk_depth=5,chunk_rows=3,
+                                     log=lambda _:None)
+        ranks = []
+        original = ffno_model.height_fourier_weights
+        def recording(columns,k):
+            ranks.append(columns.ndim)
+            return original(columns,k)
+        with mock.patch.object(ffno_model,'height_fourier_weights',recording):
+            got = backend.jvp_si(features.numpy(),heights.numpy(),48e3,48e3,direction.numpy())
+        self.assertTrue(ranks)
+        self.assertEqual(set(ranks),{1})
+        scale = np.linalg.norm(expected.numpy())
+        self.assertLess(np.linalg.norm(got-expected.numpy())/scale,3e-4)
+
     def test_vjp_reuses_forward_pass_at_identical_inputs(self):
         from ffno_batched_derivatives import forget_forward
         features = torch.randn_like(self.x)

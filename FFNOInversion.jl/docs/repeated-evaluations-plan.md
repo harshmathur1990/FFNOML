@@ -28,6 +28,7 @@ fixed 452-height mesh, 16 hyades ranks × 32 threads, batched service on eagle9'
 | One forward evaluation (equilibrium + Ca + H + synthesis) | ~5.5 min |
 | PREDICT per species, eagle7 (4 × T4, batch caps 16/8, boundaries in RAM) | ~123 s |
 | VJP per species, eagle7 | 620 s (Ca, iteration 1 gradient; ~5 × a prediction); service RSS ~108 GB |
+| VJP per species, eagle7, 5 × T4, forward pass reused (fix 1) | 541 s Ca, 634 s H (probes; 566 s and 664 s for the gradient VJPs without reuse): the reverse pass dominates, fix 1 saves ~4–5 % |
 | JVP per species | pending |
 | CG iterations in iteration 1, total iteration 1 time | pending |
 | eagle9 peak host RAM during VJP / JVP | VJP: did not fit. The service reached 116 GB resident (123 of 124 GB used, swapping, GPUs idle) before the first reverse block finished, with the four block boundaries already on disk (41 GB); run stopped 3 Dec 2026 19:18 |

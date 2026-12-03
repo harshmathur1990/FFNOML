@@ -52,10 +52,21 @@ class _Stream:
             sl = selection(a, b)
             inputs = tuple(p.data[sl].to(device)[None] for p in parents)
             if self.mode == 'jvp':
-                dots = tuple((p.dot[sl].to(device) if p.dot is not None else torch.zeros_like(x[0]))[None]
-                             for p, x in zip(parents, inputs))
+                # Parents without a tangent (fixed heights) enter as constants, not as zero-tangent duals: a dual height
+                # makes HeightSpectralConv build per-column Fourier weights instead of the shared column's.
+                moving = [i for i, p in enumerate(parents) if p.dot is not None]
+                dots = tuple(parents[i].dot[sl].to(device)[None] for i in moving)
+                def along(*xs):
+                    full = list(inputs)
+                    for i, x in zip(moving, xs):
+                        full[i] = x
+                    return function(replica, *full)
                 with _JVP_LOCK:
-                    result, tangent = torch.func.jvp(lambda *xs: function(replica, *xs), inputs, dots)
+                    if moving:
+                        result, tangent = torch.func.jvp(along, tuple(inputs[i] for i in moving), dots)
+                    else:
+                        result = function(replica, *inputs)
+                        tangent = torch.zeros_like(result)
                     result, tangent = result[0].detach().cpu(), tangent[0].detach().cpu()
                 value.dot[sl] = tangent
             else:
