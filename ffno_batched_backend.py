@@ -15,6 +15,7 @@ Streaming derivatives are implemented in ffno_batched_derivatives.py.
 
 """
 
+import contextlib
 import copy
 import queue
 import threading
@@ -24,7 +25,8 @@ import numpy as np
 import torch
 
 from distributed_inference import chunked_fuse_branches
-from ffno_fsdp_runtime import LOG10_POPULATION_LIMIT, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT, linear_populations
+from ffno_fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
+                               linear_populations)
 from models.ffno_model import _to_spacing_value, depth_weights
 from train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
 
@@ -51,6 +53,13 @@ def spectral_by_frequency_rows(spec, x, dx, dy, weight_bytes=SPECTRAL_WEIGHT_BYT
     return spec.post(torch.fft.irfft2(out, s=(height, width), dim=(-2, -1)))
 
 
+def precision_context(device, precision):
+    """float32: plain. bf16: autocast, so matrix products and convolutions run in bfloat16 with float32 weights; FFTs,
+    normalizations, reductions and exp stay float32 (autocast's policy), and every result stored in host RAM is float32."""
+    dtype = PRECISIONS[precision]
+    return contextlib.nullcontext() if dtype is None else torch.autocast(torch.device(device).type, dtype=dtype)
+
+
 def _is_out_of_memory(exception):
     return isinstance(exception, torch.cuda.OutOfMemoryError) or "out of memory" in str(exception).lower()
 
@@ -59,8 +68,9 @@ class _GPUPool:
     """One model replica per visible GPU, and threads that take index ranges from a shared queue. A range that runs out
     of GPU memory is split in two and queued again; its results are written only once it has succeeded."""
 
-    def __init__(self, model, devices):
+    def __init__(self, model, devices, precision="float32"):
         self.replicas = {device: copy.deepcopy(model).eval().to(device) for device in devices}
+        self.precision = precision
         self.splits = 0
         self.context = None
         self.memory_limits = {}
@@ -86,7 +96,8 @@ class _GPUPool:
 
         def worker(device):
             replica = self.replicas[device]
-            with torch.no_grad():  # grad mode is per thread
+            # grad and autocast modes are per thread
+            with torch.no_grad(), precision_context(device, self.precision):
                 while True:
                     with lock:
                         if failures or pending[0] == 0:
@@ -143,7 +154,10 @@ class _GPUPool:
 class BatchedFFNOBackend:
     """A checkpoint's FFNO3D on the visible GPUs, predicting a whole cube of any size that fits in host RAM."""
 
-    def __init__(self, checkpoint_path, factory, *, devices=None, chunk_depth=16, chunk_rows=16, log=print):
+    def __init__(self, checkpoint_path, factory, *, devices=None, chunk_depth=16, chunk_rows=16, precision="float32",
+                 log=print):
+        if precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
         checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
         normalization = get_checkpoint_normalization(checkpoint)
         metadata = get_checkpoint_io_metadata(checkpoint)
@@ -169,7 +183,8 @@ class BatchedFFNOBackend:
         if self.chunk_depth < 1 or self.chunk_rows < 1:
             raise ValueError("batch sizes must be positive")
         self.weights = None                    # depth_weights of the cube being predicted
-        self.pool = _GPUPool(model, self.devices)
+        self.precision = precision
+        self.pool = _GPUPool(model, self.devices, precision)
         self.width = model.lift[0].out_channels
         self.n_blocks = len(model.blocks)
         self.log = log

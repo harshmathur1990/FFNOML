@@ -64,6 +64,30 @@ def height_fourier_weights(z, k):
             F.pad(first_im, pad_end) + F.pad(second_im, pad_start))
 
 
+def at_least_float32(t):
+    """t in float32 if it is bfloat16 (or half), unchanged if float32 or float64."""
+    return t.to(torch.promote_types(t.dtype, torch.float32))
+
+
+def as_reduced_input(y, x):
+    """y back in x's dtype when x is bfloat16 (or half); otherwise y as computed, so float32 and float64 models keep their
+    arithmetic exactly."""
+    return y.to(x.dtype) if at_least_float32(x).dtype != x.dtype else y
+
+
+def float32_mlp(mlp, x):
+    """A Linear (or a Sequential of Linear and activation layers) evaluated in float32 whatever its parameters' dtype: the
+    frequency MLPs set every spectral weight, so a bfloat16 model keeps them exact; for float32 parameters this is the
+    module's own arithmetic."""
+    for layer in (mlp if isinstance(mlp, nn.Sequential) else (mlp,)):
+        if isinstance(layer, nn.Linear):
+            bias = None if layer.bias is None else at_least_float32(layer.bias)
+            x = F.linear(x, at_least_float32(layer.weight), bias)
+        else:
+            x = layer(x)
+    return x
+
+
 def depth_weights(z_scale):
     """Each level's share of its column's height, [B, 1, D, H, W] from z_scale [B, D, H, W] or [B, 1, D, H, W]: the
     trapezoid |dz| over the column's mean, so that a level counts by the height it stands for, not by how many levels are
@@ -82,7 +106,8 @@ class DepthWeightedGroupNorm(nn.GroupNorm):
         if w is None:
             return super().forward(x)
         B, C = x.shape[:2]
-        g = x.reshape(B, self.num_groups, C // self.num_groups, *x.shape[2:])
+        # statistics and arithmetic in float32 for a bfloat16 model too; the result in the model's dtype
+        g = at_least_float32(x).reshape(B, self.num_groups, C // self.num_groups, *x.shape[2:])
         wg = w.unsqueeze(1)                                         # [B, 1, 1, D, H, W]
         dims = tuple(range(2, g.dim()))
         total = (wg * torch.ones_like(g)).sum(dim=dims, keepdim=True)
@@ -91,8 +116,8 @@ class DepthWeightedGroupNorm(nn.GroupNorm):
         y = ((g - mean) * torch.rsqrt(variance + self.eps)).reshape_as(x)
         if self.affine:
             shape = (1, C) + (1,) * (x.dim() - 2)
-            y = y * self.weight.view(shape) + self.bias.view(shape)
-        return y
+            y = y * at_least_float32(self.weight).view(shape) + at_least_float32(self.bias).view(shape)
+        return as_reduced_input(y, x)
 
 
 def _wgn(channels, max_groups=8):
@@ -263,7 +288,8 @@ class HeightSpectralConv(nn.Module):
             z_scale = z_scale.unsqueeze(1)
         length, k, mode_factor = self.box(z_scale) if box is None else box
         modes = k.numel()
-        x = x * self.input_gate(x) + self.z_proj(z_scale)
+        dtype = x.dtype       # the model's (float32 or bfloat16); heights, phases and quadrature are formed in float32
+        x = x * self.input_gate(x) + F.conv3d(z_scale, at_least_float32(self.z_proj.weight)).to(dtype)
         z = z_scale - z_scale.amin(dim=2, keepdim=True)              # a shift of z changes nothing but rounding
         # Sharing quadrature through one column is valid for fixed heights,
         # but would concentrate independent height cotangents in that column.
@@ -276,19 +302,19 @@ class HeightSpectralConv(nn.Module):
             column = z[0, 0, :, 0, 0]
             q_re, q_im = height_fourier_weights(column, k)           # [D, M]
             phase = column[:, None] * k
-            x_re = torch.einsum("b c d h w, d m -> b c m h w", x, q_re)
-            x_im = torch.einsum("b c d h w, d m -> b c m h w", x, q_im)
+            x_re = torch.einsum("b c d h w, d m -> b c m h w", x, q_re.to(dtype))
+            x_im = torch.einsum("b c d h w, d m -> b c m h w", x, q_im.to(dtype))
             taper = self.cutoff(column, k)[:, None, None]                                   # [M, 1, 1]
         else:
             columns = z[:, 0].permute(0, 2, 3, 1)                    # [B, H, W, D]
             q_re, q_im = height_fourier_weights(columns, k)          # [B, H, W, D, M]
             phase = z[:, 0, ..., None] * k                           # [B, D, H, W, M]
-            x_re = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_re)
-            x_im = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_im)
+            x_re = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_re.to(dtype))
+            x_im = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_im.to(dtype))
             taper = self.cutoff(columns, k).permute(0, 3, 1, 2)[:, None]                    # [B, 1, M, H, W]
-        cos, sin = torch.cos(phase), torch.sin(phase)
+        cos, sin = torch.cos(phase).to(dtype), torch.sin(phase).to(dtype)
         features = self.k_features(k)
-        gate = self.freq_mlp(features)                               # [M, 2]
+        gate = float32_mlp(self.freq_mlp, features).to(dtype)       # [M, 2]
         gr, gi = gate[:, 0, None, None], gate[:, 1, None, None]      # [M, 1, 1]
         a_re = torch.einsum("b i m h w, i o -> b o m h w", x_re, self.weight_real) - \
             torch.einsum("b i m h w, i o -> b o m h w", x_im, self.weight_imag)
@@ -296,14 +322,14 @@ class HeightSpectralConv(nn.Module):
             torch.einsum("b i m h w, i o -> b o m h w", x_re, self.weight_imag)
         y_re, y_im = a_re * gr - a_im * gi, a_re * gi + a_im * gr
         if self.rank:
-            h = self.freq_lowrank(features)
-            u = self.freq_u(h).reshape(modes, -1, self.rank)         # [M, C, r]
-            v = self.freq_v(h).reshape(modes, self.rank, -1)         # [M, r, C]
+            h = float32_mlp(self.freq_lowrank, features)
+            u = float32_mlp(self.freq_u, h).reshape(modes, -1, self.rank).to(dtype)   # [M, C, r]
+            v = float32_mlp(self.freq_v, h).reshape(modes, self.rank, -1).to(dtype)   # [M, r, C]
             low_re = torch.einsum("b i m h w, m r i -> b r m h w", x_re, v)
             low_im = torch.einsum("b i m h w, m r i -> b r m h w", x_im, v)
             y_re = y_re + torch.einsum("b r m h w, m o r -> b o m h w", low_re, u)
             y_im = y_im + torch.einsum("b r m h w, m o r -> b o m h w", low_im, u)
-        f = mode_factor[:, None, None] * taper
+        f = (mode_factor[:, None, None] * taper).to(dtype)
         y_re, y_im = y_re * f, y_im * f
         if shared:
             y = torch.einsum("b o m h w, d m -> b o d h w", y_re, cos) - \
@@ -399,7 +425,8 @@ class SpectralConv2dFull(nn.Module):
     def mix_spectrum(self, x_ft, k_feat):
         """The channel mixing of the spectrum x_ft [B, Cin, D, H, Wf] at frequencies k_feat [H, Wf, 4] (shared with
         the distributed inference path)."""
-        gate = self.freq_mlp(k_feat)  # [H, Wf, 2]
+        dtype = self.weight_real.dtype  # the model's; the spectrum itself is complex64 (no bfloat16 FFT or complex type)
+        gate = float32_mlp(self.freq_mlp, k_feat).to(dtype)  # [H, Wf, 2]
 
         wr = self.weight_real[:, :, None, None]  # [Cin, Cout, 1, 1]
         wi = self.weight_imag[:, :, None, None]
@@ -410,8 +437,8 @@ class SpectralConv2dFull(nn.Module):
         w_real = wr * gr - wi * gi
         w_imag = wr * gi + wi * gr
 
-        xr = x_ft.real
-        xi = x_ft.imag
+        xr = x_ft.real.to(dtype)
+        xi = x_ft.imag.to(dtype)
 
         out_r = (
             torch.einsum("b i d y x, i o y x -> b o d y x", xr, w_real)
@@ -423,12 +450,12 @@ class SpectralConv2dFull(nn.Module):
             + torch.einsum("b i d y x, i o y x -> b o d y x", xi, w_real)
         )
 
-        out = torch.complex(out_r, out_i)
+        out = torch.complex(at_least_float32(out_r), at_least_float32(out_i))   # no complex bfloat16
         if self.rank:
-            h = self.freq_lowrank(k_feat)
+            h = float32_mlp(self.freq_lowrank, k_feat)
             ny, nx = k_feat.shape[:2]
-            u = self.freq_u(h).reshape(ny, nx, -1, self.rank).to(x_ft.dtype)   # [H, Wf, Cout, r]
-            v = self.freq_v(h).reshape(ny, nx, self.rank, -1).to(x_ft.dtype)   # [H, Wf, r, Cin]
+            u = float32_mlp(self.freq_u, h).reshape(ny, nx, -1, self.rank).to(x_ft.dtype)   # [H, Wf, Cout, r]
+            v = float32_mlp(self.freq_v, h).reshape(ny, nx, self.rank, -1).to(x_ft.dtype)   # [H, Wf, r, Cin]
             low = torch.einsum("b i d y x, y x r i -> b r d y x", x_ft, v)
             out = out + torch.einsum("b r d y x, y x o r -> b o d y x", low, u)
         return out
@@ -443,14 +470,14 @@ class SpectralConv2dFull(nn.Module):
 
         g = self.input_gate(x)
         x = x * g
-        x_ft = torch.fft.rfft2(x, dim=(-2, -1))
+        x_ft = torch.fft.rfft2(at_least_float32(x), dim=(-2, -1))
 
         ky = torch.fft.fftfreq(H, d=dy, device=x.device)
         kx = torch.fft.rfftfreq(W, d=dx, device=x.device)
         ky, kx = torch.meshgrid(ky, kx, indexing="ij")
 
         out = self.mix_spectrum(x_ft, self.k_features(ky, kx))  # k features [H, Wf, 4]
-        y = torch.fft.irfft2(out, s=(H, W), dim=(-2, -1))
+        y = torch.fft.irfft2(out, s=(H, W), dim=(-2, -1)).to(x.dtype)
         y = self.post(y)
         return y
 
@@ -745,8 +772,8 @@ class FFNO3D(nn.Module):
         for i, levels in enumerate(self.species_levels):
             # in float64: the LTE weights span tens of e-folds
             logits = head[:, c:c + levels].double() + lte[:, k:k + levels]
-            log10_fraction = (torch.log_softmax(logits, dim=1) / math.log(10.0)).to(head.dtype)
-            s = self.total_bound * torch.tanh(head[:, c + levels] / self.total_bound)
+            log10_fraction = (torch.log_softmax(logits, dim=1) / math.log(10.0)).to(at_least_float32(head).dtype)
+            s = self.total_bound * torch.tanh(at_least_float32(head[:, c + levels]) / self.total_bound)
             out.append((log10_rho - self.log10_particle_mass[i] + s)[:, None] + log10_fraction)
             c += levels + 1
             k += levels
@@ -785,6 +812,8 @@ class FFNO3D(nn.Module):
         )
 
     def _lift(self, x, z_scale):
+        # x: normalised inputs in float32 (head_output reads them too); the network runs in its parameters' dtype
+        x = x.to(self.lift[0].weight.dtype)
         return self.lift[2](self.lift[1](self.lift[0](x), depth_weights(z_scale)))
 
     def _run_lift(self, x, z_scale, collect_stats=False):
@@ -795,12 +824,18 @@ class FFNO3D(nn.Module):
     def _run_head(self, x, collect_stats=False):
         if self.checkpoint_blocks and torch.is_grad_enabled() and not collect_stats:
             return checkpoint(
-                lambda t: self.proj2(self.act(self.proj1(t))),
+                lambda t: self._proj2(self.act(self.proj1(t))),
                 x,
                 use_reentrant=False,
             )
         x = self.act(self.proj1(x))
-        return self.proj2(x)
+        return self._proj2(x)
+
+    def _proj2(self, x):
+        """The last head layer in float32 whatever the model's dtype: its channels are the level logits and the species
+        total, where bfloat16 rounding alone would be a few per cent of a population."""
+        bias = None if self.proj2.bias is None else at_least_float32(self.proj2.bias)
+        return F.conv3d(at_least_float32(x), at_least_float32(self.proj2.weight), bias)
 
     def forward(self, x, z_scale, dx, dy, collect_stats=False, branch_mask=None):
         x_in = x

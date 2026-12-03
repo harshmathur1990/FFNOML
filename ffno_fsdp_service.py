@@ -135,6 +135,7 @@ def build_backends(configuration, diagnostics):
             require_multi_gpu=True,
             diagnostics=diagnostics,
             name=name,
+            precision=os.environ.get("FFNO_FSDP_PRECISION", "float32"),
         )
     return backends
 

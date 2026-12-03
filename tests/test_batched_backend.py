@@ -54,6 +54,20 @@ class BatchedBackendEqualsForward(unittest.TestCase):
             with self.subTest(**options):
                 self.assertLess((self.predict(**options) - expected).abs().max().item(), 2e-4)
 
+    def test_bf16_autocast_is_opt_in(self):
+        with torch.no_grad():
+            expected = self.model(self.x[None], self.z[None], 48e3, 48e3)[0]
+        default = self.predict(chunk_depth=5, chunk_rows=3)
+        self.assertEqual(default.dtype, torch.float32)
+        torch.testing.assert_close(default, self.predict(chunk_depth=5, chunk_rows=3, precision="float32"), rtol=0, atol=0)
+        reduced = self.predict(chunk_depth=5, chunk_rows=3, precision="bf16")
+        self.assertEqual(reduced.dtype, torch.float32)
+        error = (reduced - expected).abs().max().item()
+        self.assertGreater(error, 0.0)                     # bf16 products did run
+        self.assertLess(error, 0.05 * expected.abs().max().item())
+        with self.assertRaises(ValueError):
+            self.predict(precision="fp16")
+
     def test_populations_beyond_float32_are_limited(self):
         messages = []
         backend = BatchedFFNOBackend(self.path, lambda Cin, Cout, device: FFNO3D(**CONFIG), devices=["cpu"], log=messages.append)
