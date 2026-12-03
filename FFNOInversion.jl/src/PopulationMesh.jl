@@ -535,7 +535,7 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
         cart=model.last_cartesian; pc=cart.populations; fc=cart.features
         pc_bar=_shear_log_transpose(pm_bar,pm,pc,ShearPlan(atmosphere.grid,mesh,1))
         fmc_bar=zeros(T,6,nm,nx,ny)
-        population_vjp!(fmc_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,fc),pc_bar)
+        population_vjp_fixed_heights!(fmc_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,fc),pc_bar)
         plan=ShearPlan(atmosphere.grid,mesh,-1); buffer=zeros(T,nm,nx,ny)
         for c in 1:6
             fill!(buffer,zero(T))
@@ -547,7 +547,7 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
             end
         end
     else
-        population_vjp!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
+        population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
     end
     Threads.@threads for x in 1:nx
         for y in 1:ny

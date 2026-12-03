@@ -85,9 +85,12 @@ def serve(configuration, backends):
             for index, peak, reserved, total in entries:
                 stream.sendall(f"{socket.gethostname()} {index} {peak} {reserved} {total}\n".encode())
             continue
-        if len(command) != 8 or operation not in ("PREDICT", "VJP", "JVP"):
+        # VJP may carry a ninth field, FIXED_HEIGHTS (the caller discards the height cotangent); this backend
+        # chunks its columns, so it computes the height cotangent regardless
+        fixed_heights = operation == "VJP" and len(command) == 9 and command[8] == "FIXED_HEIGHTS"
+        if len(command) != 8 + fixed_heights or operation not in ("PREDICT", "VJP", "JVP"):
             raise RuntimeError(f"invalid service command: {command}")
-        _, name, nz, nx, ny, levels, dx, dy = command
+        _, name, nz, nx, ny, levels, dx, dy = command[:8]
         nz, nx, ny, levels = map(int, (nz, nx, ny, levels))
         # the request's arrays are on the wire whatever the answer: read them to keep the stream in step
         features = read_array(stream, (6, nz, nx, ny))

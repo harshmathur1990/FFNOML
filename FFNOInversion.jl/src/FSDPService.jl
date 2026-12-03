@@ -96,7 +96,7 @@ end
 
 function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,3},
         model::FSDPFFNOModel,atmosphere::Atmosphere3D,
-        population_bar::AbstractArray{T,4}) where T
+        population_bar::AbstractArray{T,4};fixed_heights::Bool=false) where T
     service=model.service; service.closed && error("FSDP service is closed")
     size(feature_bar)==(6,size(atmosphere.temperature)...) || throw(DimensionMismatch(
         "FFNO feature cotangent shape differs from atmosphere"))
@@ -110,7 +110,7 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     dx=_spacing(atmosphere.grid.x,:x); dy=_spacing(atmosphere.grid.y,:y)
     nz,nx,ny=size(z); levels=size(population_bar,4)
     lock(service.lock) do
-        println(service.socket,"VJP $(model.name) $nz $nx $ny $levels $dx $dy")
+        println(service.socket,"VJP $(model.name) $nz $nx $ny $levels $dx $dy"*(fixed_heights ? " FIXED_HEIGHTS" : ""))
         _write_float32_array(service.socket,features)
         _write_float32_array(service.socket,z)
         _write_float32_array(service.socket,population_bar)
@@ -123,6 +123,11 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
         "FSDP FFNO VJP returned NaN or Inf")
     model.calls+=1; feature_bar,z_bar
 end
+
+# Without a height gradient the service's height operator keeps one shared quadrature for columns on equal heights
+# instead of per-column Fourier weights, which do not fit in GPU memory for a full-map VJP.
+population_vjp_fixed_heights!(feature_bar,z_bar,model::FSDPFFNOModel,atmosphere,population_bar)=
+    population_vjp!(feature_bar,z_bar,model,atmosphere,population_bar;fixed_heights=true)
 
 function population_jvp!(population_dot::AbstractArray{T,4},model::FSDPFFNOModel,
         atmosphere::Atmosphere3D,feature_dot::AbstractArray{<:Real,4}) where T

@@ -647,7 +647,8 @@ function load_config(path::AbstractString)
         "the HSEMHS equilibrium solves on x slabs: set parallel.decomposition = \"x_slabs\" (got $(parallel.decomposition))"))
     RunConfig(atmosphere,mode,observed,weights,outputs,SynthesisGridConfig(wavelength_m,dx_m,dy_m),regions,
         observation_model,stokes,redistribution,regularization,parallel,controls,solver,time_index,equilibrium,
-        _population_mesh(get(cfg,"population",Dict{String,Any}()),vertical_coordinate,!isempty(equilibrium.eos_table_file)),view,vz_positive,_continuum_populations(physics),_line_center(physics),
+        _population_mesh(get(cfg,"population",Dict{String,Any}()),vertical_coordinate,!isempty(equilibrium.eos_table_file);
+            inversion=!forward_only),view,vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))))
 end
@@ -656,20 +657,29 @@ const _POPULATION_MESH_KEYS=("enabled","bottom_m","top_m","spacing_m","uniform_t
     "heights_m","refinement","min_spacing_m","growth","lnT_step","log_ne_step","log_rho_step","velocity_step_m_s","extend","interpolation")
 
 """`[population.mesh]`: the height mesh FFNO runs on, on every axis and in both modes, unless `enabled = false` feeds FFNO the native grid.
-`refinement = "adaptive"` (the default) builds it from each atmosphere (`adaptive_population_mesh`; `extend = false` keeps it
+`refinement = "adaptive"` (the forward default) builds it from each atmosphere (`adaptive_population_mesh`; `extend = false` keeps it
 within the columns' own heights); `"fixed"` is the generated mesh, or `heights_m` when given (then fixed is the default).
-`interpolation = "cubic"` maps column <-> mesh with natural cubic splines in z (default `"linear"`)."""
-function _population_mesh(raw,vertical_coordinate,has_table=true)
+`interpolation = "cubic"` maps column <-> mesh with natural cubic splines in z (default `"linear"`).
+An inversion runs FFNO only on a mesh that stays fixed (`refinement = "fixed"`, its default there): the FFNO VJP then
+needs no height cotangent, whose per-column quadrature triples the GPU memory, and an adaptive mesh rebuilt for every
+trial makes the objective jump. `enabled = false` and `"adaptive"` are for forward syntheses only."""
+function _population_mesh(raw,vertical_coordinate,has_table=true;inversion::Bool=false)
     unknown=setdiff(collect(keys(raw)),["mesh","given"])
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [population]: $(join(sort(unknown),", "))"))
     mesh=get(raw,"mesh",Dict{String,Any}())
     unknown=setdiff(collect(keys(mesh)),collect(_POPULATION_MESH_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [population.mesh]: $(join(sort(unknown),", "))"))
     # always on, whatever the axis and mode, unless the configuration turns it off
-    Bool(get(mesh,"enabled",true)) || return nothing
+    if !Bool(get(mesh,"enabled",true))
+        inversion && throw(ArgumentError("[population.mesh] enabled = false is for forward syntheses only: an inversion runs "*
+            "FFNO on the fixed population mesh"))
+        return nothing
+    end
     has_table || throw(ArgumentError("[population.mesh] extends the columns through the EOS table: set [equilibrium] eos_table_file, or [population.mesh] enabled = false"))
-    refinement=String(get(mesh,"refinement",haskey(mesh,"heights_m") ? "fixed" : "adaptive"))
+    refinement=String(get(mesh,"refinement",inversion || haskey(mesh,"heights_m") ? "fixed" : "adaptive"))
     refinement in ("fixed","adaptive") || throw(ArgumentError("[population.mesh] refinement must be \"fixed\" or \"adaptive\", got \"$refinement\""))
+    inversion && refinement=="adaptive" && throw(ArgumentError("[population.mesh] refinement = \"adaptive\" is for forward "*
+        "syntheses only: an inversion runs FFNO on a mesh that stays fixed (refinement = \"fixed\")"))
     interpolation=String(get(mesh,"interpolation","linear"))
     interpolation in ("linear","cubic") || throw(ArgumentError("[population.mesh] interpolation must be \"linear\" or \"cubic\", got \"$interpolation\""))
     PopulationMeshConfig(;corona_temperature_k=1.0e6,adaptive=refinement=="adaptive",

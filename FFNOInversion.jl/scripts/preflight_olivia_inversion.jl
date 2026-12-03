@@ -115,10 +115,16 @@ function _validate_hdf5_inputs(config,run_dir)
     atmosphere_path,observation_path,atmosphere_shape
 end
 
-function _batch_resources(batch_script)
+"""The job's layout: the batch script's #SBATCH defaults, replaced by the `--key=value` sbatch options given to
+submit_olivia_inversion.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does."""
+function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGUMENTS","")))
     values=Dict{String,String}()
     for line in eachline(batch_script)
         matched=match(r"^#SBATCH --([^=]+)=(.+)$",line)
+        isnothing(matched) || (values[matched.captures[1]]=matched.captures[2])
+    end
+    for argument in arguments
+        matched=match(r"^--([^=]+)=(.+)$",argument)
         isnothing(matched) || (values[matched.captures[1]]=matched.captures[2])
     end
     for key in ("nodes","ntasks","ntasks-per-node","cpus-per-task","gpus-per-node")
@@ -129,7 +135,28 @@ function _batch_resources(batch_script)
     tasks_per_node=parse(Int,values["ntasks-per-node"])
     nodes*tasks_per_node==tasks || throw(ArgumentError(
         "invalid batch topology: nodes=$nodes × ntasks-per-node=$tasks_per_node != ntasks=$tasks"))
+    gpus=tryparse(Int,last(split(values["gpus-per-node"],':')))
+    gpus!==nothing && gpus>0 || throw(ArgumentError("invalid --gpus-per-node=$(values["gpus-per-node"])"))
+    values["gpus"]=string(gpus)
     values
+end
+
+const _OLIVIA_ACCEL_CPUS_PER_NODE=288
+
+"""Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, an FSDP world (nodes × GPUs per node) wider
+than the H slabs or the rfft bins, or more CPUs per node than an accel node has."""
+function _check_layout(resources,config,atmosphere_shape)
+    _,ny,nx=atmosphere_shape
+    tasks=parse(Int,resources["ntasks"]); tasks_per_node=parse(Int,resources["ntasks-per-node"])
+    cpus=parse(Int,resources["cpus-per-task"]); world=parse(Int,resources["nodes"])*parse(Int,resources["gpus"])
+    if config.parallel.enabled
+        process_grid(tasks,nx,ny,config.parallel.decomposition;min_columns=config.parallel.min_columns_per_rank)
+    end
+    nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
+    ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
+    cpus*tasks_per_node<=_OLIVIA_ACCEL_CPUS_PER_NODE || throw(ArgumentError(
+        "$tasks_per_node ranks × $cpus CPUs exceed the $_OLIVIA_ACCEL_CPUS_PER_NODE CPUs of an accel node"))
+    nothing
 end
 
 function _source_description(source,run_dir,lines,line_center)
@@ -326,6 +353,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         load_config(config_path)
     end
     atmosphere_path,observation_path,atmosphere_shape=_validate_hdf5_inputs(config,run_dir)
+    _check_layout(resources,config,atmosphere_shape)
 
     for region in config.regions
         region.psf_file===nothing || _required_file("spectral PSF",_run_path(run_dir,region.psf_file))
@@ -390,9 +418,10 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     _configuration_details(io,config,run_dir)
     println(io,"  Outputs:        ",_run_path(run_dir,config.outputs.synthesis_file))
     println(io,"                  ",_run_path(run_dir,config.outputs.atmosphere_file))
-    println(io,"  SLURM defaults: nodes=",resources["nodes"]," ranks=",resources["ntasks"],
+    println(io,"  SLURM layout:   nodes=",resources["nodes"]," ranks=",resources["ntasks"],
         " ranks/node=",resources["ntasks-per-node"]," CPUs/rank=",resources["cpus-per-task"],
-        " GPUs/node=",resources["gpus-per-node"]," walltime=",get(resources,"time","unspecified"))
+        " GPUs/node=",resources["gpus"]," FSDP world=",parse(Int,resources["nodes"])*parse(Int,resources["gpus"]),
+        " walltime=",get(resources,"time","unspecified"))
     println(io,"  Configuration file (verbatim):")
     for line in eachline(config_path)
         println(io,"    | ",line)

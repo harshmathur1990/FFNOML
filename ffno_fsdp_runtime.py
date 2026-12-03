@@ -303,8 +303,13 @@ class DistributedFSDPBackend:
         self.call_count += 1
         return self._canonical_populations(populations)
 
-    def vjp_local(self, features, z_scale, dx, dy, population_cotangent):
+    def vjp_local(self, features, z_scale, dx, dy, population_cotangent, *, fixed_heights=False):
+        """fixed_heights: the caller discards the height cotangent (a fixed population mesh), so z gets no gradient
+        and returns zeros; the height operator then keeps one shared quadrature for columns on the same heights
+        instead of building per-column Fourier weights."""
         x, z = self._inputs(features, z_scale, requires_grad=True)
+        if fixed_heights:
+            z.requires_grad_(False)
         population_cotangent = np.asarray(
             population_cotangent, dtype=np.float32
         )
@@ -329,7 +334,7 @@ class DistributedFSDPBackend:
         self.model.zero_grad(set_to_none=True)
         torch.autograd.backward(populations, grad_tensors=cotangent)
         feature_gradient = x.grad
-        z_gradient = z.grad
+        z_gradient = torch.zeros_like(z) if fixed_heights else z.grad
         if feature_gradient is None or z_gradient is None:
             raise RuntimeError("FSDP FFNO VJP did not produce input gradients")
         if (

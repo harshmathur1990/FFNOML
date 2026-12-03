@@ -133,13 +133,28 @@ echo "Run dir: ${FFNOML_RUN_DIR}"
 echo "Config: ${config_file}"
 echo "Factory: ${factory_file}"
 
-# Two Julia ranks x 128 threads consume all 256 CPUs on each node while Julia
-# performs force balance and synthesis. During FSDP calls Julia waits, allowing
-# the overlapping four-GPU service to use host CPUs without competing with an
-# active Julia kernel.
+# The #SBATCH lines above are the default layout (8 nodes x 4 GPUs, two Julia
+# ranks x 128 threads per node); sbatch options given to submit_olivia_inversion.sh
+# replace them, e.g. --nodes=32 --ntasks=32 --ntasks-per-node=1 --gpus-per-node=1
+# --cpus-per-task=64. The Julia ranks and the GPU service both follow the
+# allocation. Julia runs force balance and synthesis on its threads; during
+# FSDP calls it waits, so the overlapping GPU service uses host CPUs without
+# competing with an active Julia kernel.
+tasks_per_node=$((SLURM_NTASKS / SLURM_NNODES))
+((tasks_per_node * SLURM_NNODES == SLURM_NTASKS)) || {
+  echo "ntasks=${SLURM_NTASKS} is not a multiple of nodes=${SLURM_NNODES}" >&2
+  exit 2
+}
+allocated_gpus=${SLURM_GPUS_PER_NODE:-}
+export FFNO_FSDP_GPUS_PER_NODE=${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}
+[[ "${FFNO_FSDP_GPUS_PER_NODE}" =~ ^[1-9][0-9]*$ ]] || {
+  echo "GPUs per node unknown (SLURM_GPUS_PER_NODE='${SLURM_GPUS_PER_NODE:-}'); submit with --gpus-per-node" >&2
+  exit 2
+}
+echo "Layout: nodes=${SLURM_NNODES} Julia ranks/node=${tasks_per_node} threads/rank=${SLURM_CPUS_PER_TASK} GPUs/node=${FFNO_FSDP_GPUS_PER_NODE}"
 srun --kill-on-bad-exit=1 --mpi=pmix --gres=none \
   --nodes="${SLURM_NNODES}" --ntasks="${SLURM_NTASKS}" \
-  --ntasks-per-node=2 \
+  --ntasks-per-node="${tasks_per_node}" \
   --cpu-bind=cores --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
   env CUDA_VISIBLE_DEVICES=-1 FFNO_THREADS_PER_RANK="${SLURM_CPUS_PER_TASK}" \
   "${OLIVIA_JULIA}" --project="${JULIA_PROJECT}" --startup-file=no \

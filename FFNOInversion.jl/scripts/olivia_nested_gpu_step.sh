@@ -18,7 +18,12 @@ esac
 : "${OLIVIA_REPO_DIR:?OLIVIA_REPO_DIR is not set}"
 : "${OLIVIA_CASE_DIAGNOSTICS:?OLIVIA_CASE_DIAGNOSTICS is not set}"
 
-gpus_per_node=${OLIVIA_GPUS_PER_NODE:-4}
+allocated_gpus=${SLURM_GPUS_PER_NODE:-}
+gpus_per_node=${OLIVIA_GPUS_PER_NODE:-${allocated_gpus##*:}}
+[[ "${gpus_per_node}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "GPUs per node unknown: set OLIVIA_GPUS_PER_NODE or submit with --gpus-per-node (got '${gpus_per_node}')" >&2
+    exit 2
+}
 gpu_cpus_per_node=${OLIVIA_GPU_CPUS_PER_NODE:-8}
 python_executable=${OLIVIA_PYTHON:-python3}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)

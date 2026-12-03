@@ -32,6 +32,15 @@ function FFNOInversion.population_vjp!(feature_bar,z_bar,m::SmoothMeshTestPopula
     feature_bar,z_bar
 end
 
+"""Counts the VJPs asked for without a height cotangent."""
+mutable struct FixedHeightsProbe <: AbstractPopulationModel
+    inner::SmoothMeshTestPopulations
+    fixed::Int
+end
+FFNOInversion.predict_populations!(out,m::FixedHeightsProbe,a::Atmosphere3D,cache=nothing)=predict_populations!(out,m.inner,a)
+FFNOInversion.population_vjp!(fb,zb,m::FixedHeightsProbe,a::Atmosphere3D,pb)=population_vjp!(fb,zb,m.inner,a,pb)
+FFNOInversion.population_vjp_fixed_heights!(fb,zb,m::FixedHeightsProbe,a,pb)=(m.fixed+=1; population_vjp!(fb,zb,m.inner,a,pb))
+
 """Log-tau atmosphere (top first) with photosphere-like T and rho and HSE-like heights varying by column."""
 function mesh_test_atmosphere(;nx=3,ny=2,lt=collect(range(-6.0,1.4,length=38)))
     nz=length(lt); tau=exp10.(lt); f(g)=[g(k,x,y) for k in 1:nz, x in 1:nx, y in 1:ny]
@@ -55,6 +64,12 @@ end
     @test FFNOInversion._population_mesh(Dict{String,Any}(),:z_m) isa PopulationMeshConfig
     @test FFNOInversion._population_mesh(Dict{String,Any}("mesh"=>Dict{String,Any}("enabled"=>false)),:log10tau500)===nothing
     @test FFNOInversion._population_mesh(Dict{String,Any}("mesh"=>Dict{String,Any}("spacing_m"=>1.5e4)),:log10tau500).spacing_m==1.5e4
+    # an inversion runs FFNO only on a mesh that stays fixed: fixed by default, neither off nor adaptive
+    inv(m)=FFNOInversion._population_mesh(Dict{String,Any}("mesh"=>Dict{String,Any}(m...)),:log10tau500;inversion=true)
+    @test !inv(()).adaptive && FFNOInversion._population_mesh(Dict{String,Any}(),:log10tau500).adaptive
+    @test !inv(("refinement"=>"fixed",)).adaptive
+    @test_throws ArgumentError inv(("enabled"=>false,))
+    @test_throws ArgumentError inv(("refinement"=>"adaptive",))
     @test_throws ArgumentError FFNOInversion._population_mesh(Dict{String,Any}("mesh"=>Dict{String,Any}("dz"=>1)),:log10tau500)
 
     eos=WittBifrostEOS.load_table(MESH_EOS_TABLE)
@@ -95,6 +110,11 @@ end
     out=zeros(nz,nx,ny,2); predict_populations!(out,loglin,atmos)
     @test isapprox(out[:,:,:,1],exp.(0.4 .* atmos.z ./ 1e6);rtol=1e-12)
     @test isapprox(out[:,:,:,2],exp.(-0.6 .* atmos.z ./ 1e6);rtol=1e-12)
+
+    # the mesh's heights are fixed, so it asks its inner model for the VJP without a height cotangent
+    probe=MeshPopulationModel(FixedHeightsProbe(SmoothMeshTestPopulations(zeros(2,6),[0.4,-0.6]),0),config,eos,274.0)
+    predict_populations!(out,probe,atmos)
+    population_vjp!(zeros(6,nz,nx,ny),zeros(nz,nx,ny),probe,atmos,ones(nz,nx,ny,2)); @test probe.inner.fixed==1
 
     # VJP against central differences in every input (temperature, velocities, ne, rho and heights)
     bar=reshape(cos.(1:nz*nx*ny*2),nz,nx,ny,2)
