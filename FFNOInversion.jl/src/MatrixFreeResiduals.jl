@@ -133,7 +133,10 @@ function coupled_residual_linearization(problem,layout,parameters,context)
     supports_equilibrium_tangent(problem.model.equilibrium) || throw(ArgumentError("matrix-free LM requires an analytic equilibrium tangent"))
     problem.workspace.footprint===nothing || throw(ArgumentError("matrix-free LM footprint tangents are not yet supported"))
     set_equilibrium_record!(problem.model.equilibrium,true);problem.prepared_initial_available[]=false
-    evaluation=evaluate_objective!(problem,layout,parameters,context)
+    # the workspace usually still holds these parameters (the accepted trial, or iteration 0): no second forward run
+    held=last_evaluation(problem,parameters;recorded=true)
+    held===nothing || _log_line(context,"FORWARD event=reuse_evaluation (the workspace holds these parameters)")
+    evaluation=held===nothing ? evaluate_objective!(problem,layout,parameters,context) : held
     isfinite(evaluation.components.total) || error("matrix-free linearization is infeasible")
     obs=problem.observation
     data=vec(obs.inversion_weights.*(problem.workspace.output.data.-obs.spectrum.data)./obs.sigma./sqrt(problem.active_residual_count))

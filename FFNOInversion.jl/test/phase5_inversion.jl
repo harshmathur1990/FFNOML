@@ -150,3 +150,45 @@ end
     end
     println("PHASE5_SYNTHETIC_RECOVERY_OK initializations=2 parameters=6")
 end
+
+# An equilibrium that keeps an adjoint record (as HSEMHS during LM); `shift` changes the atmosphere it reconstructs.
+struct RecordingTestEquilibrium{E}
+    inner::E
+    shift::Float64
+end
+function FFNOInversion.reconstruct_equilibrium!(e::RecordingTestEquilibrium,distributed,context)
+    outcome=reconstruct_equilibrium!(e.inner,distributed,context)
+    a=distributed.local_atmosphere
+    e.shift==0 || a.rho===nothing || (a.rho.*=1+e.shift)
+    outcome
+end
+FFNOInversion.equilibrium_recording(::RecordingTestEquilibrium)=true
+
+@testset "Phase 5 recording solver keeps the prepared populations, redoing the equilibrium" begin
+    for (shift,reused) in ((0.0,true),(1e-9,false))
+        fixture=phase5_fixture()
+        m=fixture.model
+        model=HybridForwardModel(m.populations,m.redistribution,m.synthesizer,m.observation,
+            RecordingTestEquilibrium(m.equilibrium,0.0),m.capabilities)
+        layout=phase5_layout(fill(5500.0,4),[0.0,0.0])
+        parameters=initial_parameters(layout)
+        apply_control_maps!(fixture.distributed,layout,parameters)
+        prepared=forward!(fixture.workspace,model,fixture.distributed,fixture.context)
+        model.prepared_equilibrium[]=prepared.equilibrium
+        model=HybridForwardModel(m.populations,m.redistribution,m.synthesizer,m.observation,
+            RecordingTestEquilibrium(m.equilibrium,shift),m.capabilities;prepared_equilibrium=prepared.equilibrium)
+        observed=ObservationCube(SpectralCube(copy(prepared.spectrum.data),fixture.wave,StokesSet(:I)),
+            ones(size(prepared.spectrum.data)),ones(size(prepared.spectrum.data)))
+        local_observation=distribute_observation(Float64,observed,size(observed.spectrum.data),
+            fixture.wave,StokesSet(:I),fixture.context)
+        problem=DistributedInversionProblem(model,fixture.workspace,fixture.distributed,
+            local_observation,fixture.regularization,50e3,50e3,fixture.context;
+            control_layout=layout,reference_id="prepared-fixture")
+        first=evaluate_objective!(problem,layout,parameters,fixture.context)
+        @test first.timings.equilibrium_seconds>0
+        @test (first.timings.populations_seconds==0)==reused
+        @test model.prepared_equilibrium[]===nothing
+        @test FFNOInversion.last_evaluation(problem,parameters;recorded=true)===first
+        reused && @test first.components.total==evaluate_objective!(problem,layout,parameters,fixture.context).components.total
+    end
+end

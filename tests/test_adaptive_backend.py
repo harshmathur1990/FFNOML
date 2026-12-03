@@ -89,6 +89,19 @@ class AdaptiveBackend(unittest.TestCase):
         self.relative(actual['features'],reference['features'],4e-4)
         self.relative(actual['z_scale'],reference['z_scale'],5e-4)
 
+    def test_fixed_heights_vjp_full_and_stream(self):
+        z = torch.linspace(14., -1., 12)[:,None,None].repeat(1,4,3)*1e6
+        full = self.backend(mode='full')
+        stream = self.backend(mode='stream', chunk_depth=3, chunk_rows=2)
+        args = (self.features.numpy(), z.numpy(), 48000., 48000.)
+        prediction = full.predict_si(*args)
+        seed = np.random.default_rng(23).standard_normal(prediction.shape).astype(np.float32)/np.maximum(prediction,1e-30)
+        reference = full.vjp_si(*args,seed)
+        for backend in (full, stream):
+            fixed = backend.vjp_si(*args,seed,fixed_heights=True)
+            self.relative(fixed['features'],reference['features'],4e-4)
+            self.assertTrue(np.all(fixed['z_scale']==0))
+
     def test_shared_grid_height_derivative_matches_independent_column_perturbations(self):
         layer = self.model.blocks[0].vertical.double()
         torch.manual_seed(17)

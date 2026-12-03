@@ -616,6 +616,13 @@ end
 """Whether reconstructions record what the equilibrium adjoint needs (HSEMHS backends; a no-op for the others)."""
 set_equilibrium_record!(backend::HSEMHSBackend,on::Bool)=(backend.record=on; backend)
 set_equilibrium_record!(backend,on::Bool)=backend
+"""Whether reconstructions currently keep an adjoint record (only HSEMHS backends keep one)."""
+equilibrium_recording(backend::HSEMHSBackend)=backend.record
+equilibrium_recording(backend)=false
+"""Whether a state reconstructed now is complete for the derivatives: true unless the backend keeps an adjoint record
+and recording is off."""
+equilibrium_recorded(backend::HSEMHSBackend)=backend.record
+equilibrium_recorded(backend)=true
 """Whether `equilibrium_vjp!` can differentiate this backend (an HSEMHS backend without a given nₑ)."""
 supports_equilibrium_adjoint(backend::HSEMHSBackend)=!backend.ne_given
 supports_equilibrium_adjoint(backend)=false

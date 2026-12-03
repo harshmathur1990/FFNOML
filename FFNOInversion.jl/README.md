@@ -1179,6 +1179,7 @@ with `CUDA_VISIBLE_DEVICES` choosing the GPUs, `FFNO_FSDP_PYTHON` a Python with 
 | `FFNO_BATCHED_MEMORY_FRACTION` | 0.75 | memory-admission headroom; actual allocation failure triggers streaming |
 | `FFNO_BATCHED_CPU_THREADS` | 1 | CPU pools in the GPU service, separate from Julia worker threads |
 | `FFNO_BATCHED_CHECKPOINT_DIR` | host RAM | scratch directory for reverse-mode block checkpoints; intermediate block states remain in RAM |
+| `FFNO_BATCHED_VJP_CACHE` | 1 | keep the forward pass of the last VJP (block boundaries and last block output, n_blocks + 1 hidden fields in host RAM, per model) for the next VJP at identical inputs: an LM iteration takes all its VJPs at one atmosphere. 0 frees it after every request; ignored with `FFNO_BATCHED_CHECKPOINT_DIR` |
 | `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cpu,cpu` (one replica per distinct device; one GPU or CPU device is sufficient) |
 
 Every GroupNorm of the final model takes whole-volume statistics in both routes (the FSDP route all-reduces them over

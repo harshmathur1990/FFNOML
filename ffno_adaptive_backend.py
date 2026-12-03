@@ -114,7 +114,7 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
         prediction = prediction * self.std_y.to(x.device) + self.mean_y.to(x.device)
         return linear_populations(prediction).permute(1, 2, 3, 0)
 
-    def _run_full(self, device, operation, features, z_m, dx, dy, seed):
+    def _run_full(self, device, operation, features, z_m, dx, dy, seed, fixed_heights=False):
         model = self.pool.replicas[device]
         x, z = torch.as_tensor(features, device=device), torch.as_tensor(z_m, device=device)
         if operation == "PREDICT":
@@ -127,10 +127,13 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
         else:
             with torch.enable_grad():
                 x = x.detach().requires_grad_(True)
-                z = z.detach().requires_grad_(True)
+                z = z.detach().requires_grad_(not fixed_heights)
                 output = self._forward_full(model, x, z, dx, dy)
                 bar = torch.as_tensor(seed, dtype=torch.float32, device=device)
-                xb, zb = torch.autograd.grad(output, (x, z), bar)
+                if fixed_heights:
+                    (xb,), zb = torch.autograd.grad(output, (x,), bar), torch.zeros_like(z)
+                else:
+                    xb, zb = torch.autograd.grad(output, (x, z), bar)
             result = {"features": xb.detach().cpu().numpy(), "z_scale": zb.detach().cpu().numpy()}
             if not all(np.isfinite(a).all() for a in result.values()):
                 raise RuntimeError("non-finite unbatched VJP")
@@ -139,7 +142,7 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
             raise RuntimeError("non-finite unbatched output")
         return result.detach().cpu().numpy()
 
-    def _stream(self, operation, features, z_m, dx, dy, seed, checkpoint_directory):
+    def _stream(self, operation, features, z_m, dx, dy, seed, checkpoint_directory, fixed_heights=False):
         self.pool.context = self._geometry_key(z_m, operation)
         self.chunk_depth = self._depth_cap or z_m.shape[0]
         self.chunk_rows = self._rows_cap or z_m.shape[1]
@@ -151,15 +154,16 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
             return super().predict_si(features, z_m, dx, dy)
         if operation == "JVP":
             return super().jvp_si(features, z_m, dx, dy, seed)
-        return super().vjp_si(features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory)
+        return super().vjp_si(features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory,
+                              fixed_heights=fixed_heights)
 
-    def _execute(self, operation, features, z_m, dx, dy, seed=None, checkpoint_directory=None):
+    def _execute(self, operation, features, z_m, dx, dy, seed=None, checkpoint_directory=None, fixed_heights=False):
         features, z_m = self._validate_inputs(features, z_m, float(dx), float(dy), operation, seed)
         if self.mode != "stream":
             device, estimate = self._full_candidate(z_m, operation)
             if device is not None:
                 try:
-                    result = self._run_full(device, operation, features, z_m, dx, dy, seed)
+                    result = self._run_full(device, operation, features, z_m, dx, dy, seed, fixed_heights)
                 except RuntimeError as error:
                     if self.mode == "full" or not _is_out_of_memory(error):
                         raise
@@ -175,7 +179,7 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
                 if torch.device(device).type == "cuda":
                     torch.cuda.empty_cache()
                 self._full_failures[(self._geometry_key(z_m, operation), device)] = self._available_bytes(device)
-        return self._stream(operation, features, z_m, dx, dy, seed, checkpoint_directory)
+        return self._stream(operation, features, z_m, dx, dy, seed, checkpoint_directory, fixed_heights)
 
     def predict_si(self, features, z_m, dx, dy):
         return self._execute("PREDICT", features, z_m, dx, dy)
@@ -183,5 +187,5 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
     def jvp_si(self, features, z_m, dx, dy, direction):
         return self._execute("JVP", features, z_m, dx, dy, direction)
 
-    def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None):
-        return self._execute("VJP", features, z_m, dx, dy, seed, checkpoint_directory)
+    def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None, fixed_heights=False):
+        return self._execute("VJP", features, z_m, dx, dy, seed, checkpoint_directory, fixed_heights)

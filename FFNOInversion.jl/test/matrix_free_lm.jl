@@ -48,4 +48,42 @@ if get(ENV,"FFNO_MF_FIXTURES_ONLY","0")!="1"
     auto=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;linear_solver=:auto,maximum_parameters=1,max_iterations=1))
     @test auto.state.linear_solver===:krylov
 end
+
+@testset "Matrix-free LM reuses the evaluation the workspace holds" begin
+    F=FFNOInversion;f=analytic_lm_fixture();p=initial_parameters(f.layout)
+    first=evaluate_objective!(f.problem,f.layout,p,f.context)
+    n=ANALYTIC_PREDICTIONS[]
+    linear=F.coupled_residual_linearization(f.problem,f.layout,p,f.context)
+    @test ANALYTIC_PREDICTIONS[]==n
+    @test linear.evaluation===first
+    q=copy(p);q[1]+=50.0
+    evaluate_objective!(f.problem,f.layout,q,f.context)
+    @test F.last_evaluation(f.problem,p)===nothing
+    n=ANALYTIC_PREDICTIONS[]
+    again=F.coupled_residual_linearization(f.problem,f.layout,p,f.context)
+    @test ANALYTIC_PREDICTIONS[]==n+1
+    @test again.evaluation.components.total==first.components.total
+    @test again.residual==linear.residual
+    # a control change without an evaluation: the workspace no longer holds an evaluation
+    apply_control_maps!(f.problem,f.layout,q)
+    @test F.last_evaluation(f.problem,q)===nothing
+
+    # a whole LM: every forward evaluation the solver counts is either a prediction or a reuse, and every iteration's
+    # linearization reuses the evaluation before it (iteration 0, or the accepted trial)
+    options=LMSolverOptions(linear_solver=:krylov,max_iterations=3,curvature_probes=2,
+        cg_relative_tolerance=1e-9,cg_max_iterations=20,objective_tolerance=0.,gradient_tolerance=1e-12)
+    g=analytic_lm_fixture();before=ANALYTIC_PREDICTIONS[]
+    result,text=mktemp() do path,io
+        r=redirect_stdout(io) do
+            lm_invert!(g.problem,g.layout,g.context;options)
+        end
+        flush(io);(r,read(path,String))
+    end
+    reused=count("FORWARD event=reuse_evaluation",text)
+    @test result.state.iteration==3
+    @test reused>=result.state.iteration
+    @test ANALYTIC_PREDICTIONS[]-before+reused==result.state.forward_evaluations
+    # the final output evaluation finds the solver's parameters in the workspace
+    @test F.last_evaluation(g.problem,result.state.parameters)!==nothing
+end
 end

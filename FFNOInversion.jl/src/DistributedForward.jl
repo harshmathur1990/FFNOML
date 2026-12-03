@@ -411,13 +411,34 @@ _end_log_section()=(_LOG_INDENT[]=""; nothing)
 observation. If the equilibrium is invalid (identical verdict on every rank) the
 populations, synthesis and observation are skipped, the workspace keeps its
 previous spectrum and populations, and `valid = false` is returned with the
-equilibrium outcome; the caller decides whether that rejects a trial or aborts."""
+equilibrium outcome; the caller decides whether that rejects a trial or aborts.
+
+`reconstruct_prepared`: with a prepared state, redo the equilibrium anyway (so that it records its adjoint state) and
+keep the prepared populations only if the equilibrium gives exactly the prepared atmosphere; otherwise predict."""
 function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
-                  distributed::DistributedAtmosphere,context::ParallelContext;reuse_prepared::Bool=false)
+                  distributed::DistributedAtmosphere,context::ParallelContext;reuse_prepared::Bool=false,
+                  reconstruct_prepared::Bool=false)
     total_start=time_ns()
     validate_capabilities(model.capabilities,model.redistribution,workspace.output.stokes)
     prepared=reuse_prepared ? model.prepared_equilibrium[] : nothing
     model.prepared_equilibrium[]=nothing
+    if prepared!==nothing && reconstruct_prepared
+        a=distributed.local_atmosphere;names=(:pgas,:rho,:ne,:z,:logtau500,:chi500)
+        before=[getfield(a,n)===nothing ? nothing : copy(getfield(a,n)) for n in names]
+        stage_start=time_ns()
+        equilibrium=reconstruct_equilibrium!(model.equilibrium,distributed,context)
+        equilibrium_elapsed=(time_ns()-stage_start)/1e9
+        same=equilibrium.valid && all(isequal(b,getfield(a,n)) for (b,n) in zip(before,names))
+        if allreduce_sum(same ? 1 : 0,context)==context.size
+            isroot(context) && (println(stdout,"FORWARD event=reuse_prepared_populations (equilibrium redone, identical)");
+                flush(stdout))
+            prepared=equilibrium;reuse_seconds=equilibrium_elapsed
+        else
+            prepared=nothing
+        end
+    else
+        reuse_seconds=0.0
+    end
     outcome,equilibrium_seconds,populations_seconds=if prepared===nothing
         stage_start=time_ns()
         equilibrium=reconstruct_equilibrium!(model.equilibrium,distributed,context)
@@ -437,6 +458,8 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
         end
         _forward_stage(context,"populations done seconds=$(round(populations_elapsed;digits=1))")
         (equilibrium,equilibrium_elapsed,populations_elapsed)
+    elseif reconstruct_prepared
+        (prepared,reuse_seconds,0.0)
     else
         isroot(context) && (println(stdout,"FORWARD event=reuse_prepared_equilibrium_and_populations"); flush(stdout))
         (prepared,0.0,0.0)
