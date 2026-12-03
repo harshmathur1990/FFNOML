@@ -111,9 +111,10 @@ class ForceExpandValidationBaselineTests(unittest.TestCase):
                 for keyword in call.keywords
             )
         ]
-        self.assertTrue(
+        # an expanded run saves a best checkpoint only when an epoch improves on the baseline validation loss
+        self.assertFalse(
             epoch_zero_saves,
-            "expand baseline validation is not saved as an epoch-0 best checkpoint",
+            "expand baseline validation must not be saved as an epoch-0 best checkpoint",
         )
 
         train_calls = calls_to(train_fn, "train")
