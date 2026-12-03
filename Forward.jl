@@ -688,18 +688,104 @@ function ensure_forward_inputs(cfg)
 end
 
 
-function save_synthesis_results(out_h5::String, results)
-    mode = isfile(out_h5) ? "r+" : "w"
+# -----------------------------
+# Crash-safe result updates: a run killed while writing (walltime, node failure) never leaves a half-written result
+# file; the previous complete file stays in place until the new one is complete, durable and valid.
+# -----------------------------
+function result_staging_path(result_h5::String)
+    directory = dirname(abspath(result_h5))
+    return joinpath(directory, ".$(basename(result_h5)).update-$(getpid())-$(time_ns()).tmp")
+end
 
-    h5open(out_h5, mode) do f
-        for (name, syn) in results
-            if name in keys(f)
-                delete_object(f, name)
+
+function fsync_file(path::String)
+    open(path, "r") do stream
+        result = ccall(:fsync, Cint, (Cint,), fd(stream))
+        systemerror("fsync($(path))", result != 0)
+    end
+    return nothing
+end
+
+
+function fsync_directory(path::String)
+    descriptor = ccall(:open, Cint, (Cstring, Cint), path, 0)
+    systemerror("open($(path)) for directory fsync", descriptor < 0)
+    try
+        result = ccall(:fsync, Cint, (Cint,), descriptor)
+        systemerror("fsync($(path))", result != 0)
+    finally
+        ccall(:close, Cint, (Cint,), descriptor)
+    end
+    return nothing
+end
+
+
+function atomic_replace_file(source::String, destination::String)
+    # POSIX rename(2) replaces an existing destination in one namespace operation. Not the force-overwrite
+    # filesystem helper: it may remove the destination first, which exposes a gap without any result file.
+    result = ccall(:rename, Cint, (Cstring, Cstring), source, destination)
+    systemerror("rename($(source), $(destination))", result != 0)
+    return nothing
+end
+
+
+function validate_synthesis_results(path::String, names)
+    h5open(path, "r") do f
+        for name in names
+            name in keys(f) || error("Synthesis result is missing $(name)")
+            f[name] isa HDF5.Group || error("Synthesis result $(name) is not a group")
+            for dataset in ("intensity", "wave")
+                dataset in keys(f[name]) || error("Synthesis result $(name) is missing $(dataset)")
             end
+        end
+    end
+    return nothing
+end
 
-            grp = create_group(f, name)
-            grp["intensity"] = syn.intensity
-            grp["wave"]      = syn.wave
+
+"""Apply `operation(staging_h5)` to a copy of `result_h5` (or to a new file when there is none yet), make it durable,
+check it with `validate(staging_h5)`, then replace `result_h5` with it in one rename."""
+function atomic_result_update!(operation, result_h5::String; validate)
+    staging_h5 = result_staging_path(result_h5)
+    published = false
+    try
+        isfile(result_h5) && cp(result_h5, staging_h5; force=false)
+        operation(staging_h5)
+
+        # Closing every h5open in `operation` flushes the HDF5 library state; fsync makes the staged inode durable
+        # before it becomes visible under the result path.
+        fsync_file(staging_h5)
+        validate(staging_h5)
+
+        # The staging file is in the same directory, so rename(2) replaces the old complete file atomically.
+        atomic_replace_file(staging_h5, result_h5)
+        published = true
+        fsync_directory(dirname(abspath(result_h5)))
+    catch exception
+        isfile(staging_h5) && rm(staging_h5)
+        if published
+            @error "Result was atomically published, but the directory fsync failed" result_h5 exception=(exception, catch_backtrace())
+        else
+            @error "Atomic result update failed; the previous result file remains intact" result_h5 staging_h5 exception=(exception, catch_backtrace())
+        end
+        rethrow()
+    end
+    return nothing
+end
+
+
+function save_synthesis_results(out_h5::String, results)
+    atomic_result_update!(out_h5; validate=staging_h5 -> validate_synthesis_results(staging_h5, collect(keys(results)))) do staging_h5
+        h5open(staging_h5, isfile(staging_h5) ? "r+" : "w") do f
+            for (name, syn) in results
+                if name in keys(f)
+                    delete_object(f, name)
+                end
+
+                grp = create_group(f, name)
+                grp["intensity"] = syn.intensity
+                grp["wave"]      = syn.wave
+            end
         end
     end
 end
