@@ -119,6 +119,25 @@ leaves the workspace at that state (the accepted trial, or the re-evaluation aft
 
 **Tests.** Outputs (synthesis, atmosphere, populations, provenance) are identical with and without the reuse.
 
+## Fix 5 (nice to have, not scheduled): the factory's prediction in value-node inversions
+
+**What is wasted.** The model factory reconstructs the equilibrium of the starting atmosphere file and predicts its
+populations (Ca + H: ~3.7 min on 5 × T4, seconds on Olivia), then builds the synthesis setup. The setup needs only the
+population arrays (level counts, references; every forward run overwrites their values). With `node_model = "value"`
+iteration 0 evaluates the atmosphere rebuilt from the node values, not the file's, so the factory's prediction never
+enters the objective: it only checks early that the FFNO service starts and returns finite populations. Forward-only
+runs and correction-mapped inversions do use it (`reuse_prepared`, fix 3).
+
+**Fix (either).**
+
+- Build the model on the node-rebuilt atmosphere: apply the initial control maps before the factory runs, so its
+  prediction is iteration 0's and fix 3's reuse covers it.
+- Or skip the prediction in the factory for value-node inversions and only allocate the population arrays (a cheap
+  service health check, e.g. a small PREDICT, keeps the early failure).
+
+Either needs a change to the factory template (`model_factory.jl` in the run directories) and to the problem set-up in
+`Execution.jl`. Saving: one forward evaluation per run.
+
 ## Not repeated (keep)
 
 - The linearization after a rejected trial: the trial overwrote the workspace. Avoiding it would need a full copy of the
