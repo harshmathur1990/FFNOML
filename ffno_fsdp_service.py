@@ -170,7 +170,8 @@ def serve(configuration, backends, command_group, diagnostics):
         listener.listen(1)
         print(
             f"FFNO_FSDP_SERVICE_LISTENING port={service['port']} world={world} "
-            f"models={','.join(sorted(backends))}",
+            f"models={','.join(sorted(backends))} "
+            f"precision={','.join(sorted({b.precision for b in backends.values()})) or 'none'}",
             flush=True,
         )
         stream, address = listener.accept()

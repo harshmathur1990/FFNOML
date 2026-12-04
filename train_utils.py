@@ -965,6 +965,12 @@ def train(
     normalization_stats=None,
     io_metadata=None,
 ):
+    # training is float32 only: bfloat16 (FFNO_FSDP_PRECISION / FFNO_BATCHED_PRECISION) is for inference with trained
+    # weights, and training in it did not work
+    reduced = sorted({str(p.dtype) for p in model.parameters() if p.is_floating_point() and p.dtype != torch.float32})
+    if reduced:
+        raise ValueError(f"training runs in float32 only; the model has {', '.join(reduced)} parameters "
+                         f"(bfloat16 is for inference with trained weights)")
     latest_save_path = resume_path or get_resume_checkpoint_path(save_path)
     resume_state = resume_state or {}
     training_stats = dict(resume_state.get("training_stats") or {})

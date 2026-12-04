@@ -63,6 +63,11 @@ class BFloat16Model(unittest.TestCase):
         self.assertEqual(plain.dtype, torch.float32)
         torch.testing.assert_close(distributed, plain, rtol=1e-5, atol=1e-5)
 
+    def test_training_refuses_bf16(self):
+        from train_utils import train
+        with self.assertRaisesRegex(ValueError, "training runs in float32 only"):
+            train(as_bf16(self.model), None, None, None, None, None, "unused.pt", num_epochs=1, device="cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ a small cube stays on the GPU as the original unbatched network; streaming is us
 when memory requires it. `FFNO_BATCHED_MODE=full` explicitly forbids batching and
 `stream` forces it for comparisons. Historical timing/RAM tables below describe streaming.
 The GPU service defaults to one CPU thread; this does not limit Julia's inversion threads.
+The GPU service runs float32. `FFNO_BATCHED_PRECISION=bf16` (MI100, H200; refused on a T4) lowers its GPU memory for
+forward runs, but its derivatives are not yet validated for inversions
+([GPU-service precision](../../FFNOInversion.jl/README.md#gpu-service-precision-inference-only)).
 
 ## 1. What the system needs
 

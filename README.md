@@ -375,6 +375,8 @@ Current training details from the code:
 - early stopping controlled by `PATIENCE` and `MIN_DELTA`
 - gradient clipping controlled by `GRAD_CLIP`
 - grouped native-depth datasets require `BATCH_SIZE = 1`
+- float32 only: training refuses a model with bfloat16 (or other reduced-precision) parameters. bf16 is for inference
+  with trained weights ([Persistent FFNO Service](#persistent-ffno-service))
 
 ### Resume Options
 
@@ -787,6 +789,14 @@ that keeps the trained models on the GPUs for the whole run:
   replicate the full-volume activations. Only torchrun rank 0 reads each checkpoint.
 - `ffno_fsdp_diagnostics.py`: opt-in per-rank logs (`FFNO_FSDP_DIAGNOSTICS=1` or `2`)
   and core dumps (`FFNO_FSDP_CORE_DUMPS=1`) for debugging native crashes.
+- **Precision, inference only:** `FFNO_FSDP_PRECISION` (FSDP service) and `FFNO_BATCHED_PRECISION` (batched service) are
+  `float32` (default) or `bf16`. With `bf16` the FSDP service runs bfloat16 weights and activations, keeping the FFTs,
+  normalisation statistics, heights and quadrature, frequency MLPs and the last head layer in float32; the batched
+  service runs under autocast. Inputs and outputs stay float32. bf16 is refused on GPUs without native bfloat16 (a T4,
+  for example); the MI100 and H200 have it. On en024048_385 it changes populations by 0.005–0.01 dex (median) and
+  line-core scores negligibly, saves about a third to a half of the GPU memory, and gives derivatives about 10 %
+  (relative L2) from float32, which has not yet been validated in inversions. In float32 the code is bit-for-bit
+  identical to the float32-only code ([report](docs/bf16-inference-model-identity.md)).
 - `ffno_model_factory.py`: builds FFNO3D from `MODEL_CONFIG` for the service; the defaults load the final model
   ([The final model](#the-final-model-zaug)). `create_ffno3d(atoms=[...])` sets a level-fraction head's species per
   model, so one service can hold the H and the Ca II network (FFNOInversion passes it as the spec's
@@ -928,7 +938,10 @@ consistency, the FSDP service launcher, the Olivia case outcomes, the C++ Witt
 EOS, the level-fraction head and its departure coefficients against a transcription of MULTI3D's
 `calc_lte_populations` (`tests/test_level_fraction_head.py`, `tests/test_departure_coefficients.py`), the height
 operator on different vertical grids, the batched and FSDP routes and the loading of the final checkpoints
-(`tests/test_height_operator.py`), and height augmentation (`tests/test_z_augment.py`).
+(`tests/test_height_operator.py`), height augmentation (`tests/test_z_augment.py`), and bf16 inference: the bfloat16
+model plain and with the distributed modules, float32 unchanged by the casts and training refused in bf16
+(`tests/test_bf16_model.py`), bf16 opt-in and its refusal on GPUs without native support
+(`tests/test_batched_backend.py`).
 
 Julia (from `FFNOInversion.jl/`):
 
@@ -957,6 +970,7 @@ in the [package README](FFNOInversion.jl/README.md#tests-and-validation).
 
 - The code does not overwrite existing dataset, solving-set, prediction, or checkpoint outputs by default
 - `--predict` and `--fsdppredict` assume `MODEL_FILE` already contains normalization and I/O metadata
+- `--train`, `--predict` and `--fsdppredict` run in float32; bf16 exists only in the inversion services, for inference
 - grouped patch datasets can have variable native depth across samples
 - some configured output names still contain historical strings such as `s5`; these are just file naming conventions
 - config values are the source of truth for splits, active atoms, paths, and model dimensions

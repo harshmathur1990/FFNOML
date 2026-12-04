@@ -125,6 +125,10 @@ and needs about 90 GB of RAM at that size. It supports forward runs and analytic
 For MPI inversion on Hyades with GPUs on Eagle7, see the [LM launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Step-by-step forward/inversion guides: [eagle7](start_here_eagle7.md),
 [any HPC with GPUs](start_here_general_hpc.md) and [a GPU host without a scheduler](start_here_local_cluster_gpu.md).
 
+Both GPU services run float32 by default. bf16 (`FFNO_FSDP_PRECISION`, `FFNO_BATCHED_PRECISION`) cuts GPU memory for
+forward runs on GPUs with native bfloat16; its derivatives are not yet validated for inversions
+([GPU-service precision](../../FFNOInversion.jl/README.md#gpu-service-precision-inference-only)). Training is float32 only.
+
 ## Viewing angle (off disk centre)
 
 Add a `[view]` section (commented templates in all five configurations) to synthesize or invert at μ = cos θ < 1;
