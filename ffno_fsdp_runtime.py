@@ -43,6 +43,24 @@ INPUT_CHANNELS = ("temperature", "vx", "vy", "vz", "log10_ne", "log10_rho")
 Z_METRES_PER_MODEL_UNIT = 1.0e6
 VELOCITY_M_S_PER_MODEL_UNIT = 1.0e3
 LOG10_POPULATION_LIMIT = 37.0
+# FFNO_FSDP_PRECISION / FFNO_BATCHED_PRECISION: the dtype the network runs in (None: as stored, float32)
+PRECISIONS = {"float32": None, "bf16": torch.bfloat16}
+
+
+def check_precision(precision, devices):
+    """A known precision, and bf16 only on GPUs that compute in bfloat16 natively: one that only emulates it (a T4,
+    compute capability 7.5) is refused. CPUs are not checked."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
+    if PRECISIONS[precision] is not torch.bfloat16:
+        return
+    for device in map(torch.device, devices):
+        if device.type != "cuda":
+            continue
+        with torch.cuda.device(device):
+            if not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise RuntimeError(f"precision bf16: {torch.cuda.get_device_name(device)} ({device}) has no native "
+                                   f"bfloat16 support; use float32")
 
 
 def _model_inputs(x, z):
@@ -91,7 +109,10 @@ class DistributedFSDPBackend:
         require_multi_gpu=True,
         diagnostics=None,
         name="model",
+        precision="float32",
     ):
+        check_precision(precision, [])
+        self.precision = precision
         if not (dist.is_available() and dist.is_initialized()):
             raise RuntimeError(
                 "DistributedFSDPBackend requires initialized torch.distributed"
@@ -105,6 +126,7 @@ class DistributedFSDPBackend:
         self.local_rank = int(os.environ.get("LOCAL_RANK", self.rank))
         torch.cuda.set_device(self.local_rank)
         self.device = torch.device("cuda", self.local_rank)
+        check_precision(precision, [self.device])
 
         self.checkpoint_path = str(Path(checkpoint_path).resolve())
         self.checkpoint_loaded_locally = self.rank == 0
@@ -157,6 +179,16 @@ class DistributedFSDPBackend:
         self.full_parameter_count = sum(
             parameter.numel() for parameter in raw_model.parameters()
         )
+        if PRECISIONS[precision] is not None:
+            # Weights and activations in bfloat16 (on every rank, before sync_module_states). The buffers (input/output
+            # normalisation, wavenumbers, particle masses) stay float32, and so does the arithmetic the model keeps in
+            # float32 whatever its dtype: heights, phases and quadrature, FFTs, normalisation statistics, the frequency
+            # MLPs and the last head layer.
+            raw_model.to(PRECISIONS[precision])
+            for module in raw_model.modules():
+                for key, buffer in module._buffers.items():
+                    if buffer is not None and buffer.is_floating_point():
+                        module._buffers[key] = buffer.float()
         raw_model.eval()
         raw_model = enable_distributed_inference(raw_model)
 
@@ -223,6 +255,7 @@ class DistributedFSDPBackend:
     def describe(self):
         return {
             "backend": "fsdp_distributed_h_slab",
+            "precision": self.precision,
             "input_channels": INPUT_CHANNELS,
             "level_names": self.level_names,
             "checkpoint_hash": self.checkpoint_hash,

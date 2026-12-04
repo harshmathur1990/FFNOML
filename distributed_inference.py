@@ -6,7 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.ffno_model import SpectralConv2dFull as SpectralConv2dFull3D
-from models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights
+from models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp
 
 try:
     from config import DEBUG_DIST_INFERENCE
@@ -65,7 +65,8 @@ def depth_chunk(x, copies, collective=False):
     chunk = depth
     free = free_device_memory(x.device)
     if free is not None:
-        per_level = copies * x[:, :, :1].numel() * x.element_size()
+        # bfloat16 slabs still pass through float32 working tensors (FFTs, normalisation statistics)
+        per_level = copies * x[:, :, :1].numel() * max(x.element_size(), 4)
         chunk = int(max(1, min(depth, DEVICE_MEMORY_FRACTION * free // per_level)))
     if collective and is_dist():
         smallest = torch.tensor([chunk], device=x.device)
@@ -225,7 +226,7 @@ class DistributedGroupNorm(nn.Module):
         spans = depth_spans(x.shape[2], depth_chunk(x, 3))        # the batched mode: statistics, then values, by levels
         local_sum = local_sq = local_count = 0
         for a, z in spans:
-            xg = group(x[:, :, a:z])
+            xg = at_least_float32(group(x[:, :, a:z]))            # statistics in float32 for a bfloat16 model too
             if w is None:
                 local_sum = local_sum + xg.sum(dim=reduce_dims, keepdim=True)
                 local_sq = local_sq + (xg * xg).sum(dim=reduce_dims, keepdim=True)
@@ -236,7 +237,7 @@ class DistributedGroupNorm(nn.Module):
                 local_sq = local_sq + (wg * xg * xg).sum(dim=reduce_dims, keepdim=True)
                 local_count = local_count + wg.sum(dim=reduce_dims, keepdim=True) * xg.shape[2]
         if w is None:
-            local_count = torch.tensor(local_count, device=x.device, dtype=x.dtype)
+            local_count = torch.tensor(local_count, device=x.device, dtype=torch.promote_types(x.dtype, torch.float32))
 
         if is_dist():
             reduce_sum = lambda t: dist_nn.all_reduce(t, op=dist.ReduceOp.SUM)
@@ -249,11 +250,11 @@ class DistributedGroupNorm(nn.Module):
         inverse = torch.rsqrt(var.clamp_min(0.0) + self.eps)
 
         def normalized(part):
-            y = ((group(part) - mean) * inverse).reshape_as(part)
+            y = ((at_least_float32(group(part)) - mean) * inverse).reshape_as(part)
             if self.affine:
-                y = y * self.weight.view(1, -1, *([1] * (x.ndim - 2)))
-                y = y + self.bias.view(1, -1, *([1] * (x.ndim - 2)))
-            return y
+                y = y * at_least_float32(self.weight).view(1, -1, *([1] * (x.ndim - 2)))
+                y = y + at_least_float32(self.bias).view(1, -1, *([1] * (x.ndim - 2)))
+            return as_reduced_input(y, part)
 
         if len(spans) == 1:
             return normalized(x)
@@ -276,7 +277,7 @@ class ChunkedHeightSpectralConv(nn.Module):
             z_scale = z_scale.unsqueeze(1)
         b, c, _, h, w = x.shape
         modes = self.source.box(z_scale)[1].numel()               # more than source.modes for columns over L / 2
-        per_row = 8 * b * c * modes * w * x.element_size()
+        per_row = 8 * b * c * modes * w * x.element_size()        # the mode spectra are in the model's dtype
         budget = self.budget
         if budget is None:
             free = free_device_memory(x.device)
@@ -374,14 +375,15 @@ class DistributedSpectralConv2dFull(nn.Module):
         # Create the cuBLAS handle before the large spectral work buffers fill
         # the device. Otherwise the small freq_mlp call can fail at cublasCreate.
         if torch.cuda.is_available() and x.is_cuda:
-            _ = self.source.freq_mlp(torch.zeros(1, 4, device=x.device, dtype=x.dtype))
+            _ = float32_mlp(self.source.freq_mlp, torch.zeros(1, 4, device=x.device, dtype=torch.float32))
 
         self._progress("input gate")
         g = self.source.input_gate(x)
         x = x * g
 
         self._progress("rfft over W")
-        x_w = torch.fft.rfft(x, dim=-1)
+        dtype = x.dtype                                     # no bfloat16 FFT: the spectra are complex64
+        x_w = torch.fft.rfft(at_least_float32(x), dim=-1)
         wf = x_w.shape[-1]
         wf_chunks = partition_sizes(wf, world_size)
         wf_start, wf_stop = partition_range(wf, rank, world_size)
@@ -434,7 +436,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         del to_h_owner
 
         self._progress("irfft over W")
-        y = torch.fft.irfft(out_w, n=w, dim=-1)
+        y = torch.fft.irfft(out_w, n=w, dim=-1).to(dtype)
         del out_w
         self._progress("post mix")
         y = self.source.post(y)

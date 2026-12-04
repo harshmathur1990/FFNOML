@@ -1,14 +1,17 @@
 """ffno_batched_backend.py must equal FFNO3D.forward: on the CPU, on a small random model, whatever the batches."""
+import contextlib
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ffno_batched_backend import BatchedFFNOBackend
+from ffno_fsdp_runtime import check_precision
 from config import ATOM_CONFIG
 from models.ffno_model import FFNO3D
 
@@ -53,6 +56,34 @@ class BatchedBackendEqualsForward(unittest.TestCase):
                         dict(chunk_depth=5, chunk_rows=3)):
             with self.subTest(**options):
                 self.assertLess((self.predict(**options) - expected).abs().max().item(), 2e-4)
+
+    def test_bf16_autocast_is_opt_in(self):
+        with torch.no_grad():
+            expected = self.model(self.x[None], self.z[None], 48e3, 48e3)[0]
+        default = self.predict(chunk_depth=5, chunk_rows=3)
+        self.assertEqual(default.dtype, torch.float32)
+        torch.testing.assert_close(default, self.predict(chunk_depth=5, chunk_rows=3, precision="float32"), rtol=0, atol=0)
+        reduced = self.predict(chunk_depth=5, chunk_rows=3, precision="bf16")
+        self.assertEqual(reduced.dtype, torch.float32)
+        error = (reduced - expected).abs().max().item()
+        self.assertGreater(error, 0.0)                     # bf16 products did run
+        self.assertLess(error, 0.05 * expected.abs().max().item())
+        with self.assertRaises(ValueError):
+            self.predict(precision="fp16")
+
+    def test_bf16_refused_on_gpus_without_native_support(self):
+        with mock.patch.object(torch.cuda, "device", lambda device: contextlib.nullcontext()), \
+                mock.patch.object(torch.cuda, "get_device_name", return_value="Tesla T4"):
+            with mock.patch.object(torch.cuda, "is_bf16_supported", return_value=False) as supported:
+                with self.assertRaisesRegex(RuntimeError, "Tesla T4 .cuda:1. has no native bfloat16"):
+                    check_precision("bf16", ["cpu", "cuda:1"])
+                supported.assert_called_with(including_emulation=False)     # emulated bfloat16 does not count
+                check_precision("float32", ["cuda:1"])
+                check_precision("bf16", ["cpu"])
+            with mock.patch.object(torch.cuda, "is_bf16_supported", return_value=True):
+                check_precision("bf16", ["cuda:0", "cuda:1"])
+        with self.assertRaises(ValueError):
+            check_precision("fp16", [])
 
     def test_populations_beyond_float32_are_limited(self):
         messages = []

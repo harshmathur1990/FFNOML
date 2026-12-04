@@ -5,7 +5,7 @@ import math
 import numpy as np
 import torch
 
-from ffno_batched_backend import BatchedFFNOBackend, _is_out_of_memory
+from ffno_batched_backend import BatchedFFNOBackend, _is_out_of_memory, precision_context
 from ffno_fsdp_runtime import linear_populations, VELOCITY_M_S_PER_MODEL_UNIT, Z_METRES_PER_MODEL_UNIT
 
 
@@ -20,7 +20,7 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
 
     def __init__(self, checkpoint_path, factory, *, devices=None, chunk_depth=None,
                  chunk_rows=None, mode="auto", memory_fraction=0.75,
-                 memory_budget_bytes=None, log=print):
+                 memory_budget_bytes=None, precision="float32", log=print):
         if mode not in ("auto", "full", "stream"):
             raise ValueError("execution mode must be auto, full, or stream")
         if not 0 < memory_fraction <= 1:
@@ -35,7 +35,7 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
         self._full_failures = {}
         self.last_execution = None
         super().__init__(checkpoint_path, factory, devices=devices,
-                         chunk_depth=chunk_depth or 16, chunk_rows=chunk_rows or 16, log=log)
+                         chunk_depth=chunk_depth or 16, chunk_rows=chunk_rows or 16, precision=precision, log=log)
         for model in self.pool.replicas.values():
             model.checkpoint_blocks = False
 
@@ -115,6 +115,10 @@ class AdaptiveFFNOBackend(BatchedFFNOBackend):
         return linear_populations(prediction).permute(1, 2, 3, 0)
 
     def _run_full(self, device, operation, features, z_m, dx, dy, seed, fixed_heights=False):
+        with precision_context(device, self.precision):
+            return self._run_full_operation(device, operation, features, z_m, dx, dy, seed, fixed_heights)
+
+    def _run_full_operation(self, device, operation, features, z_m, dx, dy, seed, fixed_heights=False):
         model = self.pool.replicas[device]
         x, z = torch.as_tensor(features, device=device), torch.as_tensor(z_m, device=device)
         if operation == "PREDICT":

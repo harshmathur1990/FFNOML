@@ -42,6 +42,7 @@ def build_backends(configuration):
             chunk_rows=int(os.environ["FFNO_BATCHED_CHUNK_ROWS"]) if "FFNO_BATCHED_CHUNK_ROWS" in os.environ else None,
             mode=os.environ.get("FFNO_BATCHED_MODE", "auto"),
             memory_fraction=float(os.environ.get("FFNO_BATCHED_MEMORY_FRACTION", "0.75")),
+            precision=os.environ.get("FFNO_BATCHED_PRECISION", "float32"),
             log=_log,
         )
     return backends
@@ -54,7 +55,8 @@ def serve(configuration, backends):
     listener.bind((service.get("bind_host", "0.0.0.0"), int(service["port"])))
     listener.listen(1)
     gpus = len(next(iter(backends.values())).devices)
-    _log(f"FFNO_BATCHED_SERVICE_LISTENING port={service['port']} gpus={gpus} models={','.join(sorted(backends))}")
+    _log(f"FFNO_BATCHED_SERVICE_LISTENING port={service['port']} gpus={gpus} models={','.join(sorted(backends))} "
+         f"precision={next(iter(backends.values())).precision}")
     stream, address = listener.accept()
     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     reader = stream.makefile("rb", buffering=0)

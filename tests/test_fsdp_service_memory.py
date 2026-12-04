@@ -48,6 +48,7 @@ class MemoryCommandTest(unittest.TestCase):
             device = torch.device("cuda", 0)
             torch.zeros(1, device=device)                  # initialize the device, as the service's model load does
             torch.cuda.reset_peak_memory_stats(device)
+            baseline = torch.cuda.memory_allocated(device)  # what earlier tests in this process still hold
             block = torch.empty(64 * 2**20, dtype=torch.uint8, device=device)        # 64 MiB at the peak
             entry = service._memory_entry(device, 0)
             self.assertEqual(entry[0], socket.gethostname())
@@ -92,7 +93,7 @@ class MemoryCommandTest(unittest.TestCase):
             self.assertEqual((host, local_rank), (socket.gethostname(), "0"))
             self.assertGreaterEqual(int(peak), 64 * 2**20)
             self.assertGreater(int(total), int(reserved))
-            self.assertLess(int(second[0][2]), 64 * 2**20)          # the 64 MiB block is gone and the peak was reset
+            self.assertLess(int(second[0][2]), baseline + 64 * 2**20)   # the 64 MiB block is gone, the peak was reset
             self.assertEqual(replies[3], "BYE\n")
         finally:
             dist.destroy_process_group()
