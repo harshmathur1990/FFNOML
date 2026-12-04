@@ -12,9 +12,14 @@ Run these commands on the login node. Change the paths if your checkout or run
 directory lives elsewhere.
 Use a new run folder for each experiment; output files with the same names are overwritten.
 
+The code (the FFNOML checkout) and the Julia depots live under `/cluster/projects`. Every data file (atmospheres, models,
+atoms, the EOS table) and every run folder lives under `/cluster/work/projects/nn2834k/harshm`: inputs in `input/`, runs
+in `outputs/`.
+
 ```bash
-repo=/cluster/projects/nn2834k/harshm/FFNOML
-run=/cluster/work/projects/nn2834k/harshm/ffnoml_forward_001
+repo=/cluster/projects/nn2834k/harshm/FFNOML           # code
+data=/cluster/work/projects/nn2834k/harshm             # data
+run=$data/outputs/ffnoml_forward_001
 mkdir -p "$run"
 cp -R "$repo/examples/inversion_run/." "$run/"
 ```
@@ -40,8 +45,9 @@ ffnoml_forward_001/
 ├── model_factory.jl             # loads the physics and FFNO models
 ├── olivia_runtime_environment.sh # accelerator exports; never source on login
 ├── inputs/
-│   ├── initial_atmosphere.h5
-│   ├── kurucz_6302.list
+│   ├── initial_atmosphere.h5     # not needed for a MULTI3D or IRIS/MURaM snapshot (section 3)
+│   ├── eos_table_fullz.h5        # the HSEMHS EOS table
+│   ├── kurucz_6302.list          # only for the LTE Fe 6302 region
 │   ├── pf_Kurucz.input
 │   ├── atoms/atom.h6_tiago2.yaml
 │   ├── atoms/atom.ca2.yaml
@@ -52,20 +58,35 @@ ffnoml_forward_001/
 └── outputs/                     # created automatically, along with diagnostics/ and tmp/
 ```
 
+The model is **zaug** (H and Ca II), with the LTE EOS. Its files must be in `$data/input` on Olivia. If they are not
+there yet, copy them once from the institute's disk, from a machine that can reach Olivia:
+
 ```bash
-atoms=/cluster/projects/nn2834k/harshm/multi3d/input/atoms
-models=/cluster/projects/nn2834k/harshm/train_outputs/training_FFNO3D_zscale_expand_lognlte
-ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
-ln -s /path/to/kurucz_6302.list "$run/inputs/kurucz_6302.list"
-ln -s "$atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
-ln -s "$atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
+src=/mn/stornext/d9/data/harshm
+dst=harshm@olivia.sigma2.no:/cluster/work/projects/nn2834k/harshm/input
+rsync -av $src/ffnoml_data/models/zaug/H/3D_sim_train_H.pt $src/ffnoml_data/models/zaug/CA/3D_sim_train_CA.pt $dst/models/zaug/
+rsync -av $src/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms/ $dst/atoms/
+rsync -av $src/hsemhs_data/cache/eos_table_fullz.h5 $dst/
+```
+
+Then link them into the run folder (on Olivia):
+
+```bash
+ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"     # an HDF5 atmosphere, under $data/input
+ln -s "$data/input/eos_table_fullz.h5" "$run/inputs/eos_table_fullz.h5"
+ln -s "$data/input/atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
+ln -s "$data/input/atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
-ln -s "$models/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
-ln -s "$models/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
+ln -s "$data/input/models/zaug/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
+ln -s "$data/input/models/zaug/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
+ln -s /path/to/kurucz_6302.list "$run/inputs/kurucz_6302.list"                # only if you keep the Fe 6302 region
 ```
 
 Both H and Ca checkpoints/atoms are required by this model factory, even for a
-Ca-only spectrum. Raw Bifrost `mesh`/`atm3d` files cannot replace the HDF5 input.
+Ca-only spectrum. The template `model_factory.jl` passes each species to its network (`factory_kwargs`, `atoms`); a
+factory copied from an older run folder may not, and then builds the Ca II network with H's level data without any
+error. Check that `model_factory.jl` contains `factory_kwargs=Dict("atoms" => [String(species)])`.
+A MULTI3D (`mesh`, `atm3d`) or IRIS/MURaM snapshot needs no HDF5 file: see the end of section 3.
 Do not compile `libwitt_ffno.so` on the login node: Olivia's login and
 accelerator nodes use different CPU architectures. The production job builds
 the run-local library natively before launching distributed work and verifies
@@ -100,7 +121,7 @@ or g cm⁻² with a `units` attribute) and `forward_z.toml` for height (`z_m`, `
 
 Before submission, set:
 
-- `[equilibrium] eos_table_file` to the HSEMHS EOS table (e.g. a link to `HSEMHS/cache/eos_table_fullz.h5`). The pressure boundary is HSEMHS's: for native log-tau input the τ-hydrostatic top closure sets it (`[equilibrium.column_ltau]`), for native log-m input P = g m does (`[equilibrium.column_logm]`), for native-z input `[equilibrium.column_z] anchor` and `P_ref_pa` do. There is no top-pressure or top-density setting in FFNO.
+- `[equilibrium] eos_table_file` to the HSEMHS EOS table: the template's `inputs/eos_table_fullz.h5` is the link made in section 2, and the preflight requires it. The pressure boundary is HSEMHS's: for native log-tau input the τ-hydrostatic top closure sets it (`[equilibrium.column_ltau]`), for native log-m input P = g m does (`[equilibrium.column_logm]`), for native-z input `[equilibrium.column_z] anchor` and `P_ref_pa` do. There is no top-pressure or top-density setting in FFNO.
 - `storage_order = "python"` when the atmosphere file was written by NumPy/h5py or C; the supplied template uses this setting.
 - `[grid] dx_m` and `dy_m` to the actual horizontal spacing in metres.
 - `[[regions]]` air wavelengths (Å), counts and line lists. The example synthesizes H alpha and Ca II 8542 through FFNO and an LTE Fe 6302 region; only the last needs a Kurucz line list. Each region's `normalization` divides that region's spectra, written and observed, in the `[outputs] intensity_units` unit (`cgs` in the examples); overlapping regions must state the same value. Its `psf_type`/`psf_file` are checked but no per-region PSF is applied.
@@ -122,6 +143,13 @@ How the run treats the atmosphere (details in the [package README](../../FFNOInv
 Keep `mode = "forward"`, `stokes = ["I"]`, and `redistribution = "non_prd"`
 for this starter run. Do not add nodes or a solver to `forward.toml`.
 
+- **MULTI3D or IRIS/MURaM snapshot instead of an HDF5 file:** under `[atmosphere]` set `atmos_model_format = "multi3d"`
+  (or `"iris"`) and `atmos_directory` (the snapshot directory, under `$data/input`). `[inputs] initial_atmosphere_file`
+  and `[atmosphere.datasets]` are then not read; nₑ and ρ come from the snapshot, so HSEMHS is not used.
+- **`[parallel] enabled = true`** on Olivia (the job starts several Julia MPI ranks; a configuration with `false` aborts
+  after the job has started, and the preflight does not catch it). The forward templates have it; `inversion_lm.toml`
+  does not.
+
 ## 4. Preflight and submit
 
 Use the submission helper once. It completes the CPU/login-node preflight
@@ -129,8 +157,22 @@ before it calls `sbatch`:
 
 ```bash
 FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/forward.toml" \
-  bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh"
+  bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh" --time=04:00:00
 ```
+
+Arguments after the script go to `sbatch`, written `--key=value` (the preflight reads only that form). Without them the
+job takes the defaults of `run_olivia_inversion.sbatch`: 8 nodes × 4 GPUs, two Julia ranks per node with 128 threads,
+24 h. To change the layout give all five, consistent (nodes × ntasks-per-node = ntasks), e.g. 32 nodes × 1 GPU:
+
+```bash
+FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/forward.toml" \
+  bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh" \
+  --nodes=32 --ntasks=32 --ntasks-per-node=1 --gpus-per-node=1 --cpus-per-task=64 --time=04:00:00
+```
+
+A forward run may set `FFNO_FSDP_PRECISION=bf16` in front of the command: the network in bfloat16 on the H200s, about a
+third less GPU memory, populations within about 0.01 dex. Inversions stay float32
+([details](../../FFNOInversion.jl/README.md#gpu-service-precision-inference-only)).
 
 The submission helper first reports the selected mode, files, spectral lines,
 outputs, and SLURM resources. It validates the configuration, required HDF5
@@ -195,7 +237,11 @@ configuration](inversion.toml) for fitting options. What worked on FALC:
   slow iterations in a row end the run.
 - **Preconditioner:** `preconditioner = "adaptive"` with `objective_patience = 1` lets the run switch to the diagonal
   Gauss-Newton preconditioner when plain L-BFGS stalls ([package README](../../FFNOInversion.jl/README.md#preconditioner)).
-- **Long runs:** the batch script stops before the time limit with the checkpoint saved; resubmit with `resume = true`.
+- **Long runs:** the batch script stops before the time limit with the checkpoint saved and the outputs written; with
+  `[solver] resume = "if_present"` in the configuration, resubmitting continues from the checkpoint. `touch
+  $run/outputs/STOP` (the configured `stop_file`) ends a running job cleanly at the next iteration. A job that died before
+  writing its outputs: resubmit with `FFNO_INVERSION_FINISH=1` in front of the command, which writes the outputs of the
+  checkpoint without iterating.
 
 ## Off disk centre
 
@@ -216,7 +262,7 @@ Set `atmos_model_format = "multi3d"` and `atmos_directory` (the snapshot directo
 On machines like eagle7, a cube such as 504 × 504 doesn't fit in GPU memory through the default service. The [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus) runs the same full-domain prediction from host RAM, more slowly, and supports analytic JVP/VJP for inversions. Reverse mode needs additional host memory; see the
 [Hyades/Eagle7 LM guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Its result, as an FSDP run's, does not depend on the number of GPUs.
 
-To run it, follow [start_here_eagle7.md](start_here_eagle7.md), [start_here_general_hpc.md](start_here_general_hpc.md) for any HPC with GPUs, or [start_here_local_cluster_gpu.md](start_here_local_cluster_gpu.md) for a GPU host without a scheduler. The template `model_factory.jl` uses the launcher named by `FFNO_FSDP_LAUNCHER`, and the Slurm FSDP service when it is unset.
+To run it, follow [start_here_hyades_eagle.md](start_here_hyades_eagle.md) for MPI ranks on hyades CPU nodes with the service on an eagle GPU host, [start_here_eagle7.md](start_here_eagle7.md), [start_here_general_hpc.md](start_here_general_hpc.md) for any HPC with GPUs, or [start_here_local_cluster_gpu.md](start_here_local_cluster_gpu.md) for a GPU host without a scheduler. The template `model_factory.jl` uses the launcher named by `FFNO_FSDP_LAUNCHER`, and the Slurm FSDP service when it is unset.
 
 ## If the GPU service crashes
 

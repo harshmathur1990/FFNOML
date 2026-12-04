@@ -41,7 +41,10 @@ function build_production_model(config, distributed, workspace, context)
         LEVEL_NAMES[species],
         get(ENV, "FFNO_$(species)_CHECKPOINT_HASH", "unrecorded-example-checkpoint"),
     )
-    specs = [FSDPModelSpec(species, CHECKPOINTS[species], metadata(species))
+    # Each spec passes its species to ffno_model_factory: without `atoms` both networks take FFNOML_ACTIVE_ATOMS
+    # (default H), and the Ca II network would be built with H's level data.
+    specs = [FSDPModelSpec(species, CHECKPOINTS[species], metadata(species);
+                           factory_kwargs=Dict("atoms" => [String(species)]))
              for species in (:H, :CA)]
 
     # Synthesis uses the Wittmann library; the equilibrium (pressure, density, electron density, heights) comes from
