@@ -823,6 +823,23 @@ All off by default; set them when submitting:
 | `FFNO_POPULATION_MODEL_ORDER=H,CA` | order in which species are requested |
 | `FFNO_FSDP_TRACEBACK_INTERVAL` | periodic Python stack dumps. Leave unset: it crashed every rank in job 2622023 |
 
+### GPU-service precision (inference only)
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `FFNO_FSDP_PRECISION` | `float32` | `bf16`: the FSDP service runs bfloat16 weights and activations; FFTs, normalisation statistics, heights and quadrature, frequency MLPs and the last head layer stay float32 |
+| `FFNO_BATCHED_PRECISION` | `float32` | `bf16`: the batched service runs under bfloat16 autocast |
+
+- Inputs and outputs are float32 in both; `scripts/ffno_fsdp_service_ssh.sh` and the batched launchers pass the
+  variables on. Both services report it in their start-up line (`..._SERVICE_LISTENING ... precision=bf16`).
+- bf16 is refused at start-up on a GPU without native bfloat16 (a T4, for example); the MI100 and H200 have it.
+- Measured on en024048_385 (MI100): populations 0.005–0.01 dex from float32 (median), line-core scores against MULTI3D
+  unchanged (H 5.50 → 5.52 %, Ca II 6.31 → 6.26 %), GPU memory a third (batched) to a half (FSDP JVP) lower, no
+  speed-up. JVPs and VJPs differ from float32 by about 10 % (relative L2, cosine ≥ 0.996): **not yet validated for
+  inversions** (adjoint consistency, finite differences and LM convergence untested). Use float32 for inversions.
+- Training is float32 only; bf16 applies to trained weights. In float32 the services are bit-for-bit what they were
+  before bf16 existed ([report](../docs/bf16-inference-model-identity.md)).
+
 ## Physics and numerics
 
 ### Equilibrium
@@ -1330,6 +1347,7 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   a Bifrost crop it has not yet beaten plain L-BFGS.
 - FFNO lines are limited to H alpha and Ca II 8542, with the 6-level H and Ca II
   atoms used in training.
+- bf16 service precision is inference only and not yet validated for inversions; it needs GPUs with native bfloat16.
 - The FSDP service needs CUDA (NVIDIA) GPUs and at least two GPU ranks. The batched service supports forward prediction and analytic JVP/VJP on one GPU or more; its intermediate states require substantial host RAM.
 - FSDP results depend on the number of GPUs, by up to about 0.3 dex at isolated points, because `out_gn` in the vertical branch is normalized per slab.
 - Identical input columns do not give identical FFNO spectra: on the 5 × 5 FALC models they spread by about 4% of the maximum
