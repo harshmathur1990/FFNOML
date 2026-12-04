@@ -50,7 +50,9 @@ class FixedHeightsVJPTest(unittest.TestCase):
         from ffno_fsdp_runtime import DistributedFSDPBackend
 
         os.environ.setdefault("LOCAL_RANK", "0")
-        dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
+        torch.cuda.set_device(0)
+        # NCCL (RCCL on ROCm), as the service: gloo's collectives on GPU tensors hang on eagle9's MI100s (ROCm 6.4)
+        dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
         try:
             backend = DistributedFSDPBackend(CHECKPOINT, "ffno_model_factory", "create_ffno3d", LEVELS,
                                              factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)

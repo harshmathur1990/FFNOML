@@ -26,7 +26,7 @@ import torch
 
 from distributed_inference import chunked_fuse_branches
 from ffno_fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
-                               linear_populations)
+                               check_precision, linear_populations)
 from models.ffno_model import _to_spacing_value, depth_weights
 from train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
 
@@ -156,8 +156,7 @@ class BatchedFFNOBackend:
 
     def __init__(self, checkpoint_path, factory, *, devices=None, chunk_depth=16, chunk_rows=16, precision="float32",
                  log=print):
-        if precision not in PRECISIONS:
-            raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
+        check_precision(precision, [])
         checkpoint = load_checkpoint(checkpoint_path, map_location="cpu")
         normalization = get_checkpoint_normalization(checkpoint)
         metadata = get_checkpoint_io_metadata(checkpoint)
@@ -178,6 +177,7 @@ class BatchedFFNOBackend:
         if not devices:
             raise RuntimeError("no GPU is visible (FFNO_BATCHED_DEVICES=cpu runs on the CPU)")
         self.devices = list(dict.fromkeys(str(torch.device(d)) for d in devices))
+        check_precision(precision, self.devices)
         self.chunk_depth = int(chunk_depth)
         self.chunk_rows = int(chunk_rows)
         if self.chunk_depth < 1 or self.chunk_rows < 1:

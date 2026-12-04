@@ -47,6 +47,22 @@ LOG10_POPULATION_LIMIT = 37.0
 PRECISIONS = {"float32": None, "bf16": torch.bfloat16}
 
 
+def check_precision(precision, devices):
+    """A known precision, and bf16 only on GPUs that compute in bfloat16 natively: one that only emulates it (a T4,
+    compute capability 7.5) is refused. CPUs are not checked."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
+    if PRECISIONS[precision] is not torch.bfloat16:
+        return
+    for device in map(torch.device, devices):
+        if device.type != "cuda":
+            continue
+        with torch.cuda.device(device):
+            if not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise RuntimeError(f"precision bf16: {torch.cuda.get_device_name(device)} ({device}) has no native "
+                                   f"bfloat16 support; use float32")
+
+
 def _model_inputs(x, z):
     """(T, vx, vy, vz, log10 ne, log10 rho) and z in SI -> the checkpoints' training features."""
     features = torch.cat(
@@ -95,8 +111,7 @@ class DistributedFSDPBackend:
         name="model",
         precision="float32",
     ):
-        if precision not in PRECISIONS:
-            raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}")
+        check_precision(precision, [])
         self.precision = precision
         if not (dist.is_available() and dist.is_initialized()):
             raise RuntimeError(
@@ -111,6 +126,7 @@ class DistributedFSDPBackend:
         self.local_rank = int(os.environ.get("LOCAL_RANK", self.rank))
         torch.cuda.set_device(self.local_rank)
         self.device = torch.device("cuda", self.local_rank)
+        check_precision(precision, [self.device])
 
         self.checkpoint_path = str(Path(checkpoint_path).resolve())
         self.checkpoint_loaded_locally = self.rank == 0
