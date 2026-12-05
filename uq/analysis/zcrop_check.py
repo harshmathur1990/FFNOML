@@ -5,7 +5,7 @@ import numpy as np
 sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML/scripts")
 sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML")
 from uq_error_atlas import load_truth
-B = "/mn/stornext/d9/data/harshm/bifrost_data"
+B = "/mn/stornext/d9/data/harshm/data/bifrost_data"
 bands = [(-2.5, -1.0), (-1.0, -0.5), (-0.5, 0.0), (0.0, 0.3), (0.3, 1.0), (1.0, 2.0), (2.0, 4.0), (4.0, 8.0), (8.0, 14.3)]
 for name, cs in (("ch024031_by200bz005_450", "ch024031_by200bz005/450"), ("en024031_by100_helium_109", "en024031_by100_helium/109")):
     lt, z, _ = load_truth(f"{B}/{cs}/H")

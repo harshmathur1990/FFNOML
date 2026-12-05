@@ -3,7 +3,7 @@
 # then the missing-regimes table. Usage: bash uq/atlas_v3.sh ATOM LEVELS
 source ~/loadnvidia.sh >/dev/null 2>&1
 cd /mn/stornext/d9/data/harshm/FFNOML
-export CUDA_VISIBLE_DEVICES= PY=~/nvidiaenv/bin/python3.12 B=/mn/stornext/d9/data/harshm/bifrost_data
+export CUDA_VISIBLE_DEVICES= PY=~/nvidiaenv/bin/python3.12 B=/mn/stornext/d9/data/harshm/data/bifrost_data
 atom=$1; levels=$2
 one() {
   f=$1; atom=$2; name=$(basename $f _$atom.h5); cs=${name%_*}/${name##*_}

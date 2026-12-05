@@ -1,7 +1,7 @@
 mode = "forward"
 
 [inputs]
-initial_atmosphere_file = "/mn/stornext/d9/data/harshm/ffnoml_data/archive/FFNOML/response_run/view_check/slanted_mu08_az180_s4.h5"
+initial_atmosphere_file = "/mn/stornext/d9/data/harshm/data/ffnoml/archive/FFNOML/response_run/view_check/slanted_mu08_az180_s4.h5"
 time_index = 1
 
 [outputs]
@@ -41,7 +41,7 @@ backend = "HSEMHS"           # the only equilibrium backend
 model = "column_hse"
 # model = "mhs"              # Phase 4
 gravity_m_s2 = 274.0
-eos_table_file = "/mn/stornext/d9/data/harshm/hsemhs_data/envs/env112/work/e2e/inputs/eos_table_fullz.h5"
+eos_table_file = "/mn/stornext/d9/data/harshm/data/hsemhs/envs/env112/work/e2e/inputs/eos_table_fullz.h5"
 on_nonconvergence = "reject_trial"             # or "abort"
 
 # Native log tau: no pressure anchor; HSEMHS's tau-hydrostatic top closure sets the pressure.

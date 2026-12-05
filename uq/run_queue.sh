@@ -4,7 +4,7 @@
 source ~/loadnvidia.sh >/dev/null 2>&1
 cd /mn/stornext/d9/data/harshm/FFNOML
 PY=~/nvidiaenv/bin/python3.12
-B=/mn/stornext/d9/data/harshm/bifrost_data
+B=/mn/stornext/d9/data/harshm/data/bifrost_data
 atom=$1; samples=$2; shift 2
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=${GPUS:-1,2,3,4,5}
 for cs in "$@"; do

@@ -1,7 +1,7 @@
 # HSEMHS forward atmosphere (504^2 run, taken at [0::2, 1::2][:, ::-1]) vs Bifrost en024048_hion 385 (252^2 =
 # 504^2[::2, ::2]) at fixed log tau500, Bifrost's log tau from MULTI3D tau500. Pixel-wise ratios ours/Bifrost.
 import numpy as np, h5py
-B="/mn/stornext/d9/data/harshm/bifrost_data/en024048_hion/385/"; nx=ny=252; D=467; n=nx*ny*D
+B="/mn/stornext/d9/data/harshm/data/bifrost_data/en024048_hion/385/"; nx=ny=252; D=467; n=nx*ny*D
 mm=lambda i: np.asarray(np.memmap(B+"atm3d",dtype="<f4",mode="r",shape=(nx,ny,D),order="F",offset=4*n*i))
 neB=mm(0)*1e6; TB=mm(1); rhoB=mm(5)*1e3
 t=np.fromfile(B+"mesh",sep=" ",dtype=np.float64); zB=t[nx+ny+3:nx+ny+3+D]/100

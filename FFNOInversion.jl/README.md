@@ -906,7 +906,7 @@ It is rebuilt for every atmosphere (`adaptive_population_mesh`; the log prints `
 inversion the mesh can therefore change between iterations; the gradient treats its levels as fixed.
 
 FALC with the final (zaug) H and Ca II networks, H alpha and Ca II 8542 against RH and against a 1401-level reference mesh
-(`ffnoml_data/models/zaug/falc/adaptive_mesh`, 25 Nov 2026; CPU and GPU identical):
+(`data/ffnoml/models/zaug/falc/adaptive_mesh`, 25 Nov 2026; CPU and GPU identical):
 
 | Mesh | Levels | H alpha core vs RH | Ca 8542 core vs RH | rms vs reference, H / Ca |
 |---|---|---|---|---|

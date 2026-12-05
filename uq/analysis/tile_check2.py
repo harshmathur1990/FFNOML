@@ -2,7 +2,7 @@ import sys, h5py, numpy as np
 sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML/scripts"); sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML")
 from uq_error_atlas import load_truth, REGIMES
 from pipeline import load_pred_data
-B = "/mn/stornext/d9/data/harshm/bifrost_data"
+B = "/mn/stornext/d9/data/harshm/data/bifrost_data"
 for name, cs in (("nw012023_915", "nw012023/915"), ("ch012012_hion_910", "ch012012_hion/910")):
     lt, z, _ = load_truth(f"{B}/{cs}/H")
     T = np.log10(load_pred_data(mesh_file=f"{B}/{cs}/mesh", atmos_file=f"{B}/{cs}/atm3d")[2])

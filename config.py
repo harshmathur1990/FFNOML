@@ -59,7 +59,7 @@ def build_multi3d_entries(split_dict):
 
 
 OLIVIA_DIR = "/cluster/projects/nn2834k/harshm/"
-EAGLE7_DIR = "/mn/stornext/d9/data/harshm/"
+EAGLE7_DIR = "/mn/stornext/d9/data/harshm/data/"
 
 # DATA_DIR = OLIVIA_DIR
 DATA_DIR = EAGLE7_DIR

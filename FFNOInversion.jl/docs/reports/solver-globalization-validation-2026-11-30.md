@@ -6,7 +6,7 @@ Changes are on `solver-globalization`, based on `88d37d3`. CPU validation uses H
 `loadgcc.sh`, `CXX=g++`, Julia 1.12.3 and two Julia threads. Production-network experiments use
 Eagle7 with `loadnvidia.sh`, four Julia threads and two T4 GPU service ranks per experiment.
 No Olivia access was performed. Olivia requires explicit approval, recorded before access in
-`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/olivia_actions.md`, with each access logged.
+`/mn/stornext/d9/data/harshm/data/ffnoml/analysis/olivia_actions.md`, with each access logged.
 
 ## Changes
 

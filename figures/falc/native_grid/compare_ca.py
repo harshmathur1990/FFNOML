@@ -7,7 +7,7 @@ with h5py.File(R + "FFNOML/response_run/falc/falc_rh_air.h5") as f:
     lr = f["wavelength_air_nm"][:]; Ir = f["intensity"][:] * 1e8
 q = np.argsort(lr); lr, Ir = lr[q], Ir[q]; w = (lr > 854.0) & (lr < 854.4)
 print(f"RH 8542 core {Ir[w].min():.3f}")
-b = open(R + "rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
+b = open(R + "data/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
 _, nr, n = struct.unpack(">iii", b[:12]); zr = np.frombuffer(b, ">f8", n, 12 + 16 * nr).copy() / 1e3
 with h5py.File(R + "FFNOML/response_run/falc/falc_rh.h5") as f:
     rh = np.array(f["CA_n"]); rh = rh if rh.shape[0] == 6 else rh.T

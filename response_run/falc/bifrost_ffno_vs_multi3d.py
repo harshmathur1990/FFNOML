@@ -1,7 +1,7 @@
 # The FFNO on Bifrost en024048_hion 385 against MULTI3D, by height: the same quantities that are off for FALC (Ca II n5/n3, n3; H n2,
 # n3/n2, total H). Ratios FFNO / MULTI3D per pixel on every 4th column: median and 5-95 percentiles.
 import h5py, numpy as np
-B = "/mn/stornext/d9/data/harshm/bifrost_data/en024048_hion/385/"; T = "/mn/stornext/d9/data/harshm/FFNOML/training_FFNO3D_zscale_expand_lognlte/"
+B = "/mn/stornext/d9/data/harshm/data/bifrost_data/en024048_hion/385/"; T = "/mn/stornext/d9/data/harshm/FFNOML/training_FFNO3D_zscale_expand_lognlte/"
 v = np.array(open(B + "mesh").read().split(), dtype=float)
 nx = int(v[0]); ny = int(v[1 + nx]); nz = int(v[2 + nx + ny]); z = v[3 + nx + ny:3 + nx + ny + nz] / 1e5
 def truth(atom):

@@ -18,7 +18,7 @@ last bit where the arithmetic is unchanged), so every fix is tested against the 
 
 ## Measurements to collect first
 
-Run `ffnoml_data/analysis/hyades_eagle9_lm_haca_hacore3_20261203` (joint Hα + Ca II 8542, Bifrost en024048 252 × 252,
+Run `data/ffnoml/analysis/hyades_eagle9_lm_haca_hacore3_20261203` (joint Hα + Ca II 8542, Bifrost en024048 252 × 252,
 fixed 452-height mesh, 16 hyades ranks × 32 threads, batched service on eagle9's 2 × MI100, batch caps 32 depth planes /
 16 rows). From its run log and `diagnostics/ffno-fsdp-service-*.log`:
 

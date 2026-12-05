@@ -2,7 +2,7 @@
 import sys
 import numpy as np
 from helita.sim.multi3d import Multi3dOut
-B = "/mn/stornext/d9/data/harshm/bifrost_data"
+B = "/mn/stornext/d9/data/harshm/data/bifrost_data"
 cases = sys.argv[1:]
 ref_ne = None
 for cs in cases:

@@ -8,8 +8,8 @@ import sys, h5py, numpy as np, matplotlib
 matplotlib.use("Agg"); import matplotlib.pyplot as plt
 ffno_path = sys.argv[1] if len(sys.argv) > 1 else "response_run/view_check/forward_view_s4_wide.h5"
 out = sys.argv[2] if len(sys.argv) > 2 else "figures/viewing_angle/ffno_vs_multi3d_mu08.png"
-M3D = {"MULTI3D mu=1": "/mn/stornext/d9/data/harshm/halpha_output/Multi-3D-H_6_level_populations/output_ray.hdf5",
-       "MULTI3D mu=0.8": "/mn/stornext/d9/data/harshm/halpha_output/output_ray_mu08.hdf5"}
+M3D = {"MULTI3D mu=1": "/mn/stornext/d9/data/harshm/data/halpha_output/Multi-3D-H_6_level_populations/output_ray.hdf5",
+       "MULTI3D mu=0.8": "/mn/stornext/d9/data/harshm/data/halpha_output/output_ray_mu08.hdf5"}
 C = 299792458.0
 with h5py.File(ffno_path) as f:
     xi = f["x_index"][:]; yi = f["y_index"][:]; wf = f["wavelength_air_m"][:] * 1e9

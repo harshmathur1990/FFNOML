@@ -20,7 +20,7 @@ q = np.argsort(lr); lr, Ir = lr[q], Ir[q]
 with h5py.File(D + "falc_logm_z.h5") as f:
     ne0 = f["ne"][:, 0, 0]; hp = f["hydrogen_populations"][:, :, 0, 0]
 nhi0, np0 = hp[:-1].sum(0), hp[-1]
-b = open("/mn/stornext/d9/data/harshm/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
+b = open("/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
 _, nr, n = struct.unpack(">iii", b[:12]); g = np.frombuffer(b, ">f8", 3 * n, 12 + 16 * nr); zr, mr, tr = g[:n].copy(), g[n:2 * n].copy(), g[2 * n:3 * n].copy()
 zk = zr / 1e3
 def clean(ax):

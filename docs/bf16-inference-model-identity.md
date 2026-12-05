@@ -12,7 +12,7 @@ same populations as main in float32?
 ## Method
 
 The zaug checkpoints (H epoch 174, Ca epoch 240) were run on the paper's solving sets
-(`ffnoml_data/models/zaug/pipeline_predictions/3D_sim_predict_*.hdf5`) with each code, on the same GPUs with the same
+(`data/ffnoml/models/zaug/pipeline_predictions/3D_sim_predict_*.hdf5`) with each code, on the same GPUs with the same
 settings, and the written populations were compared bit for bit.
 
 - **FSDP prediction path** (`pipeline.py --fsdppredict`, the path that produced the paper's `output_3D_sim_s5_*`
@@ -57,6 +57,6 @@ For reference, main on eagle7 was also compared with the paper's Olivia files. T
 
 ## Files
 
-`ffnoml_data/analysis/model_identity_20261204/`:
+`data/ffnoml/analysis/model_identity_20261204/`:
 - `run_fsdp.sh`, `fsdp_compare_<atmosphere>_<atom>.json`: FSDP path; run directories and logs in `fsdp/`.
 - `run.sh`, `predict.py`, `compare.py`, `compare_nw012023_1050_<atom>.json`: batched path.

@@ -204,4 +204,4 @@ was cancelled before its first LM iteration when this workflow was clarified.
 The three touched Julia packages' full runners have now completed successfully. No Olivia job
 has been submitted; submission awaits the user's merge of the inversion branch.
 Access or execution there requires explicit approval recorded before access in
-`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/olivia_actions.md`, with each access logged.
+`/mn/stornext/d9/data/harshm/data/ffnoml/analysis/olivia_actions.md`, with each access logged.

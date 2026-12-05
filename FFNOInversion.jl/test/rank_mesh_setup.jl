@@ -4,7 +4,7 @@ using Test
 using FFNOInversion
 import WittBifrostEOS
 
-const RANK_MESH_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/hsemhs_data/cache/eos_table_fullz.h5")
+const RANK_MESH_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_fullz.h5")
 
 """CPU stand-in for the FFNO: ln p_l a fixed mix of the six mesh features and the height."""
 struct RankMeshPopulations <: AbstractPopulationModel end

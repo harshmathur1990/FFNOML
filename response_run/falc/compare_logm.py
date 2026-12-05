@@ -1,7 +1,7 @@
 # FALC on its column-mass axis (given nₑ and H) against RH: heights and profiles.
 import h5py, numpy as np, os, struct
 D = os.path.dirname(os.path.abspath(__file__)) + "/"
-rh = "/mn/stornext/d9/data/harshm/rh_falc/rhf1d/run_falc/"
+rh = "/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/run_falc/"
 b = open(rh + "geometry.out", "rb").read()
 _, nr, nd = struct.unpack(">iii", b[:12]); off = 12 + 16 * nr
 g = np.frombuffer(b, ">f8", 3 * nd, off); zrh, mrh, trh = g[:nd], g[nd:2 * nd], g[2 * nd:3 * nd]

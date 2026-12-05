@@ -20,7 +20,7 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True FFNOML_ACTIVE_ATOMS=$atom
 # Full fine-tuning does not fit eagle7 (T4) or eagle9 (MI100): one block's backward at 40x40x467 exceeds
 # 25 GB. Only the pointwise output head is trained here; FFNOML_TRAIN_ONLY="" would train everything.
 export FFNOML_TRAIN_ONLY=${FFNOML_TRAIN_ONLY-proj1,proj2}
-B=/mn/stornext/d9/data/harshm/bifrost_data
+B=/mn/stornext/d9/data/harshm/data/bifrost_data
 EVAL="nw012023/1120 nw012023/1050 nw012023/940 nw012023/915 en024048_hion/385 en024048_hion/386 en024048_hion/465
   en024048_hion/700 ch012012_hion/759 ch012012_hion/834 ch012012_hion/910 ch012012_hion/984 ch012006/795 ch012006/820
   ch012006/836 ch012006/849 qs006003_sap/689 qs006003_sap/900 qs006003_sap/1100 qs006003_sap/1297"

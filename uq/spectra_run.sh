@@ -2,7 +2,7 @@
 # CPU: line profiles (scripts/uq_synth.jl) for truth, production-equivalent and each fine-tuned branch, and
 # their errors (scripts/uq_spectral_errors.py) into uq/spectral_<ATOM>.csv. Usage: bash uq/spectra_run.sh ATOM
 cd /mn/stornext/d9/data/harshm/FFNOML
-atom=$1; B=/mn/stornext/d9/data/harshm/bifrost_data
+atom=$1; B=/mn/stornext/d9/data/harshm/data/bifrost_data
 [ -x /tmp/julia-1.12.3/bin/julia ] || cp -a /mn/stornext/astro/local/julia/julia-1.12.3 /tmp/
 J() { bash -lc "source ~/loadnvidia_mpi.sh >/dev/null 2>&1; cd $PWD; /tmp/julia-1.12.3/bin/julia --threads=32 $*"; }
 PY() { bash -c "source ~/loadnvidia.sh >/dev/null 2>&1; cd $PWD; ~/nvidiaenv/bin/python3.12 $*"; }

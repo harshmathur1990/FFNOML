@@ -13,13 +13,13 @@ atom_cfgs = [
     (
         name = "H",
         atom_file = "/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms/atom.h6_tiago2.yaml",
-        pops_file = "/mn/stornext/d9/data/harshm/bifrost_data/$(sim_name)/$(snap)/H/out_pop",
+        pops_file = "/mn/stornext/d9/data/harshm/data/bifrost_data/$(sim_name)/$(snap)/H/out_pop",
         nlevels = 6,
     ),
 ]
 
-mesh_file = "/mn/stornext/d9/data/harshm/bifrost_data/$(sim_name)/$(snap)/mesh"
-atmos_file = "/mn/stornext/d9/data/harshm/bifrost_data/$(sim_name)/$(snap)/atm3d"
+mesh_file = "/mn/stornext/d9/data/harshm/data/bifrost_data/$(sim_name)/$(snap)/mesh"
+atmos_file = "/mn/stornext/d9/data/harshm/data/bifrost_data/$(sim_name)/$(snap)/atm3d"
 pred_h5 = joinpath(@__DIR__, "training", "original_multi3d_dep_$(sim_name)_$(snap).h5")
 pred_key = "departure_coefficients"
 

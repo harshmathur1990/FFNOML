@@ -8,9 +8,9 @@
 mode = "inversion"
 
 [inputs]
-observation_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/data/observations_ha_ca8542.h5"
+observation_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/data/observations_ha_ca8542.h5"
 # FALC (v = 0) with vturb = 1 km/s on every column, as the FALC tests: can the inversion steer from FALC to the MULTI3D profiles
-initial_atmosphere_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/data/initial_atmosphere_falc_vturb1km.h5"
+initial_atmosphere_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/data/initial_atmosphere_falc_vturb1km.h5"
 time_index = 1
 
 [outputs]
@@ -35,9 +35,9 @@ vturb = "vturb"
 backend = "HSEMHS"
 model = "column_hse"
 gravity_m_s2 = 274.0
-# LTE EOS (Wittmann), table hsemhs_data/cache/eos_table_fullz.h5
+# LTE EOS (Wittmann), table data/hsemhs/cache/eos_table_fullz.h5
 eos_model = "lte"
-eos_table_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21/inputs/eos_table_fullz.h5"
+eos_table_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21/inputs/eos_table_fullz.h5"
 on_nonconvergence = "reject_trial"
 
 [equilibrium.column_ltau]

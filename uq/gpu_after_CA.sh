@@ -5,7 +5,7 @@ source ~/loadnvidia.sh >/dev/null 2>&1
 cd /mn/stornext/d9/data/harshm/FFNOML
 while ! grep -q "CA all done" uq/mc/queue_CA.log; do sleep 60; done
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=1,2,3,4,5
-PY=~/nvidiaenv/bin/python3.12; TR=~/nvidiaenv/bin/torchrun; B=/mn/stornext/d9/data/harshm/bifrost_data
+PY=~/nvidiaenv/bin/python3.12; TR=~/nvidiaenv/bin/torchrun; B=/mn/stornext/d9/data/harshm/data/bifrost_data
 mkdir -p uq/context uq/tilecheck
 pred() {  # name cs out extra...
   local name=$1 cs=$2 out=$3; shift 3

@@ -3,7 +3,7 @@
 source ~/loadnvidia.sh >/dev/null 2>&1
 cd /mn/stornext/d9/data/harshm/FFNOML
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=1,2,3,4,5
-B=/mn/stornext/d9/data/harshm/bifrost_data
+B=/mn/stornext/d9/data/harshm/data/bifrost_data
 for snap in 915 1120; do
   for zr in "-0.97 7.98" "0.0 20" "-0.97 4.0"; do
     set -- $zr; out=uq/context/nw012023_${snap}_H_z${1}_${2}.h5
