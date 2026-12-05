@@ -26,19 +26,20 @@ cp -R "$repo/examples/inversion_run/." "$run/"
 Replace `/path/to/initial_atmosphere.h5` with your atmosphere. An IRIS/MURaM FITS or MULTI3D atmosphere needs no file here (step 3).
 
 ```bash
-assets=$repo/response_run/inputs
-models=$repo/training_FFNO3D_zscale_expand_lognlte
+data=/mn/stornext/d9/data/harshm
+zaug=$data/ffnoml_data/models/zaug                                   # the model: zaug H and Ca II
+atoms=$zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms
 ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
-ln -s "$assets/kurucz_6302.list" "$run/inputs/kurucz_6302.list"
-ln -s "$assets/atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
-ln -s "$assets/atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
+ln -s $data/ffnoml_data/reference/ffnoinversion_shared/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s "$atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
+ln -s "$atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
-ln -s /mn/stornext/d9/data/harshm/MHS/HSEMHS/cache/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
-ln -s "$models/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
-ln -s "$models/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
+ln -s $data/hsemhs_data/cache/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
+ln -s "$zaug/H/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
+ln -s "$zaug/CA/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
 ```
 
-The factory needs both checkpoints and both atoms, even for a spectrum with only one of the species.
+The factory needs both checkpoints and both atoms, even for a spectrum with only one of the species. The template `model_factory.jl` passes each species to its network (`factory_kwargs`, `atoms`); a factory copied from an older run folder may not, and then builds the Ca II network with H's level data without any error.
 
 Build the Wittmann EOS library once for the run:
 
@@ -145,7 +146,7 @@ A successful run writes:
 3. Replace `forward.toml` by `inversion_lm.toml` in the run command above; retain `[parallel] enabled = false` for a direct single-process launch. The same model factory and batched launcher support derivatives. Use `method = "lbfgs"` for L-BFGS; its line-search and preconditioner options are separate from LM's CG and damping options.
 4. Confirm the EOS table metadata is LTE, load the compiler environment, and set `CXX=g++` for the native derivative library built on the executing CPU. Analytic LM currently excludes production Kurucz LTE opacity kernels and adaptive meshes. Krylov additionally excludes native-z and MHS equilibrium tangents; do not switch `inversion_z.toml` to Krylov LM.
 
-For CPU MPI on **Hyades2–21** and the batched GPU service on **Eagle7**, enable `[parallel]` and follow the [complete launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). It explains SSH/shared paths, ranks, threads, the service port and scratch checkpoints. The same remote service can support other allocated CPU hosts through `ffno_batched_service_ssh.sh`; the convenience Julia launcher itself validates Hyades/Eagle7 host names. Follow your site's allocation rules.
+For CPU MPI on **Hyades2–21** and the batched GPU service on **Eagle7**, enable `[parallel]` and follow [start_here_hyades_eagle.md](start_here_hyades_eagle.md) (step by step, forward and inversion) and the [complete launch guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). It explains SSH/shared paths, ranks, threads, the service port and scratch checkpoints. The same remote service can support other allocated CPU hosts through `ffno_batched_service_ssh.sh`; the convenience Julia launcher itself validates Hyades/Eagle7 host names. Follow your site's allocation rules.
 
 LM applies the full spatially coupled Jacobian through `Jv` and `Jᵀw`, without finite differences or independent column fits. Dense LM is for tiny validation problems. Inspect `LM ... data=... regularization=... total=...`, `accepted`, damping and inner CG residuals, plus the timing and memory lines already printed in the run/service logs. Reaching a CG or outer iteration limit is not convergence. Checkpoints can resume with the same solver/backend using `resume = "if_present"` and can be finalized with `invert.jl CONFIG FACTORY --finish`; switching solvers requires a fresh checkpoint.
 

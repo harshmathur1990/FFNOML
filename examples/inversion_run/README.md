@@ -42,9 +42,10 @@ ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
 ln -s /permanent/models/3D_sim_train_H.pt "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
 ln -s /permanent/models/3D_sim_train_CA.pt "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
 ln -s /permanent/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s /permanent/inputs/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
 
-cd "$run"
-bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh"
+FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/inversion.toml" \
+  bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh"
 ```
 
 Before calling `sbatch`, the submission helper prints the selected mode,
