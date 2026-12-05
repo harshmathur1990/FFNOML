@@ -5,6 +5,7 @@ import argparse
 import faulthandler
 import os
 from pathlib import Path
+import resource
 import socket
 import sys
 import tomllib
@@ -16,7 +17,7 @@ import torch.distributed as dist
 
 from distributed_inference import partition_range
 from ffno_fsdp_diagnostics import RankDiagnostics
-from ffno_fsdp_runtime import DistributedFSDPBackend
+from ffno_fsdp_runtime import DistributedFSDPBackend, service_device_type
 
 
 PROTOCOL_VERSION = 2
@@ -141,12 +142,19 @@ def build_backends(configuration, diagnostics):
 
 
 def _service_device(local_rank):
-    return torch.device("cuda", local_rank)
+    return torch.device("cpu") if service_device_type() == "cpu" else torch.device("cuda", local_rank)
 
 
 def _memory_entry(device, peak_allocated):
-    """This rank's GPU memory for a MEMORY reply: (host, local rank, peak allocated, reserved, total), in bytes."""
+    """This rank's GPU memory for a MEMORY reply: (host, local rank, peak allocated, reserved, total), in bytes. On
+    CPU ranks: the process's peak and current resident memory and the host's RAM."""
     local_rank = int(os.environ.get("LOCAL_RANK", dist.get_rank()))
+    if device.type == "cpu" and service_device_type() == "cpu":
+        page = os.sysconf("SC_PAGE_SIZE")
+        with open("/proc/self/statm") as statm:
+            resident = int(statm.read().split()[1]) * page
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        return (socket.gethostname(), local_rank, peak, resident, os.sysconf("SC_PHYS_PAGES") * page)
     if device.type != "cuda" or not torch.cuda.is_initialized():
         return (socket.gethostname(), local_rank, 0, 0, 0)
     _, total = torch.cuda.mem_get_info(device)
@@ -360,16 +368,20 @@ def main():
         model["checkpoint_path"] = str(Path(model["checkpoint_path"]).resolve())
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    torch.cuda.set_device(local_rank)
-    try:
-        dist.init_process_group(
-            "nccl", device_id=torch.device("cuda", local_rank)
-        )
-    except TypeError:
-        dist.init_process_group("nccl")
+    if service_device_type() == "cpu":
+        # CPU ranks (scripts/ffno_fsdp_service_hyades.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
+        dist.init_process_group("gloo")
+    else:
+        torch.cuda.set_device(local_rank)
+        try:
+            dist.init_process_group(
+                "nccl", device_id=torch.device("cuda", local_rank)
+            )
+        except TypeError:
+            dist.init_process_group("nccl")
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)
     diagnostics.enable_core_dumps()
-    diagnostics.record_versions(torch.device("cuda", local_rank))
+    diagnostics.record_versions(_service_device(local_rank))
     traceback_file = diagnostics.stream if diagnostics.enabled else sys.stderr
     faulthandler.enable(file=traceback_file, all_threads=True)
     # Periodic dumps are opt-in. The watchdog thread walks other threads'

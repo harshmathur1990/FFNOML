@@ -47,6 +47,20 @@ LOG10_POPULATION_LIMIT = 37.0
 PRECISIONS = {"float32": None, "bf16": torch.bfloat16}
 
 
+def service_device_type():
+    """FFNO_FSDP_DEVICE: "cuda" (the default, one GPU per rank, NCCL) or "cpu" (ranks on CPU hosts over gloo, e.g. hyades,
+    whose RAM holds the slabs of a cube too large for the GPU hosts)."""
+    kind = os.environ.get("FFNO_FSDP_DEVICE", "cuda")
+    if kind not in ("cuda", "cpu"):
+        raise ValueError(f"FFNO_FSDP_DEVICE must be cuda or cpu, got {kind!r}")
+    return kind
+
+
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
 def check_precision(precision, devices):
     """A known precision, and bf16 only on GPUs that compute in bfloat16 natively: one that only emulates it (a T4,
     compute capability 7.5) is refused. CPUs are not checked."""
@@ -121,11 +135,14 @@ class DistributedFSDPBackend:
         self.world_size = dist.get_world_size()
         if require_multi_gpu and self.world_size < 2:
             raise RuntimeError("FSDP FFNO inversion requires at least two GPU processes")
-        if not torch.cuda.is_available():
-            raise RuntimeError("FSDP FFNO inversion requires CUDA")
         self.local_rank = int(os.environ.get("LOCAL_RANK", self.rank))
-        torch.cuda.set_device(self.local_rank)
-        self.device = torch.device("cuda", self.local_rank)
+        if service_device_type() == "cpu":
+            self.device = torch.device("cpu")
+        else:
+            if not torch.cuda.is_available():
+                raise RuntimeError("FSDP FFNO inversion requires CUDA (or FFNO_FSDP_DEVICE=cpu)")
+            torch.cuda.set_device(self.local_rank)
+            self.device = torch.device("cuda", self.local_rank)
         check_precision(precision, [self.device])
 
         self.checkpoint_path = str(Path(checkpoint_path).resolve())
@@ -214,15 +231,21 @@ class DistributedFSDPBackend:
                 else {FFNOBlock3dBalanced}
             ),
         )
-        self.model = FSDP(
-            raw_model,
-            auto_wrap_policy=auto_wrap_policy,
-            device_id=self.device,
-            sharding_strategy=ShardingStrategy.FULL_SHARD,
-            use_orig_params=True,
-            limit_all_gathers=True,
-            sync_module_states=True,
-        )
+        if self.device.type == "cpu":
+            # On CPU hosts every rank keeps the whole model (a few MB next to the slabs): rank 0's weights are broadcast.
+            for tensor in raw_model.state_dict().values():
+                dist.broadcast(tensor, 0)
+            self.model = raw_model
+        else:
+            self.model = FSDP(
+                raw_model,
+                auto_wrap_policy=auto_wrap_policy,
+                device_id=self.device,
+                sharding_strategy=ShardingStrategy.FULL_SHARD,
+                use_orig_params=True,
+                limit_all_gathers=True,
+                sync_module_states=True,
+            )
         self.model.eval()
         self.diagnostics = diagnostics
         self.hook_handles = (
@@ -263,7 +286,7 @@ class DistributedFSDPBackend:
             "device": str(self.device),
             "world_size": self.world_size,
             "fsdp_enabled": isinstance(self.model, FSDP),
-            "sharding_strategy": str(self.model.sharding_strategy),
+            "sharding_strategy": str(self.model.sharding_strategy) if isinstance(self.model, FSDP) else "replicated",
             "full_parameter_count": self.full_parameter_count,
             "local_parameter_count": self.local_parameter_count,
             "output_representation": "linear_population_m3",
@@ -332,7 +355,7 @@ class DistributedFSDPBackend:
             raise RuntimeError(
                 "FSDP FFNO returned non-positive or non-finite populations"
             )
-        torch.cuda.synchronize(self.device)
+        synchronize(self.device)
         self.call_count += 1
         return self._canonical_populations(populations)
 
@@ -375,7 +398,7 @@ class DistributedFSDPBackend:
             or not torch.isfinite(z_gradient).all()
         ):
             raise RuntimeError("FSDP FFNO VJP returned NaN or Inf")
-        torch.cuda.synchronize(self.device)
+        synchronize(self.device)
         feature_gradient = feature_gradient[0].float().detach().cpu().numpy()
         z_gradient = z_gradient[0].float().detach().cpu().numpy()
         self.model.zero_grad(set_to_none=True)
@@ -405,6 +428,6 @@ class DistributedFSDPBackend:
             raise RuntimeError("FSDP FFNO JVP produced no population tangent")
         if not torch.isfinite(population_tangent).all():
             raise RuntimeError("FSDP FFNO JVP returned NaN or Inf")
-        torch.cuda.synchronize(self.device)
+        synchronize(self.device)
         self.call_count += 1
         return self._canonical_populations(population_tangent)

@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
@@ -48,9 +50,16 @@ FREE_MEMORY_BYTES = None
 
 def free_device_memory(device):
     """Bytes the caching allocator can still hand out on device (free memory plus its own unused cache); None, no
-    limit, off the GPU."""
+    limit, off the GPU, except on the CPU ranks of the FFNO service (FFNO_FSDP_DEVICE=cpu): this rank's share of the
+    host's available memory, at most FFNO_FSDP_CPU_MEMORY_GB when that is set."""
     if FREE_MEMORY_BYTES is not None:
         return FREE_MEMORY_BYTES
+    if device.type == "cpu" and os.environ.get("FFNO_FSDP_DEVICE") == "cpu":
+        with open("/proc/meminfo") as meminfo:
+            available = next(int(line.split()[1]) * 1024 for line in meminfo if line.startswith("MemAvailable:"))
+        share = available // int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+        cap = os.environ.get("FFNO_FSDP_CPU_MEMORY_GB")
+        return share if cap is None else min(share, int(float(cap) * 2**30))
     if device.type != "cuda":
         return None
     free, _ = torch.cuda.mem_get_info(device)
@@ -138,6 +147,42 @@ def _empty_dist_tensor(shape, *, device, dtype):
     return tensor, _as_dist_tensor(tensor)
 
 
+def _p2p_exchange(inputs, outputs):
+    """Send inputs[r] to rank r and receive outputs[r] from it, point to point."""
+    rank = get_rank()
+    operations = []
+    for peer, (send, receive) in enumerate(zip(inputs, outputs)):
+        if peer == rank:
+            receive.copy_(send)
+        else:
+            operations += [dist.P2POp(dist.isend, send, peer), dist.P2POp(dist.irecv, receive, peer)]
+    if operations:
+        for request in dist.batch_isend_irecv(operations):
+            request.wait()
+
+
+class _P2PAllToAll(torch.autograd.Function):
+    """all_to_all for gloo (the CPU service ranks), whose own all_to_all needs pieces of equal size and the slabs are
+    not; its backward is the reverse exchange."""
+
+    @staticmethod
+    def forward(ctx, output_shapes, *inputs):
+        ctx.input_shapes = [value.shape for value in inputs]
+        ctx.output_shapes = list(output_shapes)
+        outputs = [torch.empty(shape, device=inputs[0].device, dtype=inputs[0].dtype) for shape in output_shapes]
+        _p2p_exchange([value.contiguous() for value in inputs], outputs)
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        reference = next(g for g in grads if g is not None)
+        grads = [torch.zeros(o, dtype=reference.dtype, device=reference.device) if g is None else g.contiguous()
+                 for g, o in zip(grads, ctx.output_shapes)]
+        grad_inputs = [torch.empty(shape, device=reference.device, dtype=reference.dtype) for shape in ctx.input_shapes]
+        _p2p_exchange(grads, grad_inputs)
+        return (None, *grad_inputs)
+
+
 def _all_to_all_tensor_list(input_list, output_shapes, concat_dim=None):
     if not is_dist():
         return input_list[0] if concat_dim is not None else [input_list[0]]
@@ -177,7 +222,10 @@ def _all_to_all_tensor_list(input_list, output_shapes, concat_dim=None):
             device=reference.device,
             dtype=reference.real.dtype if is_complex else reference.dtype,
         ))
-    received = list(dist_nn.all_to_all(output_dist, input_dist))
+    if dist.get_backend() == "gloo":
+        received = list(_P2PAllToAll.apply([value.shape for value in output_dist], *input_dist))
+    else:
+        received = list(dist_nn.all_to_all(output_dist, input_dist))
     output_list = (
         [torch.view_as_complex(value) for value in received]
         if is_complex

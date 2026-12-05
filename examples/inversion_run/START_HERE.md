@@ -262,7 +262,7 @@ Set `atmos_model_format = "multi3d"` and `atmos_directory` (the snapshot directo
 On machines like eagle7, a cube such as 504 × 504 doesn't fit in GPU memory through the default service. The [batched service](../../FFNOInversion.jl/README.md#batched-forward-service-small-gpus) runs the same full-domain prediction from host RAM, more slowly, and supports analytic JVP/VJP for inversions. Reverse mode needs additional host memory; see the
 [Hyades/Eagle7 LM guide](../../FFNOInversion.jl/docs/hyades-batched-lm.md). Its result, as an FSDP run's, does not depend on the number of GPUs.
 
-To run it, follow [start_here_hyades_eagle.md](start_here_hyades_eagle.md) for MPI ranks on hyades CPU nodes with the service on an eagle GPU host, [start_here_eagle7.md](start_here_eagle7.md), [start_here_general_hpc.md](start_here_general_hpc.md) for any HPC with GPUs, or [start_here_local_cluster_gpu.md](start_here_local_cluster_gpu.md) for a GPU host without a scheduler. The template `model_factory.jl` uses the launcher named by `FFNO_FSDP_LAUNCHER`, and the Slurm FSDP service when it is unset.
+To run it, follow [start_here_hyades_eagle.md](start_here_hyades_eagle.md) for MPI ranks on hyades CPU nodes with the service on an eagle GPU host or on other hyades nodes, [start_here_eagle7.md](start_here_eagle7.md), [start_here_general_hpc.md](start_here_general_hpc.md) for any HPC with GPUs, or [start_here_local_cluster_gpu.md](start_here_local_cluster_gpu.md) for a GPU host without a scheduler. The template `model_factory.jl` uses the launcher named by `FFNO_FSDP_LAUNCHER`, and the Slurm FSDP service when it is unset.
 
 ## If the GPU service crashes
 
