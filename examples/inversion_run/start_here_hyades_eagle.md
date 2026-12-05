@@ -1,8 +1,9 @@
-# Quick start on hyades + eagle: CPU ranks on hyades nodes, the FFNO service on an eagle GPU host
+# Quick start on hyades + eagle: CPU ranks on hyades nodes, the FFNO service on an eagle GPU host or on hyades
 
 This guide runs a forward synthesis (and, at the end, an inversion) with the Julia MPI ranks on several **hyades** CPU
 nodes and the batched FFNO service on one **eagle** GPU host (eagle7 or eagle8: NVIDIA T4s; eagle9: AMD MI100s). No
-Slurm and no Olivia are needed.
+Slurm and no Olivia are needed. When the cube's hidden fields do not fit in the eagle host's RAM, or no GPUs are free,
+the FFNO service can run on the CPUs of other hyades nodes instead ([section 7](#7-the-ffno-service-on-hyades-cpu-nodes)).
 
 - **hyades** (hyades2–21, CPU only, InfiniBand): the atmosphere, the equilibrium, the synthesis and, in an inversion,
   the residuals and solver, split over MPI ranks.
@@ -125,7 +126,8 @@ ssh eagle7 'nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=cs
 The service keeps whole-cube hidden fields in host RAM. One field is `96 × depth × nx × ny × 4` bytes (width 96,
 float32), and a prediction holds about four at its peak. Measured on eagle7 with 4 T4s, 480 × 480 × 1116 (mesh off):
 one field 99 GB, service peak 390 GB of eagle7's 502 GB, 46 min (Ca) and 41 min (H). A cube whose peak exceeds the
-host's available RAM cannot run there; reduce it (a crop, a stride, or the population mesh on). bf16 needs native
+host's available RAM cannot run there: run the service on hyades nodes ([section 7](#7-the-ffno-service-on-hyades-cpu-nodes)),
+or reduce the cube (a crop, a stride, or the population mesh on). bf16 needs native
 bfloat16 GPUs (`FFNO_BATCHED_PRECISION=bf16` on eagle9's MI100s; refused on T4s).
 
 ## 5. Write the run script and start it
@@ -195,6 +197,36 @@ A successful run writes `outputs/synthesis*.h5` (`intensity`, `wavelength_m`, `n
 `outputs/forward_atmosphere*.h5` (the atmosphere with `populations/H` and `populations/CA`), the names given in
 `[outputs]`. [START_HERE.md, section 5](START_HERE.md#5-check-the-result-later-switch-to-inversion) describes both files.
 
+## 7. The FFNO service on hyades CPU nodes
+
+With `FFNO_FSDP_CPU_HOSTS` set, `run_hyades_batched_lm.jl` runs the FFNO service (prediction, JVP and VJP) on the CPUs of
+those hyades nodes instead of an eagle host. The cube is split into x slabs over the service ranks, so the hidden
+fields are spread over the RAM of all of them; the exchanges between ranks go over InfiniBand (gloo on `ibp65s0`). Its
+populations agree with the eagle GPU service to 9e-7 dex (median) and 2.7e-4 dex (maximum).
+
+- **Hosts:** at least two, from hyades2–21, all with `ibp65s0`, and not the ones in `FFNO_CPU_HOSTS` (the Julia ranks).
+  Service rank 0 runs on the first; Julia rank 0 connects to it.
+- **Ranks:** `FFNO_FSDP_NPROC_PER_NODE` per host (default 8, one per NUMA domain: `numactl --hardware` shows the count).
+  Each is bound to its domain and takes its physical cores as threads (`FFNO_FSDP_CPU_THREADS` overrides).
+- **Python:** `~/nvidiaenv/bin/python` (torch with gloo) with `LD_LIBRARY_PATH=$HOME/packages/usr/lib64`, the defaults;
+  `FFNO_FSDP_PYTHON` and `FFNO_FSDP_REMOTE_SETUP` override them. No GPU is used.
+- **Memory:** the service holds about twelve hidden fields (section 4) in all, spread over its hosts. 480 × 480 × 1116
+  (99 GB per field) took 1.2 TB: 280–330 GB on each of four nodes. Choose hosts whose available RAM together is well
+  above `12 × field`; a host that runs out kills the run. `FFNO_FSDP_CPU_MEMORY_GB` (smaller passes) does not lower this.
+
+In `run.sh` (section 5) replace the four service lines (`FFNO_FSDP_SERVICE_HOST` through `FFNO_BATCHED_MODE`) by:
+
+```bash
+# the service: the hyades hosts that hold it (not those of FFNO_CPU_HOSTS), and a free port
+export FFNO_FSDP_CPU_HOSTS=hyades3,hyades5,hyades13,hyades14 FFNO_FSDP_NPROC_PER_NODE=8
+export FFNO_FSDP_SERVICE_PORT=29998
+```
+
+and use more Julia ranks per host, since the service hosts are separate: the run below had
+`FFNO_CPU_HOSTS=hyades2:16`. The service log is `diagnostics/ffno-fsdp-service-*.log` as before, with one line per
+host from `torchrun`. If the run is killed, check that no ranks are left on the service hosts:
+`ssh hyades3 'pgrep -u $USER -af ffno_fsdp_service'`.
+
 ## Switch to inversion
 
 Use `inversion_lm.toml` (analytic LM) or `inversion.toml` (L-BFGS) instead of `forward_z.toml`, with
@@ -217,10 +249,14 @@ settings.
 | The service is killed (out of memory) | The cube's hidden fields exceed the eagle host's RAM (section 4). |
 | `libpython3.12.so.1.0: cannot open shared object file` | The Python env was started without `~/loadnvidia.sh` (`FFNO_FSDP_REMOTE_SETUP`). |
 | GPUs stay busy after a killed run | `ssh eagle7 'pgrep -u $USER -af ffno_batched_service'` and stop that PID. |
+| `no ibp65s0 address on hyadesN` | The first host of `FFNO_FSDP_CPU_HOSTS` has no InfiniBand (hyades4); put another first. |
+| `the CPU service needs at least two hosts` | `FFNO_FSDP_CPU_HOSTS` lists one host; list two or more. |
+| A service rank is killed (out of memory) | The hidden fields exceed the service hosts' RAM (section 7); add hosts. |
 
 ## What has been run this way
 
 | Run | Layout | Result |
 | --- | --- | --- |
 | Bifrost sw072050/70 at stride 3 (MULTI3D input, 480 × 480 × 1116, mesh off), Hα and Ca II 8542 at 2 × 1601 wavelengths, 4 December 2026 | 68 ranks × 8 threads on hyades2, 3, 5 (16 each) and hyades7, 10, 11, 14, 15 (4 each); eagle7, 4 T4s | prediction 46 min (Ca) + 41 min (H), synthesis 10 min; spectra finite, populations finite and positive |
+| The same cube and wavelengths, the FFNO service on hyades CPUs, 5 December 2026 | 16 ranks × 8 threads on hyades2; service: 4 × 8 ranks on hyades3, 5, 13, 14 | prediction 14 min (Ca) + 11 min (H), synthesis 24 min; service 1.2 TB in all; populations as the eagle7 run's |
 | Joint H/Ca LM, 21 × 21 crop | 8 ranks × 16 threads on hyades21; 2 T4s | one accepted step ([report](../../FFNOInversion.jl/docs/reports/matrix-free-lm-validation-2026-11-30.md)) |
