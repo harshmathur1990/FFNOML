@@ -21,7 +21,7 @@ using Test
     @test occursin("require_multi_gpu",fsdp_source)
     @test occursin("FULL_SHARD_H_SLAB",service_source)
     @test occursin("PROTOCOL_VERSION = 2",service_source)
-    @test occursin("dist.new_group(backend=\"gloo\")",service_source)
+    @test occursin("dist.new_group(backend=\"gloo\", timeout=COMMAND_TIMEOUT)",service_source)
     @test occursin("group=command_group",service_source)
 
     gloo_probe=read(joinpath(package_root,"test","olivia_gloo_control_probe.py"),String)

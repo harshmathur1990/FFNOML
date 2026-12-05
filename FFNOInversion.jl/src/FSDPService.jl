@@ -289,7 +289,13 @@ function log_memory(context,populations)
     entries=context.enabled ? (_assert_mpi_thread(context); MPI.gather(entry,context.comm;root=context.root)) : [entry]
     isroot(context) || return nothing
     service=population_service(populations)
-    gpus=service===nothing ? NamedTuple[] : gpu_memory(service)
+    # a report only: a service that cannot answer must not cost the run (a forward run lost its finished synthesis that way)
+    gpus=service===nothing ? NamedTuple[] : try
+        gpu_memory(service)
+    catch failure
+        @warn "FSDP service memory report unavailable" exception=failure
+        NamedTuple[]
+    end
     gb(x)=round(x;digits=1); list(v)="["*join(gb.(v),", ")*"]"
     for host in sort!(unique(vcat([e.host for e in entries],[g.host for g in gpus])))
         ranks=filter(e->e.host==host,entries); line="memory node=$host"
