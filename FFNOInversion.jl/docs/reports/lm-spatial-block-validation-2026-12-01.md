@@ -74,7 +74,7 @@ Two probes still give a low-rank stochastic estimate; physical effectiveness mus
 be measured using identical atmospheric, spectral and solver settings.
 
 Validation logs and benchmark CSV:
-`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/lm_spatial_validation_20261201/`.
+`/mn/stornext/d9/data/harshm/data/ffnoml/analysis/lm_spatial_validation_20261201/`.
 
 ## Default changed to `[7,7,7]` — 2 December 2026
 
@@ -105,7 +105,7 @@ Checks on the final `[7,7,7]` source, Hyades20/21 with the settings above:
   runs agree (Krylov objective `2.0293714983554828e-5`, unchanged). This fixture has
   8 controls, so every shape forms one block; it checks parity, not tiling.
 
-Logs: `/mn/stornext/d9/data/harshm/ffnoml_data/analysis/lm_spatial_777_regression_20261202/`.
+Logs: `/mn/stornext/d9/data/harshm/data/ffnoml/analysis/lm_spatial_777_regression_20261202/`.
 
 ## Deployment boundary
 

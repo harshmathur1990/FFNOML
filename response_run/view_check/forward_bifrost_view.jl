@@ -11,7 +11,7 @@
 using FFNOInversion, HDF5, Printf
 import Muspel
 const F=FFNOInversion
-const BIFROST="/mn/stornext/d9/data/harshm/halpha_output/BIFROST_en024048_hion_0_504_0_504.nc"
+const BIFROST="/mn/stornext/d9/data/harshm/data/halpha_output/BIFROST_en024048_hion_0_504_0_504.nc"
 
 config_path,models,stride_s,mu_s,azimuth_s,out=ARGS
 stride=parse(Int,stride_s); mu=parse(Float64,mu_s); azimuth=parse(Float64,azimuth_s)

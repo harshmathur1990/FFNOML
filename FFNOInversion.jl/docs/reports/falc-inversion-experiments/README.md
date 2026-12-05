@@ -9,7 +9,7 @@ stated otherwise: 10 nodes per variable at log τ₅₀₀ = −8, −7, −6, �
 and all vertical regularization terms `[4, 1, 3, 0, 0, 0, 1]`.
 
 The same report as a page: `falc_report.html`.
-Figures and `metrics.json` come from `report_falc.py`, run in `ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv`.
+Figures and `metrics.json` come from `report_falc.py`, run in `data/ffnoml/models/zaug/ffnoinversion/falc_halpha_inv`.
 
 ## Short answer
 

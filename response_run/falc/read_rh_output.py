@@ -1,8 +1,8 @@
 # RH (rhf1d, solveray) on FALC_82: H and Ca II NLTE, no field, Fe I 656.92 and Si I 853.62 nm as Kurucz lines, on our wave grid.
-# Reads its XDR outputs (run directory rh_falc/rhf1d/run_falc) into response_run/falc/falc_rh.h5.
+# Reads its XDR outputs (run directory data/rh_falc/rhf1d/run_falc) into response_run/falc/falc_rh.h5.
 # usage: read_rh_output.py [RUN_DIRECTORY [OUTPUT_NAME]]
 import struct, h5py, numpy as np, os, sys
-R = sys.argv[1].rstrip("/") + "/" if len(sys.argv) > 1 else "/mn/stornext/d9/data/harshm/rh_falc/rhf1d/run_falc/"
+R = sys.argv[1].rstrip("/") + "/" if len(sys.argv) > 1 else "/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/run_falc/"
 out = sys.argv[2] if len(sys.argv) > 2 else "falc_rh.h5"
 here = os.path.dirname(os.path.abspath(__file__))
 class X:

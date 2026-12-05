@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML/scripts"); sys.path.insert(0, "/mn/stornext/d9/data/harshm/FFNOML")
 from uq_error_atlas import load_truth
-B = "/mn/stornext/d9/data/harshm/bifrost_data"
+B = "/mn/stornext/d9/data/harshm/data/bifrost_data"
 bands = [(-1.0, 0.0), (0.0, 0.3), (0.3, 1.0), (1.0, 2.0), (2.0, 4.0), (4.0, 8.0), (8.0, 14.3)]
 crops = {"full": None, "-0.97..7.98": ("-0.97", "7.98"), "0..top": ("0.0", "20"), "-0.97..4": ("-0.97", "4.0")}
 for snap in sys.argv[1:]:

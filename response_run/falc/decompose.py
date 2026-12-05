@@ -1,6 +1,6 @@
 # Where the FALC differences from RH come from: RH's abundances in rho, its chi500 against ours, and the turbulent pressure in g m.
 import h5py, numpy as np, struct
-rh = "/mn/stornext/d9/data/harshm/rh_falc/"; b = open(rh + "rhf1d/run_falc/geometry.out", "rb").read()
+rh = "/mn/stornext/d9/data/harshm/data/rh_falc/"; b = open(rh + "rhf1d/run_falc/geometry.out", "rb").read()
 _, nr, n = struct.unpack(">iii", b[:12]); g = np.frombuffer(b, ">f8", 3 * n, 12 + 16 * nr); zr, mr, tr = g[:n].copy(), g[n:2 * n].copy(), g[2 * n:3 * n].copy()
 W = dict(H=1.008, HE=4.003, C=12.011, N=14.007, O=15.999, NE=20.179, NA=22.99, MG=24.305, AL=26.982, SI=28.086, P=30.974, S=32.06, CL=35.453, AR=39.948, K=39.102, CA=40.08, CR=51.996, MN=54.938, FE=55.847, NI=58.71)
 ab = [l.split() for l in open(rh + "Atoms/abundance.input") if l.strip() and not l.startswith("#")]

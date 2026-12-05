@@ -12,4 +12,4 @@ final_scaled_controls = [9.815015886211624, 9.29875164828775, 8.053947929487721,
 factory_sha256 = "01053fedec56542b5d120d814e76911a73f8a382dc15213c6ff34b63f9e7aed0"
 config = "/mn/stornext/d9/data/harshm/FFNOML/FFNOInversion.jl/benchmarks/configs/bifrost_crop21_matrix_free_lm.toml"
 config_sha256 = "91ed6009bfe04fea178cb46e5533059e249375b30114d479dafd6973d09b21bd"
-factory = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21/model_factory.jl"
+factory = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21/model_factory.jl"

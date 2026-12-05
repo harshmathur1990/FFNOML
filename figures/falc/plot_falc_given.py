@@ -15,7 +15,7 @@ def field(n, k):
 with h5py.File(D + "falc_rh_air.h5") as f:
     lr = f["wavelength_air_nm"][:]; Ir = f["intensity"][:] * 1e8
 q = np.argsort(lr); lr, Ir = lr[q], Ir[q]
-b = open("/mn/stornext/d9/data/harshm/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
+b = open("/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
 _, nr, n = struct.unpack(">iii", b[:12]); g = np.frombuffer(b, ">f8", 3 * n, 12 + 16 * nr); zr, mr, tr = g[:n].copy(), g[n:2 * n].copy(), g[2 * n:3 * n].copy()
 def clean(ax):
     ax.grid(alpha=0.25, lw=0.5)

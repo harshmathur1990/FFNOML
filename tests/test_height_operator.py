@@ -25,7 +25,7 @@ OPERATOR = dict(z_reference_length=40.0, z_min_wavelength=0.3, z_feature_wavelen
 # the head's T, ne and rho on solar scales; the outputs stay normalised to themselves (mean 0, std 1)
 MEAN_X = np.array([3.8, 0.0, 0.0, 0.0, 16.0, -7.0], np.float32)
 STD_X = np.array([0.4, 5.0, 5.0, 5.0, 2.0, 2.5], np.float32)
-FINAL = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug"
+FINAL = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug"
 
 
 def model_of(**overrides):

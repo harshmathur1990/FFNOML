@@ -18,7 +18,7 @@ import torch  # noqa: E402
 
 CHECKPOINT = os.environ.get(
     "FFNOML_TEST_H_CHECKPOINT",
-    "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/H/3D_sim_train_H.pt",
+    "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/H/3D_sim_train_H.pt",
 )
 LEVELS = tuple(f"H level {i}" for i in range(1, 7))
 

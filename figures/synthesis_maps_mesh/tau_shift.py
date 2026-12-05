@@ -1,7 +1,7 @@
 # Is the photospheric T mismatch a shift of the log tau scale? Per pixel, the shift d (dex) that best maps the input
 # T(log tau) onto Bifrost's T at MULTI3D log tau + d over log tau500 in [-2, 0.5].
 import numpy as np, h5py
-B="/mn/stornext/d9/data/harshm/bifrost_data/en024048_hion/385/"; nx=ny=252; D=467; n=nx*ny*D
+B="/mn/stornext/d9/data/harshm/data/bifrost_data/en024048_hion/385/"; nx=ny=252; D=467; n=nx*ny*D
 TB=np.asarray(np.memmap(B+"atm3d",dtype="<f4",mode="r",shape=(nx,ny,D),order="F",offset=4*n))
 lt=np.log10(np.maximum(np.asarray(np.memmap(B+"H/tau500",dtype="<f4",mode="r",shape=(nx,ny,D),order="F")),1e-30))
 f=h5py.File("outputs/forward_atmosphere.h5"); L=f["logtau_500"][:]

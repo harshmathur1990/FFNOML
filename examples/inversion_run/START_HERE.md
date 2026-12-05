@@ -62,11 +62,11 @@ The model is **zaug** (H and Ca II), with the LTE EOS. Its files must be in `$da
 there yet, copy them once from the institute's disk, from a machine that can reach Olivia:
 
 ```bash
-src=/mn/stornext/d9/data/harshm
+src=/mn/stornext/d9/data/harshm/data
 dst=harshm@olivia.sigma2.no:/cluster/work/projects/nn2834k/harshm/input
-rsync -av $src/ffnoml_data/models/zaug/H/3D_sim_train_H.pt $src/ffnoml_data/models/zaug/CA/3D_sim_train_CA.pt $dst/models/zaug/
-rsync -av $src/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms/ $dst/atoms/
-rsync -av $src/hsemhs_data/cache/eos_table_fullz.h5 $dst/
+rsync -av $src/ffnoml/models/zaug/H/3D_sim_train_H.pt $src/ffnoml/models/zaug/CA/3D_sim_train_CA.pt $dst/models/zaug/
+rsync -av $src/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms/ $dst/atoms/
+rsync -av $src/hsemhs/cache/eos_table_fullz.h5 $dst/
 ```
 
 Then link them into the run folder (on Olivia):

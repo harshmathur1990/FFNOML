@@ -3,7 +3,7 @@
 # cross-snapshot table and support distance on the v3 atlases. Log: uq/mc/ca_cpu.log
 source ~/loadnvidia.sh >/dev/null 2>&1
 cd /mn/stornext/d9/data/harshm/FFNOML
-export CUDA_VISIBLE_DEVICES=; PY=~/nvidiaenv/bin/python3.12; B=/mn/stornext/d9/data/harshm/bifrost_data
+export CUDA_VISIBLE_DEVICES=; PY=~/nvidiaenv/bin/python3.12; B=/mn/stornext/d9/data/harshm/data/bifrost_data
 rm -f uq/alignment_CA.csv
 for f in uq/mc/*_CA.h5; do
   name=$(basename $f _CA.h5); cs=${name%_*}/${name##*_}

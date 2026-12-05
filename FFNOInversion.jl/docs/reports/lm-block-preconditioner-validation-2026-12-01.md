@@ -50,7 +50,7 @@ compiler overrides and stopped in an existing Wittmann library test with a missi
 compiler settings.
 
 Shared validation logs are under
-`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/lm_block_preconditioner_20261201/`.
+`/mn/stornext/d9/data/harshm/data/ffnoml/analysis/lm_block_preconditioner_20261201/`.
 MPI and storage checks use the resolved package-test environment copied into `env/` there.
 No Olivia access or GPU use was needed.
 
@@ -71,7 +71,7 @@ experiment continues to use its original `a8cd97a` source.
 - Both merged PDF manuals rebuilt successfully; no unresolved Git conflicts remain.
 
 Integration logs:
-`/mn/stornext/d9/data/harshm/ffnoml_data/analysis/lm_block_merge_validation_20261201/`.
+`/mn/stornext/d9/data/harshm/data/ffnoml/analysis/lm_block_merge_validation_20261201/`.
 
 ## Limits
 

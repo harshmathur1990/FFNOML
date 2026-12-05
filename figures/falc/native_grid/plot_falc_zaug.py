@@ -38,7 +38,7 @@ ax[3].set_xlabel("Air wavelength [nm]"); ax[0].legend(fontsize=8.5, ncol=2, fram
 fig.suptitle("FALC_82, centre pixel, μ = 1, FALC's own grid: l004p (dotted) vs zaug (solid) against RH", fontsize=11)
 fig.savefig(OUT + "falc_halpha_zaug_vs_l004p.png", dpi=105); print("wrote falc_halpha_zaug_vs_l004p.png")
 
-b = open(R + "rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
+b = open(R + "data/rh_falc/rhf1d/run_falc/geometry.out", "rb").read()
 _, nr, n = struct.unpack(">iii", b[:12]); g = np.frombuffer(b, ">f8", 3 * n, 12 + 16 * nr); zr = g[:n].copy() / 1e3
 with h5py.File(OLD + "falc_rh.h5") as f:
     rh = np.array(f["H_n"]); rh = rh if rh.shape[0] == 6 else rh.T

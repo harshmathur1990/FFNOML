@@ -1,7 +1,7 @@
 using Test, FFNOInversion, Random, LinearAlgebra
 import HSEMHS
 
-const TANGENT_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/hsemhs_data/cache/eos_table_fullz.h5")
+const TANGENT_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_fullz.h5")
 if isfile(TANGENT_EOS_TABLE)
 @testset "Recorded HSE tangent matches its adjoint" begin
     F=FFNOInversion;rng=MersenneTwister(531)

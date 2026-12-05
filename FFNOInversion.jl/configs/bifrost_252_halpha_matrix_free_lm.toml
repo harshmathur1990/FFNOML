@@ -36,7 +36,7 @@ vturb = "vturb"
 backend = "HSEMHS"
 model = "column_hse"
 gravity_m_s2 = 274.0
-# LTE EOS (Wittmann), table hsemhs_data/cache/eos_table_fullz.h5
+# LTE EOS (Wittmann), table data/hsemhs/cache/eos_table_fullz.h5
 eos_model = "lte"
 eos_table_file = "inputs/eos_table_fullz.h5"
 on_nonconvergence = "reject_trial"

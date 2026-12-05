@@ -16,7 +16,7 @@ Use a new folder for each experiment, because output files with the same names a
 
 ```bash
 repo=/mn/stornext/d9/data/harshm/FFNOML
-run=/mn/stornext/d9/data/harshm/ffnoml_data/archive/ffnoml_runs/forward_001
+run=/mn/stornext/d9/data/harshm/data/ffnoml/archive/ffnoml_runs/forward_001
 mkdir -p "$run"
 cp -R "$repo/examples/inversion_run/." "$run/"
 ```
@@ -26,15 +26,15 @@ cp -R "$repo/examples/inversion_run/." "$run/"
 Replace `/path/to/initial_atmosphere.h5` with your atmosphere. An IRIS/MURaM FITS or MULTI3D atmosphere needs no file here (step 3).
 
 ```bash
-data=/mn/stornext/d9/data/harshm
-zaug=$data/ffnoml_data/models/zaug                                   # the model: zaug H and Ca II
+data=/mn/stornext/d9/data/harshm/data
+zaug=$data/ffnoml/models/zaug                                   # the model: zaug H and Ca II
 atoms=$zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms
 ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
-ln -s $data/ffnoml_data/reference/ffnoinversion_shared/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s $data/ffnoml/reference/ffnoinversion_shared/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
 ln -s "$atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
 ln -s "$atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
-ln -s $data/hsemhs_data/cache/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
+ln -s $data/hsemhs/cache/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
 ln -s "$zaug/H/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
 ln -s "$zaug/CA/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
 ```

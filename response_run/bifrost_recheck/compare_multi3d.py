@@ -4,10 +4,10 @@ import h5py, numpy as np, os, sys
 sys.path.insert(0, "")
 from helita.sim.multi3d import Multi3dOut
 H = os.path.dirname(os.path.abspath(__file__)) + "/"; C = 299792458.0
-with h5py.File("/mn/stornext/d9/data/harshm/halpha_output/Multi-3D-H_6_level_populations/output_ray.hdf5") as f:
+with h5py.File("/mn/stornext/d9/data/harshm/data/halpha_output/Multi-3D-H_6_level_populations/output_ray.hdf5") as f:
     wh = f["wavelength"][:]; m = (wh > 655.8) & (wh < 657.2); i = np.where(m)[0]
     Ih = f["intensity"][:, :, i[0]:i[-1] + 1][::4][:, 503 - np.arange(0, 504, 4)]; lh = wh[m]              # (x, y, l) on our columns
-d = "/mn/stornext/d9/data/harshm/bifrost_data/en024048_hion/385/CA/"; o = Multi3dOut(directory=d); o.readall()
+d = "/mn/stornext/d9/data/harshm/data/bifrost_data/en024048_hion/385/CA/"; o = Multi3dOut(directory=d); o.readall()
 nu = np.array(o.sp.nu, dtype=float)[np.array(o.outff) - 1]; nn = len(nu); print("nu range", nu.min(), nu.max())
 ie = np.memmap(d + "ie_+0.00_+0.00_+1.00_allnu", dtype=np.float32, mode="r", order="F", shape=(252, 252, nn))
 la = C / nu * 1e9; sq = (1e3 / la * 10) ** 2 * 0 + (1e7 / la) ** 2; lv = la; lair = la / (1.0000834213 + 2.406030e6 / (1.30e10 - sq) + 1.5997e4 / (3.89e9 - sq))

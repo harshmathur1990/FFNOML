@@ -2,7 +2,7 @@
 # (top first; SI, except the axis, which keeps the file's g cm^-2 through a units attribute). Heights to compare with RH.
 import h5py, numpy as np, os, struct, sys
 here = os.path.dirname(os.path.abspath(__file__))
-rh = "/mn/stornext/d9/data/harshm/rh_falc"
+rh = "/mn/stornext/d9/data/harshm/data/rh_falc"
 lines = [l.split() for l in open(rh + "/Atmos/FALC_82.atmos") if l.strip() and not l.startswith("*")]
 nd = int(lines[3][0]); a = np.array(lines[4:4 + nd], float); h = np.array(lines[4 + nd:4 + 2 * nd], float)
 rep = lambda v: np.repeat(np.repeat(v[:, None, None], 5, axis=1), 5, axis=2)                     # python order (z, y, x)

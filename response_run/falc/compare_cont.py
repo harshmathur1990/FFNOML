@@ -1,6 +1,6 @@
 # RH against our continuum on FALC_82 at line-free wavelengths: split the emergent intensity into opacity and source function, same integral for all.
 import struct, h5py, numpy as np
-R = "/mn/stornext/d9/data/harshm/rh_falc/rhf1d/run_falc_cont/"; C = 299792458.0
+R = "/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/run_falc_cont/"; C = 299792458.0
 sp = open(R + "spectrum.out", "rb").read(); nspect = struct.unpack(">i", sp[:4])[0]
 b = open(R + "spectrum_1.00", "rb").read(); p = 8 + 8 * nspect; I_rh = np.frombuffer(b, ">f8", nspect, 8)
 n = struct.unpack(">i", b[p:p + 4])[0]; p += 4; nz = 82; chi = {}; S = {}

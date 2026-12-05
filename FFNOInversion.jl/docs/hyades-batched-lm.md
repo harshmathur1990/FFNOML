@@ -48,7 +48,7 @@ export CUDA_VISIBLE_DEVICES=0,1,2
 # Optional streaming caps: export FFNO_BATCHED_CHUNK_DEPTH=2 FFNO_BATCHED_CHUNK_ROWS=2
 export FFNO_FSDP_SERVICE_HOST=eagle7 FFNO_FSDP_SERVICE_PORT=29971
 export FFNO_FSDP_PYTHON="$HOME/nvidiaenv/bin/python"
-export FFNOML_RUN_DIR=/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21
+export FFNOML_RUN_DIR=/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_haca/crop21
 "$FFNO_JULIA" --project=. scripts/run_hyades_batched_lm.jl \
     configs/bifrost_252_matrix_free_lm.toml "$FFNOML_RUN_DIR/model_factory.jl"
 ```

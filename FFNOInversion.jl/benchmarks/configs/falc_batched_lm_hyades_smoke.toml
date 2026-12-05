@@ -6,8 +6,8 @@
 mode = "inversion"
 
 [inputs]
-observation_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/inputs/observations_ha_ca8542.h5"
-initial_atmosphere_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/inputs/start_cool.h5"
+observation_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/falc_halpha_inv/inputs/observations_ha_ca8542.h5"
+initial_atmosphere_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/falc_halpha_inv/inputs/start_cool.h5"
 time_index = 1
 
 [outputs]
@@ -32,7 +32,7 @@ backend = "HSEMHS"
 model = "column_hse"
 gravity_m_s2 = 274.0
 eos_model = "lte"
-eos_table_file = "/mn/stornext/d9/data/harshm/ffnoml_data/models/zaug/ffnoinversion/falc_halpha_inv/inputs/eos_table_fullz.h5"
+eos_table_file = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/ffnoinversion/falc_halpha_inv/inputs/eos_table_fullz.h5"
 on_nonconvergence = "reject_trial"
 
 [equilibrium.column_ltau]

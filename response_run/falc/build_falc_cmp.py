@@ -2,12 +2,12 @@
 # the file, so 48 km as in falc_logm.h5) and its centre column as an rhf1d height-scale .atmos, plus the two rhf1d run directories. FALC_82.atmos itself is
 # falc_logm.h5 for FFNO (checked here against the file) and is read directly by rhf1d.
 import h5py, numpy as np, os, re, shutil
-here = os.path.dirname(os.path.abspath(__file__)); rhf = "/mn/stornext/d9/data/harshm/rh_falc/rhf1d/"
+here = os.path.dirname(os.path.abspath(__file__)); rhf = "/mn/stornext/d9/data/harshm/data/rh_falc/rhf1d/"
 f = h5py.File(here + "/FALC_82_5x5.hdf5")
 get = lambda n: np.asarray(f[n][0], float)
 T, ne, vz, vt, h, z = get("temperature"), get("electron_density"), get("velocity_z"), get("velocity_turbulent"), get("hydrogen_populations"), np.asarray(f["z"][0], float)
 assert np.all(np.diff(z) < 0)
-A = [l.split() for l in open("/mn/stornext/d9/data/harshm/rh_falc/Atmos/FALC_82.atmos") if l.strip() and not l.startswith("*")]
+A = [l.split() for l in open("/mn/stornext/d9/data/harshm/data/rh_falc/Atmos/FALC_82.atmos") if l.strip() and not l.startswith("*")]
 nd = int(A[3][0]); a = np.array(A[4:4 + nd], float); hh = np.array(A[4 + nd:4 + 2 * nd], float)
 print("5x5 vs .atmos, max relative difference: T %.2e ne %.2e vturb %.2e" % tuple(np.abs(x[2, 2] / y - 1).max() for x, y in ((T, a[:, 1]), (ne, a[:, 2] * 1e6), (vt, a[:, 4] * 1e3))))
 print("  H levels", ["%.2e" % np.abs(h[i, 2, 2] / (hh[:, i] * 1e6) - 1).max() for i in range(6)])

@@ -1,7 +1,7 @@
 # Bifrost en024048_hion 385, every 4th column: native z inputs for the recheck (T, v and, for the given-nₑ case, Bifrost's nₑ) on the file's own heights.
 import h5py, numpy as np, os
 here = os.path.dirname(os.path.abspath(__file__))
-f = h5py.File("/mn/stornext/d9/data/harshm/halpha_output/BIFROST_en024048_hion_0_504_0_504.nc")
+f = h5py.File("/mn/stornext/d9/data/harshm/data/halpha_output/BIFROST_en024048_hion_0_504_0_504.nc")
 s = (0, slice(None, None, 4), slice(None, None, 4), slice(None))
 get = lambda n: np.transpose(f[n][s], (2, 1, 0)).astype(float)         # (x, y, z) -> python order (z, y, x)
 with h5py.File(os.path.join(here, "bifrost_z.h5"), "w") as o:

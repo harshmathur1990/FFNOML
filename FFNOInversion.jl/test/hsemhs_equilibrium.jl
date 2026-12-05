@@ -6,7 +6,7 @@ include("test_equilibrium.jl")
 # direct HSEMHS calls, coordinate semantics, physics, failures, provenance and lifecycle. Uses the real HSEMHS EOS
 # table (HSEMHS_EOS_TABLE, default the MHS checkout's cache); multi-rank checks are in mpi_equilibrium_worker.jl.
 
-const HSEMHS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/hsemhs_data/cache/eos_table_fullz.h5")
+const HSEMHS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_fullz.h5")
 const H=FFNOInversion.HSEMHS
 
 """A non-square atmosphere with T varying independently along z/τ, x and y, optional B."""
@@ -249,7 +249,7 @@ end
 
 # The NLTE EOS (HSEMHS eos.model = "nlte", HSEMHS_NLTE_EOS_TABLE): the table is accepted only as NLTE, the equilibrium is the
 # table's, and its nₑ and ρ are the NLTE state at the solved (T, P).
-const HSEMHS_NLTE_TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","/mn/stornext/d9/data/harshm/hsemhs_data/cache/eos_table_nlte.h5")
+const HSEMHS_NLTE_TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_nlte.h5")
 if !isfile(HSEMHS_NLTE_TABLE) || !isfile(HSEMHS_TABLE)
     @info "HSEMHS NLTE EOS table not found; skipping the NLTE equilibrium tests" HSEMHS_NLTE_TABLE
 else
