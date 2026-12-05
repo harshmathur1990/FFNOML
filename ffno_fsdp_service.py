@@ -2,6 +2,7 @@
 """Persistent socket service for multi-GPU FSDP FFNO prediction, VJPs and JVPs."""
 
 import argparse
+from datetime import timedelta
 import faulthandler
 import os
 from pathlib import Path
@@ -21,6 +22,10 @@ from ffno_fsdp_runtime import DistributedFSDPBackend, service_device_type
 
 
 PROTOCOL_VERSION = 2
+# Between commands every rank but 0 waits in the command broadcast while the client works on its own (a forward run's
+# synthesis of a large cube takes longer than gloo's default 30 min), so that wait has no practical limit; a dead client
+# still ends the service through rank 0's socket. FFNO_FSDP_COMMAND_TIMEOUT_SECONDS overrides it.
+COMMAND_TIMEOUT = timedelta(seconds=float(os.environ.get("FFNO_FSDP_COMMAND_TIMEOUT_SECONDS", 7 * 24 * 3600)))
 
 
 def read_exact(stream, count):
@@ -393,7 +398,7 @@ def main():
         faulthandler.dump_traceback_later(interval, repeat=True, file=traceback_file)
     command_group = None
     try:
-        command_group = dist.new_group(backend="gloo")
+        command_group = dist.new_group(backend="gloo", timeout=COMMAND_TIMEOUT)
         backends = build_backends(configuration, diagnostics)
         diagnostics.record_libraries("after_model_setup")
         serve(configuration, backends, command_group, diagnostics)
