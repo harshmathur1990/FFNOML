@@ -354,6 +354,9 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     end
     atmosphere_path,observation_path,atmosphere_shape=_validate_hdf5_inputs(config,run_dir)
     _check_layout(resources,config,atmosphere_shape)
+    # its layout and control mapping are checked when the job starts, against the problem it builds
+    start_controls=config.initial_controls_checkpoint===nothing ? nothing :
+        _required_file("initial controls checkpoint",_run_path(run_dir,config.initial_controls_checkpoint))
 
     for region in config.regions
         region.psf_file===nothing || _required_file("spectral PSF",_run_path(run_dir,region.psf_file))
@@ -416,6 +419,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
             " Å; count=",region.count,"; step=",round(region.step_m*1e10,digits=6)," Å; ",sources)
     end
     _configuration_details(io,config,run_dir)
+    start_controls===nothing || println(io,"  Start controls: ",start_controls," (LM checkpoint; its final checkpoint at job start)")
     println(io,"  Outputs:        ",_run_path(run_dir,config.outputs.synthesis_file))
     println(io,"                  ",_run_path(run_dir,config.outputs.atmosphere_file))
     println(io,"  SLURM layout:   nodes=",resources["nodes"]," ranks=",resources["ntasks"],

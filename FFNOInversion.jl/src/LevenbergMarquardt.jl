@@ -191,6 +191,23 @@ function _restore_lm(options,layout,manifest,context,problem)
         (state=payload.state,step_limit_policy=saved ? payload.step_limit_policy : :fixed,step_radius=saved ? payload.step_radius : nothing)
     end
 end
+"""Start controls for a fresh LM run from another LM run's checkpoint at `path`: its accepted parameters, after checking that
+the control layout and the atmosphere reference/control representation match this problem. Nothing else of its state
+is used. Collective; logs the source."""
+function _lm_initial_controls(path,layout,problem,context)
+    saved=_checkpoint_read_collectively(context) do
+        isfile(path) || throw(ArgumentError("initial controls checkpoint does not exist: $path"))
+        payload=restore_checkpoint(path).state
+        hasproperty(payload,:kind) && payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") ||
+            throw(ArgumentError("initial controls checkpoint is not an LM checkpoint: $path"))
+        payload.layout_signature==_layout_signature(layout) || throw(ArgumentError("initial controls checkpoint control layout differs: $path"))
+        _check_checkpoint_mapping(payload,problem)
+        (parameters=payload.state.parameters,iteration=payload.state.iteration,objective=payload.state.objective)
+    end
+    _log_line(context,"LM start controls from $path (its iteration $(saved.iteration), objective $(saved.objective)); damping, step radius and history start afresh")
+    saved.parameters
+end
+
 """Radius to resume with: the saved one when the checkpoint and the options are both adaptive (kept within the
 configured bounds), otherwise `maximum_scaled_step`. Logs which, and any change of policy."""
 function _resumed_radius(options,saved,::Type{T},context) where T

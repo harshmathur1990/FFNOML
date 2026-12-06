@@ -122,6 +122,7 @@ struct RunConfig{T<:AbstractFloat}
     ffno_population_limit::Float64
     ffno_no_inversion::Bool
     given_populations::Union{Nothing,GivenPopulationsConfig}   # `[population.given]`, forward only (GivenPopulations.jl)
+    initial_controls_checkpoint::Union{Nothing,String}         # `[inputs]`: LM start controls from another run's checkpoint
 end
 
 """
@@ -643,6 +644,7 @@ function load_config(path::AbstractString)
         gpu_diagnostics_directory=gpu_diagnostics_directory)
     time_index=Int(get(inputs,"time_index",1)); time_index>0 || throw(ArgumentError(
         "inputs.time_index must be positive"))
+    initial_controls_checkpoint=_initial_controls_checkpoint(inputs,solver,forward_only)
     parallel.enabled && parallel.decomposition!==:x_slabs && throw(ArgumentError(
         "the HSEMHS equilibrium solves on x slabs: set parallel.decomposition = \"x_slabs\" (got $(parallel.decomposition))"))
     RunConfig(atmosphere,mode,observed,weights,outputs,SynthesisGridConfig(wavelength_m,dx_m,dy_m),regions,
@@ -650,7 +652,19 @@ function load_config(path::AbstractString)
         _population_mesh(get(cfg,"population",Dict{String,Any}()),vertical_coordinate,!isempty(equilibrium.eos_table_file);
             inversion=!forward_only),view,vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
-        _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))))
+        _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
+        initial_controls_checkpoint)
+end
+
+"""`[inputs] initial_controls_checkpoint`: a fresh LM run starts its controls from this LM checkpoint, a path relative to the
+run directory like the other inputs. Only the accepted control values are taken; damping, step radius and history start
+afresh. The initial atmosphere still sets the grid and the control representation, which must match the checkpoint's."""
+function _initial_controls_checkpoint(inputs,solver,forward_only)
+    haskey(inputs,"initial_controls_checkpoint") || return nothing
+    raw=inputs["initial_controls_checkpoint"]
+    raw isa AbstractString && !isempty(strip(raw)) || throw(ArgumentError("inputs.initial_controls_checkpoint must be a non-empty path"))
+    !forward_only && solver isa LMSolverOptions || throw(ArgumentError("inputs.initial_controls_checkpoint needs an LM inversion (solver.method = \"lm\")"))
+    String(raw)
 end
 
 const _POPULATION_MESH_KEYS=("enabled","bottom_m","top_m","spacing_m","uniform_top_m","stretch","max_spacing_m","nabla","corona_temperature_k","corona_transition_m",
@@ -697,7 +711,7 @@ function dry_run_summary(config::RunConfig)
     nsources=sum(length(r.sources) for r in config.regions)
     controlvars=join(getfield.(config.controls,:variable),',')
     solver_name=config.solver isa LBFGSSolverOptions ? "bounded_lbfgs" : config.solver isa LMSolverOptions ? "lm" : "prototype_pattern_search"
-    "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file) atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=HSEMHS:$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
+    "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file)$(config.initial_controls_checkpoint===nothing ? "" : " initial_controls_checkpoint=$(config.initial_controls_checkpoint)") atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=HSEMHS:$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
         (is_vertical(config.view) ? "" : " view_mu=$(config.view.mu) view_azimuth_deg=$(config.view.azimuth_deg) view_geometry=$(config.view.geometry)")*
         (config.given_populations===nothing ? "" : " given_populations=$(join(sort!(string.(collect(keys(config.given_populations.files)))),',')) given_format=$(config.given_populations.format) given_orientation=$(config.given_populations.orientation)")
 end

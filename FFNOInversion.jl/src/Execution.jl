@@ -391,7 +391,10 @@ function run_inversion!(config::RunConfig,root_inputs,
             lbfgs_invert!(problem,layout,gradient_backend,context;options=config.solver,restart=resume,iterate=!finish)
         elseif config.solver isa LMSolverOptions
             resume=finish || restart || _resume_requested(config.solver,context)
-            lm_invert!(problem,layout,context;options=config.solver,restart=resume,iterate=!finish)
+            source=config.initial_controls_checkpoint
+            resume && source!==nothing && _log_line(context,"LM resumes its own checkpoint: initial_controls_checkpoint $source is not used")
+            initial=resume || source===nothing ? initial_parameters(layout) : _lm_initial_controls(source,layout,problem,context)
+            lm_invert!(problem,layout,context;initial,options=config.solver,restart=resume,iterate=!finish)
         else
             finish && throw(ArgumentError("finishing from a checkpoint needs solver.method = \"lbfgs\""))
             restart ? prototype_invert!(problem,layout,context;options=config.solver,restart=true) :
