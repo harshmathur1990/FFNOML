@@ -44,6 +44,7 @@ include("analytic_lm.jl")
 include("matrix_free_lm.jl")
 include("lm_damping_policy.jl")
 include("lm_step_limit.jl")
+include("initial_controls_checkpoint.jl")
 include("run_log.jl")
 
 include("view_angle.jl")
