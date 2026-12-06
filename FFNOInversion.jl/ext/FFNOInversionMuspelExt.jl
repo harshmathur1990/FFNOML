@@ -67,10 +67,14 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
         isapprox(h[1],neutral[k];rtol=1e-8) && isapprox(h[4],protons[k];rtol=1e-8) ||
             error("analytic hydrogen backend differs from the active EOS")
         values=(t,ne,h[1],h[4])
-        td,nd,hd,pd=ntuple(i->FFNOInversion._seed(values[i],4,i),4)
+        td,nd,hd,pd=ntuple(i->FFNOInversion._seed(values[i],Val(4),i),Val(4))
         alpha=_continuum_differential(model.continuum,td,nd,hd,pd)
-        result=sum(chi_bar[k,l]*alpha+eta_bar[k,l]*alpha*FFNOInversion.source_planck(wavelength[l],td)
-            for l in eachindex(wavelength))
+        # a loop in sum's order, not a generator (allocated at every level)
+        first_l=firstindex(wavelength)
+        result=chi_bar[k,first_l]*alpha+eta_bar[k,first_l]*alpha*FFNOInversion.source_planck(wavelength[first_l],td)
+        for l in first_l+1:lastindex(wavelength)
+            result+=chi_bar[k,l]*alpha+eta_bar[k,l]*alpha*FFNOInversion.source_planck(wavelength[l],td)
+        end
         dt,dn,dh,dp=result.partials
         atmosphere_bar.temperature[k,x,y]+=dt+dh*h[2]+dp*h[5]
         atmosphere_bar.ne[k,x,y]+=dn

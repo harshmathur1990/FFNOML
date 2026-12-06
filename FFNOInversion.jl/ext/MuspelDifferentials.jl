@@ -32,9 +32,13 @@ function _prepare_cell_differential(model,values)
     line=model.line
     alpha=model.include_continuum ? _continuum_differential(model.continuum,t,n,h,p) : zero(t)
     source=model.include_continuum ? FFNOInversion.source_planck(line.λ0*1e-9,t) : zero(t)
-    gamma=zero(t)+line.γ.natural
-    for i in eachindex(line.γ.coeff)
-        gamma+=line.γ.coeff[i]*t^line.γ.temp_exp[i]*n^line.γ.electron_exp[i]*h^line.γ.hydrogen_exp[i]
+    # assigned once: a variable the closure below captures after reassigning it is boxed, and every wavelength's
+    # arithmetic on it then dispatches at run time and allocates (about half the synthesis VJP time went to GC)
+    gamma=let g=zero(t)+line.γ.natural
+        for i in eachindex(line.γ.coeff)
+            g+=line.γ.coeff[i]*t^line.γ.temp_exp[i]*n^line.γ.electron_exp[i]*h^line.γ.hydrogen_exp[i]
+        end
+        g
     end
     width=line.λ0/299792458.0*sqrt(2*FFNOInversion._KB*t/line.mass+b^2)
     energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
@@ -48,8 +52,25 @@ function _prepare_cell_differential(model,values)
 end
 function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,hp,nu,nl,vturb)
     values=(temp,ne,vz,hi,hp,nu,nl,vturb)
-    opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],8,i),8))
-    sum(begin c,e=opacity(wavelength[k]);cb[k]*c+eb[k]*e end for k in eachindex(wavelength))
+    opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],Val(8),i),Val(8)))
+    # a loop, not sum over a generator: the generator, holding the closure, was heap-allocated at every level.
+    # Summed in the same order from the first term, as sum does, so the result is unchanged.
+    first_k,last_k=firstindex(wavelength),lastindex(wavelength)
+    c,e=opacity(wavelength[first_k]); total=cb[first_k]*c+eb[first_k]*e
+    for k in first_k+1:last_k
+        c,e=opacity(wavelength[k]); total+=cb[k]*c+eb[k]*e
+    end
+    total
+end
+
+# a function barrier, as _cell_pairing_differential is for the VJP: built inside the long loop above, the closure was
+# heap-allocated and every wavelength's call boxed a copy of the model it holds (half the synthesis JVP time was GC)
+function _add_cell_tangent!(cd,ed,k,model,wavelength,values)
+    opacity=_prepare_cell_differential(model,values)
+    for l in eachindex(wavelength)
+        c,e=opacity(wavelength[l]);cd[k,l]+=only(c.partials);ed[k,l]+=only(e.partials)
+    end
+    nothing
 end
 
 function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumModel,wavelength,a,p,d,pd,x,y,lookup)
@@ -93,10 +114,7 @@ function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacit
             scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level]
         values=(t,ne,v,hi,proton,Float32(nu),Float32(nl),Float32(a.vturb[k,x,y]))
         dots=(d.temperature[k,x,y],d.ne[k,x,y],vd,hid,protond,nud,nld,d.vturb[k,x,y])
-        opacity=_prepare_cell_differential(model,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),8))
-        for l in eachindex(wavelength)
-            c,e=opacity(wavelength[l]);cd[k,l]+=only(c.partials);ed[k,l]+=only(e.partials)
-        end
+        _add_cell_tangent!(cd,ed,k,model,wavelength,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),8))
     end
     nothing
 end
