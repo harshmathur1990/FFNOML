@@ -1,0 +1,96 @@
+using Test, FFNOInversion, LinearAlgebra
+if !isdefined(Main,:analytic_lm_fixture)
+    withenv("FFNO_ANALYTIC_FIXTURES_ONLY"=>"1") do
+        include("analytic_lm.jl")
+    end
+end
+if !isdefined(Main,:MF_FIXTURES_LOADED)
+    withenv("FFNO_MF_FIXTURES_ONLY"=>"1") do
+        include("matrix_free_lm.jl")
+    end
+    const MF_FIXTURES_LOADED=true
+end
+
+@testset "LM damping update after an accepted trial" begin
+    F=FFNOInversion
+    legacy=LMSolverOptions(minimum_damping=1e-4,maximum_damping=1.0)
+    aware=F._with_options(legacy;damping_policy=:cg_aware)
+    # legacy: halve above 0.75 whether or not the solve converged, otherwise hold; floored at the minimum
+    @test F._accepted_damping(legacy,0.01,0.9,false)==(0.005,:high_ratio)
+    @test F._accepted_damping(legacy,0.01,0.9,true)==(0.005,:high_ratio)
+    @test F._accepted_damping(legacy,0.01,0.75,true)==(0.01,:hold)
+    @test F._accepted_damping(legacy,0.01,0.1,true)==(0.01,:hold)
+    @test F._accepted_damping(legacy,1.5e-4,0.9,true)==(1e-4,:high_ratio)
+    # legacy reproduces the former inline rule exactly
+    for damping in (1e-3,0.37,2e-4), ratio in (0.01,0.5,0.75,0.76,0.99)
+        @test first(F._accepted_damping(legacy,damping,ratio,false))==max(1e-4,damping*(ratio>0.75 ? 0.5 : 1.0))
+    end
+    # cg_aware: halve only after a converged solve, hold after a capped one or a moderate ratio, double below 0.25
+    @test F._accepted_damping(aware,0.01,0.9,true)==(0.005,:high_ratio)
+    @test F._accepted_damping(aware,0.01,0.9,false)==(0.01,:high_ratio_unsolved)
+    @test F._accepted_damping(aware,0.01,0.75,true)==(0.01,:moderate_ratio)
+    @test F._accepted_damping(aware,0.01,0.25,true)==(0.01,:moderate_ratio)
+    @test F._accepted_damping(aware,0.01,0.2499,true)==(0.02,:low_ratio)
+    # bounds apply to every branch
+    @test F._accepted_damping(aware,1.5e-4,0.9,true)==(1e-4,:high_ratio)
+    @test F._accepted_damping(aware,0.7,0.1,false)==(1.0,:low_ratio)
+    @test F._accepted_damping(aware,1e-5,0.5,false)==(1e-4,:moderate_ratio)
+    @test F._damping_share(0.5,4.0,1.0)==1.0
+    @test F._damping_share(0.5,4.0,0.0)==Inf
+    @test_throws ArgumentError F._validate(F._with_options(legacy;damping_policy=:stic))
+    @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov")).damping_policy===:legacy
+    @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov","damping_policy"=>"cg_aware")).damping_policy===:cg_aware
+    @test_throws ArgumentError F._solver(Dict("method"=>"lm","damping_policy"=>"stic"))
+end
+
+# damping each accepted iteration used, in order
+_accepted_dampings(result)=[r.damping for r in result.state.history if r.accepted]
+
+@testset "Matrix-free LM damping policies" begin
+    F=FFNOInversion;f=analytic_lm_fixture()
+    base=LMSolverOptions(linear_solver=:krylov,max_iterations=5,curvature_probes=2,initial_damping=0.1,
+        objective_tolerance=0.,gradient_tolerance=1e-14,minimum_damping=1e-6)
+    # one CG step at a tight tolerance: every solve stops at its work limit
+    capped=F._with_options(base;cg_max_iterations=1,cg_relative_tolerance=1e-12)
+    legacy=lm_invert!(f.problem,f.layout,f.context;options=capped)
+    aware=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(capped;damping_policy=:cg_aware))
+    @test count(r->r.accepted,aware.state.history)>=2
+    @test all(r->!r.accepted || r.actual_decrease>0,aware.state.history)
+    # capped solves never lower the damping under cg_aware; under legacy high ratios still halve it
+    @test issorted(_accepted_dampings(aware))
+    @test aware.state.damping>=base.initial_damping
+    any(r->r.accepted && r.ratio>0.75,legacy.state.history) && @test legacy.state.damping<base.initial_damping
+    # converged solves still let cg_aware lower the damping after a high ratio
+    solved=F._with_options(base;cg_max_iterations=40,cg_relative_tolerance=1e-10,damping_policy=:cg_aware)
+    converged=lm_invert!(f.problem,f.layout,f.context;options=solved)
+    any(r->r.accepted && r.ratio>0.75,converged.state.history) && @test converged.state.damping<base.initial_damping
+    # the policy only sets the next damping: one iteration costs the same derivative work under both policies
+    single=F._with_options(capped;max_iterations=1)
+    a=lm_invert!(f.problem,f.layout,f.context;options=single)
+    b=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(single;damping_policy=:cg_aware))
+    @test a.state.parameters==b.state.parameters
+    @test (a.state.forward_evaluations,a.state.jvp_evaluations,a.state.adjoint_evaluations)==
+        (b.state.forward_evaluations,b.state.jvp_evaluations,b.state.adjoint_evaluations)
+    # resuming continues the cg_aware trajectory exactly
+    mktempdir() do directory
+        checkpoint=joinpath(directory,"policy.checkpoint")
+        options=F._with_options(capped;damping_policy=:cg_aware,checkpoint_path=checkpoint)
+        full=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;checkpoint_path=""))
+        lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=2))
+        continued=lm_invert!(f.problem,f.layout,f.context;options,restart=true)
+        @test continued.state.parameters≈full.state.parameters rtol=1e-11
+        @test continued.state.damping==full.state.damping
+    end
+end
+
+@testset "Dense LM damping policies" begin
+    F=FFNOInversion;f=analytic_lm_fixture()
+    options=LMSolverOptions(linear_solver=:dense,max_iterations=4,objective_tolerance=0.,gradient_tolerance=1e-14)
+    legacy=lm_invert!(f.problem,f.layout,f.context;options)
+    aware=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;damping_policy=:cg_aware))
+    # a factorized solve is exact, so cg_aware differs from legacy only after a ratio below 0.25
+    if all(r->!r.accepted || r.ratio>=0.25,aware.state.history)
+        @test aware.state.parameters==legacy.state.parameters
+        @test aware.state.damping==legacy.state.damping
+    end
+end

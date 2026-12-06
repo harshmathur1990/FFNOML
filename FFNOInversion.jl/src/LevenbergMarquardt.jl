@@ -8,10 +8,15 @@ Base.@kwdef struct LMSolverOptions
     initial_damping::Float64=1e-2
     minimum_damping::Float64=1e-12
     maximum_damping::Float64=1e12
+    damping_policy::Symbol=:legacy
     damping_floor::Float64=1e-3
     acceptance_ratio::Float64=1e-3
     maximum_damping_trials::Int=12
     maximum_scaled_step::Float64=1.0
+    step_limit_policy::Symbol=:fixed  # fixed: maximum_scaled_step every trial; adaptive: it is the starting radius
+    maximum_step_radius::Float64=4.0
+    minimum_step_radius::Float64=1e-2
+    step_contractions::Int=2          # adaptive: shorter retries of a rejected direction before a new solve
     maximum_parameters::Int=256
     maximum_jacobian_bytes::Int=1_000_000_000
     cg_max_iterations::Int=20
@@ -60,10 +65,69 @@ function _validate(o::LMSolverOptions)
     0<o.minimum_damping<=o.initial_damping<=o.maximum_damping<Inf || throw(ArgumentError("LM damping bounds must be finite, positive and ordered"))
     isfinite(o.damping_floor) && 0<o.damping_floor<=1 || throw(ArgumentError("LM damping_floor must be in (0,1]"))
     0<o.acceptance_ratio<1 || throw(ArgumentError("LM acceptance_ratio must be in (0,1)"))
+    o.damping_policy in (:legacy,:cg_aware) || throw(ArgumentError("LM damping_policy must be legacy or cg_aware"))
     o.maximum_damping_trials>0 && o.maximum_parameters>0 && o.maximum_jacobian_bytes>0 ||
         throw(ArgumentError("LM trial, control and memory limits must be positive"))
     isfinite(o.maximum_scaled_step) && o.maximum_scaled_step>0 || throw(ArgumentError("LM maximum_scaled_step must be finite and positive"))
+    o.step_limit_policy in (:fixed,:adaptive) || throw(ArgumentError("LM step_limit_policy must be fixed or adaptive"))
+    o.step_limit_policy===:fixed || o.step_tolerance<o.minimum_step_radius<=o.maximum_scaled_step<=o.maximum_step_radius<Inf ||
+        throw(ArgumentError("adaptive LM step limit needs step_tolerance < minimum_step_radius <= maximum_scaled_step <= maximum_step_radius < Inf"))
+    o.step_contractions>=0 || throw(ArgumentError("LM step_contractions must be non-negative"))
     o
+end
+
+"""Damping after an accepted trial and the reason for it. `legacy` halves it at a gain ratio above 0.75. `cg_aware`
+halves it only when the linear solve also met its tolerance: a high ratio says the quadratic model fits along the step,
+not that the system was solved, and halving after every capped CG solve drives the damping towards zero. It holds the
+damping after a capped solve or a ratio from 0.25 to 0.75 and doubles it below 0.25, which leaves the trial accepted."""
+function _accepted_damping(options::LMSolverOptions,damping::T,ratio,solved::Bool) where T
+    low,high=T(options.minimum_damping),T(options.maximum_damping)
+    options.damping_policy===:legacy && return ratio>0.75 ? (max(low,damping*T(0.5)),:high_ratio) : (max(low,damping),:hold)
+    next,reason=ratio>0.75 ? (solved ? (damping*T(0.5),:high_ratio) : (damping,:high_ratio_unsolved)) :
+        ratio>=0.25 ? (damping,:moderate_ratio) : (2damping,:low_ratio)
+    clamp(next,low,high),reason
+end
+# damping along the accepted or tried step relative to its Gauss-Newton curvature: lambda s'Ds/(2||Js||^2)
+_damping_share(damping,sds,jsjs)=jsjs>0 ? damping*sds/(2jsjs) : oftype(float(damping),Inf)
+
+"""The raw solve cut to the scaled infinity-norm `radius`, and the factor used. Always a copy: a shorter retry rescales
+the solve itself, never an already shortened step. The same arithmetic as `_limit_direction!`, so the fixed limit is
+unchanged."""
+function _radius_step(raw::AbstractVector{T},radius) where T
+    magnitude=norm(raw,Inf)
+    isfinite(magnitude) || throw(ArgumentError("search direction is non-finite"))
+    magnitude>0 && magnitude>radius ? (raw.*(T(radius)/magnitude),T(radius)/magnitude) : (copy(raw),one(T))
+end
+"""What set the length of a trial: `:none` when the raw step fit inside the radius, `:radius` when the cut step still
+reaches the radius after projection onto the bounds, `:bounds` when projection shortened the component that set it."""
+function _step_limit(alpha,step,radius)
+    alpha<1 || return :none
+    step>=radius*(1-sqrt(eps(float(radius)))) ? :radius : :bounds
+end
+"""Radius after an accepted trial. `fixed` never changes it. `adaptive` grows it by 1.5 (up to `maximum_step_radius`)
+after a gain ratio above 0.75 only when the radius itself set the step length, holds it after a shorter step, a step
+the bounds shortened, or a ratio from 0.25 to 0.75, and halves it below 0.25."""
+function _accepted_radius(options::LMSolverOptions,radius::T,ratio,limit::Symbol) where T
+    options.step_limit_policy===:fixed && return radius,:fixed
+    ratio>0.75 || return ratio>=0.25 ? (radius,:hold) : (max(T(options.minimum_step_radius),radius/2),:shrink)
+    limit===:radius ? (min(T(options.maximum_step_radius),T(1.5)*radius),:grow) : (radius,limit===:bounds ? :hold_bounds : :hold_short)
+end
+_rejected_radius(options::LMSolverOptions,radius::T) where T=options.step_limit_policy===:fixed ? (radius,:fixed) :
+    (max(T(options.minimum_step_radius),radius/2),:shrink)
+
+"""Largest raw-step component (variable, node, control x/y, scaled and physical change), the count above `radius`,
+and per variable the median, p90, p99 and maximum of |raw step|. On root only."""
+function _raw_step_report(layout::ControlMapLayout,raw,radius)
+    r(v)=round(v;sigdigits=4)
+    magnitude=abs.(raw);k=argmax(magnitude);s=findfirst(range->k in range,layout.ranges);spec=layout.specs[s]
+    node,cx,cy=Tuple(CartesianIndices(size(spec.initial))[k-first(layout.ranges[s])+1])
+    parts=["LM raw_step largest variable=$(spec.variable) node=$node $(spec.kind)=$(spec.nodes[node]) control_x=$cx control_y=$cy",
+        "scaled=$(r(raw[k])) physical=$(r(raw[k]*spec.scale)) above_radius=$(count(>(radius),magnitude))/$(length(raw))"]
+    for (spec,range) in zip(layout.specs,layout.ranges)
+        a=sort!(magnitude[range]);q(p)=r(a[clamp(ceil(Int,p*length(a)),1,length(a))])
+        push!(parts,"$(spec.variable)=[median=$(q(0.5)) p90=$(q(0.9)) p99=$(q(0.99)) max=$(r(last(a)))]")
+    end
+    join(parts,' ')
 end
 
 struct LMIterationRecord{T}
@@ -102,14 +166,17 @@ end
 struct LMInversionResult{T,E}
     state::LMSolverState{T}
     evaluation::E
+    step_radius::T     # radius of the step limit for the next trial; maximum_scaled_step under the fixed policy
 end
 
-function _lm_checkpoint(options,layout,state,manifest,context,problem)
+# schema 1.1.0 adds the step-limit policy and radius beside the state; 1.0.0 checkpoints have neither
+function _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
     isempty(options.checkpoint_path) && return
     if isroot(context)
         mkpath(dirname(abspath(options.checkpoint_path)))
-        checkpoint!(options.checkpoint_path,(kind=:lm_analytic,schema_version=v"1.0.0",
-            layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state);manifest)
+        checkpoint!(options.checkpoint_path,(kind=:lm_analytic,schema_version=v"1.1.0",
+            layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state,
+            step_limit_policy=options.step_limit_policy,step_radius=radius);manifest)
     end
     barrier(context)
 end
@@ -117,11 +184,21 @@ function _restore_lm(options,layout,manifest,context,problem)
     isempty(options.checkpoint_path) && throw(ArgumentError("LM restart requires checkpoint_path"))
     _checkpoint_read_collectively(context) do
         payload=restore_checkpoint(options.checkpoint_path;expected=manifest).state
-        payload.kind===:lm_analytic && payload.schema_version==v"1.0.0" || throw(ArgumentError("checkpoint is not an analytic LM state"))
+        payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") || throw(ArgumentError("checkpoint is not an analytic LM state"))
         payload.layout_signature==_layout_signature(layout) || throw(ArgumentError("LM checkpoint control layout differs"))
         _check_checkpoint_mapping(payload,problem)
-        payload.state
+        saved=payload.schema_version==v"1.1.0"
+        (state=payload.state,step_limit_policy=saved ? payload.step_limit_policy : :fixed,step_radius=saved ? payload.step_radius : nothing)
     end
+end
+"""Radius to resume with: the saved one when the checkpoint and the options are both adaptive (kept within the
+configured bounds), otherwise `maximum_scaled_step`. Logs which, and any change of policy."""
+function _resumed_radius(options,saved,::Type{T},context) where T
+    start=T(options.maximum_scaled_step)
+    options.step_limit_policy===:adaptive && saved.step_limit_policy===:adaptive && saved.step_radius!==nothing ||
+        return (_log_line(context,"LM step_limit_policy=$(options.step_limit_policy) radius=$start from the options (checkpoint policy $(saved.step_limit_policy)$(saved.step_radius===nothing ? ", no saved radius" : ""))");start)
+    radius=clamp(T(saved.step_radius),T(options.minimum_step_radius),T(options.maximum_step_radius))
+    _log_line(context,"LM step_limit_policy=adaptive radius=$radius from the checkpoint");radius
 end
 
 """Bounded LM using the complete analytic residual Jacobian and one global damping/acceptance decision.
@@ -141,11 +218,13 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
     set_equilibrium_record!(problem.model.equilibrium,true)
     problem.prepared_initial_available[]=false
     _log_section(context,restart ? "Restart analytic LM" : "LM iteration 0")
+    radius=T(options.maximum_scaled_step)
     state,current=if restart
-        saved=_restore_lm(options,layout,manifest,context,problem)
+        restored=_restore_lm(options,layout,manifest,context,problem);saved=restored.state
         saved.linear_solver===:dense || throw(ArgumentError("LM checkpoint uses a different linear solver"))
         evaluated=evaluate_objective!(problem,layout,saved.parameters,context)
         isapprox(evaluated.components.total,saved.objective;rtol=1e-10,atol=1e-12) || error("LM restart objective differs from checkpoint")
+        radius=_resumed_radius(options,restored,T,context)
         saved,evaluated
     else
         parameters=mpi_broadcast(isroot(context) ? project_parameters!(T.(initial),layout) : nothing,context)
@@ -160,7 +239,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
     _log_line(context,"LM backend=dense iteration=$(state.iteration) total=$(state.objective) data=$(state.data_term) regularization=$(state.regularization_term)")
     if !iterate
         state.termination===:running && (state.termination=:incomplete_checkpoint)
-        _end_log_section(); return LMInversionResult(state,current)
+        _end_log_section(); return LMInversionResult(state,current,radius)
     end
     state.converged || (state.termination=:running)
     streak=state.objective_streak; longest=0.0
@@ -191,18 +270,26 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             state.converged=true; state.termination=:gradient_tolerance; break
         end
         accepted=false; previous=state.objective
+        raw=nothing; contractions=0   # the factorized solve a shorter retry rescales, and the retries made of it
         for trial in 1:options.maximum_damping_trials
             reason=_soft_stop(common,max(longest,time()-started),context)
             if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
                 state.termination=reason!==:none ? reason : :maximum_forward_evaluations; break
             end
-            candidate,predicted,step=_checkpoint_read_collectively(context) do
-                free=findall(.!_active_bounds(x,gradient,lower,upper,0.0))
-                direction=zeros(T,length(x))
-                direction[free]=-(H[free,free]+state.damping*Diagonal(diagonal[free]))\gradient[free]
-                _limit_direction!(direction,1.0,options.maximum_scaled_step)
-                next=clamp.(x.+direction,lower,upper); delta=next.-x
-                next,-dot(gradient,delta)-dot(delta,H*delta)/2,norm(delta,Inf)
+            if raw===nothing
+                raw=_checkpoint_read_collectively(context) do
+                    free=findall(.!_active_bounds(x,gradient,lower,upper,0.0))
+                    direction=zeros(T,length(x))
+                    direction[free]=-(H[free,free]+state.damping*Diagonal(diagonal[free]))\gradient[free]
+                    _log_line(context,_raw_step_report(layout,direction,radius))
+                    direction
+                end
+            end
+            candidate,predicted,step,share,limited,alpha=_checkpoint_read_collectively(context) do
+                direction,alpha=_radius_step(raw,radius)
+                next=clamp.(x.+direction,lower,upper); delta=next.-x; curvature=dot(delta,H*delta)/2
+                next,-dot(gradient,delta)-curvature,norm(delta,Inf),_damping_share(state.damping,dot(delta,diagonal.*delta),curvature),
+                    norm(direction,Inf),alpha
             end
             if step<=options.step_tolerance
                 state.termination=:step_tolerance; break
@@ -218,14 +305,22 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             reg=evaluation===nothing ? T(Inf) : T(evaluation.components.regularization)
             push!(state.history,LMIterationRecord(iteration,trial,state.forward_evaluations,total,data,reg,
                 state.damping,T(predicted),T(actual),T(ratio),T(step),accepted))
-            _log_line(context,"LM trial=$trial damping=$(state.damping) total=$total data=$data regularization=$reg predicted=$predicted actual=$actual ratio=$ratio accepted=$accepted")
+            # a factorized solve is exact: the dense path always counts as solved
+            limit=_step_limit(alpha,step,radius)
+            next_radius,radius_update=accepted ? _accepted_radius(options,radius,ratio,limit) : _rejected_radius(options,radius)
+            # adaptive: a rejected direction is retried shorter, at the same damping, while that shortens it
+            retry=!accepted && options.step_limit_policy===:adaptive && contractions<options.step_contractions && next_radius<limited
+            next,update=accepted ? _accepted_damping(options,state.damping,ratio,true) :
+                retry ? (state.damping,:contraction) : (min(T(options.maximum_damping),4state.damping),:rejected)
+            _log_line(context,"LM trial=$trial damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share total=$total data=$data regularization=$reg predicted=$predicted actual=$actual ratio=$ratio accepted=$accepted")
+            options.step_limit_policy===:adaptive && _log_line(context,"LM step_limit radius=$radius alpha=$alpha limited=$limited projected=$step limit=$limit next_radius=$next_radius radius_update=$radius_update contraction=$contractions")
+            state.damping=next; radius=next_radius
+            retry ? (contractions+=1) : (raw=nothing; contractions=0)
             if accepted
                 state.parameters=parameters; current=evaluation; state.objective=total
                 state.data_term=data; state.regularization_term=reg
-                state.damping=max(T(options.minimum_damping),state.damping*(ratio>0.75 ? T(0.5) : one(T)))
                 break
             end
-            state.damping=min(T(options.maximum_damping),4state.damping)
         end
         state.iteration=iteration; longest=max(longest,time()-started)
         if !accepted
@@ -237,13 +332,13 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             state.objective_streak=streak
             streak>=options.objective_patience && small && (state.termination=:objective_tolerance)
         end
-        iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem)
+        iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
         state.termination===:running || break
     end
     state.termination===:running && (state.termination=:maximum_iterations)
-    _lm_checkpoint(options,layout,state,manifest,context,problem)
+    _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
     _end_log_section(); _log_line(context,"LM done iteration=$(state.iteration) termination=$(state.termination) converged=$(state.converged)")
-    LMInversionResult(state,current)
+    LMInversionResult(state,current,radius)
 end
 
 function write_lm_diagnostics(directory,result::LMInversionResult,layout,context;metadata=Dict())

@@ -647,6 +647,29 @@ Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `a
 tolerance marks convergence. Checkpoints retain accepted controls, damping, backend and patience state;
 LM/L-BFGS and dense/Krylov checkpoints cannot be interchanged. `--finish` supports either LM backend.
 
+`damping_policy` sets how damping changes after an accepted trial. `"legacy"` (the default) halves it whenever the
+gain ratio exceeds 0.75. `"cg_aware"` halves it only when the CG solve also reached `cg_relative_tolerance`, holds
+it when CG stopped at `cg_max_iterations` or the ratio is 0.25–0.75, and doubles it below 0.25 (the trial stays
+accepted). A high ratio means the quadratic model fits along the step, not that the linear system was solved, so
+under `legacy` capped solves drive damping towards `minimum_damping`. Rejected trials multiply damping by 4 under
+both. The policy is not stored in the checkpoint: a resumed run uses the configured policy with the saved damping.
+
+`step_limit_policy` sets the step limit. Each trial's step is the CG solve scaled down uniformly until no scaled
+control changes by more than the radius (infinity norm, in units of each control's `scale`), then projected onto the
+bounds. `"fixed"` (the default) uses `maximum_scaled_step` for every trial. `"adaptive"` starts from
+`maximum_scaled_step` and changes the radius between trials. After an accepted trial with gain ratio above 0.75 it
+grows by 1.5 (up to `maximum_step_radius`, default 4), but only when the radius set the step length: when the raw step
+fit inside it, or bound projection shortened the component that set it, the radius is held. It is also held after a
+ratio of 0.25–0.75, and halved below 0.25 or after a rejection (down to `minimum_step_radius`, default 0.01). A
+rejected direction is retried shorter, at the same damping, up to `step_contractions` times (default 2), rescaling the
+raw CG solve. Only after that does damping rise by 4 and a new CG solve start. A retry with no bound clipping in it or
+the trial before reuses that trial's product J s, rescaled; otherwise the base point is linearized again before a new
+product. This is a step-length rule along the CG direction, not a trust-region subproblem solve. The radius and policy
+are saved in the checkpoint (schema 1.1.0). A checkpoint without them, or one written under the fixed policy,
+resumes an adaptive run from `maximum_scaled_step`, and the log says so. Each trial logs the largest raw control
+change (variable, node, control x/y, scaled and physical), the per-variable median/p90/p99/max of the raw step, and
+the radius, scale factor, projection change and radius update.
+
 The project pins the published HSEMHS and WittBifrostEOS revisions supplying `tangent_embedded!` and native
 `WittDifferentialContext`/`hydrogen_with_derivatives`. Native AD libraries compile lazily
 on the executing node using `CXX` (the validation commands use `CXX=g++`).

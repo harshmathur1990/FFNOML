@@ -98,7 +98,16 @@ ratio = actual / predicted
 ```
 
 Require predicted > 0, actual > 0 and a sufficient ratio. The damping penalty is not part of
-the physical objective or its predicted decrease. Rejected trials increase lambda and retain the scaling diagonal. If a trial forward changed
+the physical objective or its predicted decrease. Rejected trials increase lambda and retain the scaling diagonal. After an accepted trial, `damping_policy = "legacy"` halves lambda above ratio 0.75;
+`"cg_aware"` halves it only if CG also reached its tolerance, holds it after a capped solve or a ratio of 0.25–0.75,
+and doubles it below 0.25. Each trial logs the raw, step-limited and projected step norms, the number of controls the
+bounds clipped, predicted and actual decrease, the next damping with the reason, and `damping_share =
+lambda s'Ds / (2 ||Js||^2)`, the damping relative to the Gauss–Newton curvature along the trial step (no extra
+products: J s is the JVP already used for the predicted decrease). `step_limit_policy = "adaptive"` adapts the
+radius of the step cap between trials, grows it only when the radius set an accepted high-ratio step, retries a
+rejected direction shorter before a new solve, and saves the radius in the checkpoint (see the README). A trial forward
+overwrites the workspace the linearization reads, so after one the base point is linearized again before any new
+product. A shorter retry with no clipping is the exception: its J s is the last trial's product rescaled. If a trial forward changed
 mutable workspaces, rebuild the accepted-state linearization before further products. Never accept columns independently. Treat an infeasible atmosphere
 as a rejected global trial and restore the accepted state before checkpointing or returning.
 
