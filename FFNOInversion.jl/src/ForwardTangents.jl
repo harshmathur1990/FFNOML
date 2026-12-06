@@ -143,10 +143,14 @@ Base.ceil(::Type{Int},x::Differential)=ceil(Int,x.value)
 function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd)
     model.solver isa ScalarFormalSolver || throw(ArgumentError("matrix-free LM requires the scalar formal-solver tangent"))
     nz,nx,ny=size(a.temperature);nl=length(wavelength);D=Differential{1}
-    Threads.@threads for x in 1:nx
+    # columns, not x rows, on the threads: an x slab (16 x columns on an Olivia rank) still fills every thread. One task
+    # per thread with its own buffers takes the next column from a shared counter.
+    columns=vec(CartesianIndices((nx,ny))); next=Threads.Atomic{Int}(1)
+    tangent_task()=begin
         c=zeros(nz,nl);e=similar(c);cd=similar(c);ed=similar(c)
         cj=Matrix{D}(undef,nz,nl);ej=similar(cj);zj=Vector{D}(undef,nz);ij=Vector{D}(undef,nl)
-        for y in 1:ny
+        while (i=Threads.atomic_add!(next,1))<=length(columns)
+            x,y=Tuple(columns[i])
             fill!(c,0);fill!(e,0);fill!(cd,0);fill!(ed,0)
             lookup(source)=_population_lookup(p,pd,source)
             for contributor in model.contributors
@@ -175,6 +179,7 @@ function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,
             output[:,1,x,y].=getindex.(getfield.(ij,:partials),1)
         end
     end
+    _wait_all_rethrow([Threads.@spawn(tangent_task()) for _ in 1:min(Threads.nthreads(),length(columns))])
     output
 end
 function synthesis_jvp!(output,model::MixedIntensitySynthesizer,a,p,d,pd,wavelength)

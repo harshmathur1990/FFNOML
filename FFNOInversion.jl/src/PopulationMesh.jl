@@ -301,8 +301,9 @@ end
 
 function _mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); f=Array{Float64}(undef,6,length(model.mesh),nx,ny)
-    Threads.@threads for x in 1:nx
-        for y in 1:ny; _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y); end
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
+        _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y)
     end
     f
 end
@@ -470,15 +471,14 @@ end
 linear or a natural cubic spline in height."""
 function _mesh_to_columns!(out,mesh,pm,z,cubic)
     nz,nx,ny=size(z); levels=size(out,4)
-    Threads.@threads for x in 1:nx
-        for y in 1:ny
-            L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
-            for k in 1:nz
-                j0,j1,u=_mesh_bracket(mesh,z[k,x,y])
-                for l in 1:levels
-                    out[k,x,y,l]=cubic && j0!=j1 ? exp(_spline_value(mesh,L,M,l,j0,u)) :
-                        exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
-                end
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
+        L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
+        for k in 1:nz
+            j0,j1,u=_mesh_bracket(mesh,z[k,x,y])
+            for l in 1:levels
+                out[k,x,y,l]=cubic && j0!=j1 ? exp(_spline_value(mesh,L,M,l,j0,u)) :
+                    exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
             end
         end
     end
@@ -501,25 +501,24 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     fill!(feature_bar,zero(T)); fill!(z_bar,zero(T))
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
     pm_bar=zeros(T,nm,nx,ny,levels)
-    Threads.@threads for x in 1:nx
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
         if model.interpolation===:cubic          # ln p(z_k) = s_l(z_k), the spline through ln pm over the mesh
-            for y in 1:ny
-                L,M=_mesh_log_spline(mesh,pm,x,y); points=Tuple{Int,Float64,Vector{Float64}}[]
-                for k in 1:nz
-                    j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
-                    if j0==j1
-                        for l in 1:levels; pm_bar[j0,x,y,l]+=population_bar[k,x,y,l]; end
-                        continue
-                    end
-                    G=[population_bar[k,x,y,l]*exp(_spline_value(mesh,L,M,l,j0,u)) for l in 1:levels]
-                    z_bar[k,x,y]+=sum(G[l]*_spline_slope(mesh,L,M,l,j0,u) for l in 1:levels)
-                    push!(points,(j0,u,G))
+            L,M=_mesh_log_spline(mesh,pm,x,y); points=Tuple{Int,Float64,Vector{Float64}}[]
+            for k in 1:nz
+                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+                if j0==j1
+                    for l in 1:levels; pm_bar[j0,x,y,l]+=population_bar[k,x,y,l]; end
+                    continue
                 end
-                Lbar=_spline_vjp!(zeros(levels,nm),nothing,mesh,L,M,points)
-                for l in 1:levels, j in 1:nm; pm_bar[j,x,y,l]+=Lbar[l,j]/pm[j,x,y,l]; end
+                G=[population_bar[k,x,y,l]*exp(_spline_value(mesh,L,M,l,j0,u)) for l in 1:levels]
+                z_bar[k,x,y]+=sum(G[l]*_spline_slope(mesh,L,M,l,j0,u) for l in 1:levels)
+                push!(points,(j0,u,G))
             end
+            Lbar=_spline_vjp!(zeros(levels,nm),nothing,mesh,L,M,points)
+            for l in 1:levels, j in 1:nm; pm_bar[j,x,y,l]+=Lbar[l,j]/pm[j,x,y,l]; end
         else
-            for y in 1:ny, k in 1:nz
+            for k in 1:nz
                 zk=atmosphere.z[k,x,y]; j0,j1,u=_mesh_bracket(mesh,zk)
                 for l in 1:levels
                     p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l])); g=population_bar[k,x,y,l]*p
@@ -549,11 +548,10 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     else
         population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
     end
-    Threads.@threads for x in 1:nx
-        for y in 1:ny
-            _mesh_column_vjp!(@view(feature_bar[:,:,x,y]),@view(z_bar[:,x,y]),model,atmosphere,x,y,
-                @view(f[:,:,x,y]),@view(fm_bar[:,:,x,y]))
-        end
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
+        _mesh_column_vjp!(@view(feature_bar[:,:,x,y]),@view(z_bar[:,x,y]),model,atmosphere,x,y,
+            @view(f[:,:,x,y]),@view(fm_bar[:,:,x,y]))
     end
     feature_bar,z_bar
 end
@@ -585,10 +583,9 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
     f=_mesh_features(model,atmosphere); pm=_mesh_populations(model,atmosphere,f,T,levels)
     fm_dot=zeros(Float32,6,nm,nx,ny)
-    Threads.@threads for x in 1:nx
-        for y in 1:ny
-            _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
-        end
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
+        _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
     end
     pm_dot=zeros(T,nm,nx,ny,levels)
     if _mesh_slanted(atmosphere)
@@ -614,22 +611,21 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     end
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
-    Threads.@threads for x in 1:nx
-        for y in 1:ny
-            if cubic
-                L,M=_mesh_log_spline(mesh,pm,x,y)
-                Ld=[Float64(pm_dot[j,x,y,l]/pm[j,x,y,l]) for l in 1:levels, j in 1:nm]; Md=_spline_second(mesh,Ld)
-            end
-            for k in 1:nz
-                j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
-                for l in 1:levels
-                    population_dot[k,x,y,l]=if cubic && j0!=j1
-                        exp(_spline_value(mesh,L,M,l,j0,u))*(_spline_value(mesh,Ld,Md,l,j0,u)+_spline_slope(mesh,L,M,l,j0,u)*z_direction[k,x,y])
-                    else
-                        p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
-                        p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l]+
-                            (j0==j1 ? 0.0 : (log(pm[j1,x,y,l])-log(pm[j0,x,y,l]))/(mesh[j1]-mesh[j0])*z_direction[k,x,y]))
-                    end
+    Threads.@threads for I in CartesianIndices((nx,ny))
+        x,y=Tuple(I)
+        if cubic
+            L,M=_mesh_log_spline(mesh,pm,x,y)
+            Ld=[Float64(pm_dot[j,x,y,l]/pm[j,x,y,l]) for l in 1:levels, j in 1:nm]; Md=_spline_second(mesh,Ld)
+        end
+        for k in 1:nz
+            j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
+            for l in 1:levels
+                population_dot[k,x,y,l]=if cubic && j0!=j1
+                    exp(_spline_value(mesh,L,M,l,j0,u))*(_spline_value(mesh,Ld,Md,l,j0,u)+_spline_slope(mesh,L,M,l,j0,u)*z_direction[k,x,y])
+                else
+                    p=exp((1-u)*log(pm[j0,x,y,l])+u*log(pm[j1,x,y,l]))
+                    p*((1-u)*pm_dot[j0,x,y,l]/pm[j0,x,y,l]+u*pm_dot[j1,x,y,l]/pm[j1,x,y,l]+
+                        (j0==j1 ? 0.0 : (log(pm[j1,x,y,l])-log(pm[j0,x,y,l]))/(mesh[j1]-mesh[j0])*z_direction[k,x,y]))
                 end
             end
         end

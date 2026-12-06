@@ -8,6 +8,9 @@ Differential{N}(x::Differential{N}) where N=x
 _primal(x::Real)=Float64(x)
 _primal(x::Differential)=x.value
 _seed(x,N,i)=Differential{N}(Float64(x),ntuple(j->Float64(i==j),N))
+# the width as a type: inside a closure (ntuple(i->_seed(...),N)) an integer N is not constant, Differential{N} becomes
+# abstract and every operation on it allocates
+_seed(x,::Val{N},i) where N=Differential{N}(Float64(x),ntuple(j->Float64(i==j),Val(N)))
 Base.convert(::Type{Differential{N}},x::Real) where N=Differential{N}(x)
 Base.promote_rule(::Type{Differential{N}},::Type{T}) where {N,T<:Real}=Differential{N}
 Base.zero(::Type{Differential{N}}) where N=Differential{N}(0.0)
