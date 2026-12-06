@@ -372,7 +372,7 @@ function _lm_solver(section)
     options=Pair{Symbol,Any}[]
     for name in fieldnames(LMSolverOptions)
         raw=get(section,string(name),getfield(defaults,name))
-        value=name===:resume ? _resume_mode(raw) : name in (:linear_solver,:preconditioner) ? Symbol(raw) :
+        value=name===:resume ? _resume_mode(raw) : name in (:linear_solver,:preconditioner,:damping_policy,:step_limit_policy) ? Symbol(raw) :
             name===:preconditioner_block_shape ? _lm_block_shape(raw) : convert(fieldtype(LMSolverOptions,name),raw)
         push!(options,name=>value)
     end

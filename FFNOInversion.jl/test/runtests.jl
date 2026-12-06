@@ -42,6 +42,8 @@ include("lbfgs_preconditioner.jl")
 include("solver_globalization.jl")
 include("analytic_lm.jl")
 include("matrix_free_lm.jl")
+include("lm_damping_policy.jl")
+include("lm_step_limit.jl")
 include("run_log.jl")
 
 include("view_angle.jl")

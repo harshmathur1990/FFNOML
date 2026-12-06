@@ -207,11 +207,13 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     supports_equilibrium_tangent(problem.model.equilibrium) || throw(ArgumentError("Krylov LM requires an analytic equilibrium tangent"))
     iterate || restart || throw(ArgumentError("LM finish requires a checkpoint"))
     _log_section(context,restart ? "Restart matrix-free LM" : "Matrix-free LM iteration 0")
+    radius=T(options.maximum_scaled_step)
     state,current=if restart
-        saved=_restore_lm(options,layout,manifest,context,problem)
+        restored=_restore_lm(options,layout,manifest,context,problem);saved=restored.state
         saved.linear_solver===:krylov || throw(ArgumentError("LM checkpoint uses a different linear solver"))
         evaluated=evaluate_objective!(problem,layout,saved.parameters,context)
         isapprox(evaluated.components.total,saved.objective;rtol=1e-10,atol=1e-12) || error("matrix-free LM restart objective differs")
+        radius=_resumed_radius(options,restored,T,context)
         saved,evaluated
     else
         parameters=mpi_broadcast(isroot(context) ? project_parameters!(T.(initial),layout) : nothing,context)
@@ -225,13 +227,16 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     _log_line(context,"LM backend=krylov iteration=$(state.iteration) total=$(state.objective) data=$(state.data_term) regularization=$(state.regularization_term)")
     if !iterate
         state.termination===:running && (state.termination=:incomplete_checkpoint)
-        _end_log_section();return LMInversionResult(state,current)
+        _end_log_section();return LMInversionResult(state,current,radius)
     end
     state.converged || (state.termination=:running);longest=0.0
     block_min=isempty(blocks) ? 0 : minimum(length,blocks)
     block_max=isempty(blocks) ? 0 : maximum(length,blocks)
     _log_line(context,"LM preconditioner=$(options.preconditioner) block_shape=$(options.preconditioner_block_shape) blocks=$(length(blocks)) block_controls_min=$block_min block_controls_max=$block_max block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
     options.curvature_probes==0 && _log_line(context,"LM curvature_probes=0: using identity curvature and scalar preconditioning")
+    _log_line(context,"LM damping_policy=$(options.damping_policy) damping=$(state.damping)$(restart ? " (from the checkpoint)" : "") bounds=[$(options.minimum_damping), $(options.maximum_damping)]")
+    _log_line(context,"LM step_limit_policy=$(options.step_limit_policy) radius=$radius"*(options.step_limit_policy===:adaptive ?
+        " bounds=[$(options.minimum_step_radius), $(options.maximum_step_radius)] contractions=$(options.step_contractions)" : ""))
     for iteration in (state.converged ? (1:0) : state.iteration+1:options.max_iterations)
         reason=_soft_stop(common,longest,context)
         if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
@@ -261,39 +266,68 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         floor=max(maximum(diagonal)*options.damping_floor,eps(T));diagonal.=max.(diagonal,floor)
         active=_active_bounds(x,gradient,lower,upper,0.0);rhs=-gradient;rhs[active].=0
         accepted=false;previous=state.objective;dirty=false
+        # the CG solve a shorter retry rescales, whether it met its tolerance, the retries made of it, and the factor,
+        # bound clipping and J times the displacement of the last trial along it (taken at this iteration's base point)
+        raw=nothing;solved=false;contractions=0;alpha_tried=one(T);clipped_tried=0;jtried=T[]
+        # a trial forward overwrites the workspace the linearization reads: linearize again at the base point first
+        function restore!()
+            dirty || return false
+            _log_line(context,"LM restore_base_point (a trial forward overwrote the workspace)")
+            linear=coupled_residual_linearization(problem,layout,state.parameters,context)
+            state.forward_evaluations+=1;dirty=false;true
+        end
         for trial in 1:options.maximum_damping_trials
             reason=stop()
             if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
                 state.termination=reason!==:none ? reason : :maximum_forward_evaluations;break
             end
-            if dirty
-                linear=coupled_residual_linearization(problem,layout,state.parameters,context)
-                state.forward_evaluations+=1;dirty=false
-                if state.forward_evaluations>=options.maximum_forward_evaluations
+            contracting=raw!==nothing
+            if !contracting
+                if restore!() && state.forward_evaluations>=options.maximum_forward_evaluations
                     state.termination=:maximum_forward_evaluations;break
                 end
+                function normal(direction)
+                    v=copy(direction);v[active].=0
+                    jv=residual_jvp(linear,v);state.jvp_evaluations+=1
+                    result=2 .*residual_vjp(linear,jv);state.adjoint_evaluations+=1
+                    result.+=state.damping.*diagonal.*v;result[active].=0;result
+                end
+                preconditioner=use_blocks ? _lm_block_preconditioner(blocks,diagonal,sketch,active,
+                    state.damping,options.preconditioner_shrinkage) : (1+state.damping).*diagonal
+                cg=lm_pcg(normal,rhs,preconditioner,context;
+                    relative_tolerance=options.cg_relative_tolerance,max_iterations=options.cg_max_iterations,stop=stop)
+                _log_line(context,"LM cg_iterations=$(cg.iterations) relative_residual=$(cg.relative_residual) tolerance=$(options.cg_relative_tolerance) reason=$(cg.reason) damping=$(state.damping)")
+                if cg.reason in (:walltime,:stop_requested)
+                    state.termination=cg.reason;break
+                elseif cg.reason in (:nonpositive_curvature,:nonfinite)
+                    state.damping=min(T(options.maximum_damping),4state.damping);continue
+                end
+                raw=cg.step;solved=cg.reason===:tolerance
+                isroot(context) && _log_line(context,_raw_step_report(layout,raw,radius))
             end
-            function normal(direction)
-                v=copy(direction);v[active].=0
-                jv=residual_jvp(linear,v);state.jvp_evaluations+=1
-                result=2 .*residual_vjp(linear,jv);state.adjoint_evaluations+=1
-                result.+=state.damping.*diagonal.*v;result[active].=0;result
-            end
-            preconditioner=use_blocks ? _lm_block_preconditioner(blocks,diagonal,sketch,active,
-                state.damping,options.preconditioner_shrinkage) : (1+state.damping).*diagonal
-            cg=lm_pcg(normal,rhs,preconditioner,context;
-                relative_tolerance=options.cg_relative_tolerance,max_iterations=options.cg_max_iterations,stop=stop)
-            _log_line(context,"LM cg_iterations=$(cg.iterations) relative_residual=$(cg.relative_residual) reason=$(cg.reason) damping=$(state.damping)")
-            if cg.reason in (:walltime,:stop_requested)
-                state.termination=cg.reason;break
-            elseif cg.reason in (:nonpositive_curvature,:nonfinite)
-                state.damping=min(T(options.maximum_damping),4state.damping);continue
-            end
-            direction=mpi_broadcast(isroot(context) ? _limit_direction!(cg.step,1.,options.maximum_scaled_step) : nothing,context)
+            rawnorm=norm(raw,Inf)
+            direction,alpha=mpi_broadcast(isroot(context) ? _radius_step(raw,radius) : nothing,context)
             candidate=clamp.(x.+direction,lower,upper);delta=candidate.-x;step=norm(delta,Inf)
+            limited=norm(direction,Inf);clipped=count(candidate.!=x.+direction)
             if step<=options.step_tolerance;state.termination=:step_tolerance;break;end
-            jdelta=residual_jvp(linear,delta);state.jvp_evaluations+=1
-            predicted=-_control_dot(gradient,delta,context)-residual_dot(linear,jdelta,jdelta)
+            # a shorter retry with no bound clipping in it or the trial before is a multiple of that trial: its J delta is
+            # the base-point product rescaled, with no new JVP and no second linearization
+            reused=contracting && clipped==0 && clipped_tried==0
+            restored=false
+            if reused
+                jdelta=(alpha/alpha_tried).*jtried
+            else
+                restored=restore!()
+                if restored && state.forward_evaluations>=options.maximum_forward_evaluations
+                    state.termination=:maximum_forward_evaluations;break
+                end
+                jdelta=residual_jvp(linear,delta);state.jvp_evaluations+=1
+            end
+            jtried=jdelta;alpha_tried=alpha;clipped_tried=clipped
+            curvature=residual_dot(linear,jdelta,jdelta)
+            predicted=-_control_dot(gradient,delta,context)-curvature
+            share=_damping_share(state.damping,_control_dot(delta,diagonal.*delta,context),curvature)
+            projection=mpi_broadcast(isroot(context) ? (limited>0 ? norm(delta.-direction)/norm(direction) : zero(T)) : nothing,context)
             parameters=_physical_from_scaled(layout,candidate)
             evaluated=predicted>0 ? evaluate_objective!(problem,layout,parameters,context) : nothing
             if evaluated!==nothing;state.forward_evaluations+=1;dirty=true;end
@@ -305,12 +339,21 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             reg=evaluated===nothing ? T(Inf) : T(evaluated.components.regularization)
             push!(state.history,LMIterationRecord(iteration,trial,state.forward_evaluations,total,data,reg,state.damping,
                 T(predicted),T(actual),T(ratio),T(step),accepted))
+            limit=_step_limit(alpha,step,radius)
+            next_radius,radius_update=accepted ? _accepted_radius(options,radius,ratio,limit) : _rejected_radius(options,radius)
+            # adaptive: a rejected direction is retried shorter, at the same damping, while that shortens it
+            retry=!accepted && options.step_limit_policy===:adaptive && contractions<options.step_contractions && next_radius<limited
+            next,update=accepted ? _accepted_damping(options,state.damping,ratio,solved) :
+                retry ? (state.damping,:contraction) : (min(T(options.maximum_damping),4state.damping),:rejected)
             _log_line(context,"LM backend=krylov trial=$trial total=$total data=$data regularization=$reg ratio=$ratio accepted=$accepted")
+            _log_line(context,"LM step raw=$rawnorm limited=$limited projected=$step clipped_controls=$clipped predicted=$predicted actual=$actual damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share")
+            _log_line(context,"LM step_limit policy=$(options.step_limit_policy) radius=$radius alpha=$alpha limit=$limit projection_change=$projection next_radius=$next_radius radius_update=$radius_update contraction=$contractions jvp=$(reused ? "rescaled" : "new") restored_base=$restored")
+            state.damping=next;radius=next_radius
+            retry ? (contractions+=1) : (raw=nothing;contractions=0)
             if accepted
                 state.parameters=parameters;current=evaluated;state.objective=total;state.data_term=data;state.regularization_term=reg
-                state.damping=max(T(options.minimum_damping),state.damping*(ratio>0.75 ? T(0.5) : one(T)));break
+                break
             end
-            state.damping=min(T(options.maximum_damping),4state.damping)
         end
         state.iteration=iteration;longest=max(longest,time()-started)
         if !accepted
@@ -322,11 +365,11 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             small && state.objective_streak>=options.objective_patience && (state.termination=:objective_tolerance)
         end
         log_memory(context,problem.model.populations)
-        iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem)
+        iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
         state.termination===:running || break
     end
     state.termination===:running && (state.termination=:maximum_iterations)
-    _lm_checkpoint(options,layout,state,manifest,context,problem)
+    _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
     _end_log_section();_log_line(context,"LM backend=krylov done iteration=$(state.iteration) termination=$(state.termination)")
-    LMInversionResult(state,current)
+    LMInversionResult(state,current,radius)
 end
