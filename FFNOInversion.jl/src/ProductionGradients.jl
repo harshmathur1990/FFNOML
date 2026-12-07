@@ -37,6 +37,108 @@ function _accumulate!(destination::AtmosphereCotangent,source::AtmosphereCotange
     destination
 end
 
+function _zero_cotangent!(b::AtmosphereCotangent)
+    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500);fill!(getfield(b,name),0);end
+    b.magnetic_field===nothing || foreach(n->fill!(getfield(b.magnetic_field,n),0),(:Bx,:By,:Bz))
+    b
+end
+_cotangent_bytes(b::AtmosphereCotangent)=sum(sizeof(getfield(b,n)) for n in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500))+
+    (b.magnetic_field===nothing ? 0 : 3sizeof(b.magnetic_field.Bx))
+
+_zero_populations!(p::AbstractArray)=fill!(p,zero(eltype(p)))
+_zero_populations!(p::AbstractDict)=(foreach(v->fill!(v,zero(eltype(v))),values(p));p)
+_population_bytes(p::AbstractArray)=sizeof(p)
+_population_bytes(p::AbstractDict)=sum(sizeof,values(p);init=0)
+
+"""Buffers of the population exchange of the derivative products: rank 0 gathers the atmosphere and the feature tangents
+of every species, or scatters their feature cotangents, through them. Arrays on the global grid are empty on other ranks.
+A product calls `_population_exchange` once: the first species then regathers the atmosphere, the others reuse it."""
+mutable struct PopulationExchange{T}
+    atmosphere::Any                     # rank 0: the gathered global atmosphere, refilled in place
+    gathered::Bool                      # `atmosphere` holds the state of the running product
+    features::Array{T,4}                # 6×nz×lx×ly: local feature tangent or cotangent
+    z::Array{T,3}                       # nz×lx×ly: local height tangent or cotangent
+    global_features::Array{T,4}         # rank 0: 6×nz×nx×ny
+    global_z::Array{T,3}                # rank 0: nz×nx×ny
+    populations::Dict{Int,Array{T,4}}   # rank 0: nz×nx×ny×levels population tangent or cotangent, by level count
+    scratch::Vector{T}                  # one tile of the features
+end
+function PopulationExchange(::Type{T},distributed,context) where T
+    grid=distributed.global_grid; tile=distributed.tile; root=isroot(context)
+    nz=nlevels(grid); nx=length(grid.x); ny=length(grid.y); lx=length(tile.xrange); ly=length(tile.yrange)
+    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
+        (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    PopulationExchange{T}(nothing,false,zeros(T,6,nz,lx,ly),zeros(T,nz,lx,ly),
+        root ? zeros(T,6,nz,nx,ny) : zeros(T,0,0,0,0),root ? zeros(T,nz,nx,ny) : zeros(T,0,0,0),
+        Dict{Int,Array{T,4}}(),zeros(T,6nz*tilemax))
+end
+_exchange_bytes(e::PopulationExchange)=sizeof(e.features)+sizeof(e.z)+sizeof(e.global_features)+sizeof(e.global_z)+
+    sum(sizeof,values(e.populations);init=0)+sizeof(e.scratch)
+"""Rank 0's population tangent or cotangent on the global grid for `levels` levels, allocated at its first use."""
+function _exchange_populations(e::PopulationExchange{T},grid,levels,context) where T
+    isroot(context) || return nothing
+    get!(e.populations,levels) do
+        value=zeros(T,nlevels(grid),length(grid.x),length(grid.y),levels)
+        _log_line(context,"DERIVATIVE buffers (allocated once): population exchange, $levels levels; rank 0 "*
+            "$(round(sizeof(value)/2^20;digits=1)) MiB")
+        value
+    end
+end
+"""The atmosphere on rank 0, gathered in place once per product (collective)."""
+function _gathered_atmosphere!(e::PopulationExchange,distributed,context)
+    e.gathered && return e.atmosphere
+    e.atmosphere=gather_atmosphere!(e.atmosphere,distributed,context,e.scratch); e.gathered=true
+    e.atmosphere
+end
+
+"""Buffers of the regularization blocks' products and of the control tangent: one field (a derived variable's tangent,
+a block's field cotangent, or a control's expanded tangent), one column, and the halo buffers by width."""
+struct RegularizationWork{T}
+    field::Array{T,3}
+    column::Vector{T}
+    halos::Dict{Int,HaloWork{T}}
+end
+RegularizationWork(::Type{T},a::Atmosphere3D) where T=
+    RegularizationWork{T}(zeros(T,size(a.temperature)),zeros(T,size(a.temperature,1)),Dict{Int,HaloWork{T}}())
+function _halo_work(work::RegularizationWork{T},width) where T
+    get!(work.halos,width) do
+        HaloWork(T,size(work.field)...,width)
+    end
+end
+
+"""Buffers of the derivative products (J v, Jᵀw, the objective gradient), allocated by the first product and reused by
+every later one, so that an LM CG iteration or an L-BFGS gradient allocates no cotangent-sized arrays. A product owns
+them only while it runs: `intrinsic`, `output` and `population` are shared by tangents and pullbacks; `bar` is the
+atmosphere cotangent a pullback hands to its caller, `tangent` the control tangent of a JVP."""
+struct DerivativeBuffers{T,C<:AtmosphereCotangent,P}
+    intrinsic::Array{T,4}       # intrinsic spectrum cotangent or tangent
+    output::Array{T,4}          # observed spectrum cotangent or tangent
+    bar::C
+    tangent::C
+    population::P               # population cotangent or tangent, laid out as the workspace populations
+    exchange::PopulationExchange{T}
+    regularization::RegularizationWork{T}
+end
+
+function _derivative_buffers(problem,context)
+    workspace=problem.workspace
+    workspace.derivatives===nothing || return workspace.derivatives
+    a=problem.distributed.local_atmosphere
+    buffers=DerivativeBuffers(similar(workspace.intrinsic.data),similar(workspace.output.data),AtmosphereCotangent(a),
+        AtmosphereCotangent(a),_population_bar(workspace.populations),
+        PopulationExchange(eltype(workspace.intrinsic.data),problem.distributed,context),
+        RegularizationWork(eltype(workspace.intrinsic.data),a))
+    # halo buffers come later, by width: at most (nz·(lx+2w)·(ly+2w) + 4nz·w·(lx+ly+2w)) values each
+    bytes=sizeof(buffers.intrinsic)+sizeof(buffers.output)+2_cotangent_bytes(buffers.bar)+
+        _population_bytes(buffers.population)+_exchange_bytes(buffers.exchange)+sizeof(buffers.regularization.field)
+    _log_line(context,"DERIVATIVE buffers (allocated once): intrinsic $(size(buffers.intrinsic)), output "*
+        "$(size(buffers.output)), 2 atmosphere cotangents $(size(a.temperature)), population exchange; rank 0 "*
+        "$(round(bytes/2^20;digits=1)) MiB, plus the gathered atmosphere")
+    workspace.derivatives=buffers
+end
+"""Start a product's population exchange: its first species regathers the atmosphere on rank 0."""
+_population_exchange(buffers::DerivativeBuffers)=(buffers.exchange.gathered=false; buffers.exchange)
+
 # ---------------------------------------------------------------------------
 # Observation transpose
 # ---------------------------------------------------------------------------
@@ -343,8 +445,9 @@ function _population_lookup(populations::AbstractDict,population_bar::AbstractDi
 end
 
 function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,model::MockIntensitySynthesizer,
-        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing)
-    population_bar=_population_bar(populations)
+        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing;
+        population_bar=_population_bar(populations))
+    _zero_populations!(population_bar)
     coupling=redistribution isa MockPRD ? redistribution.coupling : one(eltype(populations))
     for x in axes(intrinsic_bar,3),y in axes(intrinsic_bar,4)
         column_bar=zero(eltype(populations))
@@ -358,9 +461,10 @@ function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,model::MockIntensity
 end
 
 function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,model::MixedIntensitySynthesizer,
-        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing)
+        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing;
+        population_bar=_population_bar(populations))
     redistribution isa NonPRD || throw(ArgumentError("mixed synthesis VJP supports non-PRD only"))
-    population_bar=_population_bar(populations)
+    _zero_populations!(population_bar)
     _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model,atmosphere,populations,
         intrinsic.wavelength_m,intrinsic_bar)
     population_bar
@@ -368,9 +472,10 @@ end
 
 """VJP of the region synthesis: each region's slice of `intrinsic_bar`, on that region's vacuum grid."""
 function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,setups::AbstractVector{<:RegionSynthesisSetup},
-        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing)
+        redistribution,atmosphere,populations,intrinsic,intrinsic_bar,cache=nothing;
+        population_bar=_population_bar(populations))
     redistribution isa NonPRD || throw(ArgumentError("mixed synthesis VJP supports non-PRD only"))
-    population_bar=_population_bar(populations)
+    _zero_populations!(population_bar)
     for (setup,range) in zip(setups,_region_ranges(intrinsic.wavelength_m,setups))
         _mixed_synthesis_vjp!(atmosphere_bar,population_bar,setup.synthesizer,atmosphere,populations,
             setup.wavelength_vacuum_m,@view(intrinsic_bar[range,:,:,:]))
@@ -536,7 +641,7 @@ function _features_to_atmosphere_vjp!(bar,feature_bar,z_bar,atmosphere)
 end
 
 function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
-        backend::LocalDistributedPopulationModel,distributed,population_bar,context)
+        backend::LocalDistributedPopulationModel,distributed,population_bar,context;exchange=nothing)
     atmosphere=distributed.local_atmosphere
     feature_bar=zeros(eltype(population_bar),6,size(atmosphere.temperature)...)
     z_bar=zeros(eltype(population_bar),size(atmosphere.temperature))
@@ -545,34 +650,35 @@ function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
 end
 
 function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
-        backend::RootDistributedPopulationModel,distributed,population_bar,context)
-    atmosphere=distributed.local_atmosphere; grid=distributed.global_grid; tile=distributed.tile
-    nz=nlevels(grid); nx=length(grid.x); ny=length(grid.y)
-    packed=permutedims(population_bar,(1,4,2,3))
-    global_packed=gather_field(_field(packed,tile,(nz,size(packed,2),nx,ny)),context;tag=720)
-    global_atmosphere=gather_atmosphere(distributed,context)
+        backend::RootDistributedPopulationModel,distributed,population_bar,context;
+        exchange=PopulationExchange(eltype(population_bar),distributed,context))
+    tile=distributed.tile; root=isroot(context); e=exchange
+    global_bar=_exchange_populations(e,distributed.global_grid,backend.levels,context)
+    for l in axes(population_bar,4)
+        level=@view(population_bar[:,:,:,l])
+        gather_field!(root ? @view(global_bar[:,:,:,l]) : level,level,tile,context,e.scratch;tag=720)
+    end
+    global_atmosphere=_gathered_atmosphere!(e,distributed,context)
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
-        global_bar=permutedims(global_packed,(1,3,4,2))
-        feature_bar=zeros(eltype(global_bar),6,nz,nx,ny); z_bar=zeros(eltype(global_bar),nz,nx,ny)
-        population_vjp!(feature_bar,z_bar,backend.root_model,global_atmosphere,global_bar)
-        (feature_bar=feature_bar,z_bar=z_bar)
+        fill!(e.global_features,0); fill!(e.global_z,0)
+        population_vjp!(e.global_features,e.global_z,backend.root_model,global_atmosphere,global_bar)
+        nothing
     end;launcher_rank=context.root)
-    result=launch_gpu!(coordinator,context)
-    local_features=distribute_field(eltype(population_bar),isroot(context) ? result.feature_bar : nothing,
-        (6,nz,nx,ny),context;tag=721).values
-    local_z=distribute_field(eltype(population_bar),isroot(context) ? result.z_bar : nothing,
-        (nz,nx,ny),context;tag=722).values
-    _features_to_atmosphere_vjp!(bar,local_features,local_z,atmosphere)
+    launch_gpu!(coordinator,context)
+    distribute_field!(e.features,root ? e.global_features : nothing,tile,context,e.scratch;tag=721)
+    distribute_field!(e.z,root ? e.global_z : nothing,tile,context,e.scratch;tag=722)
+    _features_to_atmosphere_vjp!(bar,e.features,e.z,distributed.local_atmosphere)
 end
 
 function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
-        backend::CompositeDistributedPopulationModel,distributed,population_bar::AbstractDict,context)
+        backend::CompositeDistributedPopulationModel,distributed,population_bar::AbstractDict,context;
+        exchange=PopulationExchange(eltype(first(values(population_bar))),distributed,context))
     Set(keys(population_bar))==Set(keys(backend.models)) || throw(ArgumentError(
         "population cotangent species differ from composite model"))
     for species in _population_model_order(backend.models)
         predict_distributed_populations_vjp!(bar,backend.models[species],distributed,
-            population_bar[species],context)
+            population_bar[species],context;exchange)
     end
     bar
 end
@@ -684,7 +790,8 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     evaluation=evaluate_objective!(problem,layout,parameters,context); lap!(1)
     isfinite(evaluation.components.total) || throw(ArgumentError("cannot differentiate an infeasible atmosphere"))
     synthetic=problem.workspace.output.data; observation=problem.observation
-    output_bar=similar(synthetic)
+    buffers=_derivative_buffers(problem,context)
+    output_bar=buffers.output
     if probe===nothing
         @. output_bar=(T(2)/problem.active_residual_count)*observation.inversion_weights^2*
             (synthetic-observation.spectrum.data)/observation.sigma^2
@@ -692,15 +799,15 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
         signs=probe_signs(T,size(synthetic),probe,context)
         @. output_bar=observation.inversion_weights*signs/observation.sigma
     end
-    intrinsic_bar=similar(problem.workspace.intrinsic.data)
+    intrinsic_bar=buffers.intrinsic
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,
         problem.workspace.intrinsic,problem.distributed,context); lap!(2)
-    atmosphere_bar=AtmosphereCotangent(problem.distributed.local_atmosphere)
+    atmosphere_bar=_zero_cotangent!(buffers.bar)
     population_bar=if problem.workspace.footprint===nothing
         synthesis_vjp!(atmosphere_bar,problem.model.synthesizer,
             problem.model.redistribution,problem.distributed.local_atmosphere,
             problem.workspace.populations,problem.workspace.intrinsic,intrinsic_bar,
-            problem.workspace.synthesis_cache)
+            problem.workspace.synthesis_cache;population_bar=buffers.population)
     else
         # inclined view on a height grid: the synthesis read the footprint state (design §6)
         footprint_bar=AtmosphereCotangent(problem.workspace.footprint.atmosphere)
@@ -713,7 +820,7 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     end
     lap!(3)
     predict_distributed_populations_vjp!(atmosphere_bar,problem.model.populations,
-        problem.distributed,population_bar,context); lap!(4)
+        problem.distributed,population_bar,context;exchange=_population_exchange(buffers)); lap!(4)
     if adjoint                      # regularization and equilibrium pulled back onto the fields, then the controls
         probe===nothing && distributed_regularization_vjp!(atmosphere_bar,problem.distributed,problem.regularization,
             problem.dx_m,problem.dy_m,context); lap!(5)

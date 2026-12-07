@@ -440,6 +440,114 @@ function exchange_halos_vjp(padded_bar::AbstractArray,tile::Tile2D,context::Para
     return P[prefix...,width+1:width+lx,rows]
 end
 
+"""Buffers of `exchange_halos!` and `exchange_halos_vjp!` for one nz×lx×ly tile and halo width, allocated once."""
+struct HaloWork{T}
+    width::Int
+    padded::Array{T,3}          # nz×(lx+2width)×(ly+2width)
+    xstrips::NTuple{4,Array{T,3}}   # nz×width×ly: send and receive strips of the X stage
+    ystrips::NTuple{4,Array{T,3}}   # nz×(lx+2width)×width: those of the Y stage
+end
+function HaloWork(::Type{T},nz::Int,lx::Int,ly::Int,width::Int) where T
+    width<=min(lx,ly) || throw(ArgumentError("halo width exceeds local tile extent"))
+    x()=zeros(T,nz,width,ly); y()=zeros(T,nz,lx+2width,width)
+    HaloWork{T}(width,zeros(T,nz,lx+2width,ly+2width),(x(),x(),x(),x()),(y(),y(),y(),y()))
+end
+
+"""In-place `exchange_halos` of a rank's nz×lx×ly `values` into `work.padded` (returned), with the same messages."""
+function exchange_halos!(work::HaloWork,values::AbstractArray{<:Any,3},tile::Tile2D,context::ParallelContext)
+    width=work.width; padded=work.padded; nz,lx,ly=size(values)
+    size(padded)==(nz,lx+2width,ly+2width) || throw(DimensionMismatch("halo buffers are for another tile"))
+    @views padded[:,width+1:width+lx,width+1:width+ly].=values
+    cx,cy=tile.coordinates
+    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
+    send_right,send_left,left_recv,right_recv=work.xstrips
+    if context.enabled
+        _assert_mpi_thread(context)
+        @views send_right.=values[:,lx-width+1:lx,:]; @views send_left.=values[:,1:width,:]
+        left===nothing && (@views left_recv.=values[:,1:1,:])
+        right===nothing && (@views right_recv.=values[:,lx:lx,:])
+        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
+            source=something(left,MPI.PROC_NULL),recvtag=201)
+        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
+            source=something(right,MPI.PROC_NULL),recvtag=202)
+    else
+        @views left_recv.=values[:,1:1,:]
+        @views right_recv.=values[:,lx:lx,:]
+    end
+    @views padded[:,1:width,width+1:width+ly].=left_recv
+    @views padded[:,width+lx+1:width+lx+width,width+1:width+ly].=right_recv
+    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
+    send_up,send_down,lower_recv,upper_recv=work.ystrips
+    if context.enabled
+        @views send_up.=padded[:,:,width+ly-width+1:width+ly]; @views send_down.=padded[:,:,width+1:width+width]
+        down===nothing && (@views lower_recv.=padded[:,:,width+1:width+1])
+        up===nothing && (@views upper_recv.=padded[:,:,width+ly:width+ly])
+        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
+            source=something(down,MPI.PROC_NULL),recvtag=203)
+        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
+            source=something(up,MPI.PROC_NULL),recvtag=204)
+    else
+        @views lower_recv.=padded[:,:,width+1:width+1]
+        @views upper_recv.=padded[:,:,width+ly:width+ly]
+    end
+    @views padded[:,:,1:width].=lower_recv
+    @views padded[:,:,width+ly+1:width+ly+width].=upper_recv
+    padded
+end
+
+"""In-place `exchange_halos_vjp`: `work.padded` holds the cotangent of the padded copy and is overwritten; returns a
+view of its centre, the cotangent of the rank's own values."""
+function exchange_halos_vjp!(work::HaloWork,tile::Tile2D,context::ParallelContext)
+    width=work.width; P=work.padded
+    lx=size(P,2)-2width; ly=size(P,3)-2width
+    cx,cy=tile.coordinates
+    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
+    lower,upper,from_up,from_down=work.ystrips
+    @views lower.=P[:,:,1:width]; @views upper.=P[:,:,width+ly+1:width+ly+width]
+    fill!(from_up,0); fill!(from_down,0)
+    if context.enabled
+        _assert_mpi_thread(context)
+        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
+            source=something(up,MPI.PROC_NULL),recvtag=213)
+        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
+            source=something(down,MPI.PROC_NULL),recvtag=214)
+    end
+    # my upper boundary rows were the lower halo of `up`; my lower boundary rows the upper halo of `down`
+    up===nothing ? _add_strip_sum!(P,upper,3,width+ly) : (@views P[:,:,width+ly-width+1:width+ly].+=from_up)
+    down===nothing ? _add_strip_sum!(P,lower,3,width+1) : (@views P[:,:,width+1:width+width].+=from_down)
+    rows=width+1:width+ly
+    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
+    lefth,righth,from_right,from_left=work.xstrips
+    @views lefth.=P[:,1:width,rows]; @views righth.=P[:,width+lx+1:width+lx+width,rows]
+    fill!(from_right,0); fill!(from_left,0)
+    if context.enabled
+        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
+            source=something(right,MPI.PROC_NULL),recvtag=211)
+        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
+            source=something(left,MPI.PROC_NULL),recvtag=212)
+    end
+    right===nothing ? _add_strip_sum!(P,righth,2,width+lx;rows) :
+        (@views P[:,width+lx-width+1:width+lx,rows].+=from_right)
+    left===nothing ? _add_strip_sum!(P,lefth,2,width+1;rows) : (@views P[:,width+1:width+width,rows].+=from_left)
+    @view P[:,width+1:width+lx,rows]
+end
+"""P[.., index, ..] += sum of `strip` over `dimension` (2: x, rows `rows` of y; 3: y), as `sum(strip;dims)` would."""
+function _add_strip_sum!(P,strip,dimension,index;rows=axes(P,3))
+    w=size(strip,dimension)
+    if dimension==3
+        for i in axes(strip,2),k in axes(strip,1)
+            s=strip[k,i,1]; for o in 2:w; s+=strip[k,i,o]; end
+            P[k,i,index]+=s
+        end
+    else
+        for (j,jj) in enumerate(rows),k in axes(strip,1)
+            s=strip[k,1,j]; for o in 2:w; s+=strip[k,o,j]; end
+            P[k,index,jj]+=s
+        end
+    end
+    P
+end
+
 """Copy one rank-local atmosphere. The returned object owns no global arrays."""
 function local_atmosphere(atmosphere::Atmosphere3D,tile::Tile2D)
     g = atmosphere.grid
