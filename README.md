@@ -67,10 +67,12 @@ log τ/log m/z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO serv
 | `FFNOInversion.jl/` | Julia forward-synthesis and inversion package ([README](FFNOInversion.jl/README.md)) |
 | `examples/` | run-directory templates for Python jobs, inversions and Olivia runtime tests |
 | `scripts/` | input builders, converters, EOS sources, comparisons, Slurm helpers |
-| `errorplots.py`, `make_paper_plots.py`, `compare_population_models.py` | analysis and figures |
 | `train_gpu.sh`, `predict_gpu.sh` | Olivia Slurm scripts for training and prediction |
 | `tests/` | Python unit tests |
-| `docs/` | architecture diagrams, paper draft, media |
+| `inputs/` | static inputs: Muspel atoms of the FFNO lines, Kurucz line lists |
+| `docs/` | physics and technical reference, architecture diagrams |
+
+The studies, paper figures and analyses made with this code are in [FFNOML-Paper-Scripts](https://github.com/harshmathur1990/FFNOML-Paper-Scripts).
 
 ## Quick start
 
@@ -171,7 +173,7 @@ s0928): first without height augmentation (`l004p`), then continued from that mo
 (`--resume --bestpath`) for 400 epochs, cosine from lr 1e-3, with **height augmentation** (`FFNOML_AUGMENT_Z=1`,
 `FFNOML_AUGMENT_Z_MIN_DEPTH=16`): every patch also appears cut to a random window of its levels and to a random uneven
 selection of them, redrawn every epoch (`data/dataset.py`, `ZAugmentDataset`). The sections are
-`final66_fno_l004{,_ca}_zaug` of `scripts/learning_curve.ini`.
+`final66_fno_l004{,_ca}_zaug` of `scripts/learning_curve.ini` in FFNOML-Paper-Scripts.
 
 | Atom | Training job | Best epoch (of 400) | Val data loss |
 | --- | --- | --- | --- |
@@ -739,14 +741,8 @@ python pipeline.py --train --expand
 
 ## Plotting And Analysis
 
-`errorplots.py` loads prediction outputs and MULTI3D truth, computes:
-
-- relative population error envelopes
-- log-ratio error envelopes
-
-It converts predicted and true NLTE populations to departure coefficients using
-the same MULTI3D LTE populations, then compares them on shared `z_scale`
-directly without interpolating to column mass.
+Population scores, error envelopes and paper figures (`errorplots.py`, `make_paper_plots.py`,
+`compare_population_models.py`) are in [FFNOML-Paper-Scripts](https://github.com/harshmathur1990/FFNOML-Paper-Scripts).
 
 ## Forward Synthesis With Forward.jl
 
@@ -796,7 +792,7 @@ that keeps the trained models on the GPUs for the whole run:
   for example); the MI100 and H200 have it. On en024048_385 it changes populations by 0.005–0.01 dex (median) and
   line-core scores negligibly, saves about a third to a half of the GPU memory, and gives derivatives about 10 %
   (relative L2) from float32, which has not yet been validated in inversions. In float32 the code is bit-for-bit
-  identical to the float32-only code ([report](docs/bf16-inference-model-identity.md)).
+  identical to the float32-only code (report: `docs/bf16-inference-model-identity.md` in FFNOML-Paper-Scripts).
 - `ffno_model_factory.py`: builds FFNO3D from `MODEL_CONFIG` for the service; the defaults load the final model
   ([The final model](#the-final-model-zaug)). `create_ffno3d(atoms=[...])` sets a level-fraction head's species per
   model, so one service can hold the H and the Ca II network (FFNOInversion passes it as the spec's
@@ -904,7 +900,7 @@ Native-z inputs need `z_m`, `x_m` and `y_m` axes in metres in addition to the fi
 
 For an off-disk-centre (μ < 1) log-tau or log-m run the input must hold its axis along the line of sight on
 a deprojected footprint grid, tagged with `view_mu`, `view_azimuth_deg` and
-`view_geometry`. `response_run/view_check/build_slanted_input.jl MU AZIMUTH STRIDE OUT.h5`
+`view_geometry`. `response_run/view_check/build_slanted_input.jl MU AZIMUTH STRIDE OUT.h5` (FFNOML-Paper-Scripts)
 builds one from the en024048 Bifrost cube (rays traced through the cube, written in the
 run-input layout with `storage_order = "julia"`); HSEMHS's
 `scripts/viewing/make_slanted_tau.jl` does the same for T and B. A height-grid cube needs
@@ -920,11 +916,6 @@ no conversion: set `[view]` in a `forward_z.toml`-style run.
 | `inputs/kurucz_6302.list` | Kurucz line list of the LTE Fe I 6301/6302 region |
 | `scripts/atmosphere_resampler.cpp` | C++/Boost spatial resampler used by the MURaM converter |
 | `export_multi3d_depcoeff.py` | write MULTI3D departure coefficients in the FFNONet prediction layout |
-| `scripts/learning_curve.ini`, `scripts/learning_curve_eagle7.py`, `scripts/submit_learning_curve.py` | training experiments of the final model: build and score on eagle7, train on Olivia (see the ini's header) |
-| `compute_muspel_lte.jl`, `validate_multi3d_dep_loading.jl` | Muspel LTE populations, check of MULTI3D departure-coefficient loading |
-| `compare_population_models.py` | per-level NRMSE of two prediction directories against MULTI3D |
-| `make_paper_plots.py`, `generate_ffno_schematic_matplotlib.py` | paper figures and the architecture schematic |
-| `scripts/generate_patch_training_animation.py` | animation of multiscale patch extraction (needs Pillow and ffmpeg) |
 | `run_script_regression.sh` | example invocation of the Olivia runtime-test bootstrap |
 
 ## Tests
@@ -962,9 +953,6 @@ in the [package README](FFNOInversion.jl/README.md#tests-and-validation).
 - `docs/ffno_model_flowchart.md` and the `docs/ffno_*.svg` diagrams: FFNO3D
   architecture (full forward pass, balanced block, spectral convolution, vertical
   stack).
-- `docs/paper_draft_ffno_nlte.md`: paper draft.
-- `output/pdf/`: inversion development plan, implementation report and HSE bootstrap
-  review.
 - `FFNOInversion.jl/docs/`: architecture decisions, the HSEMHS integration plan, the equilibrium adjoint
   (`docs/equilibrium-adjoint/`), the viewing-angle design (`docs/viewing-angle/`) and validation reports.
 
@@ -980,9 +968,9 @@ in the [package README](FFNOInversion.jl/README.md#tests-and-validation).
 - the inversion supports Stokes I, non-PRD synthesis and column HSE only; see the [package limitations](FFNOInversion.jl/README.md#known-limitations)
 - off-disk-centre log-tau and log-m inputs must already be lines of sight at the configured μ; a vertical-τ file run at μ < 1 is rejected
 
-## Usage And Citation
+## License, Usage And Citation
 
-If you want to use this code, please contact the author.
+MIT License (`LICENSE`). Questions about using the code: please contact the author.
 
 Please cite:
 

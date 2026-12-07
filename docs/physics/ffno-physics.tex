@@ -575,7 +575,7 @@ Missing coverage&H corona above $\log T=6.05$&Training coverage is about zero.\\
 Weak generalization&Cool, rarefied chromospheric gas in both species; time drift of \code{nw012023}&Coverage is normal, but held-out error is 3--4 times training error. The \code{nw012023} 1120 offset survives every crop.\\
 Physics, unconfirmed&Helium simulation&$\nel$ at fixed $(T,\rho)$ scatters by $\pm0.3$\,dex against the other runs.\\\bottomrule
 \end{tabularx}
-\caption{Failure regimes from the uncertainty study (\code{docs/ffno3d-uq-report.md}). These are associations with partial experimental support, not proven causes.}
+\caption{Failure regimes from the uncertainty study (\code{docs/ffno3d-uq-report.md} in FFNOML-Paper-Scripts). These are associations with partial experimental support, not proven causes.}
 \end{table}
 
 The dependence on column extent is strong: even training snapshot \code{nw012023} 915 shifts by 0.1--0.3\,dex under a moderate crop, and a hard crop to $z\le4$\,Mm gives errors of 0.5--0.9\,dex. So predictions should be trusted only for column extents seen in training.
@@ -642,6 +642,6 @@ g&solar surface gravity, 274&m\,s$^{-2}$\\\bottomrule
 \item H.~Uitenbroek (2001), RH. T.~Pereira \& H.~Uitenbroek (2015), RH 1.5D. The reference codes in Section~\ref{sec:validation}.
 \item Z.~Li et al.\ (2021), Fourier neural operators. A.~Tran et al.\ (2023), factorized FNOs. The operator-learning background.
 \item J.~Fontenla, E.~Avrett \& R.~Loeser (1993), the FAL atmospheres.
-\item In this repository: \code{FFNOInversion.jl/docs/viewing-angle/README.md}, \code{docs/ffno3d-uq-report.md}. In the HSEMHS repository: \code{docs/physics/}.
+\item In this repository: \code{FFNOInversion.jl/docs/viewing-angle/README.md}; in FFNOML-Paper-Scripts: \code{docs/ffno3d-uq-report.md}. In the HSEMHS repository: \code{docs/physics/}.
 \end{itemize}
 \end{document}

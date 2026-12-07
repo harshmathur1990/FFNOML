@@ -288,7 +288,7 @@ MULTI_GPU = True
 
 MODEL = "FFNO3D"
 
-# The final (zaug) model, H and Ca II alike (FFNOMLTrainingWeights/zaug, learning_curve.ini final66_fno_l004{,_ca}_zaug):
+# The final (zaug) model, H and Ca II alike (FFNOMLTrainingWeights/zaug, FFNOML-Paper-Scripts learning_curve.ini final66_fno_l004{,_ca}_zaug):
 # width 96, the height operator (HeightSpectralConv) with its l004p scales, the level-fraction head. The only model
 # this branch builds; the paper model loads only with FFNOML main.
 MODEL_CONFIG = dict(

@@ -1,6 +1,6 @@
 """One HDF5 file holding every MULTI3D snapshot input a run reads, so a cluster needs one copy instead of bifrost_data/.
 
-    python packed_data.py OUT.h5 --ini scripts/learning_curve.ini [--snapshot sim/snap ...] [--atoms H,CA] [--data-dir D]
+    python packed_data.py OUT.h5 --ini LEARNING_CURVE.ini [--snapshot sim/snap ...] [--atoms H,CA] [--data-dir D]
 
 packs every snapshot the input file's experiments use (train, val and held_out of every section) and any --snapshot,
 read from D/bifrost_data (default config.DATA_DIR), and writes OUT.h5.json, a manifest of what it holds. Arrays keep
@@ -12,7 +12,7 @@ MULTI3D's Fortran order, so their axes are reversed: the atmosphere is (z, y, x)
     /<sim>/<snap>/<atom>/z                              out_par geometry z [cm]
     /<sim>/<snap>/<atom>/tau500                         the atom's tau500, or H's when it has none
 
-With FFNOML_PACKED_DATA=OUT.h5, pipeline.py --build and --buildforpredict and scripts/population_error_diagnostic.py
+With FFNOML_PACKED_DATA=OUT.h5, pipeline.py --build and --buildforpredict and population_error_diagnostic.py (FFNOML-Paper-Scripts)
 read the snapshots from it instead of bifrost_data/, getting the same arrays as from the files.
 """
 import argparse
