@@ -37,16 +37,19 @@ function _controls_pullback(problem,layout,parameters,bar,context)
     gradient
 end
 
-"""Pull back an arbitrary spectrum cotangent through the recorded forward state, without a new forward call."""
-function _spectrum_fields_pullback(problem,output_bar,context)
-    intrinsic_bar=similar(problem.workspace.intrinsic.data)
+"""Pull back an arbitrary spectrum cotangent through the recorded forward state, without a new forward call. The
+returned cotangent is the problem's reused `DerivativeBuffers.bar`: valid until the next derivative product."""
+_spectrum_fields_pullback(problem,output_bar,context)=
+    _spectrum_fields_pullback(problem,output_bar,context,_derivative_buffers(problem,context))
+function _spectrum_fields_pullback(problem,output_bar,context,buffers::DerivativeBuffers)
+    intrinsic_bar=buffers.intrinsic
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,problem.workspace.intrinsic,
         problem.distributed,context)
-    bar=AtmosphereCotangent(problem.distributed.local_atmosphere)
+    bar=_zero_cotangent!(buffers.bar)
     if problem.workspace.footprint===nothing
         populations_bar=synthesis_vjp!(bar,problem.model.synthesizer,problem.model.redistribution,
             problem.distributed.local_atmosphere,problem.workspace.populations,
-            problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache)
+            problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache;population_bar=buffers.population)
     else
         footprint_bar=AtmosphereCotangent(problem.workspace.footprint.atmosphere)
         fp_populations=synthesis_vjp!(footprint_bar,problem.model.synthesizer,problem.model.redistribution,
@@ -54,7 +57,8 @@ function _spectrum_fields_pullback(problem,output_bar,context)
             problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache)
         populations_bar=footprint_vjp!(bar,footprint_bar,fp_populations,problem.workspace,problem.distributed,context)
     end
-    predict_distributed_populations_vjp!(bar,problem.model.populations,problem.distributed,populations_bar,context)
+    predict_distributed_populations_vjp!(bar,problem.model.populations,problem.distributed,populations_bar,context;
+        exchange=_population_exchange(buffers))
     bar
 end
 function spectrum_pullback(problem,layout,parameters,output_bar,context)

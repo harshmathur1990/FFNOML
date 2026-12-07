@@ -1,6 +1,8 @@
-"""Analytic node tangent in scaled controls, with the same Hermite branches as the node pullback."""
-function controls_tangent(problem,layout,parameters,direction)
-    a=problem.distributed.local_atmosphere; result=AtmosphereCotangent(a)
+"""Analytic node tangent in scaled controls, with the same Hermite branches as the node pullback; written into
+`result` (zeroed first) when given, the Hermite expansion through the field `scratch` when given."""
+function controls_tangent(problem,layout,parameters,direction;result=AtmosphereCotangent(problem.distributed.local_atmosphere),
+        scratch=nothing)
+    a=problem.distributed.local_atmosphere; _zero_cotangent!(result)
     grid=problem.distributed.global_grid;tile=problem.distributed.tile;D=Differential{1}
     for (spec,range) in zip(layout.specs,layout.ranges)
         field=parameter_nodefield(layout,parameters,spec.variable)
@@ -9,7 +11,7 @@ function controls_tangent(problem,layout,parameters,direction)
             expanded=expand_nodes(NodeField(dv,spec.nodes,spec.kind,:linear),grid,tile)
         else
             perm=_ascending(field);nodes=field.nodes[perm];n=length(nodes);depth=native_depth(grid)
-            expanded=zeros(size(a.temperature));yy=Vector{D}(undef,n);dd=similar(yy);out=Vector{D}(undef,length(depth))
+            expanded=scratch===nothing ? zeros(size(a.temperature)) : scratch;yy=Vector{D}(undef,n);dd=similar(yy);out=Vector{D}(undef,length(depth))
             for (j,iy) in enumerate(tile.yrange),(i,ix) in enumerate(tile.xrange)
                 x0,x1,y0,y1,wx,wy=_pixel_weights(field,grid,ix,iy)
                 blend(v,p)=(1-wx)*((1-wy)*v[p,x0,y0]+wy*v[p,x0,y1])+wx*((1-wy)*v[p,x1,y0]+wy*v[p,x1,y1])
@@ -17,7 +19,7 @@ function controls_tangent(problem,layout,parameters,direction)
                     yy[k]=D(blend(field.values,p),(blend(dv,p),))
                 end
                 _hermite_column!(out,dd,nodes,yy,depth)
-                expanded[:,i,j].=getindex.(getfield.(out,:partials),1)
+                for k in eachindex(out); expanded[k,i,j]=out[k].partials[1]; end
             end
         end
         isempty(problem.control_reference) || (expanded.*=_control_clamp_mask(problem,layout,spec,parameters))
@@ -48,8 +50,8 @@ function equilibrium_jvp!(direction,backend::HSEMHSBackend,distributed,context)
     direction
 end
 
-function _feature_tangent(a,d)
-    out=zeros(6,size(a.temperature)...)
+_feature_tangent(a,d)=_feature_tangent!(zeros(6,size(a.temperature)...),a,d)
+function _feature_tangent!(out,a,d)
     for (c,name) in enumerate((:temperature,:vx,:vy,:vz))
         out[c,:,:,:].=getfield(d,name)
     end
@@ -68,30 +70,33 @@ function population_jvp_geometry!(out,model::MockPopulationModel,a,features,z_di
     out[:,:,:,1].=model.scale/5000 .*features[1,:,:,:];out
 end
 
-function predict_distributed_populations_jvp!(out,backend::LocalDistributedPopulationModel,distributed,d,context)
+function predict_distributed_populations_jvp!(out,backend::LocalDistributedPopulationModel,distributed,d,context;exchange=nothing)
     a=distributed.local_atmosphere
     population_jvp_geometry!(out,backend.model,a,_feature_tangent(a,d),d.z)
 end
-function predict_distributed_populations_jvp!(out,backend::RootDistributedPopulationModel,distributed,d,context)
-    a=distributed.local_atmosphere;grid=distributed.global_grid;tile=distributed.tile
-    nz=nlevels(grid);nx=length(grid.x);ny=length(grid.y)
-    features=_feature_tangent(a,d)
-    global_features=gather_field(_field(features,tile,(6,nz,nx,ny)),context;tag=871)
-    global_z=gather_field(_field(d.z,tile,(nz,nx,ny)),context;tag=872)
-    global_atmosphere=gather_atmosphere(distributed,context)
+function predict_distributed_populations_jvp!(out,backend::RootDistributedPopulationModel,distributed,d,context;
+        exchange=PopulationExchange(eltype(out),distributed,context))
+    tile=distributed.tile;root=isroot(context);e=exchange
+    _feature_tangent!(e.features,distributed.local_atmosphere,d)
+    gather_field!(root ? e.global_features : e.features,e.features,tile,context,e.scratch;tag=871)
+    gather_field!(root ? e.global_z : d.z,d.z,tile,context,e.scratch;tag=872)
+    global_atmosphere=_gathered_atmosphere!(e,distributed,context)
+    value=_exchange_populations(e,distributed.global_grid,backend.levels,context)
     coordinator=RootGPUCoordinator(()->begin
-        value=zeros(eltype(out),nz,nx,ny,backend.levels)
-        population_jvp_geometry!(value,backend.root_model,global_atmosphere,global_features,global_z)
-        value
+        fill!(value,0)
+        population_jvp_geometry!(value,backend.root_model,global_atmosphere,e.global_features,e.global_z)
+        nothing
     end;launcher_rank=context.root)
-    value=launch_gpu!(coordinator,context)
-    packed=isroot(context) ? permutedims(value,(1,4,2,3)) : nothing
-    local_values=distribute_field(eltype(out),packed,(nz,backend.levels,nx,ny),context;tag=873).values
-    out.=permutedims(local_values,(1,3,4,2));out
+    launch_gpu!(coordinator,context)
+    for l in axes(out,4)
+        distribute_field!(@view(out[:,:,:,l]),root ? @view(value[:,:,:,l]) : nothing,tile,context,e.scratch;tag=873)
+    end
+    out
 end
-function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context)
+function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context;
+        exchange=PopulationExchange(eltype(first(values(out))),distributed,context))
     for species in _population_model_order(backend.models)
-        predict_distributed_populations_jvp!(out[species],backend.models[species],distributed,d,context)
+        predict_distributed_populations_jvp!(out[species],backend.models[species],distributed,d,context;exchange)
     end
     out
 end

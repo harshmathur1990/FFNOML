@@ -104,12 +104,129 @@ function _distributed_residual_blocks(problem,context)
     blocks
 end
 
+"""A block's J v written into `out` (its slice of the residual tangent), through `work`; the same arithmetic as
+`_block_jvp`, which remains for vertical type 2 and B, inc, azi."""
+function _block_jvp!(out,block,a,d,problem,context,work::RegularizationWork)
+    if block.variable in (:B,:inc,:azi) || (block.kind===:vertical && !block.boundary && block.typ==2)
+        out.=_block_jvp(block,a,d,problem,context); return out
+    end
+    v=_variable_tangent!(work.field,a,d,block.variable); s=block.scale; f=block.factor
+    if block.kind===:horizontal
+        P=exchange_halos!(_halo_work(work,block.order),v,problem.distributed.tile,context)
+        _horizontal_jvp!(out,P,problem.distributed,block.dimension,block.order,block.spacing,s,f)
+    elseif block.boundary || block.typ==3
+        for n in 1:length(out); out[n]=f*(v[n]/s); end
+    else
+        _vertical_jvp!(out,v,block.axis,block.typ,s,f)
+    end
+    out
+end
+"""The tangent of a regularized variable: a field of `d`, or written into `buffer` (vlos)."""
+function _variable_tangent!(buffer,a,d,variable)
+    variable===:vlos || return _variable_tangent(a,d,variable)
+    n=view_direction(a.grid.view)
+    buffer.=n[1].*d.vx.+n[2].*d.vy.+n[3].*d.vz
+end
+function _vertical_jvp!(out,v,axis,typ,s,f)
+    nz=size(v,1); m=typ==1 ? nz-1 : nz-2; n=0
+    for j in axes(v,3),i in axes(v,2),k in 1:m
+        slope=(v[k+1,i,j]/s-v[k,i,j]/s)/(axis[k+1]-axis[k])
+        if typ==1
+            out[n+=1]=f*slope
+        else
+            next=(v[k+2,i,j]/s-v[k+1,i,j]/s)/(axis[k+2]-axis[k+1])
+            out[n+=1]=f*((next-slope)/((axis[k+1]+axis[k+2])/2-(axis[k]+axis[k+1])/2))
+        end
+    end
+    out
+end
+function _horizontal_jvp!(out,P,distributed,dimension,order,spacing,s,f)
+    tile=distributed.tile; nxg=length(distributed.global_grid.x); nyg=length(distributed.global_grid.y)
+    nz=size(P,1); lx=size(P,2)-2order; ly=size(P,3)-2order; n=0
+    for j in 1:ly,i in 1:lx,k in 1:nz
+        n+=1; gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
+        if !(dimension==2 ? gi<=nxg-order : gj<=nyg-order); out[n]=0; continue; end
+        ii=i+order; jj=j+order
+        value=dimension==2 ? (order==1 ? P[k,ii+1,jj]/s-P[k,ii,jj]/s :
+            P[k,ii+2,jj]/s-2(P[k,ii+1,jj]/s)+P[k,ii,jj]/s) :
+            (order==1 ? P[k,ii,jj+1]/s-P[k,ii,jj]/s : P[k,ii,jj+2]/s-2(P[k,ii,jj+1]/s)+P[k,ii,jj]/s)
+        out[n]=f*(value/spacing^order)
+    end
+    out
+end
+
 function _block_jvp(block,a,d,problem,context)
     field=_variable_tangent(a,d,block.variable)./block.scale
     value=block.kind===:vertical ? _vertical_residual_map(field,block.typ,block.axis;boundary=block.boundary,linear=true) :
         first(_horizontal_residual_map(field,problem,context,block.dimension,block.order,block.spacing))
     block.factor.*vec(value)
 end
+"""A block's Jᵀ seed added to `bar`, through `work`; the same arithmetic as the allocating method below, which remains
+for vertical type 2 and B, inc, azi."""
+function _block_vjp!(bar,block,seed,problem,context,work::RegularizationWork)
+    (block.variable in (:B,:inc,:azi) || (block.kind===:vertical && !block.boundary && block.typ==2)) &&
+        return _block_vjp!(bar,block,seed,problem,context)
+    f=block.factor; F=block.boundary ? @view(work.field[1:1,:,:]) : work.field
+    if block.kind===:horizontal
+        halo=_halo_work(work,block.order); fill!(halo.padded,0)
+        _horizontal_vjp!(halo.padded,seed,problem.distributed,block.dimension,block.order,block.spacing,f)
+        F.=exchange_halos_vjp!(halo,problem.distributed.tile,context)
+    elseif block.boundary || block.typ==3
+        for n in 1:length(F); F[n]=seed[n]*f; end
+    else
+        _vertical_vjp!(F,seed,block.axis,block.typ,f,work.column)
+    end
+    F./=block.scale
+    _add_variable_cotangent!(bar,problem.distributed.local_atmosphere,block.variable,F)
+end
+"""Transpose of `_vertical_jvp!` (as `_difference_transpose` once or twice) into the field cotangent `F`."""
+function _vertical_vjp!(F,seed,axis,typ,f,column)
+    nz=size(F,1); m=typ==1 ? nz-1 : nz-2; n=0
+    for j in axes(F,3),i in axes(F,2)
+        if typ==1
+            for k in 1:nz
+                t=zero(eltype(F))
+                k<=nz-1 && (t-=seed[n+k]*f/(axis[k+1]-axis[k]))
+                k>=2 && (t+=seed[n+k-1]*f/(axis[k]-axis[k-1]))
+                F[k,i,j]=t
+            end
+        else
+            center(k)=(axis[k+1]+axis[k+2])/2-(axis[k]+axis[k+1])/2
+            for k in 1:nz-1
+                t=zero(eltype(F))
+                k<=nz-2 && (t-=seed[n+k]*f/center(k))
+                k>=2 && (t+=seed[n+k-1]*f/center(k-1))
+                column[k]=t
+            end
+            for k in 1:nz
+                t=zero(eltype(F))
+                k<=nz-1 && (t-=column[k]/(axis[k+1]-axis[k]))
+                k>=2 && (t+=column[k-1]/(axis[k]-axis[k-1]))
+                F[k,i,j]=t
+            end
+        end
+        n+=m
+    end
+    F
+end
+function _horizontal_vjp!(halo,seed,distributed,dimension,order,spacing,f)
+    tile=distributed.tile; nxg=length(distributed.global_grid.x); nyg=length(distributed.global_grid.y)
+    nz=size(halo,1); lx=size(halo,2)-2order; ly=size(halo,3)-2order; n=0
+    for j in 1:ly,i in 1:lx,k in 1:nz
+        n+=1; gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
+        (dimension==2 ? gi<=nxg-order : gj<=nyg-order) || continue
+        ii=i+order; jj=j+order; value=seed[n]*f/spacing^order
+        if dimension==2
+            if order==1;halo[k,ii+1,jj]+=value;halo[k,ii,jj]-=value
+            else;halo[k,ii+2,jj]+=value;halo[k,ii+1,jj]-=2value;halo[k,ii,jj]+=value;end
+        else
+            if order==1;halo[k,ii,jj+1]+=value;halo[k,ii,jj]-=value
+            else;halo[k,ii,jj+2]+=value;halo[k,ii,jj+1]-=2value;halo[k,ii,jj]+=value;end
+        end
+    end
+    halo
+end
+
 function _block_vjp!(bar,block,seed,problem,context)
     g=reshape(seed,block.shape).*block.factor
     if block.kind===:horizontal
@@ -147,30 +264,40 @@ function coupled_residual_linearization(problem,layout,parameters,context)
     CoupledResidualLinearization(problem,layout,copy(parameters),context,evaluation,residual,blocks,length(data))
 end
 
-function residual_jvp(linear::CoupledResidualLinearization,direction)
+residual_jvp(linear::CoupledResidualLinearization,direction)=
+    _residual_jvp(linear,direction,_derivative_buffers(linear.problem,linear.context))
+function _residual_jvp(linear,direction,buffers::DerivativeBuffers)
     problem=linear.problem;context=linear.context;a=problem.distributed.local_atmosphere
-    d=controls_tangent(problem,linear.layout,linear.parameters,direction)
+    d=controls_tangent(problem,linear.layout,linear.parameters,direction;result=buffers.tangent,
+        scratch=buffers.regularization.field)  # free again before the regularization blocks use it
     equilibrium_jvp!(d,problem.model.equilibrium,problem.distributed,context)
-    pd=_population_bar(problem.workspace.populations)
-    predict_distributed_populations_jvp!(pd,problem.model.populations,problem.distributed,d,context)
-    intrinsic=similar(problem.workspace.intrinsic.data)
+    pd=_zero_populations!(buffers.population)
+    predict_distributed_populations_jvp!(pd,problem.model.populations,problem.distributed,d,context;
+        exchange=_population_exchange(buffers))
+    intrinsic=buffers.intrinsic
     synthesis_jvp!(intrinsic,problem.model.synthesizer,a,problem.workspace.populations,d,pd,problem.workspace.intrinsic.wavelength_m)
     cube=SpectralCube(intrinsic,problem.workspace.intrinsic.wavelength_m,problem.workspace.intrinsic.stokes)
-    output=SpectralCube(zeros(eltype(intrinsic),size(problem.workspace.output.data)),problem.workspace.output.wavelength_m,problem.workspace.output.stokes)
+    output=SpectralCube(fill!(buffers.output,0),problem.workspace.output.wavelength_m,problem.workspace.output.stokes)
     _distributed_observation!(output,cube,problem.model.observation,problem.distributed,context)
-    obs=problem.observation
-    data=vec(obs.inversion_weights.*output.data./obs.sigma./sqrt(problem.active_residual_count))
-    vcat(data,(_block_jvp(b,a,d,problem,context) for b in linear.regularization)...)
+    obs=problem.observation;n=linear.data_length;result=Vector{Float64}(undef,length(linear.residual))
+    reshape(view(result,1:n),size(output.data)).=obs.inversion_weights.*output.data./obs.sigma./sqrt(problem.active_residual_count)
+    for block in linear.regularization
+        m=length(block.residual);_block_jvp!(view(result,n+1:n+m),block,a,d,problem,context,buffers.regularization);n+=m
+    end
+    result
 end
 
 function residual_vjp(linear::CoupledResidualLinearization,seed)
     length(seed)==length(linear.residual) || throw(DimensionMismatch("residual cotangent length differs"))
     problem=linear.problem;context=linear.context;obs=problem.observation
-    spectral=reshape(@view(seed[1:linear.data_length]),size(problem.workspace.output.data)).*
-        obs.inversion_weights./obs.sigma./sqrt(problem.active_residual_count)
-    bar=_spectrum_fields_pullback(problem,spectral,context);offset=linear.data_length
+    buffers=_derivative_buffers(problem,context)
+    spectral=buffers.output
+    spectral.=reshape(@view(seed[1:linear.data_length]),size(spectral)).*obs.inversion_weights./obs.sigma./
+        sqrt(problem.active_residual_count)
+    bar=_spectrum_fields_pullback(problem,spectral,context,buffers);offset=linear.data_length
     for block in linear.regularization
-        n=length(block.residual);_block_vjp!(bar,block,@view(seed[offset+1:offset+n]),problem,context);offset+=n
+        n=length(block.residual)
+        _block_vjp!(bar,block,@view(seed[offset+1:offset+n]),problem,context,buffers.regularization);offset+=n
     end
     _controls_pullback(problem,linear.layout,linear.parameters,bar,context)
 end

@@ -27,7 +27,7 @@ function FFNOInversion.predict_populations!(out,::CoupledAnalyticPopulation,a,ca
 end
 function FFNOInversion.population_vjp!(feature_bar,z_bar,::CoupledAnalyticPopulation,a,population_bar)
     fill!(feature_bar,0); fill!(z_bar,0)
-    feature_bar[1,:,:,:].=population_bar[:,:,:,1]./1000 .+ sum(population_bar)/(2000length(a.temperature))
+    @views feature_bar[1,:,:,:].=population_bar[:,:,:,1]./1000 .+ sum(population_bar)/(2000length(a.temperature))
     feature_bar,z_bar
 end
 

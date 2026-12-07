@@ -68,6 +68,32 @@ function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelC
         logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights) : nothing
 end
 
+const _GATHERED_FIELDS=((:temperature,321),(:vx,322),(:vy,323),(:vz,324),(:vturb,325),(:pgas,326),(:rho,327),(:ne,328),
+    (:z,329),(:logtau500,333),(:chi500,334),(:h_neutral,335),(:h_proton,336))
+_same_fields(a::Atmosphere3D,b::Atmosphere3D)=all(((name,_),)->(getfield(a,name)===nothing)==(getfield(b,name)===nothing),
+    _GATHERED_FIELDS) && (a.magnetic_field===nothing)==(b.magnetic_field===nothing)
+
+"""In-place `gather_atmosphere` (the same messages): rank 0 refills `destination`, an earlier gather, through `scratch`
+(at least one tile of one field) and returns it; it allocates a new one only when `destination` is `nothing` or holds
+other fields. Other ranks send and return `nothing`."""
+function gather_atmosphere!(destination,distributed::DistributedAtmosphere,context::ParallelContext,scratch::AbstractVector)
+    a=distributed.local_atmosphere; root=isroot(context)
+    root && (destination===nothing || !_same_fields(destination,a)) && return gather_atmosphere(distributed,context)
+    for (name,tag) in _GATHERED_FIELDS
+        value=getfield(a,name)
+        value===nothing || gather_field!(root ? getfield(destination,name) : value,value,distributed.tile,context,scratch;tag)
+    end
+    if a.magnetic_field!==nothing
+        for (name,tag) in ((:Bx,330),(:By,331),(:Bz,332))
+            value=getfield(a.magnetic_field,name)
+            gather_field!(root ? getfield(destination.magnetic_field,name) : value,value,distributed.tile,context,scratch;tag)
+        end
+    end
+    root || return nothing
+    destination.column_heights=a.column_heights
+    destination
+end
+
 abstract type AbstractDistributedPopulationModel end
 struct LocalDistributedPopulationModel{M<:AbstractPopulationModel} <: AbstractDistributedPopulationModel
     model::M; levels::Int
@@ -221,7 +247,10 @@ mutable struct HybridForwardWorkspace{T<:AbstractFloat,P}
     output::SpectralCube{T,Array{T,4}}
     synthesis_cache::ThreadedSynthesisCache{T}
     footprint::Union{Nothing,FootprintState}
+    derivatives::Any            # DerivativeBuffers of the derivative products, made by the first one (`_derivative_buffers`)
 end
+HybridForwardWorkspace(populations,intrinsic::SpectralCube,output::SpectralCube,cache::ThreadedSynthesisCache,footprint)=
+    HybridForwardWorkspace(populations,intrinsic,output,cache,footprint,nothing)
 HybridForwardWorkspace(populations,intrinsic::SpectralCube,output::SpectralCube,cache::ThreadedSynthesisCache)=
     HybridForwardWorkspace(populations,intrinsic,output,cache,nothing)
 

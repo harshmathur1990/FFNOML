@@ -350,7 +350,8 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
     output
 end
 
-function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistribution,a,p,intrinsic,seed,cache=nothing)
+function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistribution,a,p,intrinsic,seed,cache=nothing;
+        population_bar=_population_bar(p))
     c=_rays_at!(m,a,p);ctx=m.context;tile=m.distributed.tile;root=isroot(ctx);n=length(m.wavelength)
     if root
         foreach(v->fill!(v,0),values(c.sourcebar));foreach(v->fill!(v,0),values(c.sourcepopbar))
@@ -359,7 +360,7 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
         rb=c.raytangent;_zero_cotangent!(rb)
         @views c.cube.data.=intrinsic.data[(vi-1)*n+1:vi*n,:,:,:]
         rpb=synthesis_vjp!(rb,c.synths[vi],redistribution,c.rayatmos[vi].local_atmosphere,_ray_local_pop(c.localpop[vi],p),
-            c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]))
+            c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]);population_bar=_ray_local_pop(c.raypoptangent,p))
         for (i,name) in enumerate(c.dnames)
             name===:z && continue
             gather_field!(c.dray[name],_bar_field(rb,name),tile,ctx,c.scratch;tag=1840+i)
@@ -385,17 +386,12 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
         distribute_field!(c.localbar[name],root ? c.sourcebar[name] : nothing,tile,ctx,c.scratch;tag=1900+i)
         _bar_field(bar,name).+=c.localbar[name]
     end
-    pb=_population_bar(p)    # one combined population VJP is called by the existing outer pullback
+    pb=_zero_populations!(population_bar)    # one combined population VJP is called by the existing outer pullback
     for (k,P) in c.localpopbar,l in axes(P,4)
         distribute_field!(@view(P[:,:,:,l]),root ? @view(c.sourcepopbar[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1940+l)
     end
     for (k,v) in _population_pairs(pb);v.+=c.localpopbar[k];end
     pb
-end
-function _zero_cotangent!(b::AtmosphereCotangent)
-    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500);fill!(getfield(b,name),0);end
-    b.magnetic_field===nothing || foreach(n->fill!(getfield(b.magnetic_field,n),0),(:Bx,:By,:Bz))
-    b
 end
 
 function _camera_work!(model::CameraObservation,distributed,context)

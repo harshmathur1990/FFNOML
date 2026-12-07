@@ -55,7 +55,9 @@ that use the HSEMHS table need `include("test/hsemhs_equilibrium.jl")` first; it
 `runtests.jl` includes `analytic_lm.jl`, `matrix_free_lm.jl`, `equilibrium_tangent.jl`
 and `batched_service.jl`. They cover coupled analytic residual rows, matrix-free products,
 global acceptance, dense/Krylov dispatch, unsupported-backend rejection, checkpoint/finish
-and the batched service capability contract. Finite differences are validation oracles;
+and the batched service capability contract. `matrix_free_lm.jl` also checks that J v and Jᵀw allocate nothing that
+grows with the map (the problem's `DerivativeBuffers` hold the cotangents, spectra, population exchange and
+regularization halos). Finite differences are validation oracles;
 production LM does not use them. Recorded results are in the
 [30 November validation report](../docs/reports/matrix-free-lm-validation-2026-11-30.md);
 the older dated counts below describe their original runs.

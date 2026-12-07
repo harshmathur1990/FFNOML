@@ -9,8 +9,29 @@ function FFNOInversion.equilibrium_jvp!(d,::AnalyticFixtureEquilibrium,distribut
     d.rho.=2 .*d.temperature;d.ne.=3 .*d.temperature;fill!(d.z,0);fill!(d.pgas,0);d
 end
 function FFNOInversion.population_jvp_geometry!(out,::CoupledAnalyticPopulation,a,features,z_direction)
-    out[:,:,:,1].=features[1,:,:,:]./1000 .+sum(@view(features[1,:,:,:]))/(2000length(a.temperature))
+    @views out[:,:,:,1].=features[1,:,:,:]./1000 .+ sum(features[1,:,:,:])/(2000length(a.temperature))
     out
+end
+
+# Hermite controls on T and vlos, vertical types 4, 1 and a pgas boundary, second-order horizontal smoothing: every
+# product path that keeps buffers, on an nx × nx map
+function buffered_lm_fixture(nx;context=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads())))
+    nz=20;grid=Grid3D(collect(range(-6.0,1.0;length=nz)),collect(0:nx-1).*40e3,collect(0:nx-1).*40e3);shape=(nz,nx,nx)
+    a=Atmosphere3D(grid,fill(5000.0,shape),zeros(shape),zeros(shape),zeros(shape),fill(1e3,shape))
+    dist=distribute_atmosphere(Float64,isroot(context) ? a : nothing,context)
+    wave=collect(range(656.27e-9,656.29e-9;length=11))
+    ws=HybridForwardWorkspace(Float64,dist,wave,StokesSet(:I),1)
+    pops=RootDistributedPopulationModel(isroot(context) ? CoupledAnalyticPopulation() : nothing,1)
+    model=HybridForwardModel(pops,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),
+        AnalyticFixtureEquilibrium(),CapabilityManifest())
+    node(v)=NodeField(v.+reshape(100 .*sin.(1:45),5,3,3),[-6.,-4.,-2.,0.,1.],:log10tau500,:hermite)
+    layout=ControlMapLayout(ControlMapSpec(:temperature,node(4800.);lower=3000.,upper=9000.,scale=1000.),
+        ControlMapSpec(:vlos,node(0.);lower=-2e4,upper=2e4,scale=1000.))
+    forward!(ws,model,dist,context)
+    observation=ObservationCube(SpectralCube(1.01 .*ws.output.data,wave,StokesSet(:I)),ones(size(ws.output.data)),ones(size(ws.output.data)))
+    reg=RegularizationSpec(VerticalRegularizationSpec((4,1,0,0,0,0,1),0.3,ntuple(_->1.,7)),
+        Dict(:temperature=>0.1,:vlos=>0.05),Dict(:temperature=>1000.,:vlos=>1000.,:pgas_boundary=>0.1),2)
+    (;problem=DistributedInversionProblem(model,ws,dist,observation,reg,40e3,40e3,context),layout,context)
 end
 
 if get(ENV,"FFNO_MF_FIXTURES_ONLY","0")!="1"
@@ -85,5 +106,23 @@ end
     @test ANALYTIC_PREDICTIONS[]-before+reused==result.state.forward_evaluations
     # the final output evaluation finds the solver's parameters in the workspace
     @test F.last_evaluation(g.problem,result.state.parameters)!==nothing
+end
+
+@testset "Matrix-free products keep their buffers" begin
+    F=FFNOInversion
+    function product_bytes(nx)
+        f=buffered_lm_fixture(nx);p=initial_parameters(f.layout)
+        linear=F.coupled_residual_linearization(f.problem,f.layout,p,f.context)
+        v=sin.(1:length(p));w=cos.(1:length(linear.residual))
+        F.residual_vjp(linear,F.residual_jvp(linear,v))          # the first products allocate the buffers
+        (jvp=(@allocated F.residual_jvp(linear,v))-sizeof(linear.residual),vjp=(@allocated F.residual_vjp(linear,w)),
+            field=8*length(f.problem.distributed.local_atmosphere.temperature),buffers=f.problem.workspace.derivatives)
+    end
+    small=product_bytes(6);large=product_bytes(24)
+    @test large.buffers isa F.DerivativeBuffers && haskey(large.buffers.regularization.halos,2)
+    # beyond the J v vector it returns, no product allocates anything that grows with the map (16 times more columns):
+    # cotangents, spectra, the population exchange and the regularization halos are the problem's buffers
+    @test large.jvp-small.jvp<large.field/8
+    @test large.vjp-small.vjp<large.field/8
 end
 end

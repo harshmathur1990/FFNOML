@@ -137,11 +137,11 @@ function _hermite_column!(out, d, x, y, depth)
     out
 end
 
-"""Pullback of `_hermite_column!`: add ∂(Σ cot·out)/∂y to `ybar`."""
-function _hermite_column_vjp!(ybar, d, partials, x, y, depth, cot)
+"""Pullback of `_hermite_column!`: add ∂(Σ cot·out)/∂y to `ybar` (`dbar`: length(x) of scratch)."""
+function _hermite_column_vjp!(ybar, d, partials, x, y, depth, cot, dbar=similar(ybar, length(x)))
     n = length(x)
     _hermite_derivatives!(d, partials, x, y)
-    dbar = zeros(eltype(ybar), n)
+    fill!(dbar, zero(eltype(dbar)))
     for (iz, xx) in enumerate(depth)
         c = cot[iz]; c == 0 && continue
         k, h, h00, h01, h10, h11 = _hermite_basis(x, xx)
@@ -166,13 +166,30 @@ end
 # bilinear control-map weights of pixel (ix, iy): corners (x0, x1, y0, y1) and weights (wx, wy)
 function _pixel_weights(field::NodeField{T}, grid::Grid3D{T}, ix, iy) where T
     _, ncx, ncy = size(field.values)
-    cx = ncx == 1 ? T[zero(T)] : collect(range(zero(T), one(T), length=ncx))
-    cy = ncy == 1 ? T[zero(T)] : collect(range(zero(T), one(T), length=ncy))
     xn = length(grid.x) == 1 ? zero(T) : T(ix - 1) / T(length(grid.x) - 1)
     yn = length(grid.y) == 1 ? zero(T) : T(iy - 1) / T(length(grid.y) - 1)
-    x0, x1, wx = ncx == 1 ? (1, 1, zero(T)) : _bracket(cx, xn)
-    y0, y1, wy = ncy == 1 ? (1, 1, zero(T)) : _bracket(cy, yn)
+    x0, x1, wx = ncx == 1 ? (1, 1, zero(T)) : _unit_bracket(T, ncx, xn)
+    y0, y1, wy = ncy == 1 ? (1, 1, zero(T)) : _unit_bracket(T, ncy, yn)
     x0, x1, y0, y1, wx, wy
+end
+
+# `_bracket(collect(range(0, 1, length=n)), x)` without the array (called for every column)
+function _unit_bracket(::Type{T}, n, x) where T
+    g = range(zero(T), one(T), length=n)
+    xx = clamp(x, g[1], g[end])
+    hi = clamp(_searchsortedfirst_values(g, xx), 2, n)
+    lo = hi - 1
+    lo, hi, (xx-g[lo])/(g[hi]-g[lo])
+end
+# `searchsortedfirst` by bisection on the values g[i] themselves, as for the collected vector (a range's own method
+# computes the index arithmetically and can differ at a node)
+function _searchsortedfirst_values(g, x)
+    lo, hi = 0, length(g) + 1
+    while hi - lo > 1
+        m = (lo + hi) >>> 1
+        g[m] < x ? (lo = m) : (hi = m)
+    end
+    hi
 end
 
 _ascending(field::NodeField) = sortperm(field.nodes)
@@ -195,14 +212,14 @@ end
 function _hermite_expansion_vjp_local!(node_cotangent, atmosphere_cotangent, field::NodeField{T}, grid::Grid3D{T},
                                        xrange, yrange) where T
     depth = native_depth(grid); perm = _ascending(field); x = field.nodes[perm]; v = field.values; n = length(x)
-    y = Vector{T}(undef, n); d = similar(y); ybar = similar(y); partials = zeros(T, 3, n)
+    y = Vector{T}(undef, n); d = similar(y); ybar = similar(y); dbar = similar(y); partials = zeros(T, 3, n)
     for (jj, iy) in enumerate(yrange), (ii, ix) in enumerate(xrange)
         x0, x1, y0, y1, wx, wy = _pixel_weights(field, grid, ix, iy)
         for (k, p) in enumerate(perm)
             y[k] = (1-wx)*((1-wy)*v[p,x0,y0] + wy*v[p,x0,y1]) + wx*((1-wy)*v[p,x1,y0] + wy*v[p,x1,y1])
         end
         fill!(ybar, zero(T))
-        @views _hermite_column_vjp!(ybar, d, partials, x, y, depth, atmosphere_cotangent[:, ii, jj])
+        @views _hermite_column_vjp!(ybar, d, partials, x, y, depth, atmosphere_cotangent[:, ii, jj], dbar)
         for (k, p) in enumerate(perm)
             b = ybar[k]
             node_cotangent[p,x0,y0] += b*(1-wx)*(1-wy); node_cotangent[p,x0,y1] += b*(1-wx)*wy
