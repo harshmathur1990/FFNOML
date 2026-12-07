@@ -5,7 +5,7 @@ Operators, and uses those predictions to synthesize and invert chromospheric spe
 
 The repository has two halves:
 
-1. **Python: learning NLTE populations.** `pipeline.py` builds training sets from
+1. **Python: learning NLTE populations.** `ffno/pipeline.py` builds training sets from
    MULTI3D/Bifrost simulations, trains the FFNO3D network, validates it, and predicts
    populations for new atmospheres (single GPU, tiled, or distributed over many GPUs).
 2. **Julia: forward synthesis and 3D inversion.**
@@ -21,7 +21,7 @@ The repository has two halves:
    [Details](FFNOInversion.jl/README.md#population-mesh).
 
 ```text
-MULTI3D / Bifrost ──► pipeline.py --build ──► --train ──► checkpoint (.pt)
+MULTI3D / Bifrost ──► ffno/pipeline.py --build ──► --train ──► checkpoint (.pt)
                                                              │
           atmosphere ──► --buildforpredict ──► --predict / --fsdppredict ──► populations (HDF5) ──► Forward.jl
                                                              │
@@ -52,17 +52,17 @@ log τ/log m/z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO serv
 
 | Path | Role |
 | --- | --- |
-| `pipeline.py` | CLI entry point for dataset building, training, validation, prediction |
-| `config.py` | dataset splits, active atoms, model hyperparameters, paths, runtime flags |
-| `FFNONet.py` | dataset builders, HDF5 writers, training loop, validation diagnostics, inference |
-| `models/ffno_model.py` | the FFNO3D architecture |
-| `model_builder.py`, `ffno_model_factory.py` | model/loss/optimizer construction, FSDP wrapping, factory for the service |
-| `data_builder.py`, `data/dataset.py` | patch or cube datasets and dataloaders (lazy HDF5) |
-| `loss/` | composite NLTE loss, weighted MSE, gradient loss |
-| `train_utils.py`, `normalize_utils.py` | checkpoints, resume, model expansion, normalization |
-| `distributed_inference.py` | H-slab distributed FFTs and collectives for full-volume inference |
-| `ffno_fsdp_service.py`, `ffno_fsdp_runtime.py`, `ffno_fsdp_diagnostics.py` | persistent multi-GPU prediction/VJP service used by the inversion |
-| `ffno_batched_service.py`, `ffno_adaptive_backend.py`, `ffno_batched_backend.py` | memory-aware whole-network prediction/JVP/VJP; stream the same operator only when GPU memory requires it |
+| `ffno/pipeline.py` | CLI entry point for dataset building, training, validation, prediction |
+| `ffno/config.py` | dataset splits, active atoms, model hyperparameters, paths, runtime flags |
+| `ffno/ffnonet.py` | dataset builders, HDF5 writers, training loop, validation diagnostics, inference |
+| `ffno/models/ffno_model.py` | the FFNO3D architecture |
+| `ffno/model_builder.py`, `ffno/model_factory.py` | model/loss/optimizer construction, FSDP wrapping, factory for the service |
+| `ffno/data_builder.py`, `ffno/data/dataset.py` | patch or cube datasets and dataloaders (lazy HDF5) |
+| `ffno/loss/` | composite NLTE loss, weighted MSE, gradient loss |
+| `ffno/train_utils.py`, `ffno/normalize_utils.py` | checkpoints, resume, model expansion, normalization |
+| `ffno/distributed_inference.py` | H-slab distributed FFTs and collectives for full-volume inference |
+| `ffno/service/fsdp_service.py`, `ffno/service/fsdp_runtime.py`, `ffno/service/fsdp_diagnostics.py` | persistent multi-GPU prediction/VJP service used by the inversion |
+| `ffno/service/batched_service.py`, `ffno/service/adaptive_backend.py`, `ffno/service/batched_backend.py` | memory-aware whole-network prediction/JVP/VJP; stream the same operator only when GPU memory requires it |
 | `Forward.jl` | standalone Julia synthesis from predicted (or MULTI3D) populations |
 | `FFNOInversion.jl/` | Julia forward-synthesis and inversion package ([README](FFNOInversion.jl/README.md)) |
 | `examples/` | run-directory templates for Python jobs, inversions and Olivia runtime tests |
@@ -79,11 +79,11 @@ The studies, paper figures and analyses made with this code are in [FFNOML-Paper
 Train and predict (Python):
 
 ```bash
-python pipeline.py --build
-python pipeline.py --train
-python pipeline.py --test
-python pipeline.py --buildforpredict
-python pipeline.py --predict
+python -m ffno.pipeline --build
+python -m ffno.pipeline --train
+python -m ffno.pipeline --test
+python -m ffno.pipeline --buildforpredict
+python -m ffno.pipeline --predict
 ```
 
 Synthesize spectra from a 3D atmosphere on Olivia (Julia), after preparing a run
@@ -104,7 +104,7 @@ mass. The model maps atmospheric state variables to NLTE populations:
 
 `[B, Cin, D, H, W] -> [B, Cout, D, H, W]`
 
-Input channels are constructed in `FFNONet.py` from:
+Input channels are constructed in `ffno/ffnonet.py` from:
 
 - `log10(temp)`
 - `vx`
@@ -139,7 +139,7 @@ departure coefficient, so δ = 0 gives MULTI3D's LTE populations, and the networ
 and a small correction to the total (−0.02 dex in the `_hion` simulations, the H₂ deficit below log T = 3.7). With
 δ = 0 the head reproduces MULTI3D's stored LTE populations to 1.3×10⁻⁵ dex, the float32 precision of the normalised
 log T input; given MULTI3D's own float32 T and nₑ, the formula matches to 7×10⁻⁸ dex. The species totals have their
-own loss term, weighted by `FFNOML_LAM_TOTAL` (`loss/nlte_composite_loss.py`).
+own loss term, weighted by `FFNOML_LAM_TOTAL` (`ffno/loss/nlte_composite_loss.py`).
 
 The head adds no parameters or inputs: the network reads the 6 input channels, and the model's output is still the
 normalised log10 populations, one channel per level, so the loss, the predictions and the services are unchanged.
@@ -152,7 +152,7 @@ the earlier architectures (`vertical_operator`, `open_side_paths`, `z_column_cut
 
 ### The final model (zaug)
 
-The final model, for H I and Ca II alike, is **zaug**, and `config.py`'s defaults are its configuration:
+The final model, for H I and Ca II alike, is **zaug**, and `ffno/config.py`'s defaults are its configuration:
 
 Each block has a horizontal spectral branch (2D FFT on each height plane, weights a learned function of the physical
 wavenumber) and a vertical one, `HeightSpectralConv`: a spectral convolution along height on each column's own
@@ -172,7 +172,7 @@ for, so nothing counts grid points in any direction. The head is the level-fract
 s0928): first without height augmentation (`l004p`), then continued from that model's best checkpoint
 (`--resume --bestpath`) for 400 epochs, cosine from lr 1e-3, with **height augmentation** (`FFNOML_AUGMENT_Z=1`,
 `FFNOML_AUGMENT_Z_MIN_DEPTH=16`): every patch also appears cut to a random window of its levels and to a random uneven
-selection of them, redrawn every epoch (`data/dataset.py`, `ZAugmentDataset`). The sections are
+selection of them, redrawn every epoch (`ffno/data/dataset.py`, `ZAugmentDataset`). The sections are
 `final66_fno_l004{,_ca}_zaug` of `scripts/learning_curve.ini` in FFNOML-Paper-Scripts.
 
 | Atom | Training job | Best epoch (of 400) | Val data loss |
@@ -186,7 +186,7 @@ and training logs are also in `FFNOMLTrainingWeights/zaug`. The models are evalu
 
 ## Data And Configuration
 
-All project-specific configuration lives in `config.py`.
+All project-specific configuration lives in `ffno/config.py`.
 
 Important sections:
 
@@ -254,13 +254,18 @@ At minimum you need:
 - matplotlib
 - `helita`
 
-Example:
+The Python code is the package `ffno` (`pyproject.toml`). Install it into an environment that already has a CUDA
+PyTorch, from the repository root:
 
 ```bash
-pip install torch numpy scipy h5py matplotlib helita
+pip install -e .
 ```
 
-If you use multi-GPU training, your PyTorch install must support distributed CUDA/FSDP execution.
+or, without installing, run from the repository root (or put it on `PYTHONPATH`): the commands are
+`python -m ffno.pipeline ...`. The service launchers in `FFNOInversion.jl/scripts` set `PYTHONPATH` themselves.
+
+If you use multi-GPU training, your PyTorch install must support distributed CUDA/FSDP execution. Trained checkpoints
+are not part of the repository.
 
 ## Input Data Assumptions
 
@@ -292,7 +297,7 @@ Unit conversions currently applied by the pipeline:
 
 ## Pipeline Modes
 
-`pipeline.py` takes exactly one mode flag:
+`ffno/pipeline.py` takes exactly one mode flag:
 
 | Flag | Does |
 | --- | --- |
@@ -310,7 +315,7 @@ Unit conversions currently applied by the pipeline:
 Run:
 
 ```bash
-python pipeline.py --build
+python -m ffno.pipeline --build
 ```
 
 What it does:
@@ -355,7 +360,7 @@ Root-level metadata includes:
 Run:
 
 ```bash
-python pipeline.py --train
+python -m ffno.pipeline --train
 ```
 
 Train mode requires that `TRAIN_FILE` and `TEST_FILE` already exist. If they do not, run `--build` first.
@@ -382,7 +387,7 @@ Current training details from the code:
 
 ### Resume Options
 
-`pipeline.py` supports these train-only flags:
+`ffno/pipeline.py` supports these train-only flags:
 
 - `--resume`: resume from the `.resume` checkpoint
 - `--bestpath`: when used with `--resume`, load the best checkpoint at `MODEL_FILE` instead of the `.resume` file
@@ -394,7 +399,7 @@ Rules enforced by the CLI:
 - `--bestpath` only works with `--train`
 - `--expand` only works with `--train`
 - `--expand` cannot be combined with `--resume` or `--bestpath`
-- `EXPAND_FROM_CHECKPOINT` must be set in `config.py` before using `--expand`
+- `EXPAND_FROM_CHECKPOINT` must be set in `ffno/config.py` before using `--expand`
 
 Behavior notes:
 
@@ -407,14 +412,14 @@ Behavior notes:
 Run:
 
 ```bash
-python pipeline.py --test
+python -m ffno.pipeline --test
 ```
 
 With `MULTI_GPU=True`, run test mode through `torchrun` so validation uses the
 same distributed full H-slab inference strategy as `--fsdppredict`:
 
 ```bash
-torchrun --nproc_per_node=4 pipeline.py --test
+torchrun --nproc_per_node=4 -m ffno.pipeline --test
 ```
 
 Test mode requires:
@@ -449,14 +454,14 @@ The JSON summary includes:
 Build the solving set for every entry in `MULTI3D_PRED_DATA`:
 
 ```bash
-python pipeline.py --buildforpredict
+python -m ffno.pipeline --buildforpredict
 ```
 
 To build one atmosphere/snapshot without declaring it in `MULTI3D_PRED_DATA`,
 pass a name in `<atmosphere>_<snap>` form:
 
 ```bash
-python pipeline.py --buildforpredict --predname en024048_hion_386
+python -m ffno.pipeline --buildforpredict --predname en024048_hion_386
 ```
 
 This reads `PRED_DIR/bifrost_data/en024048_hion/386/atm3d` and `mesh`, and
@@ -466,10 +471,10 @@ are reported before loading begins.
 Run:
 
 ```bash
-python pipeline.py --predict
+python -m ffno.pipeline --predict
 ```
 
-Predict mode uses `MULTI3D_PRED_DATA` from `config.py`.
+Predict mode uses `MULTI3D_PRED_DATA` from `ffno/config.py`.
 
 What it does for each configured atmosphere:
 
@@ -492,7 +497,7 @@ Important current behavior:
 Run with `torchrun`:
 
 ```bash
-torchrun --nproc_per_node=4 pipeline.py --fsdppredict
+torchrun --nproc_per_node=4 -m ffno.pipeline --fsdppredict
 ```
 
 For multi-node jobs, pass the usual `torchrun` rendezvous arguments, for example:
@@ -505,7 +510,7 @@ torchrun \
   --rdzv_id=<job_id> \
   --rdzv_backend=c10d \
   --rdzv_endpoint=<master_addr>:<master_port> \
-  pipeline.py --fsdppredict
+  -m ffno.pipeline --fsdppredict
 ```
 
 `--fsdppredict` uses the same configured atmospheres, checkpoint, solving-set path, and final HDF5 output path as `--predict`. The difference is the inference path:
@@ -598,7 +603,7 @@ disabled in `[validation.continuity_max_log10_step]`.
 To run distributed prediction on only this generated file:
 
 ```bash
-torchrun --nproc_per_node=4 pipeline.py --fsdppredict --predname ar098192_270000
+torchrun --nproc_per_node=4 -m ffno.pipeline --fsdppredict --predname ar098192_270000
 ```
 
 The prediction path will look for
@@ -629,7 +634,7 @@ Note: the diagnostics path is passed into inference, but the current `ffno_predi
 
 ## Runtime Device Behavior
 
-Before `--train`, `--test`, `--predict`, or `--fsdppredict`, `pipeline.py` calls `validate_runtime_device()`.
+Before `--train`, `--test`, `--predict`, or `--fsdppredict`, `ffno/pipeline.py` calls `validate_runtime_device()`.
 
 If `DEVICE` or `CUDA` requests GPU execution:
 
@@ -652,7 +657,7 @@ Implementation notes:
 In practice, multi-GPU training should be launched with `torchrun`, for example:
 
 ```bash
-torchrun --nproc_per_node=4 pipeline.py --train
+torchrun --nproc_per_node=4 -m ffno.pipeline --train
 ```
 
 Single-GPU or CPU execution can still use plain `python`.
@@ -684,7 +689,7 @@ Inference and test mode both rely on checkpoint-carried normalization and I/O me
 
 ## Dataset Types
 
-`DATASET_TYPE` in `config.py` can be:
+`DATASET_TYPE` in `ffno/config.py` can be:
 
 - `patch`
 - `cube`
@@ -708,35 +713,35 @@ reproducible while each epoch can see a different subset.
 Typical usage is:
 
 ```bash
-python pipeline.py --build
-python pipeline.py --train
-python pipeline.py --test
-python pipeline.py --buildforpredict
-python pipeline.py --predict
+python -m ffno.pipeline --build
+python -m ffno.pipeline --train
+python -m ffno.pipeline --test
+python -m ffno.pipeline --buildforpredict
+python -m ffno.pipeline --predict
 ```
 
 For distributed full-volume prediction, replace the last command with:
 
 ```bash
-torchrun --nproc_per_node=4 pipeline.py --fsdppredict
+torchrun --nproc_per_node=4 -m ffno.pipeline --fsdppredict
 ```
 
 For continuing an interrupted run:
 
 ```bash
-python pipeline.py --train --resume
+python -m ffno.pipeline --train --resume
 ```
 
 For resuming from the best checkpoint while resetting optimizer/scheduler state using the configured fallback epoch/LR:
 
 ```bash
-python pipeline.py --train --resume --bestpath
+python -m ffno.pipeline --train --resume --bestpath
 ```
 
 For initializing a larger model from an earlier checkpoint:
 
 ```bash
-python pipeline.py --train --expand
+python -m ffno.pipeline --train --expand
 ```
 
 ## Plotting And Analysis
@@ -762,7 +767,7 @@ julia Forward.jl --predname en024048_hion_386
 ```
 
 An undeclared name is interpreted as `<atmosphere>_<snap>` and uses the same
-`PRED_DIR/bifrost_data/<atmosphere>/<snap>` layout as `pipeline.py`. Before
+`PRED_DIR/bifrost_data/<atmosphere>/<snap>` layout as `ffno/pipeline.py`. Before
 synthesis, `Forward.jl` checks the selected `mesh`, `atm3d`, and ML prediction
 files and reports any that are missing.
 
@@ -774,16 +779,16 @@ startup is the number of CPU threads the synthesis can use.
 
 ## Persistent FFNO Service
 
-The inversion does not call `pipeline.py`. It uses a persistent prediction service
+The inversion does not call `ffno/pipeline.py`. It uses a persistent prediction service
 that keeps the trained models on the GPUs for the whole run:
 
-- `ffno_fsdp_service.py`: a socket service (protocol version 2) that answers
+- `ffno/service/fsdp_service.py`: a socket service (protocol version 2) that answers
   prediction and VJP requests for one or more species (H and Ca together in the
   example) until it is told to shut down.
-- `ffno_fsdp_runtime.py`: FSDP `FULL_SHARD` parameters plus H-slab-distributed
+- `ffno/service/fsdp_runtime.py`: FSDP `FULL_SHARD` parameters plus H-slab-distributed
   activations and FFTs, with eval-mode activation checkpointing. FSDP alone would
   replicate the full-volume activations. Only torchrun rank 0 reads each checkpoint.
-- `ffno_fsdp_diagnostics.py`: opt-in per-rank logs (`FFNO_FSDP_DIAGNOSTICS=1` or `2`)
+- `ffno/service/fsdp_diagnostics.py`: opt-in per-rank logs (`FFNO_FSDP_DIAGNOSTICS=1` or `2`)
   and core dumps (`FFNO_FSDP_CORE_DUMPS=1`) for debugging native crashes.
 - **Precision, inference only:** `FFNO_FSDP_PRECISION` (FSDP service) and `FFNO_BATCHED_PRECISION` (batched service) are
   `float32` (default) or `bf16`. With `bf16` the FSDP service runs bfloat16 weights and activations, keeping the FFTs,
@@ -793,7 +798,7 @@ that keeps the trained models on the GPUs for the whole run:
   line-core scores negligibly, saves about a third to a half of the GPU memory, and gives derivatives about 10 %
   (relative L2) from float32, which has not yet been validated in inversions. In float32 the code is bit-for-bit
   identical to the float32-only code (report: `docs/bf16-inference-model-identity.md` in FFNOML-Paper-Scripts).
-- `ffno_model_factory.py`: builds FFNO3D from `MODEL_CONFIG` for the service; the defaults load the final model
+- `ffno/model_factory.py`: builds FFNO3D from `MODEL_CONFIG` for the service; the defaults load the final model
   ([The final model](#the-final-model-zaug)). `create_ffno3d(atoms=[...])` sets a level-fraction head's species per
   model, so one service can hold the H and the Ca II network (FFNOInversion passes it as the spec's
   `factory_kwargs`); without it, every model takes its species from `FFNOML_ACTIVE_ATOMS`.
@@ -803,9 +808,9 @@ Julia MPI rank 0 launches it with `FFNOInversion.jl/scripts/ffno_fsdp_service.sh
 feeds log10 T and velocities in km/s, the same as training.
 `scripts/compare_service_with_ffnonet.py` (with
 `scripts/run_olivia_service_vs_ffnonet.sbatch`) checks that the service and a direct
-`FFNONet.py` prediction agree to float32 round-off on the same atmosphere.
+`ffno/ffnonet.py` prediction agree to float32 round-off on the same atmosphere.
 
-The memory-aware `ffno_batched_service.py` defaults to automatic execution: use the original
+The memory-aware `ffno/service/batched_service.py` defaults to automatic execution: use the original
 whole FFNO graph when it fits on a GPU, otherwise stream the same globally coupled operator
 through the available GPUs. Prediction, JVP and VJP are checked separately. Explicit `full`
 and `stream` modes support reproducible comparisons. GPU-service CPU pools default to one
@@ -915,7 +920,7 @@ no conversion: set `[view]` in a `forward_z.toml`-style run.
 | `inputs/atoms/atom.h6_tiago2.yaml`, `inputs/atoms/atom.ca2.yaml` | Muspel atoms of the FFNO lines (H, Ca II), see `inputs/README.md` |
 | `inputs/kurucz_6302.list` | Kurucz line list of the LTE Fe I 6301/6302 region |
 | `scripts/atmosphere_resampler.cpp` | C++/Boost spatial resampler used by the MURaM converter |
-| `export_multi3d_depcoeff.py` | write MULTI3D departure coefficients in the FFNONet prediction layout |
+| `scripts/export_multi3d_depcoeff.py` | write MULTI3D departure coefficients in the FFNONet prediction layout |
 | `run_script_regression.sh` | example invocation of the Olivia runtime-test bootstrap |
 
 ## Tests

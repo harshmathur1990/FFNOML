@@ -16,9 +16,9 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from distributed_inference import partition_range
-from ffno_fsdp_diagnostics import RankDiagnostics
-from ffno_fsdp_runtime import DistributedFSDPBackend, service_device_type
+from ffno.distributed_inference import partition_range
+from ffno.service.fsdp_diagnostics import RankDiagnostics
+from ffno.service.fsdp_runtime import DistributedFSDPBackend, service_device_type
 
 
 PROTOCOL_VERSION = 2
@@ -134,7 +134,7 @@ def build_backends(configuration, diagnostics):
         name = str(model["name"])
         backends[name] = DistributedFSDPBackend(
             checkpoint_path=model["checkpoint_path"],
-            factory_module=model.get("factory_module", "ffno_model_factory"),
+            factory_module=model.get("factory_module", "ffno.model_factory"),
             factory_name=model.get("factory_name", "create_ffno3d"),
             level_names=model["level_names"],
             factory_kwargs=model.get("factory_kwargs", {}),

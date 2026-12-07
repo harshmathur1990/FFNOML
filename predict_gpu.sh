@@ -85,7 +85,7 @@ srun --ntasks="${SLURM_NNODES}" --ntasks-per-node=1 \
     --rdzv_id="${SLURM_JOB_ID}" \
     --rdzv_backend=c10d \
     --rdzv_endpoint="${MASTER_ADDR}:${MASTER_PORT}" \
-    pipeline.py --fsdppredict --predname ar098192_270000 \
+    -m ffno.pipeline --fsdppredict --predname ar098192_270000 \
   2>&1 | tee "${FFNOML_RUN_DIR}/output-${SLURM_JOB_ID}.txt"
 
 echo "End: $(date)"

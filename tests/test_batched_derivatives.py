@@ -11,9 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_batched_backend as fixtures
 CONFIG = fixtures.CONFIG
-from ffno_batched_backend import BatchedFFNOBackend
-from ffno_fsdp_runtime import linear_populations
-from models.ffno_model import FFNO3D
+from ffno.service.batched_backend import BatchedFFNOBackend
+from ffno.service.fsdp_runtime import linear_populations
+from ffno.models.ffno_model import FFNO3D
 
 
 class StreamingDerivatives(unittest.TestCase):
@@ -97,7 +97,7 @@ class StreamingDerivatives(unittest.TestCase):
     def test_fixed_heights_jvp_uses_shared_column(self):
         # Heights carry no tangent: the vertical transform must take the shared-column quadrature, not the per-column
         # one (that needs D x M weights per column and ran out of a T4's memory for one row at 452 x 252 x 252).
-        import models.ffno_model as ffno_model
+        import ffno.models.ffno_model as ffno_model
         features = torch.randn_like(self.x)
         features[0] = 5500 + 200*features[0]
         features[1:4] *= 500
@@ -129,7 +129,7 @@ class StreamingDerivatives(unittest.TestCase):
         self.assertLess(np.linalg.norm(got-expected.numpy())/scale,3e-4)
 
     def test_vjp_reuses_forward_pass_at_identical_inputs(self):
-        from ffno_batched_derivatives import forget_forward
+        from ffno.service.batched_derivatives import forget_forward
         features = torch.randn_like(self.x)
         features[0] = 5500 + 200*features[0]
         features[1:4] *= 500
@@ -163,7 +163,7 @@ class StreamingDerivatives(unittest.TestCase):
         forget_forward(backend)
 
     def test_oom_subdivision_preserves_both_derivative_actions(self):
-        from ffno_batched_derivatives import _Stream, _Value
+        from ffno.service.batched_derivatives import _Stream, _Value
         backend = BatchedFFNOBackend(self.path,lambda **_:FFNO3D(**CONFIG),devices=['cpu'],
                                     chunk_depth=7,chunk_rows=3,log=lambda _:None)
         def constrained(_,x):

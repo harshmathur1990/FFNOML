@@ -1,6 +1,6 @@
 # FFNO3D Model Flowchart
 
-Source: [`models/ffno_model.py`](../models/ffno_model.py)
+Source: [`ffno/models/ffno_model.py`](../ffno/models/ffno_model.py)
 
 ## Full Forward Pass
 
@@ -25,7 +25,7 @@ flowchart TD
 
 `head_channels` is `out_channels + n_species`: one departure value per level and one total correction per species.
 
-This is the final model (zaug, `config.py`'s defaults, width 96), the only one this branch builds. Every GroupNorm is a
+This is the final model (zaug, `ffno/config.py`'s defaults, width 96), the only one this branch builds. Every GroupNorm is a
 `DepthWeightedGroupNorm` (statistics weighted by each level's share of the column height), each block's vertical
 branch is `HeightSpectralConv` (a spectral convolution along height, low-rank mixing of rank 8, column cutoff), and
 the fusion is pointwise.

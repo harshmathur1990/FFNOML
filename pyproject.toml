@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ffno"
+version = "0.1.0"
+description = "Fourier neural operator for 3D non-LTE populations of H and Ca II, with the population service of FFNOInversion.jl"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Harsh Mathur" }]
+requires-python = ">=3.10"
+# PyTorch with CUDA comes from the cluster's own install (see the README); helita reads MULTI3D outputs
+dependencies = [
+    "torch>=2.4",
+    "numpy",
+    "scipy",
+    "h5py",
+    "matplotlib",
+    "tqdm",
+    "helita @ git+https://github.com/ITA-Solar/helita.git",
+]
+
+[tool.setuptools.packages.find]
+include = ["ffno*"]

@@ -66,14 +66,14 @@ DATA_DIR = EAGLE7_DIR
 # FFNOML_DATA_DIR overrides it for batch jobs (e.g. the learning-curve experiment on Olivia)
 DATA_DIR = os.path.join(os.environ["FFNOML_DATA_DIR"], "") if os.environ.get("FFNOML_DATA_DIR") else DATA_DIR
 
-# FFNOML_PACKED_DATA names a packed_data.py file: the build, the solving sets and the population scoring then read the
+# FFNOML_PACKED_DATA names a ffno/packed_data.py file: the build, the solving sets and the population scoring then read the
 # snapshots from it instead of DATA_DIR/bifrost_data
 PACKED_DATA = os.environ.get("FFNOML_PACKED_DATA") or None
 
 # Keep permanent source data and disposable run files independent.  Batch
 # scripts set FFNOML_RUN_DIR to the directory from which the job is submitted.
 # Outside Slurm, the repository remains the default for backwards compatibility.
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the repository, above ffno/
 RUN_DIR = os.path.abspath(os.environ.get("FFNOML_RUN_DIR", PROJECT_DIR))
 
 # Backwards-compatible name used by plotting and Julia-side utilities.
@@ -364,7 +364,7 @@ STRIDE=20
 CROP = int(os.environ.get("FFNOML_CROP", 0))
 # FFNOML_AUGMENT_Z=1 adds to every training and validation patch a copy cut to a random window of its levels and one cut
 # to a random uneven selection of them, each of at least FFNOML_AUGMENT_Z_MIN_DEPTH levels, drawn again every epoch in
-# training (data/dataset.py ZAugmentDataset); the stored patches are all kept
+# training (ffno/data/dataset.py ZAugmentDataset); the stored patches are all kept
 AUGMENT_Z = os.environ.get("FFNOML_AUGMENT_Z", "0") == "1"
 AUGMENT_Z_MIN_DEPTH = int(os.environ.get("FFNOML_AUGMENT_Z_MIN_DEPTH", 16))
 SCALES=(1,2,3,4,5,6,7,8)

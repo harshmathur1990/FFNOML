@@ -1,6 +1,6 @@
 """One HDF5 file holding every MULTI3D snapshot input a run reads, so a cluster needs one copy instead of bifrost_data/.
 
-    python packed_data.py OUT.h5 --ini LEARNING_CURVE.ini [--snapshot sim/snap ...] [--atoms H,CA] [--data-dir D]
+    python -m ffno.packed_data OUT.h5 --ini LEARNING_CURVE.ini [--snapshot sim/snap ...] [--atoms H,CA] [--data-dir D]
 
 packs every snapshot the input file's experiments use (train, val and held_out of every section) and any --snapshot,
 read from D/bifrost_data (default config.DATA_DIR), and writes OUT.h5.json, a manifest of what it holds. Arrays keep
@@ -12,7 +12,7 @@ MULTI3D's Fortran order, so their axes are reversed: the atmosphere is (z, y, x)
     /<sim>/<snap>/<atom>/z                              out_par geometry z [cm]
     /<sim>/<snap>/<atom>/tau500                         the atom's tau500, or H's when it has none
 
-With FFNOML_PACKED_DATA=OUT.h5, pipeline.py --build and --buildforpredict and population_error_diagnostic.py (FFNOML-Paper-Scripts)
+With FFNOML_PACKED_DATA=OUT.h5, python -m ffno.pipeline --build and --buildforpredict and population_error_diagnostic.py (FFNOML-Paper-Scripts)
 read the snapshots from it instead of bifrost_data/, getting the same arrays as from the files.
 """
 import argparse
@@ -79,7 +79,7 @@ def ini_snapshots(ini):
 
 def pack(out, snapshots, atoms, data_dir):
     from helita.sim.multi3d import Multi3dAtmos, Multi3dOut
-    from pipeline import compute_dx_dy, read_mesh
+    from ffno.pipeline import compute_dx_dy, read_mesh
 
     manifest = {"atoms": atoms, "snapshots": {}}
     with h5py.File(out + ".tmp", "w") as f:
@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--data-dir", default=None, help="directory holding bifrost_data/ (default: config.DATA_DIR)")
     args = parser.parse_args()
     if args.data_dir is None:
-        from config import DATA_DIR
+        from ffno.config import DATA_DIR
         args.data_dir = DATA_DIR
     snapshots = list(dict.fromkeys(sum((ini_snapshots(i) for i in args.ini), []) + args.snapshot))
     if not snapshots:

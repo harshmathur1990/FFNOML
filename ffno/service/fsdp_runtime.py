@@ -26,9 +26,9 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
 
-from distributed_inference import enable_distributed_inference
-from models.ffno_model import FFNOBlock3dBalanced
-from train_utils import (
+from ffno.distributed_inference import enable_distributed_inference
+from ffno.models.ffno_model import FFNOBlock3dBalanced
+from ffno.train_utils import (
     get_checkpoint_io_metadata,
     get_checkpoint_normalization,
     load_checkpoint,

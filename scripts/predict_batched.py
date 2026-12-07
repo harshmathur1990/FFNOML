@@ -15,8 +15,8 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ffno_batched_backend import BatchedFFNOBackend  # noqa: E402
-from ffno_model_factory import create_ffno3d  # noqa: E402
+from ffno.service.batched_backend import BatchedFFNOBackend  # noqa: E402
+from ffno.model_factory import create_ffno3d  # noqa: E402
 
 
 def main():

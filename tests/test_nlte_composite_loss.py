@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from loss.nlte_composite_loss import compute_Sv_all_lines_T_batched, kB
+from ffno.loss.nlte_composite_loss import compute_Sv_all_lines_T_batched, kB
 
 H = 6.62607015e-34
 C = 2.99792458e8

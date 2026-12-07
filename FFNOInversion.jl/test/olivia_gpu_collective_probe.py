@@ -142,8 +142,8 @@ try:
 
         repository = Path(os.environ["OLIVIA_REPO_DIR"])
         sys.path.insert(0, str(repository.parent))
-        from distributed_inference import partition_range
-        from ffno_fsdp_runtime import DistributedFSDPBackend
+        from ffno.distributed_inference import partition_range
+        from ffno.service.fsdp_runtime import DistributedFSDPBackend
 
         run_root = Path(os.environ.get("FFNOML_RUN_DIR", repository.parent)).resolve()
         checkpoint = Path(
@@ -159,7 +159,7 @@ try:
         level_names = [f"H level {index}" for index in range(1, 7)]
         backend = DistributedFSDPBackend(
             checkpoint_path=checkpoint,
-            factory_module="ffno_model_factory",
+            factory_module="ffno.model_factory",
             factory_name="create_ffno3d",
             level_names=level_names,
             require_multi_gpu=True,

@@ -1,4 +1,4 @@
-"""Compare ffno_batched_backend.py with populations already computed by the full-domain FSDP route, on the same input.
+"""Compare ffno/service/batched_backend.py with populations already computed by the full-domain FSDP route, on the same input.
 
     python scripts/compare_batched_with_reference.py SOLVE.hdf5 REFERENCE.hdf5 CHECKPOINT.pt [--slabs N] [--out OUT.json]
 
@@ -15,8 +15,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ffno_batched_backend import BatchedFFNOBackend
-from ffno_model_factory import create_ffno3d
+from ffno.service.batched_backend import BatchedFFNOBackend
+from ffno.model_factory import create_ffno3d
 
 parser = argparse.ArgumentParser()
 parser.add_argument("solve")

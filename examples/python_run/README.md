@@ -16,5 +16,5 @@ sbatch "$repo/train_gpu.sh"
 ```
 
 The link names must exactly match `TRAIN_FILE` and `TEST_FILE` printed from
-`config.py`. For prediction, place or link the checkpoint and any prebuilt
+`ffno/config.py`. For prediction, place or link the checkpoint and any prebuilt
 `3D_sim_predict_<NAME>.hdf5` solving set in the training-output directory.

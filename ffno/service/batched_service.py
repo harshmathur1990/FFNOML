@@ -20,8 +20,8 @@ import tomllib
 import numpy as np
 import torch
 
-from ffno_adaptive_backend import AdaptiveFFNOBackend
-from ffno_fsdp_service import PROTOCOL_VERSION, read_array, write_array
+from ffno.service.adaptive_backend import AdaptiveFFNOBackend
+from ffno.service.fsdp_service import PROTOCOL_VERSION, read_array, write_array
 
 
 def _log(message):
@@ -31,7 +31,7 @@ def _log(message):
 def build_backends(configuration):
     backends = {}
     for model in sorted(configuration["models"], key=lambda item: item["name"]):
-        factory = getattr(importlib.import_module(model.get("factory_module", "ffno_model_factory")),
+        factory = getattr(importlib.import_module(model.get("factory_module", "ffno.model_factory")),
                           model.get("factory_name", "create_ffno3d"))
         backends[str(model["name"])] = AdaptiveFFNOBackend(
             str(Path(model["checkpoint_path"]).resolve()),

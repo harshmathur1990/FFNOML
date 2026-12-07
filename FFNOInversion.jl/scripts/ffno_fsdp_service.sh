@@ -23,7 +23,8 @@ python_executable=${OLIVIA_PYTHON:-python3}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((26000 + SLURM_JOB_ID % 20000))
 rendezvous_id="${SLURM_JOB_ID}-ffno-fsdp-service"
-service_script=$(realpath "${OLIVIA_REPO_DIR}/../ffno_fsdp_service.py")
+repository=$(realpath "${OLIVIA_REPO_DIR}/..")        # FFNOML: the ffno package
+service_script="${repository}/ffno/service/fsdp_service.py"
 manifest=$(realpath "${manifest}")
 
 echo "Launching persistent FFNO FSDP service nodes=${SLURM_NNODES} gpus_per_node=${gpus_per_node}"
@@ -31,6 +32,7 @@ exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --c
     --nodes="${SLURM_NNODES}" --ntasks="${SLURM_NNODES}" --ntasks-per-node=1 \
     --gpus-per-node="${gpus_per_node}" --cpus-per-task="${cpus_per_node}" \
     env FFNO_FSDP_SERVICE_SCRIPT="${service_script}" \
+        PYTHONPATH="${repository}${PYTHONPATH:+:${PYTHONPATH}}" \
         FFNO_FSDP_SERVICE_MANIFEST="${manifest}" \
         FFNO_FSDP_MASTER_ADDR="${master_addr}" \
         FFNO_FSDP_MASTER_PORT="${master_port}" \

@@ -1,4 +1,4 @@
-"""ffno_batched_backend.py must equal FFNO3D.forward: on the CPU, on a small random model, whatever the batches."""
+"""ffno/service/batched_backend.py must equal FFNO3D.forward: on the CPU, on a small random model, whatever the batches."""
 import contextlib
 import os
 import sys
@@ -10,10 +10,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ffno_batched_backend import BatchedFFNOBackend
-from ffno_fsdp_runtime import check_precision
-from config import ATOM_CONFIG
-from models.ffno_model import FFNO3D
+from ffno.service.batched_backend import BatchedFFNOBackend
+from ffno.service.fsdp_runtime import check_precision
+from ffno.config import ATOM_CONFIG
+from ffno.models.ffno_model import FFNO3D
 
 H = {k: ATOM_CONFIG["H"][k] for k in ("levels", "log10_particle_mass", "multi3d_lte")}
 CONFIG = dict(in_channels=6, out_channels=6, width=16, n_layers=2, spec_dropout=0.08, vertical_dropout=0.08,

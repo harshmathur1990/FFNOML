@@ -7,11 +7,11 @@ import torch.distributed.nn.functional as dist_nn
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.ffno_model import SpectralConv2dFull as SpectralConv2dFull3D
-from models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp
+from ffno.models.ffno_model import SpectralConv2dFull as SpectralConv2dFull3D
+from ffno.models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp
 
 try:
-    from config import DEBUG_DIST_INFERENCE
+    from ffno.config import DEBUG_DIST_INFERENCE
 except Exception:
     DEBUG_DIST_INFERENCE = False
 

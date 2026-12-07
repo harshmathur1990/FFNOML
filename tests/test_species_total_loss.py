@@ -9,8 +9,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from loss.nlte_composite_loss import NLTECompositeLoss
-from loss.weighted_mse_loss import WeightedMSE_L1
+from ffno.loss.nlte_composite_loss import NLTECompositeLoss
+from ffno.loss.weighted_mse_loss import WeightedMSE_L1
 
 LEVELS = [3, 2]
 MEAN_Y = np.array([12.0, 10.0, 9.0, 4.0, 3.0], np.float32)

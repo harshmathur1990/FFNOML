@@ -10,10 +10,10 @@ import numpy as np
 import h5py
 import json
 from helita.sim.multi3d import Multi3dAtmos, Multi3dOut
-import packed_data
+from ffno import packed_data
 import matplotlib.pyplot as plt
-from config import *
-from FFNONet import (
+from ffno.config import *
+from ffno.ffnonet import (
     build_dataset_ffno,
     build_solving_set_ffno,
     ffno_train_model,
@@ -69,7 +69,7 @@ def validate_runtime_device():
 
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "config.py requests CUDA, but PyTorch could not find a CUDA-capable GPU. "
+            "ffno/config.py requests CUDA, but PyTorch could not find a CUDA-capable GPU. "
             "Set DEVICE='cpu' if you want CPU execution."
         )
 
@@ -100,7 +100,7 @@ def ensure_built_datasets_exist():
         raise FileNotFoundError(
             "With the current config, the required dataset files do not exist.\n"
             f"{missing_lines}\n"
-            "Run pipeline.py --build first."
+            "Run python -m ffno.pipeline --build first."
         )
 
 
@@ -109,7 +109,7 @@ def ensure_validation_dataset_exists():
         raise FileNotFoundError(
             "With the current config, the required validation dataset file does not exist.\n"
             f"  - test: {TEST_FILE}\n"
-            "Run pipeline.py --build first."
+            "Run python -m ffno.pipeline --build first."
         )
 
 
@@ -118,7 +118,7 @@ def ensure_checkpoint_exists():
         raise FileNotFoundError(
             "With the current config, the required model checkpoint does not exist.\n"
             f"  - checkpoint: {MODEL_FILE}\n"
-            "Run pipeline.py --train first."
+            "Run python -m ffno.pipeline --train first."
         )
 
 
@@ -431,7 +431,7 @@ def run_predictions(*, distributed_full=False, prediction_name=None):
                 raise FileNotFoundError(
                     "With the current config, the required prediction solving-set file does not exist.\n"
                     f"  - predict: {PREDICT_FILE}\n"
-                    "Run pipeline.py --buildforpredict first."
+                    "Run python -m ffno.pipeline --buildforpredict first."
                 )
 
             if distributed_full:
@@ -716,7 +716,7 @@ def load_pred_data(mesh_file, atmos_file):
 
 
 def load_packed_pred_data(sim, snap):
-    """load_pred_data from a packed_data.py file (FFNOML_PACKED_DATA): the same arrays, without bifrost_data/."""
+    """load_pred_data from a ffno/packed_data.py file (FFNOML_PACKED_DATA): the same arrays, without bifrost_data/."""
 
     print(f"\n=== LOADING PREDICTION ATMOSPHERE {sim}/{snap} FROM {PACKED_DATA} ===")
     fields, x, y, z, dx, dy = packed_data.atmosphere(PACKED_DATA, sim, snap)
@@ -752,7 +752,7 @@ if __name__ == "__main__":
     if args.expand and (args.resume or args.bestpath):
         raise RuntimeError("--expand cannot be combined with --resume or --bestpath")
     if args.expand and not EXPAND_FROM_CHECKPOINT:
-        raise RuntimeError("Set EXPAND_FROM_CHECKPOINT in config.py before using --expand")
+        raise RuntimeError("Set EXPAND_FROM_CHECKPOINT in ffno/config.py before using --expand")
 
     try:
         if args.build:

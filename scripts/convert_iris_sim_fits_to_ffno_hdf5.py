@@ -2,7 +2,7 @@
 """
 Convert a MURaM FITS atmosphere into the FFNO prediction HDF5 layout.
 
-The generated file is the solving-set consumed by pipeline.py --predict and
+The generated file is the solving-set consumed by python -m ffno.pipeline --predict and
 --fsdppredict:
 
     inputs  [1, 6, nz, nx, ny]

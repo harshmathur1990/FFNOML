@@ -47,14 +47,14 @@ def _mesh_atmosphere(nz=160, nx=16, ny=16, seed=0):
 class FixedHeightsVJPTest(unittest.TestCase):
     def test_fixed_heights_vjp_matches_and_saves_memory(self):
         import torch.distributed as dist
-        from ffno_fsdp_runtime import DistributedFSDPBackend
+        from ffno.service.fsdp_runtime import DistributedFSDPBackend
 
         os.environ.setdefault("LOCAL_RANK", "0")
         torch.cuda.set_device(0)
         # NCCL (RCCL on ROCm), as the service: gloo's collectives on GPU tensors hang on eagle9's MI100s (ROCm 6.4)
         dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
         try:
-            backend = DistributedFSDPBackend(CHECKPOINT, "ffno_model_factory", "create_ffno3d", LEVELS,
+            backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
                                              factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
             features, z = _mesh_atmosphere()
             cotangent = np.random.default_rng(1).standard_normal(z.shape + (len(LEVELS),)).astype(np.float32)
