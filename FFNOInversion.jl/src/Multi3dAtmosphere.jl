@@ -1,7 +1,7 @@
 """
 The MULTI3D atmospheres: a directory with the input files of a MULTI3D run, `mesh` and `atm3d`. `mesh` is text: nx and x, ny and y, nz and z [cm], with z falling from the top. `atm3d` is
 Float32 in Fortran order (x, y, z), one field after another: nₑ [cm⁻³], T [K], vx, vy, vz [km s⁻¹] and ρ [g cm⁻³], and in some snapshots the populations of six hydrogen levels [cm⁻³], the
-last the protons. Index 1 of a column is already the top and (x, y) stay as they are, so results line up with MULTI3D's outputs for the snapshot and with the predictions of pipeline.py.
+last the protons. Index 1 of a column is already the top and (x, y) stay as they are, so results line up with MULTI3D's outputs for the snapshot and with the predictions of ffno/pipeline.py.
 nₑ, ρ and any populations are given, P follows from them (`set_given_inputs!`), and HSEMHS is not used. The whole column is read: the population mesh gives the FFNO only the heights it was trained on.
 """
 const _MULTI3D_FIELDS=6
@@ -44,7 +44,7 @@ function _multi3d_datasets(directory)
     datasets
 end
 
-"""The spacing of a horizontal axis, which may fall, as y does in most snapshots: only its size is used, as in pipeline.py. `mesh` prints six digits, so uniform means within a percent of a cell."""
+"""The spacing of a horizontal axis, which may fall, as y does in most snapshots: only its size is used, as in ffno/pipeline.py. `mesh` prints six digits, so uniform means within a percent of a cell."""
 function _multi3d_spacing(axis,name,directory)
     length(axis)>=2 || throw(ArgumentError("$directory/mesh: the $name axis needs at least two points"))
     spacing=(axis[end]-axis[1])/(length(axis)-1)

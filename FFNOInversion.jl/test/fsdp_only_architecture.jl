@@ -10,8 +10,8 @@ using Test
 
     population_source=read(joinpath(package_root,"src","PopulationModels.jl"),String)
     execution_source=read(joinpath(package_root,"src","Execution.jl"),String)
-    fsdp_source=read(joinpath(repository_root,"ffno_fsdp_runtime.py"),String)
-    service_source=read(joinpath(repository_root,"ffno_fsdp_service.py"),String)
+    fsdp_source=read(joinpath(repository_root,"ffno","service","fsdp_runtime.py"),String)
+    service_source=read(joinpath(repository_root,"ffno","service","fsdp_service.py"),String)
     @test !occursin("PythonFFNOModel",population_source)
     @test !occursin("load_python_ffno_model",population_source)
     @test occursin("_require_production_population_backend",execution_source)

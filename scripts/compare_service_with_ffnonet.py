@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare the inversion's FFNO populations with a direct FFNONet.py prediction.
+"""Compare the inversion's FFNO populations with a direct ffno/ffnonet.py prediction.
 
 The forward run (FFNOInversion.jl) reconstructs the column-HSE atmosphere from
 the log10tau500 input with HSEMHS and predicts populations through the FSDP
 service. It writes both to ``forward_atmosphere.h5``. This script takes that
-same HSE atmosphere and predicts populations with FFNONet.py's own route
+same HSE atmosphere and predicts populations with ffno/ffnonet.py's own route
 (build_solving_set_ffno + ffno_predict_populations_distributed_full), then
 compares the two. Both use the same checkpoints, so the populations should
 agree to float32 round-off.
@@ -67,7 +67,7 @@ def uniform_spacing(values, name):
 
 
 def build(arguments):
-    from FFNONet import build_solving_set_ffno
+    from ffno.ffnonet import build_solving_set_ffno
 
     field, dx, dy, _ = read_hse_atmosphere(arguments.atmosphere)
     out = Path(arguments.out)
@@ -91,8 +91,8 @@ def build(arguments):
 def predict(arguments):
     import torch
     import torch.distributed as dist
-    import config
-    from FFNONet import ffno_predict_populations_distributed_full
+    from ffno import config
+    from ffno.ffnonet import ffno_predict_populations_distributed_full
 
     atom = config.ATOM_CONFIG[arguments.species]
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))

@@ -2,12 +2,14 @@
 
 import argparse
 import os
+import sys
 
 import h5py
 import numpy as np
 
-from config import ATOM_CONFIG, SIMULATIONS
-from pipeline import load_multi3d_blocks
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ffno.config import ATOM_CONFIG, SIMULATIONS
+from ffno.pipeline import load_multi3d_blocks
 
 
 def parse_args():

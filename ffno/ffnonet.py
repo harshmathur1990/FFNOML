@@ -19,7 +19,7 @@ import numpy as np
 import h5py
 import torch
 import torch.distributed as dist
-from train_utils import (
+from ffno.train_utils import (
     _accumulate_components,
     _accumulate_model_stats,
     compute_loss,
@@ -37,8 +37,8 @@ from train_utils import (
     reduce_sum_scalar,
 )
 from scipy.ndimage import gaussian_filter
-from model_builder import ModelBuilder
-from distributed_inference import (
+from ffno.model_builder import ModelBuilder
+from ffno.distributed_inference import (
     block_depth_weights,
     chunked_fuse_branches,
     debug_dist_inference_enabled,
@@ -47,12 +47,12 @@ from distributed_inference import (
     enable_distributed_inference,
     partition_range,
 )
-from data_builder import DataLoaderBuilder
-from normalize_utils import *
+from ffno.data_builder import DataLoaderBuilder
+from ffno.normalize_utils import *
 from tqdm import tqdm
 import itertools
 import math
-from loss.nlte_composite_loss import (
+from ffno.loss.nlte_composite_loss import (
     compute_Sv_all_lines_T_batched,
     extract_temperature,
     c_AHz,

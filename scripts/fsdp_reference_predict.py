@@ -7,8 +7,8 @@ import torch
 import torch.distributed as dist
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import MODEL, MODEL_CONFIG, ATOM_CONFIG
-from FFNONet import ffno_predict_populations_distributed_full
+from ffno.config import MODEL, MODEL_CONFIG, ATOM_CONFIG
+from ffno.ffnonet import ffno_predict_populations_distributed_full
 
 solve, out, checkpoint = sys.argv[1:4]
 species = os.path.basename(checkpoint).split("_")[-1].split(".")[0]

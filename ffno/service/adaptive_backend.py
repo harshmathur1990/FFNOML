@@ -5,8 +5,8 @@ import math
 import numpy as np
 import torch
 
-from ffno_batched_backend import BatchedFFNOBackend, _is_out_of_memory, precision_context
-from ffno_fsdp_runtime import linear_populations, VELOCITY_M_S_PER_MODEL_UNIT, Z_METRES_PER_MODEL_UNIT
+from ffno.service.batched_backend import BatchedFFNOBackend, _is_out_of_memory, precision_context
+from ffno.service.fsdp_runtime import linear_populations, VELOCITY_M_S_PER_MODEL_UNIT, Z_METRES_PER_MODEL_UNIT
 
 
 class AdaptiveFFNOBackend(BatchedFFNOBackend):

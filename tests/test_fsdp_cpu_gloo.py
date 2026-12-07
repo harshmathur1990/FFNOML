@@ -47,14 +47,14 @@ def _atmosphere(nz=96, nx=12, ny=12, seed=0):
 
 def _run(rank, world, port, output):
     import torch.distributed as dist
-    from distributed_inference import partition_range
-    from ffno_fsdp_runtime import DistributedFSDPBackend
+    from ffno.distributed_inference import partition_range
+    from ffno.service.fsdp_runtime import DistributedFSDPBackend
 
     os.environ.update(FFNO_FSDP_DEVICE="cpu", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world))
     torch.set_num_threads(2)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
     try:
-        backend = DistributedFSDPBackend(CHECKPOINT, "ffno_model_factory", "create_ffno3d", LEVELS,
+        backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
                                          factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
         features, z = _atmosphere()
         rng = np.random.default_rng(1)

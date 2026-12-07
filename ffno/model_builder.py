@@ -3,10 +3,10 @@ import sys
 import torch
 import torch.distributed as dist
 
-from models.ffno_model import FFNO3D, FFNOBlock3dBalanced
-from loss.nlte_composite_loss import NLTECompositeLoss
-from loss.gradient_loss import GradientLoss
-from loss.weighted_mse_loss import WeightedMSE_L1
+from ffno.models.ffno_model import FFNO3D, FFNOBlock3dBalanced
+from ffno.loss.nlte_composite_loss import NLTECompositeLoss
+from ffno.loss.gradient_loss import GradientLoss
+from ffno.loss.weighted_mse_loss import WeightedMSE_L1
 
 from functools import partial
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP

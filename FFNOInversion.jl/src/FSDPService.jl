@@ -9,7 +9,7 @@ struct FSDPModelSpec
 end
 
 function FSDPModelSpec(name::Symbol,checkpoint_path::AbstractString,
-        metadata::PopulationMetadata;factory_module::AbstractString="ffno_model_factory",
+        metadata::PopulationMetadata;factory_module::AbstractString="ffno.model_factory",
         factory_name::AbstractString="create_ffno3d",factory_kwargs=Dict{String,Any}())
     isfile(checkpoint_path) || throw(ArgumentError("FSDP checkpoint does not exist: $checkpoint_path"))
     FSDPModelSpec(name,abspath(checkpoint_path),String(factory_module),String(factory_name),metadata,

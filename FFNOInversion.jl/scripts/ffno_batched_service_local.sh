@@ -1,7 +1,7 @@
 #!/bin/bash
 # Batched FFNO forward/JVP/VJP service on this host, without Slurm: pass it as FFNO_FSDP_LAUNCHER.
 # One process and no torchrun. CUDA_VISIBLE_DEVICES picks the GPUs and FFNO_FSDP_PYTHON a Python with CUDA torch; see
-# ../../ffno_batched_service.py for the options.
+# ../../ffno/service/batched_service.py for the options.
 set -o errexit
 set -o nounset
 set -o pipefail
@@ -16,4 +16,5 @@ export OPENBLAS_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
 export MKL_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
 export NUMEXPR_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
 cd "${repository}"
-exec "${python}" "${repository}/ffno_batched_service.py" "${manifest}"
+export PYTHONPATH="${repository}${PYTHONPATH:+:${PYTHONPATH}}"        # the ffno package
+exec "${python}" "${repository}/ffno/service/batched_service.py" "${manifest}"

@@ -11,7 +11,7 @@ Not tiling: every operation of FFNO3D is either local or factorizes, so it can b
 
 Hidden states stay in host RAM (22 GB each for 504 x 504 x 452, four at a time), and batches go through the GPUs that are
 visible. There is no FSDP and no collective, and the checkpoint's own layers do the work.
-Streaming derivatives are implemented in ffno_batched_derivatives.py.
+Streaming derivatives are implemented in ffno/service/batched_derivatives.py.
 
 """
 
@@ -24,11 +24,11 @@ import time
 import numpy as np
 import torch
 
-from distributed_inference import chunked_fuse_branches
-from ffno_fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
+from ffno.distributed_inference import chunked_fuse_branches
+from ffno.service.fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
                                check_precision, linear_populations)
-from models.ffno_model import _to_spacing_value, depth_weights
-from train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
+from ffno.models.ffno_model import _to_spacing_value, depth_weights
+from ffno.train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
 
 
 SPECTRAL_WEIGHT_BYTES = 2 ** 30   # the largest per-frequency weight tensor, C x C x rows x Wf float32, made at once
@@ -198,11 +198,11 @@ class BatchedFFNOBackend:
         }
 
     def jvp_si(self, features, z_m, dx, dy, direction):
-        from ffno_batched_derivatives import jvp_si
+        from ffno.service.batched_derivatives import jvp_si
         return jvp_si(self, features, z_m, dx, dy, direction)
 
     def vjp_si(self, features, z_m, dx, dy, seed, *, checkpoint_directory=None, fixed_heights=False):
-        from ffno_batched_derivatives import vjp_si
+        from ffno.service.batched_derivatives import vjp_si
         return vjp_si(self, features, z_m, dx, dy, seed, checkpoint_directory=checkpoint_directory,
                       fixed_heights=fixed_heights)
 

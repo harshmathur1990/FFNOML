@@ -162,7 +162,7 @@ A real 21 × 21 joint H/Ca run with 8 CPU MPI ranks × 16 threads and two Eagle7
 | `failed to map segment` from Julia | Julia was started from stornext. Put `/tmp/julia-1.12.3/bin` first on `PATH`, as above. |
 | `FSDP launcher exited before the service became ready` | Read `diagnostics/ffno-fsdp-service-*.log`. |
 | The service refuses VJP or JVP | An older service may advertise `BATCHED_FORWARD`. Restart using the current checkout and verify `BATCHED_AD` in the service handshake/log. |
-| GPUs stay busy after you killed a run | Check `nvidia-smi` and stop your own leftover process: `pkill -u $USER -f ffno_batched_service.py`. |
+| GPUs stay busy after you killed a run | Check `nvidia-smi` and stop your own leftover process: `pkill -u $USER -f ffno/service/batched_service.py`. |
 
 `diagnostics/ffno-fsdp-service-*.toml` contains the service's auth token. Don't commit it.
 

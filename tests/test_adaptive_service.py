@@ -14,7 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_batched_backend as fixtures
-from ffno_fsdp_service import read_array, write_array
+from ffno.service.fsdp_service import read_array, write_array
 
 
 class AdaptiveService(unittest.TestCase):

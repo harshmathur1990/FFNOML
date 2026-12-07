@@ -10,9 +10,9 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_batched_backend as fixtures
-from ffno_adaptive_backend import AdaptiveFFNOBackend
-from ffno_fsdp_runtime import linear_populations
-from models.ffno_model import FFNO3D
+from ffno.service.adaptive_backend import AdaptiveFFNOBackend
+from ffno.service.fsdp_runtime import linear_populations
+from ffno.models.ffno_model import FFNO3D
 
 
 class AdaptiveBackend(unittest.TestCase):

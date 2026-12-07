@@ -11,8 +11,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from loss.nlte_composite_loss import NLTECompositeLoss
-from loss.weighted_mse_loss import WeightedMSE_L1
+from ffno.loss.nlte_composite_loss import NLTECompositeLoss
+from ffno.loss.weighted_mse_loss import WeightedMSE_L1
 
 LEVELS = [3, 2]
 LINES = [[[0, 1], [0, 2], [1, 2]], [[0, 1]]]

@@ -3,7 +3,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
-from data.dataset import CropDataset, H5PatchDataset, H5CubeDataset, ZAugmentDataset
+from ffno.data.dataset import CropDataset, H5PatchDataset, H5CubeDataset, ZAugmentDataset
 
 
 def is_distributed():

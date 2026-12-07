@@ -241,7 +241,7 @@ Cells colder than `[atmosphere] temperature_floor_k` (3250 K by default, as the 
 In forward synthesis, `[atmosphere] atmos_model_format = "multi3d"` with `atmos_directory = "..."` reads the snapshot directory of a MULTI3D run, with its `mesh` and `atm3d`, instead of
 `[inputs] initial_atmosphere_file` and `[atmosphere.datasets]`. `atm3d` holds nₑ [cm⁻³], T [K], vx, vy, vz [km s⁻¹] and ρ [g cm⁻³], Float32 in Fortran order (x, y, z). When its size shows six more
 fields, those are the hydrogen populations [cm⁻³], the last the protons, and they are used as well. Index 1 is the top, and (x, y) and the velocities stay as they are in the file, so results
-line up with MULTI3D's own outputs for the snapshot and with the predictions of `pipeline.py`, with no y flip, unlike the IRIS route. In most snapshots the mesh's y falls with the index; only the size of its spacing is used, as in `pipeline.py`. It is a given atmosphere on a native z grid, so HSEMHS isn't used: P follows
+line up with MULTI3D's own outputs for the snapshot and with the predictions of `ffno/pipeline.py`, with no y flip, unlike the IRIS route. In most snapshots the mesh's y falls with the index; only the size of its spacing is used, as in `ffno/pipeline.py`. It is a given atmosphere on a native z grid, so HSEMHS isn't used: P follows
 from nₑ and ρ or the populations. Heights and the horizontal spacing come from `mesh`, and `[grid]`, if set, must agree. The population mesh needs `[equilibrium] eos_table_file`, and it gives the FFNO only the mesh's heights.
 The file's temperatures are kept unless `[atmosphere] temperature_floor_k` asks for a floor, and only the temperature then changes. `storage_order` and `[atmosphere.datasets]` are ignored.
 Positive `vz` is upward, the default of `vz_positive`.
@@ -1158,8 +1158,8 @@ initial atmosphere and overwrites `checkpoint_path` after its first iteration.
   TCP status channel. Other ranks do not sit in an MPI collective while Slurm/NCCL
   start the GPU step. Non-root ranks have a status timeout, and one-rank failures
   abort the whole job instead of deadlocking.
-- **FSDP service** ([`../ffno_fsdp_service.py`](../ffno_fsdp_service.py),
-  [`../ffno_fsdp_runtime.py`](../ffno_fsdp_runtime.py), launched by
+- **FSDP service** ([`../ffno/service/fsdp_service.py`](../ffno/service/fsdp_service.py),
+  [`../ffno/service/fsdp_runtime.py`](../ffno/service/fsdp_runtime.py), launched by
   `scripts/ffno_fsdp_service.sh`): one torchrun job holds the H and Ca models for the
   whole run. Parameters are `FULL_SHARD`-sharded, activations and FFTs are split
   into H slabs, and activation checkpointing keeps memory bounded. Only torchrun rank
@@ -1167,7 +1167,7 @@ initial atmosphere and overwrites `checkpoint_path` after its first iteration.
   same as training. `run_inversion!` requires this backend with at least two GPU
   ranks; there is no other production FFNO route.
 - **The final model** (zaug, [The final model](../README.md#the-final-model-zaug)) is the only model the services
-  build, from `config.py`'s defaults, so its H and Ca checkpoints (`training_FFNO3D_zscale_expand_lognlte_z_aug/`)
+  build, from `ffno/config.py`'s defaults, so its H and Ca checkpoints (`training_FFNO3D_zscale_expand_lognlte_z_aug/`)
   need no environment settings. Its level-fraction head (departure coefficients from MULTI3D's LTE populations, see
   [Output head](../README.md#output-head)) builds each species' LTE populations from that species' atom data, so
   when one service holds both networks, give each spec its species:
@@ -1193,9 +1193,9 @@ L-BFGS iteration.
 
 ### Memory-aware service (small and large cubes)
 
-[`ffno_adaptive_backend.py`](../ffno_adaptive_backend.py) chooses the original complete
+[`ffno/service/adaptive_backend.py`](../ffno/service/adaptive_backend.py) chooses the original complete
 network when it fits on one GPU, including analytic JVP/VJP. If memory requires it,
-[`ffno_batched_backend.py`](../ffno_batched_backend.py) streams the same whole-domain
+[`ffno/service/batched_backend.py`](../ffno/service/batched_backend.py) streams the same whole-domain
 operator from host RAM. The local/SSH service defaults to `FFNO_BATCHED_MODE=auto`;
 `full` forbids fallback and `stream` forces the reference streaming route.
 
@@ -1314,7 +1314,7 @@ CUDA/NCCL probes, deliberate CPU and GPU stalls, timeouts and recovery.
 Other checks: `scripts/validate_eos_consistency.jl` (HSEMHS table versus Wittmann
 library), `scripts/validate_muspel_reference.jl` (synthesis against a Muspel
 reference), and `../scripts/compare_service_with_ffnonet.py` (service populations
-versus a direct `FFNONet.py` prediction on the same atmosphere; they should agree to
+versus a direct `ffno/ffnonet.py` prediction on the same atmosphere; they should agree to
 float32 round-off).
 
 Comparison with RH on FALC (FFNOML-Paper-Scripts: `response_run/falc/build_falc_cmp.py`, `run_cmp_rh.sh`, `run_cmp_ffno.sh`,

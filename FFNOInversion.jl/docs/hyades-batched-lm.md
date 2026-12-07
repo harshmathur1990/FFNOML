@@ -83,7 +83,7 @@ iteration, append `--finish`; normal restarts use the configuration's `resume` o
 
 ## Derivatives and memory
 
-`ffno_batched_derivatives.py` differentiates each local layer/FFT/column operation with
+`ffno/service/batched_derivatives.py` differentiates each local layer/FFT/column operation with
 PyTorch AD, moving only its batch to the GPU. Global weighted normalization has explicit
 moment derivatives, including the transpose contributions through the level weights.
 JVPs carry a primal/tangent pair. VJPs save block boundaries, recompute one block, and

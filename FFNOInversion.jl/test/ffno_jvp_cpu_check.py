@@ -14,8 +14,8 @@ import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
 
 sys.path.insert(0, os.getcwd())
-from distributed_inference import enable_distributed_inference, partition_range  # noqa: E402
-from models.ffno_model import FFNO3D  # noqa: E402
+from ffno.distributed_inference import enable_distributed_inference, partition_range  # noqa: E402
+from ffno.models.ffno_model import FFNO3D  # noqa: E402
 
 
 def main():

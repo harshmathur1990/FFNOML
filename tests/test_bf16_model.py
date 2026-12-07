@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_height_operator import model_of  # noqa: E402
-from distributed_inference import enable_distributed_inference  # noqa: E402
+from ffno.distributed_inference import enable_distributed_inference  # noqa: E402
 
 
 def as_bf16(model):
@@ -64,7 +64,7 @@ class BFloat16Model(unittest.TestCase):
         torch.testing.assert_close(distributed, plain, rtol=1e-5, atol=1e-5)
 
     def test_training_refuses_bf16(self):
-        from train_utils import train
+        from ffno.train_utils import train
         with self.assertRaisesRegex(ValueError, "training runs in float32 only"):
             train(as_bf16(self.model), None, None, None, None, None, "unused.pt", num_epochs=1, device="cpu")
 

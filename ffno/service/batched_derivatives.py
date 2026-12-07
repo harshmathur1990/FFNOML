@@ -13,9 +13,9 @@ import threading
 import numpy as np
 import torch
 
-from ffno_batched_backend import spectral_by_frequency_rows
-from ffno_fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
-from models.ffno_model import depth_weights
+from ffno.service.batched_backend import spectral_by_frequency_rows
+from ffno.service.fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
+from ffno.models.ffno_model import depth_weights
 
 # PyTorch forward-AD levels are process-global, even though grad mode is thread-local.
 # Keep each local JVP's dual level inside one critical section across GPU workers.

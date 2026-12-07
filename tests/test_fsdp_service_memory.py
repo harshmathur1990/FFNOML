@@ -40,8 +40,7 @@ def _free_port():
 class MemoryCommandTest(unittest.TestCase):
     def test_memory_reports_each_rank_and_resets_the_peak(self):
         import torch.distributed as dist
-        import ffno_fsdp_service as service
-
+        import ffno.service.fsdp_service as service
         os.environ.setdefault("LOCAL_RANK", "0")
         dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
         try:

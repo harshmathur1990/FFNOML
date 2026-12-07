@@ -1,7 +1,7 @@
 """FFNO3D, a neural operator in x, y and z: the vertical branch is HeightSpectralConv, every GroupNorm weights levels by
 height and nothing counts grid points, so the same atmosphere sampled on different vertical grids gives the same
 populations at the same heights. The batched backend and the FSDP route equal forward. Columns taller than half of
-z_reference_length take a longer periodic length. The final model's checkpoints load into config.py's defaults."""
+z_reference_length take a longer periodic length. The final model's checkpoints load into ffno/config.py's defaults."""
 import os
 import sys
 import tempfile
@@ -12,10 +12,10 @@ import torch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from config import ATOM_CONFIG  # noqa: E402
-from distributed_inference import ChunkedHeightSpectralConv, enable_distributed_inference  # noqa: E402
-from ffno_batched_backend import BatchedFFNOBackend  # noqa: E402
-from models.ffno_model import (FFNO3D, DepthWeightedGroupNorm, HeightSpectralConv, height_fourier_weights,  # noqa: E402
+from ffno.config import ATOM_CONFIG  # noqa: E402
+from ffno.distributed_inference import ChunkedHeightSpectralConv, enable_distributed_inference  # noqa: E402
+from ffno.service.batched_backend import BatchedFFNOBackend  # noqa: E402
+from ffno.models.ffno_model import (FFNO3D, DepthWeightedGroupNorm, HeightSpectralConv, height_fourier_weights,  # noqa: E402
                                trapezoid_weights)
 
 H = {k: ATOM_CONFIG["H"][k] for k in ("levels", "log10_particle_mass", "multi3d_lte")}
@@ -215,8 +215,8 @@ class HeightOperator(unittest.TestCase):
         """The --fsdppredict loop (FFNONet._distributed_full_forward) on one rank gives forward's output, in one pass and
         in the batched mode, with the free device memory set so small that the GroupNorms, the pointwise paths and the
         fusion run a few levels at a time and HeightSpectralConv one row at a time."""
-        import distributed_inference
-        from FFNONet import _distributed_full_forward
+        from ffno import distributed_inference
+        from ffno.ffnonet import _distributed_full_forward
         torch.manual_seed(5)
         for rank in (4, 0):
             for free in (None, 400_000):
@@ -243,8 +243,8 @@ class FinalModel(unittest.TestCase):
     @unittest.skipUnless(os.path.isdir(FINAL), "the final model's checkpoints are not on this machine")
     def test_checkpoints_load_into_the_defaults(self):
         """Both zaug checkpoints load into config.MODEL_CONFIG with every key matching (each with its own species)."""
-        from ffno_model_factory import create_ffno3d
-        from train_utils import load_checkpoint
+        from ffno.model_factory import create_ffno3d
+        from ffno.train_utils import load_checkpoint
         for atom in ("H", "CA"):
             with self.subTest(atom=atom):
                 checkpoint = load_checkpoint(os.path.join(FINAL, atom, f"3D_sim_train_{atom}.pt"), map_location="cpu")

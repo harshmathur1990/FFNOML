@@ -47,7 +47,7 @@ using Interpolations
 # ============================================================
 
 # -----------------------------
-# Config loaded from config.py
+# Config loaded from ffno/config.py
 # -----------------------------
 
 const RUN_MODE = :ml
@@ -58,7 +58,7 @@ const FORWARD_MODE = haskey(ENV, "FFNOML_FORWARD_MODE") ? Symbol(ENV["FFNOML_FOR
 const Z_REFINE = parse(Int, get(ENV, "FFNOML_FORWARD_ZREFINE", "1"))
 zrefine_tag() = Z_REFINE > 1 ? "_zrefine$(Z_REFINE)" : ""
 # const FORWARD_ATOMS = ["H"]
-# FFNOML_ACTIVE_ATOMS (comma-separated, as for config.py) overrides the atoms for scripted runs
+# FFNOML_ACTIVE_ATOMS (comma-separated, as for ffno/config.py) overrides the atoms for scripted runs
 const FORWARD_ATOMS = haskey(ENV, "FFNOML_ACTIVE_ATOMS") ? String.(split(ENV["FFNOML_ACTIVE_ATOMS"], ",")) : ["CA"]
 # const FORWARD_ATOMS = ["H", "CA"]
 
@@ -82,7 +82,7 @@ sys.modules.setdefault(
     ),
 )
 
-import config
+from ffno import config
 
 model_dir = config.MODEL_DIR.rstrip("/")
 prediction_name = sys.argv[1] if len(sys.argv) > 1 else None
@@ -140,7 +140,7 @@ for item in pred_items:
     for line in split(chomp(output), "\n")
         isempty(line) && continue
         fields = split(line, "\t")
-        length(fields) == 7 || error("Unexpected config.py output: $(line)")
+        length(fields) == 7 || error("Unexpected ffno/config.py output: $(line)")
         name, sim_name, snap, mesh_file, atmos_file, train_dir, model = fields
         push!(
             pred_data,

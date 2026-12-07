@@ -3,7 +3,7 @@ every tensor; new cuts every training epoch, the same on every rank; validation 
 import numpy as np
 import torch
 
-from data.dataset import ZAugmentDataset
+from ffno.data.dataset import ZAugmentDataset
 
 
 class _Columns(torch.utils.data.Dataset):

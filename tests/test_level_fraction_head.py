@@ -13,9 +13,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ffno_batched_backend import BatchedFFNOBackend
-from config import ATOM_CONFIG
-from models.ffno_model import FFNO3D, multi3d_lte_log_weights
+from ffno.service.batched_backend import BatchedFFNOBackend
+from ffno.config import ATOM_CONFIG
+from ffno.models.ffno_model import FFNO3D, multi3d_lte_log_weights
 
 BASE = dict(in_channels=6, width=16, n_layers=2, hidden_spectral=16, hidden_vertical=16)
 H = dict(levels=6, log10_particle_mass=math.log10(2.2697e-27), multi3d_lte=ATOM_CONFIG["H"]["multi3d_lte"])

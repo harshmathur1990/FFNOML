@@ -15,8 +15,8 @@ import torch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
-from ffno_batched_backend import BatchedFFNOBackend  # noqa: E402
-from models.ffno_model import FFNO3D  # noqa: E402
+from ffno.service.batched_backend import BatchedFFNOBackend  # noqa: E402
+from ffno.models.ffno_model import FFNO3D  # noqa: E402
 
 BASE = dict(in_channels=6, width=16, n_layers=2, hidden_spectral=16, hidden_vertical=16)
 # config.ATOM_CONFIG's MULTI3D atom data
@@ -110,7 +110,7 @@ class ZeroDeltaIsMulti3dLTE(unittest.TestCase):
 
     def test_ca_iii_debye_lowering_is_multi3d_s(self):
         # MULTI3D's ndxi loop zeroes ndxi(ion_1) on the way, so Ca III is lowered by 3 dxi, not 2
-        from models.ffno_model import multi3d_lte_tables
+        from ffno.models.ffno_model import multi3d_lte_tables
         self.assertEqual(multi3d_lte_tables(CA_LTE, 6)[2], [0.0] * 5 + [3.0])
         self.assertEqual(multi3d_lte_tables(H_LTE, 6)[2], [0.0] * 5 + [1.0])
 
@@ -128,7 +128,7 @@ class Configuration(unittest.TestCase):
     def test_config_gives_the_atom_data(self):
         env = dict(os.environ, FFNOML_ACTIVE_ATOMS="H,CA")
         env.pop("FFNOML_MODEL_CONFIG", None)
-        out = subprocess.run([sys.executable, "-c", "import json, config; print(json.dumps(config.MODEL_CONFIG['species']))"],
+        out = subprocess.run([sys.executable, "-c", "import json; from ffno import config; print(json.dumps(config.MODEL_CONFIG['species']))"],
                              cwd=REPO, env=env, check=True, capture_output=True, text=True).stdout
         species = json.loads(out.strip().splitlines()[-1])
         self.assertEqual([s["multi3d_lte"] for s in species], [H_LTE, CA_LTE])

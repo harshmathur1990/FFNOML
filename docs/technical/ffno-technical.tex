@@ -12,10 +12,10 @@ The repository has a Python half and a Julia half, and they meet at a checkpoint
 \begin{figure}[H]\centering
 \begin{tikzpicture}[node distance=5mm and 6mm]
 \node[box,fill=boxc,text width=23mm](m){MULTI3D output\\\code{atm3d}, \code{mesh}, populations};
-\node[box,right=of m,text width=22mm](b){\code{pipeline.py --build}\\patch HDF5 in \code{IO/}};
+\node[box,right=of m,text width=22mm](b){\code{ffno/pipeline.py --build}\\patch HDF5 in \code{IO/}};
 \node[box,right=of b,text width=22mm](t){\code{--train}\\FSDP on $N$ GPUs};
 \node[box,fill=boxb,right=of t,text width=22mm](c){Checkpoint\\\code{3D_sim_train_H.pt}, \code{_CA.pt}};
-\node[box,below=8mm of c,text width=22mm](s){\code{ffno_fsdp_service.py}\\torchrun, GPU};
+\node[box,below=8mm of c,text width=22mm](s){\code{ffno/service/fsdp_service.py}\\torchrun, GPU};
 \node[box,fill=boxd,left=of s,text width=30mm](j){\code{FFNOInversion.jl}\\MPI ranks $\times$ threads, CPU};
 \node[box,left=of j,text width=20mm](h){HSEMHS\\in process};
 \node[box,fill=boxc,below=of j,text width=30mm](o){\code{synthesis.h5}\\\code{forward_atmosphere.h5}};
@@ -28,17 +28,17 @@ The repository has a Python half and a Julia half, and they meet at a checkpoint
 \subsection{Repository map}
 \begin{longtable}{L{5.2cm}L{11.3cm}}
 \toprule Path&Role\\\midrule\endhead
-\code{config.py}&Every Python setting: simulations, splits, atoms, model and training parameters\\
-\code{pipeline.py}&Python command line: \code{--build}, \code{--train}, \code{--val}, \code{--test}, \code{--predict}, \code{--fsdppredict}, \code{--buildforpredict}, \code{--inspectfreqgate}\\
-\code{FFNONet.py}&Dataset building, training driver, validation test, tiled and distributed prediction\\
-\code{models/ffno_model.py}&The network\\
-\code{model_builder.py}&Construction, FSDP or DDP wrapping, optimizer, scheduler, loss\\
-\code{train_utils.py}&Training loop, checkpoints, resume, expansion\\
-\code{data/dataset.py}, \code{data_builder.py}&Lazy HDF5 datasets and loaders\\
-\code{loss/}&\code{nlte_composite_loss.py}, \code{weighted_mse_loss.py}, \code{gradient_loss.py}\\
-\code{normalize_utils.py}&Channel statistics\\
-\code{distributed_inference.py}&H-slab versions of FFT, GroupNorm and depthwise convolution\\
-\code{ffno_fsdp_service.py}, \code{ffno_fsdp_runtime.py}, \code{ffno_fsdp_diagnostics.py}, \code{ffno_model_factory.py}&Persistent GPU service\\
+\code{ffno/config.py}&Every Python setting: simulations, splits, atoms, model and training parameters\\
+\code{ffno/pipeline.py}&Python command line: \code{--build}, \code{--train}, \code{--val}, \code{--test}, \code{--predict}, \code{--fsdppredict}, \code{--buildforpredict}, \code{--inspectfreqgate}\\
+\code{ffno/ffnonet.py}&Dataset building, training driver, validation test, tiled and distributed prediction\\
+\code{ffno/models/ffno_model.py}&The network\\
+\code{ffno/model_builder.py}&Construction, FSDP or DDP wrapping, optimizer, scheduler, loss\\
+\code{ffno/train_utils.py}&Training loop, checkpoints, resume, expansion\\
+\code{ffno/data/dataset.py}, \code{ffno/data_builder.py}&Lazy HDF5 datasets and loaders\\
+\code{ffno/loss/}&\code{nlte_composite_loss.py}, \code{weighted_mse_loss.py}, \code{gradient_loss.py}\\
+\code{ffno/normalize_utils.py}&Channel statistics\\
+\code{ffno/distributed_inference.py}&H-slab versions of FFT, GroupNorm and depthwise convolution\\
+\code{ffno/service/fsdp_service.py}, \code{ffno/service/fsdp_runtime.py}, \code{ffno/service/fsdp_diagnostics.py}, \code{ffno/model_factory.py}&Persistent GPU service\\
 \code{Forward.jl}&Older stand-alone synthesis from predicted HDF5 populations\\
 \code{scripts/}&Input builders (\code{build_input_ltau.py}, \code{build_input_logm.py}), Wittmann EOS (\code{witt_eos_cpp.cpp}, \code{witt.py})\\
 \code{inputs/}&Muspel atoms of the FFNO lines, Kurucz line lists\\
@@ -65,7 +65,7 @@ Horizontal spacing&m&m\\\bottomrule
 \end{table}
 
 \section{Python configuration}
-\code{config.py} is imported with \code{from config import *}. Nothing is passed on the command line except the mode, so a run is defined by this file and the environment.
+\code{ffno/config.py} is imported with \code{from config import *}. Nothing is passed on the command line except the mode, so a run is defined by this file and the environment.
 
 \begin{table}[H]\centering\small
 \begin{tabularx}{\linewidth}{lrY}
@@ -92,7 +92,7 @@ Name&Value&Meaning\\\midrule
 \code{EXPAND_FROM_CHECKPOINT}&\code{training_FFNO3D_zscale_lognlte/...}&Source for \code{--expand}\\
 \code{ZERO_INIT_NEW_BLOCKS}, \code{FORCE_EXPAND_VALIDATION_BASELINE}&True, True&Expansion behaviour\\\bottomrule
 \end{tabularx}
-\caption{Main settings in \code{config.py}.}
+\caption{Main settings in \code{ffno/config.py}.}
 \end{table}
 
 \code{ATOM_CONFIG} gives, per species, the MULTI3D output subdirectory, line level pairs and wavelengths [\AA], level energies \code{chi} [J] for levels above the ground and the level count, and, for the level-fraction head, \code{log10_particle_mass} and \code{multi3d_lte} (MULTI3D's $g$, energies and ionisation stages from the training runs' \code{out_par}).
@@ -232,7 +232,7 @@ With \code{checkpoint_blocks=True}, lift, head and each block use non-reentrant 
 With env \code{FFNOML_TRAIN_ONLY=proj1,proj2}, other top-level modules are frozen and DDP replaces FSDP, because FSDP makes every wrapped unit's output require gradients, so frozen blocks would still be recomputed. This is the head-only fine-tuning of the UQ work.
 
 \subsection{Loss as actually configured}
-\code{NLTECompositeLoss} takes \code{lam_S=0, lam_g=0}, and \code{pipeline.py} passes \code{lam_total=LAM_TOTAL} (0.3), \code{lam_ratio=LAM_RATIO} and \code{lam_ion=LAM_ION} (both 0) through \code{ModelBuilder}:
+\code{NLTECompositeLoss} takes \code{lam_S=0, lam_g=0}, and \code{ffno/pipeline.py} passes \code{lam_total=LAM_TOTAL} (0.3), \code{lam_ratio=LAM_RATIO} and \code{lam_ion=LAM_ION} (both 0) through \code{ModelBuilder}:
 \begin{equation}
 L=\underbrace{\tfrac12\langle(1+|y|)(\hat y-y)^2\rangle+\tfrac12\langle|\hat y-y|\rangle}_{\texttt{WeightedMSE\_L1}}+0.3\,L_{\rm tot}+0\cdot L_{\rm ratio}+0\cdot L_{\rm ion}+0\cdot L_S+0\cdot L_g ,
 \end{equation}
@@ -350,7 +350,7 @@ Variable&Effect\\\midrule
 \end{table}
 
 \subsection{Memory-aware GPU service}
-\code{ffno_batched_service.py} now uses \code{ffno_adaptive_backend.py}: \code{FFNO_BATCHED_MODE=auto} prefers the original complete network on one GPU for prediction and analytic JVP/VJP. Memory admission uses current free memory and an unavoidable-footprint bound; a conservative upper estimate does not alone exclude a capable GPU. An actual full-graph OOM falls back to the existing globally coupled host-backed stream. \code{full} explicitly forbids fallback and \code{stream} forces the reference stream. The wire capability remains \code{BATCHED_AD}; each request logs \code{path=full} or \code{path=stream}. The ordinary two-or-more-rank FSDP service remains a separate unbatched distributed route.
+\code{ffno/service/batched_service.py} now uses \code{ffno/service/adaptive_backend.py}: \code{FFNO_BATCHED_MODE=auto} prefers the original complete network on one GPU for prediction and analytic JVP/VJP. Memory admission uses current free memory and an unavoidable-footprint bound; a conservative upper estimate does not alone exclude a capable GPU. An actual full-graph OOM falls back to the existing globally coupled host-backed stream. \code{full} explicitly forbids fallback and \code{stream} forces the reference stream. The wire capability remains \code{BATCHED_AD}; each request logs \code{path=full} or \code{path=stream}. The ordinary two-or-more-rank FSDP service remains a separate unbatched distributed route.
 
 Streaming starts from full independent-axis chunks unless the user explicitly caps depth or rows. Operations subdivide on OOM and retain per-device/per-operation limits. Horizontal FFT planes, whole-volume moments and the global vertical period are preserved. Mathematical operator equivalence is checked for predictions, feature JVP and feature/height VJP; floating-point reduction order does not promise bitwise identity. A shared-height quadrature optimization is disabled during height differentiation so independent column cotangents are not concentrated in one column. The real H/Ca checkpoint CPU comparisons give relative discrepancies below $5\times10^{-6}$ after this correction. GPU validation is a separate gate using only free devices. The GPU service defaults to one Torch/OMP/OpenBLAS/MKL/NumExpr CPU thread, independently of Julia workers. See \code{FFNOInversion.jl/docs/adaptive-gpu-execution.md}.
 
@@ -669,11 +669,11 @@ A real joint H/Ca $21^2$ integration check used eight MPI ranks with sixteen thr
 
 \subsection{Python}
 \begin{lstlisting}
-python pipeline.py --build                       # training and validation HDF5 in IO/
-torchrun ... pipeline.py --train                 # or sbatch train_gpu.sh
-python pipeline.py --buildforpredict --predname en024048_hion_385
-python pipeline.py --predict --predname ...       # tiled
-torchrun ... pipeline.py --fsdppredict --predname ...
+python -m ffno.pipeline --build                       # training and validation HDF5 in IO/
+torchrun ... -m ffno.pipeline --train                 # or sbatch train_gpu.sh
+python -m ffno.pipeline --buildforpredict --predname en024048_hion_385
+python -m ffno.pipeline --predict --predname ...       # tiled
+torchrun ... -m ffno.pipeline --fsdppredict --predname ...
 \end{lstlisting}
 Output: \code{output_3D_sim_s5_<NAME>_<MODEL>_<ATOMS>.hdf5}, with \code{nlte_populations} in m$^{-3}$, consumed by \code{Forward.jl}.
 
