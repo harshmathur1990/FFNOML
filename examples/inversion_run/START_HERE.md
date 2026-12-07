@@ -244,9 +244,9 @@ configuration](inversion.toml) for fitting options. What worked on FALC:
 
 ## Off disk centre
 
-To synthesize or invert at a viewing angle μ < 1, uncomment `[view]` in the configuration. A log-tau or log-m input must then
-already be lines of sight along that angle, tagged with `view_*` attributes; a height-grid input is used as it is.
-See [README.md](README.md#viewing-angle-off-disk-centre).
+The input is always vertical columns, and the normal view (μ = 1) is always computed. To add a view at μ < 1, uncomment
+the `[[views]]` template in the configuration (name, mu, azimuth_deg); it is sampled along rays from the vertical
+columns and written to `views/<name>/` of both output files. See [README.md](README.md#views-off-disk-centre).
 
 ## An IRIS/MURaM FITS atmosphere (forward only)
 

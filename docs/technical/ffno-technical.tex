@@ -366,7 +366,7 @@ HSEMHS \code{665ba4a} (\code{harshmathur1990/1DHSE3dMHS}, subdirectory \code{HSE
 \begin{longtable}{L{4cm}L{12.5cm}}
 \toprule File&Contents\\\midrule\endhead
 \code{Types.jl}&\code{VerticalAxis}, \code{ViewGeometry}, \code{Grid3D}, \code{Atmosphere3D}, \code{MagneticField3D}, \code{SpectralCube}\\
-\code{ViewAngle.jl}&\code{los_velocity}, \code{path_factor}, \code{ShearPlan}, \code{shear_levels!} and transpose, view attributes and checks\\
+\code{ViewAngle.jl}&\code{los_velocity}, \code{path_factor}, \code{ShearPlan} (periodic ray offsets of the inclined views), view attributes\\
 \code{Parallel.jl}&\code{ParallelContext}, \code{Tile2D}, scatter and gather, \code{exchange_halos}, \code{RootGPUCoordinator}\\
 \code{Diagnostics.jl}&GPU-control resource logs and failure records\\
 \code{Nodes.jl}&\code{NodeField}, \code{expand_nodes}, linear or STiC cubic Hermite in depth (\code{_hermite_column!})\\
@@ -378,7 +378,7 @@ HSEMHS \code{665ba4a} (\code{harshmathur1990/1DHSE3dMHS}, subdirectory \code{HSE
 \code{Synthesis.jl}&\code{build_synthesis_setup}, formal solver, unit conversion\\
 \code{Observations.jl}&\code{GaussianPSFObservation}, weights\\
 \code{Regularization.jl}&Seven-slot vertical and horizontal penalties\\
-\code{DistributedForward.jl}&\code{HybridForwardModel}, \code{forward!}, footprint state, distributed $\chi^2$\\
+\code{DistributedForward.jl}&\code{HybridForwardModel}, \code{forward!}, distributed $\chi^2$\\
 \code{Equilibrium.jl}&\code{prepare_equilibrium}, \code{reconstruct_equilibrium!}, given-atmosphere backend\\
 \code{FSDPService.jl}&Service client and launcher\\
 \code{Solvers.jl}&Control maps, \code{DistributedInversionProblem}, \code{evaluate_objective!}, pattern-search prototype\\
@@ -399,14 +399,14 @@ scripts/invert.jl CONFIG.toml MODEL_FACTORY.jl
     distribute_atmosphere            # x slabs under HSEMHS
     factory.build(config, distributed, workspace, context)
       WittmannEOS -> prepare_equilibrium -> launch_fsdp_population_models
-      reconstruct_equilibrium! -> predict populations -> footprint_state!
+      reconstruct_equilibrium! -> predict_distributed_populations!
       build_synthesis_setup -> HybridForwardModel
     forward: forward!(...) once          inversion: lbfgs_invert!(...)
     gather on root, write_inversion_outputs
     close_model_resources!
 \end{lstlisting}
 
-\code{forward!} runs on every rank in this order: equilibrium; populations; footprint state when needed; synthesis; observation; each stage printing \code{FORWARD stage=...}. The first objective evaluation reuses the equilibrium and populations prepared by the factory (\code{reuse_prepared}).
+\code{forward!} runs on every rank in this order: equilibrium; populations; synthesis (the normal view on the vertical columns, then any inclined views along their rays); observation; each stage printing \code{FORWARD stage=...}. The first objective evaluation reuses the equilibrium and populations prepared by the factory (\code{reuse_prepared}).
 
 \subsection{The factory}
 A file defining \code{FFNO_INVERSION_FACTORY::InversionModelFactory}, or returning one when included, keeps deployment details out of the science inputs. \code{examples/inversion_run/model_factory.jl} is the template. On error it calls \code{abort_on_rank_failure}, since otherwise collective cleanup would block on the ranks that failed. It also returns asset lists for the preflight. It loads H and Ca even when only one is used.
@@ -440,16 +440,17 @@ Synthesis: \code{intensity}, \code{normalization}, \code{wavelength_m}, objectiv
 \toprule Key&Meaning and default\\\midrule\endhead
 \code{mode}&\code{inversion} (default) or \code{forward}. \code{solver.max_iterations = 0} also selects forward\\
 \code{[inputs]}&\code{initial_atmosphere_file}, \code{observation_file}, \code{time_index} (1-based)\\
-\code{[outputs]}&\code{synthesis_file}, \code{atmosphere_file}; \code{intensity_units = si | cgs} (si); \code{wavelength_frame = air | vacuum} (air), a label only\\
+\code{[outputs]}&\code{synthesis_file}, \code{atmosphere_file}; \code{intensity_units = si | cgs} (si); \code{wavelength_frame = air | vacuum} (air), a label only; \code{normal_view} (written when used; \code{true} always, \code{false} an error when used)\\
 \code{[atmosphere]}&\code{vertical_coordinate = log10tau500 | log10m | z}; \code{storage_order}; \code{vz_positive = up | down}; \code{[atmosphere.datasets]}\\
 \code{[equilibrium]}&\code{backend = HSEMHS}; \code{model = column_hse} (\code{mhs} rejected); \code{gravity_m_s2} (274); \code{eos_table_file}; \code{on_nonconvergence}. Optional when \code{ne} and \code{hydrogen_populations} are given\\
 \code{[equilibrium.column_ltau]}, \code{[equilibrium.column_logm]}&\code{align = ptot | none}\\
-\code{[equilibrium.column_z]}&\code{anchor = bottom | top | height}, \code{P_ref_pa} (required), \code{z_ref_m}, \code{tau_top = exp_tail | half_cell | zero}, \code{n_sub}, \code{adapt}, \code{rk_tol}, \code{n_sub_max}, \code{H_max_m}, \code{mu}\\
-\code{[grid]}&\code{dx_m}, \code{dy_m}\\
+\code{[equilibrium.column_z]}&\code{anchor = bottom | top | height}, \code{P_ref_pa} (required), \code{z_ref_m}, \code{tau_top = exp_tail | half_cell | zero}, \code{n_sub}, \code{adapt}, \code{rk_tol}, \code{n_sub_max}, \code{H_max_m}\\
+\code{[grid]}&\code{dx_m}, \code{dy_m}; no camera pixel finer than the larger of the two\\
 \code{[[regions]]}&\code{start_angstrom}, \code{step_angstrom}, \code{count} (always air), \code{normalization}, \code{psf_type = none | fpi | file}, \code{psf_file}\\
 \code{[[regions.sources]]}&\code{mode = ffno}, the lines following from the region; or \code{mode = kurucz_lte} with \code{linelist_file}\\
 \code{[population.mesh]}&\code{enabled} (true except on $z$), \code{bottom_m} ($-10^6$), \code{top_m} ($1.4\times10^7$), \code{spacing_m} ($2\times10^4$), \code{uniform_top_m} ($4.5\times10^6$), \code{stretch} (1.01), \code{max_spacing_m} ($10^5$), \code{nabla} (0.13), \code{corona_temperature_k} ($10^6$ from a config), \code{corona_transition_m} ($2.4\times10^5$), \code{refinement = adaptive | fixed}, \code{interpolation = linear | cubic} (linear); inversions: \code{fixed} and \code{cubic}\\
-\code{[view]}&\code{mu} (1), \code{azimuth_deg} (0), \code{geometry = plane_parallel | inclined}\\
+\code{[[views]]}&inclined views only: \code{name}, \code{mu} ($<1$), \code{azimuth_deg} (0), \code{geometry} (inclined). The normal view ($\mu=1$, \code{normal}) is always computed; \code{[view]} is rejected\\
+\code{[camera_rays]}&\code{z_m}: fixed, top-first ray height mesh of the inclined views (default: native $z$ or the mean equilibrium heights)\\
 \code{[physics]}&\code{redistribution = non_prd}; \code{line_center = reference | atom}; \code{continuum_populations} only \code{eos}\\
 \code{[observation]}&\code{stokes = ["I"]}; \code{[observation.datasets]}; \code{[observation.gaussian_psf]} \code{spatial_fwhm_x_m}, \code{spatial_fwhm_y_m}, \code{spectral_fwhm_nm}. It applies to forward runs too\\
 \code{[regularization]}&\code{horizontal_order}; \code{[regularization.vertical]} \code{types} ([4,1,3,0,0,0,1]), \code{regularize} (0.1), \code{weights} ([1,1,1,0.1,0.1,0.1,1]), \code{length_scale_dex} (1), \code{length_scale_m} ($10^5$ from a config); \code{[regularization.horizontal]}; \code{[regularization.scales]}\\
@@ -485,7 +486,6 @@ The HSEMHS table and the FFNO Wittmann library are built from the same source, W
 \item \textbf{Back.} Log-linear in $z$ per point, with \code{_mesh_bracket} clamping at mesh ends.
 \item \textbf{Caching.} The last features and populations are cached; the VJP reuses them when features are unchanged.
 \item \textbf{VJP.} Back-map transpose, including a term in $\bar z$ from the height dependence, inner VJP, then column transpose. Finite differences cover the three top and bottom values of the extensions.
-\item \textbf{Inclined.} \code{_rays_to_cartesian_features} and \code{_cartesian_to_ray_populations} shift by $\mp\mathbf t z$, with $\ln T$ and $\ln n$ as interpolated variables. Adjoints use the exact transpose \code{_shear_log_transpose}, not the inverse shift.
 \end{itemize}
 \textbf{Cubic interpolation} (\code{interpolation = "cubic"}): natural cubic splines in $z$ of $\ln T$, $\mathbf v$, $\log_{10}\nel$, $\log_{10}\rho$ to the mesh and of $\ln n$ back (\code{_spline_solve!}, \code{_spline_second}, \code{_spline_value}, \code{_spline_slope}), with the exact VJP and JVP including the knot heights (\code{_spline_vjp!}). Linear interpolation puts a kink in the objective wherever a column point crosses a mesh height; on FALC it was found at mesh point 397 against column point 63, where L-BFGS stalled. \textbf{For inversions} use \code{refinement = "fixed"}: the adaptive mesh is rebuilt from every trial atmosphere, so the objective jumps and the gradient (mesh held fixed) disagrees with finite differences (cosine 0.20 on FALC, 0.999997 on the fixed mesh).
 
@@ -538,7 +538,7 @@ Weights multiply the residual, so a weight enters squared. $N_{\rm active}$ coun
 Vertical slots, in order: \code{temperature, vlos, vturb, B, inc, azi, pgas_boundary}. Types: 0 none; 1 first derivative; 2 deviation from depth mean; 3 deviation from zero; 4 second derivative. Temperature types 2 and 3 are forced to 0. Derivatives are with respect to native coordinate over \code{length_scale_dex} (default 1) or \code{length_scale_m} ($10^5$\,m when a TOML leaves it out; the Julia API has no default). Keys a TOML leaves out take \code{types = [4,1,3,0,0,0,1]}, \code{regularize = 0.1}, \code{weights = [1,1,1,0.1,0.1,0.1,1]}; forward runs carry none. Term $=\texttt{regularize}\cdot w_i\cdot\langle(\cdot/\text{scale})^2\rangle$. Horizontal: forward differences per metre, order 1 or 2, over uniquely owned differences (non-periodic). Note that with $\Delta x$ in metres these terms are numerically small, so choose strengths accordingly. The total is rank-count independent.
 
 \subsection{Controls}
-\code{ControlMapSpec}: \code{(nnode, control_nx, control_ny)} values, with node positions in the grid's native kind (a mismatch throws), bounds, scale and depth interpolation. \code{expand_nodes} is bilinear in normalized horizontal coordinates and, in depth, linear or STiC's monotone cubic Hermite (\code{hermpol}: slope 0 at the first two and the last node), constant beyond the end nodes. \textbf{Value nodes} (\code{node_model = "value"}, default, STiC \code{depth_model = 0}): the trial atmosphere is the expanded nodes; the start atmosphere is sampled linearly at the nodes once (\code{_sample_control_field}), for the initial values. \textbf{Correction nodes}: restore the immutable rank-owned reference (\code{_restore_trial_reference!}), then $A=A_{\rm ref}+\mathcal I(\mathbf p-\mathbf p_{\rm initial})$. \code{vlos} at $\mu<1$ moves $\mathbf v$ along $\mathbf n$ only and can't be combined with Cartesian velocity controls. Points of the full field that the corrections carry past the bounds are held at the bound (\code{clamp!} in \code{apply_control_maps!}); the production adjoint zeroes the field cotangent there (\code{_control_clamp_mask}), so one point at a bound does not block the step of every other control. \code{_physical_controls_valid} still gives $J=\infty$ for a non-finite field, as does a trial whose FFNO input contains NaN or Inf (\code{NonFiniteFeaturesError} from \code{population_features}, caught on rank 0 before the GPU service; \code{forward!} returns \code{reason = :nonfinite_features}) and an equilibrium that does not converge. \code{refine_control_maps} starts a new stage, with fresh optimizer history.
+\code{ControlMapSpec}: \code{(nnode, control_nx, control_ny)} values, with node positions in the grid's native kind (a mismatch throws), bounds, scale and depth interpolation. \code{expand_nodes} is bilinear in normalized horizontal coordinates and, in depth, linear or STiC's monotone cubic Hermite (\code{hermpol}: slope 0 at the first two and the last node), constant beyond the end nodes. \textbf{Value nodes} (\code{node_model = "value"}, default, STiC \code{depth_model = 0}): the trial atmosphere is the expanded nodes; the start atmosphere is sampled linearly at the nodes once (\code{_sample_control_field}), for the initial values. \textbf{Correction nodes}: restore the immutable rank-owned reference (\code{_restore_trial_reference!}), then $A=A_{\rm ref}+\mathcal I(\mathbf p-\mathbf p_{\rm initial})$. \code{vlos} equals $v_z$ (the normal view is vertical), can't be combined with Cartesian velocity controls, and is rejected with camera datasets. Points of the full field that the corrections carry past the bounds are held at the bound (\code{clamp!} in \code{apply_control_maps!}); the production adjoint zeroes the field cotangent there (\code{_control_clamp_mask}), so one point at a bound does not block the step of every other control. \code{_physical_controls_valid} still gives $J=\infty$ for a non-finite field, as does a trial whose FFNO input contains NaN or Inf (\code{NonFiniteFeaturesError} from \code{population_features}, caught on rank 0 before the GPU service; \code{forward!} returns \code{reason = :nonfinite_features}) and an equilibrium that does not converge. \code{refine_control_maps} starts a new stage, with fresh optimizer history.
 
 \section{Gradient}
 \code{HybridAdjointObjectiveGradient}, one reverse pass:
@@ -546,7 +546,6 @@ Vertical slots, in order: \code{temperature, vlos, vturb, B, inc, azi, pgas_boun
 \item $\bar I_{\rm out}=2w^2(I_{\rm syn}-I_{\rm obs})/(N\sigma^2)$.
 \item \code{observation_vjp!}: PSF transpose with reverse halo exchange.
 \item \code{synthesis_vjp!}: per region and column, recompute $\chi,\eta$; \code{_formal_solve_vjp!} is the exact transpose including substeps; axis weights contribute to $\bar\chi_{500}$ or $\bar\rho$; each contributor's \code{add_opacity_emissivity_vjp!}.
-\item \code{footprint_vjp!} when an inclined $z$ view was used.
 \item \code{predict_distributed_populations_vjp!}: mesh transpose and service VJP; features map back to $\bar T$, $\bar{\mathbf v}$, $\bar{\nel}$, $\bar\rho$, $\bar z$.
 \item \code{accumulate_control_vjp!}: transpose of node expansion for directly controlled fields.
 \item \code{distributed_regularization_vjp!} (analytic, with the transpose of the halo exchange) and \code{equilibrium_vjp!} (the HSEMHS adjoint) before the control accumulation: the cotangents of the derived fields pulled back to $T$ and $\mathbf B$ at a cost independent of the number of controls. \code{HybridAdjointObjectiveGradient(equilibrium = :finite_difference)} keeps the earlier route (\code{_force_regularization_vjp!}: centred differences per scaled coordinate, two equilibrium solves each, \code{force_balance_step} $10^{-4}$) as a check, and a backend without an adjoint uses it. \code{test/equilibrium_adjoint.jl}: the regularization gradient against differences $<10^{-7}$; the equilibrium VJP for column-hse-ltau, -logm, -z $<10^{-6}$; the objective gradient against the finite-difference route $2\times10^{-10}$.
@@ -619,19 +618,15 @@ checkpoint_path = "outputs/lm.checkpoint"
 resume = false
 \end{lstlisting}
 
-Krylov currently supports column HSE on log tau and log column mass, with a fixed population mesh (cubic interpolation recommended). Native-$z$ and MHS equilibrium tangents and native-$z$ inclined footprints are excluded. Both analytic LM backends reject adaptive meshes and opaque production Kurucz opacity kernels. The portable \code{examples/inversion_run/inversion_lm.toml} explicitly selects LTE EOS and H/Ca regions. The two \code{configs/bifrost_252*matrix_free_lm.toml} cases have ten nodes in each of $T,v_x,v_y,v_z,v_{\rm turb}$ at every pixel: 3,175,200 controls. These settings do not establish physical identifiability or convergence.
+Krylov currently supports column HSE on log tau and log column mass, with a fixed population mesh (cubic interpolation recommended). Native-$z$ and MHS equilibrium tangents are excluded. Both analytic LM backends reject adaptive meshes and opaque production Kurucz opacity kernels. The portable \code{examples/inversion_run/inversion_lm.toml} explicitly selects LTE EOS and H/Ca regions. The two \code{configs/bifrost_252*matrix_free_lm.toml} cases have ten nodes in each of $T,v_x,v_y,v_z,v_{\rm turb}$ at every pixel: 3,175,200 controls. These settings do not establish physical identifiability or convergence.
 
 Logs distinguish data, already-weighted regularization and total objective (do not multiply the logged penalty by the strength again), damping trials/acceptance, CG residuals and JVP/adjoint/full-forward counts. A CG iteration limit can still give a globally accepted truncated step; it is not convergence. Only the projected-gradient tolerance marks convergence. Work limits, objective patience and soft stops terminate without that claim. LM checkpoints preserve accepted controls, damping and backend; they cannot be interchanged with L-BFGS or a different LM backend. \code{--finish} reconstructs outputs without further fitting.
 
 \subsection{Checkpoints}
 \code{checkpoint!} serializes atomically. A file is bound to the capability manifest, layout signature, control mapping (configuration, baseline atmosphere checksum, node initialization, correction representation), and history length. An incompatible one is refused. Restart works across MPI and thread layouts, because only replicated controls and history are stored.
 
-\section{Viewing angle implementation}
-\code{ViewGeometry(mu, azimuth_deg, geometry, footprint)} lives on \code{Grid3D}. At $\mu=1$, or with no \code{[view]}, every function is the identity and results are bitwise unchanged.
-
-\code{ShearPlan(z, dx, dy, t, s)} holds per-level integer offsets and bilinear weights with $f=s\,t(z_k-z_{\rm ref})/\Delta$, $z_{\rm ref}=0$, periodic. \code{shear_levels!} is threaded by $y$; \code{shear_levels_transpose!} is threaded by level, so writes do not collide. The opposite shift is not the inverse.
-
-\code{needs_footprint}: inclined on $z$. Then \code{footprint_state!} gathers to root, shifts $T$, velocities, $\vturb$ (log for positive fields) and populations, and re-scatters: one gather and one scatter per forward and per gradient. Native $\tau$ and $m$ inputs need attributes \code{view_mu}, \code{view_azimuth_deg}, \code{view_geometry} (\code{check_input_view}). \code{warn_view_travel} warns when rays travel more than a box. \code{response_run/view_check/build_slanted_input.jl} builds slanted inputs from a cube.
+\section{Views}
+\code{ViewGeometry(mu, azimuth_deg, geometry)}. The atmosphere is always vertical columns on its native axis; \code{[view]} and an input file with \code{view_mu} $\neq1$ are rejected. The normal view ($\mu=1$, \code{normal}) is synthesized directly on the vertical columns, bit-identical to the earlier vertical synthesis. Each inclined view of \code{[[views]]} is sampled by \code{MultiViewSynthesizer} along rays $x=\xi+t_x z$, $y=\eta+t_y z$, $\mathbf t=\tan\theta(\cos\phi,\sin\phi)$, from the ray origins $(\xi,\eta)$ at $z=0$, periodic, on one fixed height mesh (\code{[camera_rays] z_m} or the mean equilibrium heights). \code{ShearPlan(z, dx, dy, t, s)} holds the per-level integer offsets and bilinear weights. The FFNO always sees the vertical columns. \code{[[datasets]]} may name \code{normal} or any listed view; without datasets an inversion fits the observation file on the normal view and the listed views are computed for the outputs only. Each inclined view is written to \code{views/<name>/} of both output files; the normal view at the root when used or with \code{[outputs] normal_view = true}. Design and validation: \code{FFNOInversion.jl/docs/multi-view-observations}.
 
 \section{Parallel runtime}
 \begin{itemize}
@@ -745,7 +740,7 @@ These come from reading the source. Unless a measurement is mentioned, they have
 \begin{longtable}{L{4.2cm}L{12.3cm}}
 \toprule Issue&Detail\\\midrule\endhead
 \textbf{Scale weights have no effect}&\code{train_utils.compute_loss}: \code{(loss*weight).sum()/(weight.sum()+1e-12)} with scalar \code{loss} from \code{WeightedMSE_L1} returns \code{loss}. So \code{weights} in the dataset, and the reweighting in \code{TRAINSELECT}, do not change the optimization. Coarse scales are therefore weighted by their patch counts (121 at $s=1$, 1 at $s=6$).\\
-\textbf{$H$/$W$ spacing swap}&\code{SpectralConv2dFull}: \code{ky} is built from axis $H$ with \code{d=dy} and \code{kx} from $W$ with \code{d=dx}, but $H=n_x$ and $W=n_y$ in the data and in the service. Harmless when $\Delta x=\Delta y$, as in all training data. Anisotropic grids, such as deprojected footprints at $\mu<1$ on log $\tau$, get swapped spacings in the frequency features.\\
+\textbf{$H$/$W$ spacing swap (fixed)}&\code{SpectralConv2dFull} built the wavenumbers along $H$ with \code{d=dy} and along $W$ with \code{d=dx}, but $H=n_x$ and $W=n_y$ in the data and in the service. All four constructions (model, distributed and batched paths, \code{ffnonet.py}) now use \code{spectral\_wavenumbers}: $H$ with $\Delta x$, $W$ with $\Delta y$. Unchanged when $\Delta x=\Delta y$, as in all training data; \code{tests/test\_spectral\_axes.py}.\\
 \textbf{\code{reject_trial} is not implemented in the objective}&\code{Solvers.evaluate_objective!} throws on an invalid equilibrium, with the comment ``the reject-trial policy arrives in Phase 4'', although the README says the solver rejects that trial.\\
 \textbf{Stale documents}&The paper draft (FFNOML-Paper-Scripts \code{docs/paper_draft_ffno_nlte.md}) says the target is $\log_{10}b_i$; the code predicts $\log_{10}n_i$. \code{docs/ffno_full_forward.*} shows checkpointing conditioned on training; it is conditioned on gradient mode. The \code{logb} variable names in the loss are historical.\\
 \textbf{Inert loss cost}&Source term computed each step with weight 0 (\code{lam_S=0}), and the line and stage ratios with \code{lam_ratio=lam_ion=0}.\\

@@ -47,11 +47,11 @@ population mesh             columns mapped onto a training-like height mesh, ext
    ▼
 FFNO3D populations          persistent FSDP or batched AD service, one model per species
    ▼
-footprint columns (z, μ<1)  inclined view on a height grid: state and populations shifted onto the rays
+mixed synthesis             FFNO NLTE lines + Kurucz LTE lines + continuum, per region, on the vertical columns (normal view)
    ▼
-mixed synthesis             FFNO NLTE lines + Kurucz LTE lines + continuum, per region; Doppler n·v, path dz/μ
+inclined views ([[views]])  state and populations sampled along slanted rays from the vertical columns; Doppler n·v
    ▼
-observation model           Gaussian spectral/spatial PSF on the full grid
+observation model           Gaussian spectral/spatial PSF on the full grid, or camera datasets ([[datasets]])
    ▼
 objective (inversion only)  weighted chi-square + vertical/horizontal regularization
 ```
@@ -69,7 +69,7 @@ One-rank development runs and multi-rank production runs use the same
 | Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or on small GPUs or CPUs the [batched service](#batched-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
 | Gradient | Matrix-free adjoint, including the HSEMHS equilibrium adjoint (cost independent of the number of controls). |
 | Spectral lines | FFNO: any line of the H and Ca II atoms, found from the region (Lyman, Balmer, Paschen and Brackett lines up to n = 5; Ca II H, K and the infrared triplet). Validated for H alpha and Ca II 8542 only. LTE: any Kurucz line list. |
-| Viewing angle | `[view]` μ, azimuth, `plane_parallel` or `inclined`, all native coordinates, forward and inversion (ADR-013). Validated against MULTI3D at μ = 0.8. |
+| Views | The normal view (μ = 1) always; inclined views (`[[views]]`, μ < 1) sampled along rays from the vertical columns, all native coordinates, forward and inversion ([Views](#views)). |
 | Stokes / redistribution | Stokes I, non-PRD (Release 1). The type boundaries for PRD and full Stokes exist (ADR-004) but are not implemented. |
 | Clusters | Olivia (Slurm `accel` partition, NVIDIA GPUs), or [Hyades CPU MPI with Eagle7 batched GPUs](docs/hyades-batched-lm.md) for forward synthesis and inversion; any MPI machine for CPU tests. |
 
@@ -148,7 +148,13 @@ the atmosphere's spatial grid. Nothing is interpolated.
 | `intensity` | `(time,Stokes,wavelength,y,x)` after the configured PSF |
 | `wavelength_m` | concatenated region wavelengths (m), in the frame of `[outputs] wavelength_frame` |
 | `objective_total`, `objective_data`, `objective_regularization` | inversion only |
+| `views/<name>/` | each inclined view: `intensity`, `normalization`, `wavelength_m`, `x_m`, `y_m` (ray origins at z = 0), `view_*` attributes ([Views](#views)) |
+| `datasets/<name>/` | each camera dataset's image cube and metadata |
 | `execution_mode`, `axis_order`, `wavelength_frame`, `provenance_toml` | attributes |
+| `normal_view_written` (0/1), `views` (comma-separated names) | attributes |
+
+`intensity`, `normalization` and `wavelength_m` at the root are the normal view's, written when the run uses it or
+`[outputs] normal_view = true`.
 
 ### Atmosphere output
 
@@ -159,7 +165,9 @@ the atmosphere's spatial grid. Nothing is interpolated.
 | `pgas`, `rho`, `ne`, `z`, `logtau500`, `chi500` | equilibrium or given atmosphere, `(time,z,y,x)` |
 | `column_mass` | runs with a given atmosphere only, kg m⁻², `(time,z,y,x)` |
 | `populations/<species>` | FFNO populations, `(level,z,y,x)`, m⁻³ |
+| `views/<name>/` | each inclined view along its rays: `z_m` (ray mesh), `x_m`, `y_m`, temperature, vx, vy, vz, vturb, pgas, rho, ne, B, `h_*`, populations |
 | `vertical_coordinate`, `vertical_unit`, `vertical_order = "top_first"` | attributes |
+| `normal_view_written` (0/1) | attribute: whether the root fields (the normal view) were written |
 | `execution_mode`, `solver_termination`, `provenance_toml` | attributes |
 
 `provenance_toml` records the configuration hash, parallel topology, equilibrium
@@ -175,7 +183,7 @@ from it:
 | Example configs | `forward.toml`, `inversion.toml` | `forward_logm.toml` | `forward_z.toml`, `inversion_z.toml` |
 | Vertical dataset | `logtau500` | `log10m`: m in kg m⁻², or g cm⁻² with a `units` attribute | `z_m`, plus `x_m` and `y_m` |
 | HSEMHS mode | `column-hse-ltau`: heights derived per column | `column-hse-logm`: heights and log10 tau500 derived per column | `column-hse-z`: log10 tau500 derived per column |
-| Pressure boundary | HSEMHS tau-hydrostatic top closure (`[equilibrium.column_ltau]`) | P = g m, μ g m along the line of sight (`[equilibrium.column_logm]`) | `[equilibrium.column_z] anchor`, `P_ref_pa` |
+| Pressure boundary | HSEMHS tau-hydrostatic top closure (`[equilibrium.column_ltau]`) | P = g m (`[equilibrium.column_logm]`) | `[equilibrium.column_z] anchor`, `P_ref_pa` |
 | FFNO populations | on the `[population.mesh]` height mesh, then interpolated back, unless `enabled = false` | as log tau | as log tau |
 | Formal solution | optical depth integrated on the native log tau500 grid using chi500 | optical depth integrated on the native log m grid using rho, dτ = (χ/ρ) dm | optical depth integrated in geometric height |
 | Above and below the column | on the mesh: corona above, hydrostatic extension below ([Population mesh](#population-mesh)) | as log tau | as log tau |
@@ -185,9 +193,9 @@ from it:
 A native height axis is never treated as log tau, and a column-dependent derived log
 tau is never collapsed into one shared vector.
 
-On a log m grid the axis is m along the line of sight, one ray per pixel, as on a log tau
-grid: a file for μ < 1 must hold that axis and carry the view attributes. Both `z` and
-`logtau500` are written as derived fields, and the axis is written as `log10m` [dex of kg m⁻²].
+On a log m grid the axis is the vertical column mass, one column per pixel, as on a log tau
+grid. Both `z` and `logtau500` are written as derived fields, and the axis is written as
+`log10m` [dex of kg m⁻²].
 
 Without any given thermodynamics the axis sets the pressure, P = g m, and ρ comes from the EOS. With them, see below.
 
@@ -214,13 +222,13 @@ and it is LTE, so what it supplies can be far from a model's real values where t
 
 The geometry follows from ρ and χ₅₀₀:
 
-- Log m axis: dz = −2 μ Δm/(ρₖ₋₁+ρₖ), τ₁ = (χ₅₀₀/ρ) m, dτ = χ₅₀₀ |dz|/μ.
-- Log τ axis: dz = −2 μ Δτ/(χ₅₀₀ₖ₋₁+χ₅₀₀ₖ). The axis must fit the atmosphere as given: take it from a z run with the same input, otherwise the heights are wrong.
-- Height axis: the axis itself, τ₁ = χ₅₀₀ |Δz|/(2μ), 0 if that exceeds 1.
+- Log m axis: dz = −2 Δm/(ρₖ₋₁+ρₖ), τ₁ = (χ₅₀₀/ρ) m, dτ = χ₅₀₀ |dz|.
+- Log τ axis: dz = −2 Δτ/(χ₅₀₀ₖ₋₁+χ₅₀₀ₖ). The axis must fit the atmosphere as given: take it from a z run with the same input, otherwise the heights are wrong.
+- Height axis: the axis itself, τ₁ = χ₅₀₀ |Δz|/2, 0 if that exceeds 1.
 - On the mass and τ axes every column has z(τ = 1) = 0 (RH's rule, column by column, not HSEMHS's mean over the cube). Those columns are therefore not aligned with
   each other by pressure.
 
-These runs also write `column_mass` [kg m⁻²] to the atmosphere output, along the line of sight, as in RH: P₁/(μ g) at the top and dm = (ρₖ₋₁+ρₖ)/2 · |dz|/μ below it. On a
+These runs also write `column_mass` [kg m⁻²] to the atmosphere output, as in RH: P₁/g at the top and dm = (ρₖ₋₁+ρₖ)/2 · |dz| below it. On a
 log m axis it is the axis.
 
 The continuum and neutral H in the broadening of FFNO and Kurucz lines use the given hydrogen when there is any, and Stark broadening uses nₑ. FFNO still predicts the line
@@ -260,6 +268,7 @@ Unknown keys in `[equilibrium]` and its subsections are errors. With a given atm
 | `[inputs] initial_atmosphere_file`, `observation_file`, `time_index` | input paths (relative to the run directory) and 1-based snapshot |
 | `[inputs] initial_controls_checkpoint` | LM only: a fresh run takes its start controls from this LM checkpoint (another run's), not from sampling the initial atmosphere. Only the accepted control values are used; damping, step radius and history start afresh. The initial atmosphere still sets the grid, and its control layout and reference must match the checkpoint's (the run that wrote it must have used the same initial atmosphere and controls). Ignored, with a log line, when the run resumes its own checkpoint. A follow-on job can point it at a running job's checkpoint and depend on that job: the checkpoint is written after every accepted iteration, so it holds the latest state even if that job stops without writing its outputs |
 | `[outputs] synthesis_file`, `atmosphere_file` | output paths |
+| `[outputs] normal_view` | `true` writes the normal view (μ = 1) at the root of both files even when only inclined views are needed; `false` is an error when the run uses the normal view. Default: written when used ([Views](#views)) |
 | `[outputs] wavelength_frame` | `"air"` (default) or `"vacuum"`: the frame of the written `wavelength_m`, recorded in the file attribute `wavelength_frame`. A label only: `[[regions]] start_angstrom` stays air and synthesis runs on the vacuum grid in either frame |
 | `[outputs] intensity_units` | `"si"` (J s⁻¹ m⁻² Hz⁻¹ sr⁻¹, RH's; default) or `"cgs"` (erg s⁻¹ cm⁻² Hz⁻¹ sr⁻¹, STiC's): the per-frequency unit (I_ν = I_λ λ²/c, vacuum λ) of the written synthesis and of the observation file's `intensity` and `sigma`, before the region `normalization` divides them. A written synthesis can be read back as an observation. The file records it in the `units` attribute of `intensity` and the divisor per wavelength in `normalization` |
 
@@ -277,7 +286,7 @@ always takes them from the EOS, and `load_config` refuses them there. The routes
 `vz_positive` says what a positive `vz` means in the input files. `"up"` (default) is the code's own sign, as in the
 Bifrost/MULTI3D files the FFNO was trained on (rising hot granules have positive `vz`). `"down"` negates `vz` on input
 and on output (attribute `vz_positive`) and mirrors `vz` control bounds. Only that sign changes: z is positive upward
-and τ increases downward in every run, and `vx`, `vy`, B, the grid, the `[view]` azimuth, observations and `vlos`
+and τ increases downward in every run, and `vx`, `vy`, B, the grid, the `[[views]]` azimuths, observations and `vlos`
 are untouched. Positive line-of-sight velocity (toward the observer) is a blue shift in every line model. Top-first or
 bottom-first storage of the arrays needs no setting and no sign change.
 
@@ -292,7 +301,7 @@ bottom-first storage of the arrays needs no setting and no sign change.
 | `eos_model` | `"lte"` (default, Wittmann) or `"nlte"` (HSEMHS's experimental `eos.model`: the hydrogen ionization of the Bifrost hion runs); `eos_table_file` must be a table of that model, e.g. `HSEMHS/cache/eos_table_nlte.h5` for `"nlte"`. It sets the equilibrium's P, ρ, nₑ and χ₅₀₀, so the FFNO inputs and the τ scale, and the population mesh's extensions. In synthesis (`build_synthesis_setup(...; nlte_hydrogen=synthesis_hydrogen(equilibrium))`, which an NLTE config requires) the continuum's hydrogen and neutral H in line broadening come from the table's n_HI and n_p, used with the equilibrium's nₑ, and the Kurucz LTE lines put the metals in LTE at that nₑ (`witt_kurucz_populations_given_ne`; rebuild the Wittmann library). The adjoints differentiate these through (T, P, nₑ) as they do Wittmann's. A given atmosphere (e.g. IRIS/MURaM T, P, ρ) takes what it leaves out, nₑ and the hydrogen, from the same NLTE EOS, kept in `h_neutral`/`h_proton` for the synthesis. Outside the table (e.g. a corona above its top temperature) the EOS is the model the table was built from (`WittBifrostEOS.table_model`, from its metadata with checksums), through the run's Wittmann library. `"lte"` leaves every result bit-for-bit as before |
 | `on_nonconvergence` | `"reject_trial"` (an inversion trial is rejected) or `"abort"` |
 | `[equilibrium.column_ltau] align`, `[equilibrium.column_logm] align` | `"ptot"` (P + B²/2μ₀ equal at one height) or `"none"` |
-| `[equilibrium.column_z]` | `anchor` (`bottom`, `top`, `height`), `P_ref_pa` (required), `z_ref_m`, `tau_top` (`exp_tail`, `half_cell`, `zero`), and the HSEMHS integrator options `n_sub`, `adapt`, `rk_tol`, `n_sub_max`, `H_max_m`, `mu` |
+| `[equilibrium.column_z]` | `anchor` (`bottom`, `top`, `height`), `P_ref_pa` (required), `z_ref_m`, `tau_top` (`exp_tail`, `half_cell`, `zero`), and the HSEMHS integrator options `n_sub`, `adapt`, `rk_tol`, `n_sub_max`, `H_max_m` |
 
 These options use HSEMHS's names, defaults and semantics. HSEMHS is the authority
 on the pressure boundary, and the boundary is not an inversion control.
@@ -302,7 +311,8 @@ functions and abundances as the Wittmann library used by synthesis.
 ### `[grid]`
 
 `dx_m`, `dy_m`: horizontal spacing in metres. With explicit `x_m`/`y_m` datasets
-they are optional, and must agree with the axes to 1e-9 when given.
+they are optional, and must agree with the axes to 1e-9 when given. `dx_m` and `dy_m`
+may differ; with camera datasets neither may be coarser than the finest camera pixel.
 
 ### `[[regions]]` and `[[regions.sources]]`
 
@@ -434,25 +444,45 @@ does not is refused.
 
 `scripts/preflight_given_populations.jl CONFIG.toml MODEL_FACTORY.jl` runs the checks alone, with `--read` also reading the populations.
 
-### `[view]` (viewing angle)
+### Views
 
-`mu` (cos θ, 0 < μ ≤ 1, default 1), `azimuth_deg` (φ from +x toward +y, default 0) and `geometry`
-(`"plane_parallel"`, default, or `"inclined"`). Without the section, or at μ = 1, every result is bit for bit the
-vertical one. Design, decisions and validation: [`docs/viewing-angle/README.md`](docs/viewing-angle/README.md).
+The atmosphere input is always vertical columns on its native axis (log10 tau500, log10 m or z). A `[view]` table is
+an error, and so is an input file tagged with `view_mu` ≠ 1. Every spectrum is a view:
 
-- The Doppler shift uses the line-of-sight velocity n·v. The `vlos` control moves v along n and keeps the
-  perpendicular part at the starting atmosphere's; it cannot be combined with `vx`, `vy` or `vz` controls.
-- **Native log τ:** the input columns must already be lines of sight: T on τ along the ray, on a regular deprojected
-  footprint grid, tagged with `view_mu`, `view_azimuth_deg` and `view_geometry` (a file without the tags is accepted only
-  at μ = 1). HSEMHS balances each ray. With `inclined`, the population mesh shifts every mesh level by −t·z to the
-  Cartesian positions before the FFNO and the populations back by +t·z (t = tan θ (cos φ, sin φ), rays through the
-  footprints at the run's z = 0).
-- **Native z:** the cube is Cartesian and the FFNO sees it unchanged. The formal solution uses the path dz/μ;
-  with `inclined` it runs on footprint columns: the state and populations shifted by +t·z per level on the root rank.
-- The spatial PSF FWHMs are in sky metres and are stretched by 1/μ along the tilt; only φ = 0, 90, 180, 270° are
-  accepted with a spatial PSF.
-- Outputs record `view_*` attributes; `column_response.jl --variables vlos` gives the response to n·v (`vz` is the
-  vertical component).
+- **The normal view** (μ = 1, named `"normal"`) is always computed, directly on the vertical columns: the vertical
+  synthesis, bit for bit.
+- **Inclined views** are listed in `[[views]]`: `name`, `mu` (cos θ, 0 < μ < 1), `azimuth_deg` (φ from +x toward +y,
+  default 0) and `geometry` (default `"inclined"`). Each is synthesized along slanted rays sampled from the vertical
+  columns, on the ray height mesh `[camera_rays] z_m` (top first) or, by default, the native z axis or the mean
+  equilibrium height of each native level. The Doppler shift uses n·v.
+
+```toml
+[[views]]
+name = "earth"
+mu = 0.8
+azimuth_deg = 0.0
+```
+
+`[[views]]` works with `[[regions]]` or `[[lines]]`, with or without `[[datasets]]`. A dataset may name `"normal"` or
+any listed view. Without datasets an inversion fits the observation file on the model grid, with
+`[observation.gaussian_psf]`: that is the normal view's observation. Listed views are then computed for the outputs
+only, and derivatives skip every view no dataset sees. Camera datasets: [`docs/multi-view-observations`](docs/multi-view-observations/README.md).
+
+The grid cells need not be square: no camera pixel may be finer than the larger of `dx_m` and `dy_m` (for 30 × 60 km
+pixels a 30 × 30 km grid, or finer). A finer grid is fine (use a PSF), and χ² is computed on the detector grid only. `vlos` controls equal `vz` and are rejected with
+camera datasets: use `vx`, `vy`, `vz`.
+
+Outputs ([Synthesis output](#synthesis-output), [Atmosphere output](#atmosphere-output)):
+
+- The normal view is written at the root of both files when the calculation uses it (no inclined views, a dataset on
+  `"normal"`, or an inversion of the observation file), or when `[outputs] normal_view = true`. `normal_view = false`
+  in a run that uses the normal view is an error.
+- Each inclined view is written to `views/<name>/` of the synthesis file (`intensity`, `normalization`, `wavelength_m`,
+  and `x_m`, `y_m`: the ray origins at z = 0, with `view_*` attributes) and of the atmosphere file (`z_m`, the ray mesh,
+  and temperature, vx, vy, vz, vturb, pgas, rho, ne, B, `h_*` and populations on it).
+- Camera datasets are written to `datasets/<name>/` of the synthesis file.
+- Both files carry the attribute `normal_view_written` (0 or 1); the synthesis file also carries `views`, the
+  comma-separated view names.
 
 ### `[physics]`, `[observation]`
 
@@ -633,8 +663,7 @@ Krylov currently supports **column HSE on log-tau and column-mass grids**, throu
 It differentiates moving column heights, cubic population-mesh knots and back-mapping queries, deep/corona
 extensions, FFNO forward AD, Muspel line/continuum preparation and the formal solution. Spectral/spatial PSFs
 and vertical/horizontal regularization have matching tangents and pullbacks. The population mesh must be fixed.
-Native-z HSE tangents and inclined native-z footprint tangents remain unsupported by Krylov; dense LM and
-L-BFGS retain their existing supported paths.
+Native-z HSE tangents remain unsupported by Krylov; dense LM and L-BFGS retain their existing supported paths.
 
 Both LM backends reject derivative backends without analytic support rather than falling back to numerical
 perturbations. Opaque Wittmann Kurucz opacities are excluded; simple analytic fixture lines and the production
@@ -730,9 +759,8 @@ is the production example. Its `build_production_model`:
 3. launches one persistent FSDP service for H and Ca
    (`launch_fsdp_population_models`, with `population_mesh_options(config)`);
 4. reconstructs the initial equilibrium, predicts populations once into
-   `cartesian_populations(workspace)`, builds the footprint state (`footprint_state!`, a no-op unless the view is
-   inclined on a height grid) and builds the cached synthesis setup (`build_synthesis_setup`) on
-   `synthesis_atmosphere(workspace, distributed)`;
+   `workspace.populations` (`predict_distributed_populations!`) and builds the cached synthesis setup
+   (`build_synthesis_setup`) on `distributed.local_atmosphere`;
 5. returns a `HybridForwardModel`.
 
 On an error it aborts all MPI ranks (`abort_on_rank_failure`) rather than leaving
@@ -945,29 +973,16 @@ does not move the lines from the 82-point result, and cutting the mesh at 3 or 5
 `extend = true` and `bottom_m`/`top_m` at the training range; the adaptive mesh saves levels by spacing the extensions
 coarsely.
 
-### Viewing angle
+### Views
 
-`[view]` (configuration reference above; design, decisions and validation in
-[`docs/viewing-angle/README.md`](docs/viewing-angle/README.md), ADR-013) sets the direction to the observer
-n = (sin θ cos φ, sin θ sin φ, μ). The view lives in `Grid3D.view` (`ViewGeometry`), so every tile and output carries
-it; `src/ViewAngle.jl` holds the line-of-sight velocity, the path factor and the periodic shift.
-
-- **What changes.** HSEMHS balances along the line of sight (`ViewOptions`). Every Doppler shift uses n·v. Native
-  log τ: the axis is τ along the ray, so the formal solution is unchanged; with `inclined` the population mesh
-  shifts each mesh level by −t·z before the FFNO and the populations back by +t·z (t = tan θ (cos φ, sin φ)), so the
-  network sees every ray point at its Cartesian position. Native z: the FFNO sees the cube unchanged; the formal
-  solution uses the path dz/μ; with `inclined` the synthesis runs on footprint columns (state and populations
-  shifted by +t·z per level, log for positive fields) — long characteristics sampled where each ray crosses each
-  level plane.
-- **Rays** are x = ξ + t (z − z_ref) with z_ref = 0 (HSEMHS's gauge for log τ, the grid's z = 0 for height grids),
-  periodic; a warning is printed when they travel farther than the box.
-- **Adjoints**: n·v̄ for velocities, the exact transpose of the shift (`shear_levels_transpose!`) for the population
-  mesh and the footprint state, z̄/μ for the path.
-- **Validation** (design doc §9): μ = 1 bit-identical to the vertical code on production data; adjoint against
-  finite differences 4e-10 (log τ) and 3e-9 (z) at μ = 0.8; 1, 2, 3 MPI ranks identical; the footprint synthesis
-  equals an independent ray tracer, and 4× finer sampling along the ray changes it by 0.6 % rms; FFNO H-alpha
-  core against MULTI3D at μ = 0.8 r = 0.81 on the Bifrost cube's own height grid (0.82 at μ = 1), while
-  plane-parallel gives 0.04.
+The normal view (μ = 1) is synthesized directly on the vertical columns. Each inclined view of `[[views]]` has the
+direction to the observer n = (sin θ cos φ, sin θ sin φ, μ); `MultiViewSynthesizer` samples the state and the
+populations along its rays x = ξ + t z (t = tan θ (cos φ, sin φ), ray origins (ξ, η) at z = 0, periodic) on one fixed
+height mesh, `[camera_rays] z_m` or the mean equilibrium heights, and solves the formal solution along each ray with
+the Doppler shift n·v. Thermodynamic fields are interpolated logarithmically, velocities and populations linearly; the
+derivatives include the moving column heights. The FFNO always sees the vertical columns. Configuration: [Views](#views);
+design and validation: [`docs/multi-view-observations`](docs/multi-view-observations/README.md). The earlier single-view
+`[view]` route (ADR-013, [`docs/viewing-angle`](docs/viewing-angle/README.md)) has been removed.
 
 ### Synthesis
 
@@ -1244,7 +1259,7 @@ final spectra with a reference and any comparison of the Ca predictions have not
 | File | Role |
 | --- | --- |
 | `src/Types.jl` | grids (with their `ViewGeometry`), vertical axes, atmospheres, magnetic fields, spectral and observation cubes |
-| `src/ViewAngle.jl` | viewing angle: line-of-sight velocity, path factor, periodic shift and transpose, view attributes |
+| `src/ViewAngle.jl` | view geometry: line-of-sight velocity, path factor, the periodic ray offsets (`ShearPlan`) used by the inclined views, view attributes |
 | `src/Parallel.jl` | MPI context, tiles, process grids, scatter/gather, halos, rank-0 GPU coordination |
 | `src/Diagnostics.jl` | GPU-control diagnostics and failure records |
 | `src/Nodes.jl` | node fields and their expansion onto tiles |
@@ -1302,11 +1317,10 @@ Phase 5 and 6 solvers and gradients, the FSDP protocol, the correction mapping, 
 the Olivia setup and preflight scripts, the solver's stops and resume (`test/soft_stop_resume.jl`), the L-BFGS history
 reset and ε-active set (`test/lbfgs_history_reset.jl`), non-finite FFNO input as a rejected trial
 (`test/nonfinite_trial.jl`), the patience rule (`test/lbfgs_patience.jl`), the diagonal Gauss-Newton preconditioner and its
-adaptive stages (`test/lbfgs_preconditioner.jl`), the forward routes with a given density (`test/given_density.jl`), and the viewing angle (`test/view_angle.jl`: geometry, Doppler, shift and
-transpose, slanted path, footprint synthesis, inclined population mesh, configuration, gradients at μ = 0.8 and the
-μ = 1 identity), the native column-mass axis and given atmospheres (`test/log10m_mode.jl`), and the Muspel continuum
-(`test/muspel_eos_continuum.jl`). `test/mpi_view_worker.jl` checks an inclined height-grid run on 1, 2 and 3 ranks
-(`mpiexec -n R julia --project test/mpi_view_worker.jl OUT`). The `test/mpi_*_worker.jl` and
+adaptive stages (`test/lbfgs_preconditioner.jl`), the forward routes with a given density (`test/given_density.jl`), and the views (`test/view_angle.jl`: geometry, Doppler, slanted path,
+configuration of the views and outputs, and the μ = 1 identity), the native column-mass axis and given atmospheres (`test/log10m_mode.jl`), and the Muspel continuum
+(`test/muspel_eos_continuum.jl`). `test/mpi_camera_worker.jl` checks two views and their cameras on 1 and 2 ranks
+(`mpiexec -n R julia --project test/mpi_camera_worker.jl OUT`). The `test/mpi_*_worker.jl` and
 `test/olivia_*` files are driven by the validation scripts and the Olivia
 regression chain (`scripts/run_olivia_runtime_tests.sbatch`), which also exercises
 CUDA/NCCL probes, deliberate CPU and GPU stalls, timeouts and recovery.
@@ -1329,9 +1343,12 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   objective, ADR-006 two-input/two-output contract, ADR-007 vertical regularization,
   ADR-008 mixed-line synthesis, ADR-009 hybrid MPI/threads/GPU, ADR-010 prototype
   solver, ADR-011 matrix-free L-BFGS, ADR-012 HSEMHS equilibrium (supersedes the
-  force-balance ADR-003), ADR-013 viewing angle.
-- [`docs/viewing-angle/`](docs/viewing-angle/README.md): viewing-angle design, review and validation
-  results.
+  force-balance ADR-003), ADR-013 viewing angle (removed; superseded by the views of
+  `docs/multi-view-observations`).
+- [`docs/multi-view-observations/`](docs/multi-view-observations/README.md): views, camera datasets and
+  several viewpoints.
+- [`docs/viewing-angle/`](docs/viewing-angle/README.md): the removed single-view `[view]` route, kept as a
+  record of its design, review and validation.
 - [`docs/hsemhs-integration/`](docs/hsemhs-integration/README.md): the six-phase
   HSEMHS integration plan. Phases 1–3 are done; MHS modes and equilibrium-aware
   inversion examples are Phases 4–5. The equilibrium VJP is done (below).
@@ -1376,12 +1393,10 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
 - FSDP results depend on the number of GPUs, by up to about 0.3 dex at isolated points, because `out_gn` in the vertical branch is normalized per slab.
 - Identical input columns do not give identical FFNO spectra: on the 5 × 5 FALC models they spread by about 4% of the maximum
   intensity. The cause has not been investigated.
-- **Viewing angle:** one angle per run. Native log-τ inputs at μ < 1 must already be lines of sight on a deprojected
-  footprint grid (resampling sky pixels and transforming B is the caller's job). A spatial PSF requires an azimuth of
-  0, 90, 180 or 270°. The inclined shifts run on the root rank (a gather and a scatter per forward and per gradient).
-  `plane_parallel` with log-τ inputs feeds the FFNO the rays as vertical columns, which does not reproduce 3-D NLTE
-  at μ = 0.8.
+- **Views:** no camera pixel may be finer than the larger grid spacing. Inclined views are sampled from the vertical columns on one
+  fixed ray height mesh, with constant extension outside a column's height range. `vlos` controls are rejected with
+  camera datasets.
 
 ### Camera observations and several viewpoints
 
-The opt-in `[[lines]]`, `[[views]]`, `[[datasets]]` route fits each instrument on its own detector pixels, with inclined rays, spectral response and sky-plane PSF. Kurucz Fe I and FFNO Halpha/Ca sources retain their existing physics. See the [configuration and backend limitations](docs/multi-view-observations/README.md), [phased validation plan](docs/multi-view-observations/implementation-plan.md) and [multi-camera example](../examples/inversion_run/inversion_cameras.toml). Legacy configurations retain their existing path.
+The opt-in `[[lines]]`, `[[views]]`, `[[datasets]]` route fits each instrument on its own detector pixels, with inclined rays, spectral response and sky-plane PSF. Kurucz Fe I and FFNO Halpha/Ca sources retain their existing physics. See the [configuration and backend limitations](docs/multi-view-observations/README.md), [phased validation plan](docs/multi-view-observations/implementation-plan.md) and [multi-camera example](../examples/inversion_run/inversion_cameras.toml). A run without datasets fits the observation file on the normal view.

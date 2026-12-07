@@ -1,9 +1,35 @@
 # Camera datasets and viewpoints
 
-The opt-in camera route fits images on each instrument's own pixels. The
-atmosphere is in Cartesian columns; controls can remain on vertical logtau500.
-HSEMHS gives the geometrical heights used for inclined rays. The original
-`[[regions]]`, `[view]`, `[observation]` route is unchanged.
+The camera route fits images on each instrument's own pixels. The
+atmosphere is in Cartesian vertical columns on its native axis; controls can
+remain on vertical logtau500. HSEMHS gives the geometrical heights used for
+inclined rays. The single-view `[view]` table has been removed: a configuration
+containing it is rejected, and so is an input file tagged with `view_mu` ≠ 1.
+
+## Views
+
+Everything is a view. The normal view (μ = 1, named `"normal"`) is always
+computed, directly on the vertical columns; its spectra are bit-identical to
+the vertical synthesis. `[[views]]` lists only inclined views: `name`, `mu`
+(0 < μ < 1), `azimuth_deg` and `geometry` (default `"inclined"`). Each is
+sampled along rays from the vertical columns (see [Height mesh and
+derivatives](#height-mesh-and-derivatives)).
+
+`[[views]]` may be used with `[[regions]]` or `[[lines]]`, with or without
+`[[datasets]]`. A dataset may name `view = "normal"` or any listed view.
+Without datasets an inversion fits the observation file on the model grid,
+with `[observation.gaussian_psf]`: that is the normal view's observation.
+Listed views are then computed for the outputs only; derivatives skip every
+view no dataset sees.
+
+```toml
+[[views]]
+name = "limb"
+mu = 0.5
+azimuth_deg = 90.0
+```
+
+The grid cells need not be square, but no camera pixel may be finer than the larger of `dx_m` and `dy_m`.
 
 See [the phased plan](implementation-plan.md) for validation gates, and
 [the example](../../../../examples/inversion_run/inversion_cameras.toml) for a
@@ -142,9 +168,10 @@ rectangle does not have the same unweighted mean as a rotated footprint;
 conservation refers to area integrals over matching physical domains.
 
 The supplied atmospheric grid must resolve the finest detector sampling. The
-loader refuses a dataset finer than either atmospheric spacing; it does not
-invent a finer atmosphere by interpolation. A refinement/regridding workflow
-is a separate explicit preprocessing decision.
+loader refuses a dataset finer than the atmospheric spacing; it does not
+invent a finer atmosphere by interpolation. A finer grid than the detector is
+fine (use a PSF); χ² is computed on the detector grid only. A
+refinement/regridding workflow is a separate explicit preprocessing decision.
 
 ## Height mesh and derivatives
 
@@ -172,6 +199,23 @@ nested MPI jobs, extra GPU services or disk-backed host arrays are introduced.
 
 ## Outputs and objective
 
+The normal view is written at the root of the synthesis file (`intensity`,
+`normalization`, `wavelength_m`) and of the atmosphere file (all fields and
+populations) when the calculation uses it: no inclined views, a dataset on
+`"normal"`, or an inversion of the observation file. `[outputs] normal_view =
+true` writes it in any run; `normal_view = false` in a run that uses it is an
+error.
+
+Each inclined view is written to `views/<name>/`:
+
+- synthesis file: `intensity`, `normalization`, `wavelength_m`, and `x_m`,
+  `y_m`, the ray origins at z = 0, with `view_*` attributes;
+- atmosphere file: `z_m` (the ray mesh), and temperature, vx, vy, vz, vturb,
+  pgas, rho, ne, B, `h_*` and populations on that mesh.
+
+Both files carry the attribute `normal_view_written` (0 or 1); the synthesis
+file also carries `views`, the comma-separated view names.
+
 `datasets/<name>/intensity` contains each camera's synthetic image cube.
 Each group also carries wavelength_m, x_m, y_m, coverage, pixel scale, view and
 axis/unit metadata. Inversions add residual_sigma, active_mask,
@@ -187,14 +231,3 @@ ordinary unweighted spectral chi-square.
 A changed camera/spectral/ray configuration invalidates an optimiser restart.
 Use a fresh run to change the observation geometry. Atmosphere output remains
 Cartesian; velocity controls are vx/vy/vz, not one observer's vlos.
-
-For optional camera images on a legacy forward configuration:
-
-```toml
-[outputs.camera]
-pixel_m = 48000.0
-roll_deg = 0.0
-```
-
-This adds intensity_sky, sky_x_m, sky_y_m and sky_coverage beside the unchanged
-footprint intensity. Multi-dataset runs already write their camera products.

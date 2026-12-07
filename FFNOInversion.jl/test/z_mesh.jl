@@ -27,7 +27,7 @@ FFNOInversion.predict_populations!(out,m::RecordingHeights,atmosphere,cache=noth
         # the model on heights: T(z) for two identical columns on 7 uneven levels
         nz,nx,ny=7,2,2; z=collect(range(2.0e6,-0.1e6;length=nz)); z[2]-=2e5; T=[5000.0+1000.0*abs(zk)/1e6 for zk in z]
         field(v)=repeat(reshape(v,nz,1,1),1,nx,ny); zero3=zeros(nz,nx,ny)
-        for view in (ViewGeometry(),ViewGeometry(mu=0.8,azimuth_deg=30.0,geometry=:inclined))
+        for view in (ViewGeometry(),)
             grid=Grid3D(VerticalAxis(:z_m,z),[0.0,5e4],[0.0,5e4],view)
             a=Atmosphere3D(grid,field(T),copy(zero3),copy(zero3),copy(zero3),copy(zero3);
                 pgas=field(1e3 .* exp.(-(z.-z[end])./2e5)),rho=field(1e-5 .* exp.(-(z.-z[end])./2e5)),
@@ -40,7 +40,6 @@ FFNOInversion.predict_populations!(out,m::RecordingHeights,atmosphere,cache=noth
             predict_populations!(out,model,a)
             @test inner.nz==length(population_mesh(config))>nz          # the FFNO saw the mesh, not the 7 levels
             @test isapprox(out[:,1,1,1],1e10 .* T./5000;rtol=2e-3)      # T(z) comes back on the input's levels
-            @test model.last_cartesian===nothing                        # z columns are Cartesian: no shift, also inclined
         end
     end
 end

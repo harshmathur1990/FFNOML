@@ -73,7 +73,7 @@ function main(a)
                 "pgas, rho, ne and z fixed"
             attributes(file)["source_atmosphere"]=abspath(a.atmosphere)
             attributes(file)["stride"]=a.stride; attributes(file)["linearization_atmosphere"]=abspath(a.atmosphere_out)
-            for (key,value) in view_attributes(atmosphere.grid.view,F.view_columns(atmosphere.grid))
+            for (key,value) in view_attributes(atmosphere.grid.view,"vertical")
                 attributes(file)[key]=value
             end
             for species in a.species

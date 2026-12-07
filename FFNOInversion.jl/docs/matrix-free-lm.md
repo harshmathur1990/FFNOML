@@ -63,8 +63,7 @@ Implemented chain:
 6. Distributed spectral/spatial PSFs and individual vertical/horizontal regularization derivatives.
    Horizontal terms use uniquely owned forward differences, global normalization and matching halo transposes.
 
-Current explicit restrictions: column HSE on native z and inclined native-z footprint tangents are not
-implemented; adaptive population meshes and opaque numerical opacity backends are rejected. NLTE hydrogen
+Current explicit restrictions: column HSE tangents on native z are not implemented; adaptive population meshes and opaque numerical opacity backends are rejected. NLTE hydrogen
 analytic derivatives require states inside its table. The requested Bifrost configuration uses LTE,
 column HSE on log tau and a fixed cubic population mesh, which are covered by this implementation.
 
@@ -208,7 +207,7 @@ Record CPU/GPU topologies and checkpoint identities for reproducibility.
 6. Benchmark a 21 × 21 Bifrost crop with L-BFGS and matrix-free LM at equal wall-time and
    derivative-call budgets. Include parameter recovery and line-core/wing behavior, not only
    total objective. Measure peak CPU/GPU memory and communication.
-7. Keep `linear_solver = "dense"` as the small-problem oracle. Extend native-z and footprint
-   tangent support independently before enabling those configurations for Krylov.
+7. Keep `linear_solver = "dense"` as the small-problem oracle. Extend native-z tangent support
+   independently before enabling that configuration for Krylov.
 8. Production-scale Olivia validation requires explicit user approval, recorded before access
    in the required approval/access log. No Olivia access is authorized by this design.

@@ -15,7 +15,7 @@ _kurucz_jvp_bytes(j,k,model,wave,a,d)=(FFNOInversion._analytic_wittmann_jvp!(j,k
         lines=load_kurucz_linelist(file).lines;lambda=only(lines).wavelength0_m
         wave=lambda.+[-1e-10,-2e-11,0.,3e-11,1e-10]
         z=[2e5,1e5,0.];shape=(3,1,1);f(v)=reshape(Float64.(v),shape)
-        a=Atmosphere3D(Grid3D(VerticalAxis(:z_m,z),[0.],[0.],ViewGeometry(.7,33.,:inclined,true)),
+        a=Atmosphere3D(Grid3D(VerticalAxis(:z_m,z),[0.],[0.],ViewGeometry(.7,33.,:inclined)),
             f([4800.7,5800.3,7000.9]),f([100.,300.,-200.]),f([200.,-100.,400.]),f([-300.,800.,-500.]),fill(1300.,shape);
             pgas=f([10.,100.,1000.]),rho=ones(shape),ne=ones(shape),z=f(z))
         thermodynamics!(a.rho,a.ne,eos,a.temperature,a.pgas)

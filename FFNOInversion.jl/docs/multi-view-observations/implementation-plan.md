@@ -127,7 +127,8 @@ Gates with their tests (`test/camera_observations.jl`, `test/camera_gates.jl`, `
 | Phase | Gate | Status |
 | --- | --- | --- |
 | 1 | identity at μ = 1; 76 × 252 at μ = 0.3; constants; exact areas; rotated and flipped transposes | passed |
-| 1 | legacy forward with `[outputs.camera]`: the footprint image at μ = 1 | passed |
+| 1 | legacy forward with `[outputs.camera]`: the footprint image at μ = 1 | passed; `[outputs.camera]` since removed |
+| — | unified views: the normal view always computed and bit-identical to the vertical synthesis; `[view]`, `[outputs.camera]` and `view_mu` ≠ 1 inputs rejected; `[outputs] normal_view`; `views/<name>/` outputs (`test/view_angle.jl`, `test/camera_gates.jl`); crop21 L-BFGS bit-identical to main | passed (8 Dec 2026, `run_regression.sh`) |
 | 2 | Gaussian, FPI and asymmetric tabulated responses against independent quadrature (uniform and nonuniform grids, at least second order); Airy kernel against 2 J1(x)/x; asymmetric PSF transpose | passed |
 | 2 | analytic Kurucz JVP/VJP (LTE and NLTE EOS, with and without continuum) against finite differences | passed |
 | 3 | camera JVP/VJP dot products; objective gradients against central differences; padding and masks contribute zero | passed |

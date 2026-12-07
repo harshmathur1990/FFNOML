@@ -248,7 +248,6 @@ end
 function coupled_residual_linearization(problem,layout,parameters,context)
     require_analytic_jacobian(problem)
     supports_equilibrium_tangent(problem.model.equilibrium) || throw(ArgumentError("matrix-free LM requires an analytic equilibrium tangent"))
-    problem.workspace.footprint===nothing || throw(ArgumentError("matrix-free LM footprint tangents are not yet supported"))
     set_equilibrium_record!(problem.model.equilibrium,true);problem.prepared_initial_available[]=false
     # the workspace usually still holds these parameters (the accepted trial, or iteration 0): no second forward run
     held=last_evaluation(problem,parameters;recorded=true)

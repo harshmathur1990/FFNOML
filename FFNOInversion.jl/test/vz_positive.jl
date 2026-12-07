@@ -15,11 +15,9 @@ include(joinpath(@__DIR__,"..","scripts","forward_atmosphere_io.jl"))
                 for name in keys(f); g[name]=name=="vz" ? -read(f[name]) : read(f[name]); end
             end
         end
-        view="[view]\nmu = 0.8\nazimuth_deg = 30.0\ngeometry = \"inclined\""
-        cu=load_config(native_z_config(dir,up;extra=view))
-        cd_=load_config(native_z_config(dir,down;extra_atmos="vz_positive = \"down\"",extra=view))
+        cu=load_config(native_z_config(dir,up))
+        cd_=load_config(native_z_config(dir,down;extra_atmos="vz_positive = \"down\""))
         @test cu.vz_positive===:up && cd_.vz_positive===:down
-        @test cd_.view==cu.view && cd_.view.azimuth_deg==30.0            # the azimuth is not mirrored
         a=read_inversion_inputs(cu).atmosphere; b=read_inversion_inputs(cd_).atmosphere
         @test native_depth(a.grid)==native_depth(b.grid)                 # z is not negated
         @test a.grid.x==b.grid.x && a.grid.y==b.grid.y                   # y is not reversed
@@ -38,7 +36,7 @@ include(joinpath(@__DIR__,"..","scripts","forward_atmosphere_io.jl"))
             @test read(f["temperature"])[1,:,:,:]==permutedims(b.temperature,(1,3,2))
             @test read(attributes(f)["vz_positive"])=="down"
             @test !haskey(attributes(f),"frame")
-            @test read(attributes(f)["view_azimuth_deg"])==30.0
+            @test read(attributes(f)["view_mu"])==1.0 && read(attributes(f)["normal_view_written"])==1
         end
         h5open(cd_.outputs.synthesis_file,"r") do f
             scale=output_intensity_scale(cd_.regions,cd_.outputs.intensity_units)

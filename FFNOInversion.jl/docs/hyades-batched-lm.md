@@ -123,7 +123,7 @@ CUDA_VISIBLE_DEVICES=2,3 FFNO_TEST_BATCHED_DEVICES=cuda:0,cuda:1 \
 A small manufactured reference verifies derivatives; it does not establish convergence
 of the physical 3.18-million-control inverse problem. See the
 [matrix-free LM validation report](reports/matrix-free-lm-validation-2026-11-30.md)
-for solver/MPI checks and real H/Ca fits. Native-z HSE/footprint tangents, adaptive population
+for solver/MPI checks and real H/Ca fits. Native-z HSE tangents, adaptive population
 meshes and the other unsupported analytic backends remain excluded.
 
 ## Progress, restart and scope of validation

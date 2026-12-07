@@ -115,7 +115,6 @@ struct RunConfig{T<:AbstractFloat}
     time_index::Int
     equilibrium::EquilibriumConfig
     population_mesh::Union{Nothing,PopulationMeshConfig{T}}
-    view::ViewGeometry
     vz_positive::Symbol
     continuum_populations::Symbol
     line_center::Symbol
@@ -173,25 +172,14 @@ function _controls_in_code_sign(controls,vz_positive)
     end
 end
 
-"""`[view]` (design §8): mu, azimuth_deg, geometry; absent = the vertical view."""
+"""One `[[views]]` entry: mu, azimuth_deg, geometry."""
 function _view(raw)
     unknown=setdiff(collect(keys(raw)),["mu","azimuth_deg","geometry"])
-    isempty(unknown) || throw(ArgumentError("unknown key(s) in [view]: $(join(sort(unknown),", "))"))
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [[views]]: $(join(sort(unknown),", "))"))
     ViewGeometry(Float64(get(raw,"mu",1.0)),Float64(get(raw,"azimuth_deg",0.0)),
         Symbol(lowercase(String(get(raw,"geometry","plane_parallel")))))
 end
 
-"""Sky FWHMs [m] of the spatial PSF on the footprint grid: stretched by 1/μ along the tilt (design §7). Only
-axis-aligned azimuths keep the kernel separable; others are rejected while a spatial PSF is set."""
-function _footprint_psf(fwhm_x,fwhm_y,view::ViewGeometry)
-    is_vertical(view) && return fwhm_x,fwhm_y
-    fwhm_x==0 && fwhm_y==0 && return fwhm_x,fwhm_y
-    φ=mod(view.azimuth_deg,360.0)
-    φ in (0.0,180.0) && return fwhm_x/view.mu,fwhm_y
-    φ in (90.0,270.0) && return fwhm_x,fwhm_y/view.mu
-    throw(ArgumentError("a spatial PSF at view azimuth $(view.azimuth_deg)° is not separable on the footprint grid; "*
-        "use an azimuth of 0, 90, 180 or 270 degrees or no spatial PSF"))
-end
 
 function _regions(cfg)
     raw_regions = _required(cfg,"regions")
@@ -501,13 +489,13 @@ end
 
 function load_config(path::AbstractString)
     cfg = TOML.parsefile(path)
-    multi_camera = _multi_camera_config!(cfg,dirname(abspath(path)))
-    inputs = _required(cfg,"inputs"); outputs_raw = _required(cfg,"outputs")
-    atmos = _required(cfg,"atmosphere"); grid = get(cfg,"grid",Dict{String,Any}())
     requested_mode=Symbol(get(cfg,"mode","inversion"))
     requested_mode in (:forward,:inversion) || throw(ArgumentError("mode must be forward or inversion"))
     solver_raw=get(cfg,"solver",Dict{String,Any}())
     forward_only=requested_mode===:forward || get(solver_raw,"max_iterations",nothing)==0
+    multi_camera = _multi_camera_config!(cfg,dirname(abspath(path));forward_only)
+    inputs = _required(cfg,"inputs"); outputs_raw = _required(cfg,"outputs")
+    atmos = _required(cfg,"atmosphere"); grid = get(cfg,"grid",Dict{String,Any}())
     mode=forward_only ? :forward : :inversion
     solver=forward_only ? LBFGSSolverOptions(max_iterations=0) : _solver(solver_raw)
     obs = get(cfg,"observation",Dict{String,Any}())
@@ -553,7 +541,6 @@ function load_config(path::AbstractString)
     if haskey(datasets,"z_columns_m")
         forward_only && given && vertical_coordinate===:z_m || throw(ArgumentError(
             "datasets.z_columns_m requires a given-atmosphere forward run on z"))
-        Float64(get(get(cfg,"view",Dict()),"mu",1.0)) < 1 && throw(ArgumentError("column-height input currently requires a vertical viewing angle"))
     end
     atmosphere = AtmosphereInputConfig{Float64}(atmosphere_source,storage_order,
         vertical_coordinate,vertical_dataset,x_dataset,y_dataset,
@@ -577,7 +564,7 @@ function load_config(path::AbstractString)
     forward_only || !given || throw(ArgumentError(
         "atmosphere.datasets.$(haskey(datasets,"rho") ? "rho" : "hydrogen_populations") is for forward synthesis only: an inversion always takes the density from the EOS"))
     observed=nothing; weights=nothing
-    if !forward_only && (multi_camera===nothing || isempty(multi_camera.datasets))
+    if !forward_only && !has_datasets(multi_camera)
         data = _required(obs,"datasets")
         observed = ObservedDataConfig(String(_required(inputs,"observation_file")),String(_required(data,"intensity")),String(_required(data,"sigma")))
         weights = WeightInputConfig(String(_required(data,"wavelength_weights")),String(_required(data,"spatial_weights")))
@@ -595,18 +582,13 @@ function load_config(path::AbstractString)
     redistribution = Symbol(get(physics,"redistribution","non_prd"))
     redistribution == :non_prd || throw(ArgumentError("Release 1 supports redistribution=non_prd only"))
     vz_positive = _vz_positive(atmos)
-    view = _view(get(cfg,"view",Dict{String,Any}()))
-    column=equilibrium.column
-    if !is_vertical(view) && column isa HSEMHS.ColumnZOptions && !(column.mu in (1.0,view.mu))
-        throw(ArgumentError("[equilibrium.column_z] mu = $(column.mu) conflicts with [view] mu = $(view.mu); give one of them"))
-    end
     psf = get(obs,"gaussian_psf",Dict{String,Any}())
-    psf_x,psf_y=_footprint_psf(Float64(get(psf,"spatial_fwhm_x_m",0.0)),Float64(get(psf,"spatial_fwhm_y_m",0.0)),view)
-    observation_model = GaussianPSFObservation(Float64(get(psf,"spectral_fwhm_nm",0.0))*1e-9,psf_x,psf_y,dx_m,dy_m)
+    observation_model = GaussianPSFObservation(Float64(get(psf,"spectral_fwhm_nm",0.0))*1e-9,
+        Float64(get(psf,"spatial_fwhm_x_m",0.0)),Float64(get(psf,"spatial_fwhm_y_m",0.0)),dx_m,dy_m)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
-    multi_camera===nothing || isempty(multi_camera.datasets) || all(c->c.variable!==:vlos,controls) || throw(ArgumentError("camera datasets require Cartesian vx/vy/vz controls, not vlos"))
+    has_datasets(multi_camera) && !all(c->c.variable!==:vlos,controls) && throw(ArgumentError("camera datasets require Cartesian vx/vy/vz controls, not vlos"))
     if solver isa LMSolverOptions && solver.preconditioner===:block_diagonal && solver.curvature_probes>0 &&
             (solver.linear_solver===:krylov || (solver.linear_solver===:auto &&
              sum(length(c.nodes)*c.control_nx*c.control_ny for c in controls)>solver.maximum_parameters))
@@ -653,7 +635,7 @@ function load_config(path::AbstractString)
     RunConfig(atmosphere,mode,observed,weights,outputs,SynthesisGridConfig(wavelength_m,dx_m,dy_m),regions,
         observation_model,stokes,redistribution,regularization,parallel,controls,solver,time_index,equilibrium,
         _population_mesh(get(cfg,"population",Dict{String,Any}()),vertical_coordinate,!isempty(equilibrium.eos_table_file);
-            inversion=!forward_only),view,vz_positive,_continuum_populations(physics),_line_center(physics),
+            inversion=!forward_only),vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
         multi_camera,initial_controls_checkpoint)
@@ -715,7 +697,7 @@ function dry_run_summary(config::RunConfig)
     controlvars=join(getfield.(config.controls,:variable),',')
     solver_name=config.solver isa LBFGSSolverOptions ? "bounded_lbfgs" : config.solver isa LMSolverOptions ? "lm" : "prototype_pattern_search"
     "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file)$(config.initial_controls_checkpoint===nothing ? "" : " initial_controls_checkpoint=$(config.initial_controls_checkpoint)") atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=HSEMHS:$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
-        (is_vertical(config.view) ? "" : " view_mu=$(config.view.mu) view_azimuth_deg=$(config.view.azimuth_deg) view_geometry=$(config.view.geometry)")*
+        (has_inclined_views(config.multi_camera) ? " views=$(join(config.multi_camera.view_names,','))" : "")*
         (config.given_populations===nothing ? "" : " given_populations=$(join(sort!(string.(collect(keys(config.given_populations.files)))),',')) given_format=$(config.given_populations.format) given_orientation=$(config.given_populations.orientation)")
 end
 

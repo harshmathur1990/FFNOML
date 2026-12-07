@@ -16,6 +16,8 @@ time_index = 1
 intensity_units = "cgs"
 synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/inverted_atmosphere.h5"
+# normal_view = true          # also write the normal view (mu = 1) at the root of both files; by default it is
+#                             # written only when used (a dataset with view = "normal"). Inclined views: views/<name>/
 
 [atmosphere]
 # native vertical coordinate of the input: "log10tau500" (this file) or "z" (see forward_z.toml)
@@ -38,7 +40,8 @@ vz = "vz"
 # Bz = "Bz"
 
 
-# Named camera views below are built from vertical columns and equilibrium heights.
+# The input is vertical columns. The normal view (mu = 1, named "normal") is always available; the inclined views
+# listed in [[views]] below are sampled along rays from the vertical columns and equilibrium heights.
 
 [equilibrium]
 # HSEMHS reconstructs Pgas, rho, ne and the derived coordinate (height here) in process. The mode follows from
@@ -119,7 +122,8 @@ mu = 0.7
 azimuth_deg = 15.0
 geometry = "inclined"
 
-# Add another view and datasets referencing it to fit a second observer.
+# Add another view and datasets referencing it to fit a second observer. A dataset may also use view = "normal"
+# (disk-centre data); the normal view is never listed in [[views]].
 # [[views]]
 # name = "solar_orbiter"
 # mu = 0.9

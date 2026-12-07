@@ -110,7 +110,7 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
         @test occursin("mode=column_hse_ltau",report)
         @test occursin("  Population mesh:\n    adaptive: ",report)
         @test occursin("  Physics:        redistribution=non_prd stokes=I",report)
-        @test occursin("  View:           mu=1.0",report)
+        @test occursin("  Views:          normal",report)
         @test occursin("  Configuration file (verbatim):\n    | mode = \"forward\"\n",report)
         @test occursin("    | eos_table_file = \"eos_table.h5\"\n",report)
         @test findfirst("Configuration file (verbatim)",report)[1]<findfirst("Sanity check OK",report)[1]

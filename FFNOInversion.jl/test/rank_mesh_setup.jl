@@ -34,7 +34,6 @@ const RANK_MESH_CASES=[
     ("fixed",ViewGeometry(),(;)),
     ("adaptive cubic",ViewGeometry(),(adaptive=true,interpolation=:cubic)),
     ("adaptive inside the columns",ViewGeometry(),(adaptive=true,extend=false)),
-    ("fixed inclined",ViewGeometry(mu=0.6,azimuth_deg=25.0,geometry=:inclined),(;)),
 ]
 
 """Each case: populations from per-rank mesh features equal, bit for bit, those of rank 0 building them all; so do
@@ -60,7 +59,6 @@ function rank_mesh_checks(context)
         if isroot(context)
             @test new_root.mesh==old_root.mesh
             @test new_root.last_features==old_root.last_features && new_root.last_populations==old_root.last_populations
-            @test (new_root.last_cartesian===nothing)==!FFNOInversion.is_slanted(view)
         end
         g=FFNOInversion.gather_field(FFNOInversion._field(permutedims(b,(1,4,2,3)),distributed.tile,(size(b,1),2,
             length(distributed.global_grid.x),length(distributed.global_grid.y))),context;tag=361)

@@ -7,9 +7,8 @@ function read_forward_atmosphere(path)
         # a run with [atmosphere] vz_positive = "down" writes vz in that sign: back to the code's
         down=haskey(HDF5.attributes(file),"vz_positive") && read(HDF5.attributes(file)["vz_positive"])=="down"
         field(name)=haskey(file,name) ? (name=="vz" && down ? -1 : 1) .* permutedims(read(file[name])[1,:,:,:],(1,3,2)) : nothing
-        view=something(FFNOInversion.read_view_attributes(HDF5.attributes(file)),FFNOInversion.ViewGeometry())
         y=read(file["y_m"])
-        grid=FFNOInversion.Grid3D(FFNOInversion.VerticalAxis(:log10tau500,read(file["logtau_500"])),read(file["x_m"]),y,view)
+        grid=FFNOInversion.Grid3D(FFNOInversion.VerticalAxis(:log10tau500,read(file["logtau_500"])),read(file["x_m"]),y)
         atmosphere=FFNOInversion.Atmosphere3D(grid,field("temperature"),field("vx"),field("vy"),field("vz"),field("vturb");
             pgas=field("pgas"),rho=field("rho"),ne=field("ne"),z=field("z"),logtau500=field("logtau500"),
             chi500=field("chi500"))
@@ -30,7 +29,7 @@ function write_forward_atmosphere(path,atmosphere,populations;attributes_=Dict{S
         file["logtau_500"]=collect(native_depth(atmosphere.grid))
         file["x_m"]=collect(atmosphere.grid.x); file["y_m"]=collect(atmosphere.grid.y)
         for (species,value) in populations; file["populations/$species"]=permutedims(value,(4,1,3,2)); end
-        for (key,value) in FFNOInversion.view_attributes(atmosphere.grid.view,FFNOInversion.view_columns(atmosphere.grid))
+        for (key,value) in FFNOInversion.view_attributes(atmosphere.grid.view,"vertical")
             HDF5.attributes(file)[key]=value
         end
         for (key,value) in attributes_; HDF5.attributes(file)[key]=value; end

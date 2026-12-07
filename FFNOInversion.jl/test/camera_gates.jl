@@ -94,7 +94,7 @@ end
         n=view_direction(view)
         # positive n·v moves toward the observer and is a blue shift (view_angle.jl tests the line models)
         @test all(los_velocity(ray,k,i,j)≈n[1]*vx+n[2]*vy+n[3]*vz for k in 1:nz,i in 1:nx,j in 1:ny)
-        @test ray.grid.view.footprint && ray.grid.view==CG.footprint_view(view)
+        @test ray.grid.view==view
     end
 end
 
@@ -102,13 +102,15 @@ end
 if !isdefined(Main,:camera_solver_fixture)
     include("camera_observations.jl")
 end
-function steep_camera_fixture(views)
+# `fitted`: the views with a dataset; the others are synthesized and skipped by the derivatives
+function steep_camera_fixture(views;fitted=eachindex(views))
     f=analytic_lm_fixture();base=f.problem;dist=base.distributed;grid=dist.global_grid;context=f.context
     wave=base.workspace.intrinsic.wavelength_m;n=length(wave)
-    synth=CG.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[180e3,120e3,60e3,0.],40e3,40e3)
+    synth=CG.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[180e3,120e3,60e3,0.],40e3,40e3;
+        active=[i in fitted for i in eachindex(views)])
     nx,ny=size(dist.local_atmosphere.temperature)[2:3]
     datasets=[CameraDataset("c$i",i,collect((i-1)*n+1:i*n),[.2 .6 .2;.5 .3 .2],
-        CameraMap(grid.x,grid.y,40e3,40e3,v,CameraGeometry(pixel_m=40e3)),ones(1,1),1,wave[1:2],ones(n)) for (i,v) in enumerate(views)]
+        CameraMap(grid.x,grid.y,40e3,40e3,v,CameraGeometry(pixel_m=40e3)),ones(1,1),1,wave[1:2],ones(n)) for (i,v) in enumerate(views) if i in fitted]
     op=CameraObservation(datasets,(length(views)*n,1,length(grid.x),length(grid.y)))
     ws=HybridForwardWorkspace(base.workspace.populations,SpectralCube(zeros(length(views)*n,1,nx,ny),repeat(wave,length(views)),StokesSet(:I)),
         SpectralCube(zeros(op.packed_shape[1],1,nx,ny),collect(Float64,1:op.packed_shape[1]),StokesSet(:I)),base.workspace.synthesis_cache)
@@ -119,9 +121,11 @@ function steep_camera_fixture(views)
     (;problem=DistributedInversionProblem(model,ws,dist,obs,base.regularization,40e3,40e3,context),layout=f.layout,context,op)
 end
 
-@testset "Camera residual Jacobian at μ = 0.3, 0.7 and 0.9" begin
-    for views in ([ViewGeometry(0.3,20.0,:inclined)],[ViewGeometry(0.9,0.0,:inclined),ViewGeometry(0.7,110.0,:inclined)])
-        f=steep_camera_fixture(views);p=initial_parameters(f.layout);rng=MersenneTwister(77)
+@testset "Camera residual Jacobian at μ = 0.3, 0.7 and 0.9, with the normal view fitted or not" begin
+    for (views,fitted) in (([ViewGeometry(0.3,20.0,:inclined)],[1]),([ViewGeometry(0.9,0.0,:inclined),ViewGeometry(0.7,110.0,:inclined)],[1,2]),
+            ([ViewGeometry(),ViewGeometry(0.7,110.0,:inclined)],[1,2]),([ViewGeometry(),ViewGeometry(0.7,110.0,:inclined)],[1]),
+            ([ViewGeometry(),ViewGeometry(0.7,110.0,:inclined)],[2]))
+        f=steep_camera_fixture(views;fitted);p=initial_parameters(f.layout);rng=MersenneTwister(77)
         linear=CG.coupled_residual_linearization(f.problem,f.layout,p,f.context)
         v=randn(rng,length(p));w=randn(rng,length(linear.residual))
         @test dot(CG.residual_jvp(linear,v),w)≈dot(v,CG.residual_vjp(linear,w)) rtol=1e-10 atol=1e-11
@@ -131,6 +135,23 @@ end
         lin=CG.coupled_residual_linearization(f.problem,f.layout,p,f.context)
         @test dot(2CG.residual_vjp(lin,lin.residual),v)≈(ep.components.total-em.components.total)/(2h) rtol=1e-6 atol=1e-9
     end
+end
+
+@testset "The observation file fits the normal view; output-only views change nothing" begin
+    f=analytic_lm_fixture();base=f.problem;dist=base.distributed;context=f.context;p=initial_parameters(f.layout)
+    wave=base.workspace.intrinsic.wavelength_m;n=length(wave);nx,ny=size(dist.local_atmosphere.temperature)[2:3]
+    reference=evaluate_objective!(base,f.layout,p,context).components
+    grad=objective_gradient!(HybridAdjointObjectiveGradient(),base,f.layout,p,context).gradient
+    views=[ViewGeometry(),ViewGeometry(0.6,30.0,:inclined)]
+    synth=CG.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[180e3,120e3,60e3,0.],40e3,40e3;active=[true,false])
+    obs=CG.NormalViewObservation(base.model.observation,n,SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),zeros(n,1,nx,ny))
+    ws=HybridForwardWorkspace(base.workspace.populations,SpectralCube(zeros(2n,1,nx,ny),repeat(wave,2),StokesSet(:I)),
+        SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),base.workspace.synthesis_cache)
+    model=HybridForwardModel(base.model.populations,NonPRD(),synth,obs,base.model.equilibrium,CapabilityManifest())
+    problem=DistributedInversionProblem(model,ws,dist,base.observation,base.regularization,40e3,40e3,context)
+    @test evaluate_objective!(problem,f.layout,p,context).components.total==reference.total
+    @test any(!iszero,ws.intrinsic.data[n+1:end,:,:,:])                   # the inclined view is synthesized
+    @test objective_gradient!(HybridAdjointObjectiveGradient(),problem,f.layout,p,context).gradient≈grad rtol=1e-13
 end
 
 @testset "Masks and padding contribute exactly zero; duplicate datasets weigh predictably" begin
@@ -195,7 +216,12 @@ begin
         result=run_inversion!(config,F.InversionInputBundle(atmosphere(),nothing),factory(server),context)
         wait(server[]);write_inversion_outputs(config,result)
         images=Dict{String,Array{Float64,5}}();my=mx=0
+        F.HDF5.h5open(config.outputs.atmosphere_file,"r") do file
+            # the datasets see only the inclined views: the normal view is computed but not written
+            @test !haskey(file,"temperature") && size(read(file["views"]["earth"]["temperature"]))==(1,3,ny,nx)
+        end
         F.HDF5.h5open(config.outputs.synthesis_file,"r+") do file
+            @test !haskey(file,"intensity") && haskey(file["views"],"orbiter")
             for d in datasets
                 g=file["datasets"][d["name"]];image=read(g["intensity"]);images[d["name"]]=image
                 @test size(image,1)==1 && size(image,2)==1 && size(image,3)==3 && all(isfinite,image) && all(>(0),image)
@@ -252,30 +278,56 @@ begin
     end
 end
 
-@testset "Legacy forward with [outputs.camera]: the footprint image at μ = 1" begin
+@testset "Views: the normal view always, [[views]] along rays, written per view" begin
     F=FFNOInversion;context=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads()))
-    grid=Grid3D([-5.0,-3.0,-1.0],[0.0,40e3,80e3],[0.0,40e3]);shape=(3,3,2)
-    a=Atmosphere3D(grid,repeat(reshape([4800.,5000.,5100.,5300.,5450.,5600.],1,3,2),3,1,1),zeros(shape),zeros(shape),zeros(shape),zeros(shape))
+    grid=Grid3D([-5.0,-3.0,-1.0],[0.0,40e3,80e3,120e3],[0.0,40e3,80e3]);shape=(3,4,3)
+    a()=Atmosphere3D(grid,repeat(reshape(4800.0 .+37.0 .*(1:12),1,4,3),3,1,1),zeros(shape),zeros(shape),zeros(shape),zeros(shape))
     mktempdir() do directory
         document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
         document["mode"]="forward";document["grid"]=Dict("dx_m"=>40e3,"dy_m"=>40e3)
         document["regions"]=[Dict("start_angstrom"=>6562.6,"step_angstrom"=>0.05,"count"=>5,"normalization"=>2.0,
             "psf_type"=>"none","sources"=>[Dict("mode"=>"ffno")])]
         document["observation"]=Dict("stokes"=>["I"]);document["parallel"]=Dict("enabled"=>false)
-        document["outputs"]=Dict("synthesis_file"=>joinpath(directory,"synthesis.h5"),"atmosphere_file"=>joinpath(directory,"atmosphere.h5"),
-            "camera"=>Dict("pixel_m"=>40e3))
-        path=joinpath(directory,"forward.toml");open(io->F.TOML.print(io,document),path,"w")
-        config=load_config(path);server=Ref{Any}()
-        factory=InversionModelFactory(1,(cfg,dist,ws,ctx)->begin
-            backend,task=fake_fsdp_population_backend(value=1.0f0,temperature_scaled=true);server[]=task
-            HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),AnalyticFixtureEquilibrium(),CapabilityManifest())
-        end)
-        result=run_inversion!(config,F.InversionInputBundle(a,nothing),factory,context);wait(server[])
-        write_inversion_outputs(config,result)
-        F.HDF5.h5open(config.outputs.synthesis_file,"r") do file
-            @test read(file["intensity_sky"])≈read(file["intensity"]) rtol=1e-12
-            @test all(read(file["sky_coverage"]).≈1)
-            @test read(file["sky_x_m"])≈[0.0,40e3,80e3] && read(file["sky_y_m"])≈[0.0,40e3]
+        function run(name;views=nothing,normal=nothing)
+            doc=deepcopy(document)
+            doc["outputs"]=Dict{String,Any}("synthesis_file"=>joinpath(directory,name,"synthesis.h5"),
+                "atmosphere_file"=>joinpath(directory,name,"atmosphere.h5"))
+            normal===nothing || (doc["outputs"]["normal_view"]=normal)
+            views===nothing || (doc["views"]=views; doc["camera_rays"]=Dict("z_m"=>[180e3,120e3,60e3,0.0]))
+            path=joinpath(directory,"$name.toml");open(io->F.TOML.print(io,doc),path,"w")
+            config=load_config(path);server=Ref{Any}()
+            factory=InversionModelFactory(1,(cfg,dist,ws,ctx)->begin
+                backend,task=fake_fsdp_population_backend(value=1.0f0,temperature_scaled=true);server[]=task
+                HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),AnalyticFixtureEquilibrium(),CapabilityManifest())
+            end)
+            result=run_inversion!(config,F.InversionInputBundle(a(),nothing),factory,context);wait(server[])
+            write_inversion_outputs(config,result);config
+        end
+        limb=[Dict("name"=>"limb","mu"=>0.6,"azimuth_deg"=>40.0)]
+        alone=run("alone");both=run("both";views=limb,normal=true);inclined=run("inclined";views=limb)
+        @test !inclined.multi_camera.normal_output && both.multi_camera.normal_output
+        normal=F.HDF5.h5open(f->read(f["intensity"]),alone.outputs.synthesis_file)
+        F.HDF5.h5open(both.outputs.synthesis_file,"r") do f
+            @test read(f["intensity"])==normal                            # the normal view is the vertical code path
+            v=f["views"]["limb"]
+            @test size(read(v["intensity"]))==size(normal) && all(isfinite,read(v["intensity"]))
+            @test read(F.HDF5.attributes(v)["view_mu"])==0.6 && read(F.HDF5.attributes(v)["view_columns"])=="rays"
+            @test read(F.HDF5.attributes(f)["views"])=="normal,limb" && read(F.HDF5.attributes(f)["normal_view_written"])==1
+        end
+        F.HDF5.h5open(both.outputs.atmosphere_file,"r") do f
+            @test haskey(f,"temperature") && haskey(f,"populations")
+            v=f["views"]["limb"]
+            @test read(v["z_m"])==[180e3,120e3,60e3,0.0]
+            @test size(read(v["temperature"]))==(1,4,3,4) && all(>(0),read(v["temperature"]))
+            @test size(read(v["populations"]))==(1,4,3,4)
+        end
+        F.HDF5.h5open(inclined.outputs.synthesis_file,"r") do f
+            @test !haskey(f,"intensity") && haskey(f["views"],"limb")
+            @test read(F.HDF5.attributes(f)["normal_view_written"])==0
+            @test read(f["views"]["limb"]["intensity"])==F.HDF5.h5open(g->read(g["views"]["limb"]["intensity"]),both.outputs.synthesis_file)
+        end
+        F.HDF5.h5open(inclined.outputs.atmosphere_file,"r") do f
+            @test !haskey(f,"temperature") && haskey(f["views"],"limb") && haskey(f,"x_m")
         end
     end
 end
