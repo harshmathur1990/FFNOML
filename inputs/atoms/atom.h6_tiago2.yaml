@@ -1,6 +1,8 @@
 %YAML 1.1
 ---
 # Automatically converted to YAML from atom.h6_tiago2 using helita.sim.rh15d.AtomFile.
+# Linear Stark broadening (Stark_linear_Sutton) added to every line: MULTI3D adds it to hydrogen lines itself, which is
+# why atom.h6_tiago2 has no Stark constant, while Muspel takes it only from this file.
 
 element:
   symbol: H
@@ -22,6 +24,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 470200000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 2, n_lower: 1, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 151, qmax: 3600.0, q0: 13.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev3, lev1]
@@ -30,6 +33,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 99910000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 1, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 51, qmax: 100.0, q0: 10.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev4, lev1]
@@ -38,6 +42,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 30210000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 1, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev5, lev1]
@@ -46,6 +51,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 11560000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 1, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev3, lev2]
@@ -54,6 +60,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 570100000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev4, lev2]
@@ -62,6 +69,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 500400000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev5, lev2]
@@ -70,6 +78,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 481800000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev4, lev3]
@@ -78,6 +87,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 130100000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev5, lev3]
@@ -86,6 +96,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 111500000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
   - transition: [lev5, lev4]
@@ -94,6 +105,7 @@ radiative_bound_bound:
     broadening:
       - {type: Natural, value: 41770000.0, unit: s^-1}
       - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
       - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
     wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
 
