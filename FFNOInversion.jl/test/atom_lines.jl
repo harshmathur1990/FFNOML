@@ -1,7 +1,7 @@
 using FFNOInversion
 
 @testset "FFNO lines follow from the region and the atom files" begin
-    dir=get(ENV,"FFNO_ATOM_DIR","/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms")
+    dir=get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms"))
     atoms=Dict(:H=>joinpath(dir,"atom.h6_tiago2.yaml"),:CA=>joinpath(dir,"atom.ca2.yaml"))
     lines=ffno_atom_lines(atoms)
     @test length(lines)==15 && issorted(lines;by=l->l.atom_vacuum_nm)

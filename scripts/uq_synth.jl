@@ -28,7 +28,7 @@ const BACKGROUND = ["Al.yaml", "C.yaml", "Ca.yaml", "Fe.yaml", "H_6.yaml", "He.y
                     "N.yaml", "Na.yaml", "NiI.yaml", "O.yaml", "S.yaml", "Si.yaml"]
 
 function parse_args(args)
-    opts = Dict{String,String}("--atom-dir" => "/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms")
+    opts = Dict{String,String}("--atom-dir" => joinpath(@__DIR__,"..","inputs","atoms"))
     i = 1
     while i <= length(args)
         i < length(args) || error("missing value for $(args[i])")

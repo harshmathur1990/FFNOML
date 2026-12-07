@@ -12,8 +12,8 @@ Run these commands on the login node. Change the paths if your checkout or run
 directory lives elsewhere.
 Use a new run folder for each experiment; output files with the same names are overwritten.
 
-The code (the FFNOML checkout) and the Julia depots live under `/cluster/projects`. Every data file (atmospheres, models,
-atoms, the EOS table) and every run folder lives under `/cluster/work/projects/nn2834k/harshm`: inputs in `input/`, runs
+The code (the FFNOML checkout, with the atoms and line lists in `inputs/`) and the Julia depots live under `/cluster/projects`. Every data file (atmospheres, models,
+the EOS table) and every run folder lives under `/cluster/work/projects/nn2834k/harshm`: inputs in `input/`, runs
 in `outputs/`.
 
 ```bash
@@ -65,7 +65,6 @@ there yet, copy them once from the institute's disk, from a machine that can rea
 src=/mn/stornext/d9/data/harshm/data
 dst=harshm@olivia.sigma2.no:/cluster/work/projects/nn2834k/harshm/input
 rsync -av $src/ffnoml/models/zaug/H/3D_sim_train_H.pt $src/ffnoml/models/zaug/CA/3D_sim_train_CA.pt $dst/models/zaug/
-rsync -av $src/ffnoml/models/zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms/ $dst/atoms/
 rsync -av $src/hsemhs/cache/eos_table_fullz.h5 $dst/
 ```
 
@@ -74,12 +73,12 @@ Then link them into the run folder (on Olivia):
 ```bash
 ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"     # an HDF5 atmosphere, under $data/input
 ln -s "$data/input/eos_table_fullz.h5" "$run/inputs/eos_table_fullz.h5"
-ln -s "$data/input/atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
-ln -s "$data/input/atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
+ln -s "$repo/inputs/atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
+ln -s "$repo/inputs/atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
 ln -s "$data/input/models/zaug/3D_sim_train_H.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
 ln -s "$data/input/models/zaug/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
-ln -s /path/to/kurucz_6302.list "$run/inputs/kurucz_6302.list"                # only if you keep the Fe 6302 region
+ln -s "$repo/inputs/kurucz_6302.list" "$run/inputs/kurucz_6302.list"             # only if you keep the Fe 6302 region
 ```
 
 Both H and Ca checkpoints/atoms are required by this model factory, even for a

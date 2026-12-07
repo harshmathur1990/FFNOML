@@ -381,7 +381,7 @@ end
     @test isapprox(centre(line,656.28e-9,pops),656.28e-9*(1-5e3/299792458.0);atol=2e-13)
     kurucz=KuruczLTEModel([KuruczLine(630.25e-9,"FeI",-1.0,3.6*1.602176634e-19,5.6*1.602176634e-19,1e8)])
     @test isapprox(centre(kurucz,630.25e-9,nothing),630.25e-9*(1-5e3/299792458.0);atol=2e-13)
-    atom=joinpath(get(ENV,"FFNO_ATOM_DIR","/mn/stornext/u3/harshm/Documents/WorkRepo/multi3d/input/atoms"),"atom.h6_tiago2.yaml")
+    atom=joinpath(get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms")),"atom.h6_tiago2.yaml")
     if isfile(atom) && isdefined(Main,:Muspel)
         hp=fill(1e10,nz,1,1,6); hp[:,:,:,1].=1e16; hp[:,:,:,2].=2e14; hp[:,:,:,6].=1e15
         m=build_muspel_line_model(atmos(0.0),hp,atom,5,2,3;voigt=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=500),
