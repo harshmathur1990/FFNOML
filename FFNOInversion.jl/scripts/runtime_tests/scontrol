@@ -1,0 +1,4 @@
+#!/bin/bash
+# Slurm stand-in for scripts/run_runtime_tests.sh: only "scontrol show hostnames LIST" (a comma list, no ranges).
+[[ "$1 $2" == "show hostnames" ]] || { echo "scontrol stand-in: only 'show hostnames'" >&2; exit 2; }
+tr ',' '\n' <<< "${3:-${SLURM_JOB_NODELIST}}"

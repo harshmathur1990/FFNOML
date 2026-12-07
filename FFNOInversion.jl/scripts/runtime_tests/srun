@@ -1,0 +1,21 @@
+#!/bin/bash
+# Slurm stand-in for scripts/run_runtime_tests.sh: drops srun's options and runs the step once on each node of
+# SLURM_JOB_NODELIST over ssh, with the job's environment (SLURM_*, OLIVIA_*, FFNO_*, FFNOML_*, NCCL_*, MASTER_*,
+# CUDA_VISIBLE_DEVICES, PYTHONPATH) and these stand-ins on PATH. RUNTIME_TESTS_NODE_SETUP runs on the node after that
+# environment (e.g. the GPU modules and the devices the step may use).
+set -o errexit -o nounset -o pipefail
+while [[ $# -gt 0 && "$1" == --* ]]; do shift; done
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+exports="export PATH=$(printf %q "${here}"):\${PATH}; "
+for name in $(compgen -e | grep -E '^(SLURM_|OLIVIA_|FFNO_|FFNOML_|NCCL_|MASTER_|TORCH_|CUDA_VISIBLE_DEVICES$|PYTHONPATH$)' || true); do
+    exports+="export ${name}=$(printf %q "${!name}"); "
+done
+command="${exports}${RUNTIME_TESTS_NODE_SETUP:-true}; exec $(printf '%q ' "$@")"
+pids=()
+for node in $(tr ',' ' ' <<< "${SLURM_JOB_NODELIST}"); do
+    # -tt: when this step is killed, the processes on the node get SIGHUP, as srun would stop them
+    ssh -tt -o BatchMode=yes "${node}" "bash -lc $(printf %q "${command}")" &
+    pids+=($!)
+done
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+wait -n "${pids[@]}"
