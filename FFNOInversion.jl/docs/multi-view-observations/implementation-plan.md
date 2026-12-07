@@ -118,3 +118,31 @@ experiment, not something inferred from operator unit tests. Do not label the
 feature production validated until full solver, MPI and physical-line tests
 have passed. Stokes Q/U/V, temporal evolution, fitted pointing/calibration and
 curved-surface ray tracing remain separate extensions.
+
+## Status (7 December 2026)
+
+Gates with their tests (`test/camera_observations.jl`, `test/camera_gates.jl`, `test/kurucz_analytic.jl`,
+`test/mpi_camera_worker.jl`):
+
+| Phase | Gate | Status |
+| --- | --- | --- |
+| 1 | identity at μ = 1; 76 × 252 at μ = 0.3; constants; exact areas; rotated and flipped transposes | passed |
+| 1 | legacy forward with `[outputs.camera]`: the footprint image at μ = 1 | passed |
+| 2 | Gaussian, FPI and asymmetric tabulated responses against independent quadrature (uniform and nonuniform grids, at least second order); Airy kernel against 2 J1(x)/x; asymmetric PSF transpose | passed |
+| 2 | analytic Kurucz JVP/VJP (LTE and NLTE EOS, with and without continuum) against finite differences | passed |
+| 3 | camera JVP/VJP dot products; objective gradients against central differences; padding and masks contribute zero | passed |
+| 3 | TOML-driven forward products read back as observations: shapes, orientation, wavelengths, masks, metrics | passed |
+| 4 | rays exact for fields linear in z and in x; identity for vertical rays on the native mesh; n·v on rays; height JVP/VJP against finite differences; residual Jacobian at μ = 0.3, 0.7 and 0.9 | passed |
+| 5 | two-view products and gradients; one population call per state; duplicate datasets weigh predictably; Kurucz 6173 with FFNO lines; objective decrease with LM and L-BFGS | passed |
+| 5 | 1 and 2 MPI ranks agree (objective, J′J v, two LM iterations) | passed |
+| — | allocations: the analytic Kurucz kernel allocates nothing; the camera route's per-evaluation allocations are fixed (task setup, ~0.1 MB), not growing with the problem | passed |
+| — | synthetic recovery experiment (one instrument, several, two viewpoints) and the MULTI3D-backed benchmark | open |
+
+The route is not production validated until the recovery experiment and a full-size run have been done.
+
+**Memory.** The multi-view synthesizer allocates its buffers once, at the first forward evaluation, and logs their size
+(`CAMERA multi-view buffers`): on the root, the gathered source fields, their logs and populations, and per view the
+ray fields and populations (about (fields + population levels) × rays × columns × 8 bytes per view), plus tangent and
+cotangent scratch; on every rank the local ray atmospheres. The camera operator logs its buffers the same way
+(`CAMERA operator buffers`). JVPs and VJPs reuse the rays of the forward evaluation at the same state (a collective
+fingerprint check), so a CG iteration gathers only the tangent.

@@ -73,7 +73,7 @@ function _add_cell_tangent!(cd,ed,k,model,wavelength,values)
     nothing
 end
 
-function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumModel,wavelength,a,p,d,pd,x,y,lookup)
+function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumModel,wavelength,a,p,d,pd,x,y,lookup;work=nothing)
     a.h_neutral===nothing || throw(ArgumentError("analytic continuum tangent requires EOS hydrogen"))
     for k in axes(cd,1)
         t=Float64(a.temperature[k,x,y]);pressure=Float64(a.pgas[k,x,y]);ne=Float64(a.ne[k,x,y])
@@ -91,24 +91,27 @@ function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumM
     nothing
 end
 
-function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacityModel,wavelength,a,p,d,pd,x,y,lookup)
+function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacityModel,wavelength,a,p,d,pd,x,y,lookup;work=nothing)
     hp=model.hydrogen_populations;hpd=lookup(hp)
     state=model.neutral_hydrogen
-    neutral=state===nothing ? nothing : FFNOInversion.eos_neutral_hydrogen!(zeros(size(cd,1)),state,
-        Float64.(a.temperature[:,x,y]),Float64.(a.pgas[:,x,y]))
+    neutral=state===nothing ? nothing : _line_neutral_hydrogen(state,a,x,y,work)
+    _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral)
+end
+# a function barrier: `lookup` is generic, so `hpd` is only known here; inside, every level is concrete (no boxing)
+function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral)
     for k in axes(cd,1)
         t=Float32(a.temperature[k,x,y]);ne=Float32(a.ne[k,x,y]);v=Float32(FFNOInversion.los_velocity(a,k,x,y))
         n=FFNOInversion.view_direction(a.grid.view)
         vd=n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y]
         if state===nothing
-            hi=Float32(sum(hp[k,x,y,1:5]));hid=sum(hpd[k,x,y,1:5])
+            hi=Float32(sum(@view hp[k,x,y,1:5]));hid=sum(@view hpd[k,x,y,1:5])
         else
             hi=Float32(neutral[k]);hd=FFNOInversion.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y])
             hid=hd[2]*d.temperature[k,x,y]+hd[3]*d.pgas[k,x,y]
         end
         proton=Float32(hp[k,x,y,6]);protond=hpd[k,x,y,6]
         nl,nu,scale,capped=_limited_levels(model,p,a,k,x,y)
-        sd=scale<1 ? scale*(d.rho[k,x,y]/a.rho[k,x,y]-sum(pd[k,x,y,:])/sum(p[k,x,y,:])) : 0.0
+        sd=scale<1 ? scale*(d.rho[k,x,y]/a.rho[k,x,y]-sum(@view pd[k,x,y,:])/sum(@view p[k,x,y,:])) : 0.0
         nld=scale*pd[k,x,y,model.lower_level]+sd*p[k,x,y,model.lower_level]
         nud=capped ? model.line.Blu/model.line.Bul*nld :
             scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level]

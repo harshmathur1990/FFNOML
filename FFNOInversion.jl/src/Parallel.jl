@@ -283,6 +283,58 @@ function gather_field(field::DistributedField,context::ParallelContext;tag::Int=
     result
 end
 
+"""In-place `gather_field`: the root fills `destination` (the global shape), receiving each rank's tile through
+`scratch`, a vector of at least one tile's length. Serial runs copy. No array is allocated."""
+function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Tile2D,context::ParallelContext,
+                       scratch::AbstractVector;tag::Int=111)
+    _assert_mpi_thread(context)
+    n=ndims(values)
+    if !context.enabled
+        copyto!(destination,values); return destination
+    end
+    if !isroot(context)
+        MPI.Send(values,context.comm;dest=context.root,tag=tag); return destination
+    end
+    for rank in 0:context.size-1
+        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
+        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
+        if rank==context.root
+            @views destination[inds...].=values
+        else
+            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
+            buffer=view(scratch,1:prod(shape)); MPI.Recv!(buffer,context.comm;source=rank,tag=tag)
+            @views destination[inds...].=reshape(buffer,shape)
+        end
+    end
+    destination
+end
+
+"""In-place `distribute_field`: every rank's `destination` (its local tile) receives its part of the root's
+`root_values`, sent through `scratch` (at least one tile's length). Serial runs copy. No array is allocated."""
+function distribute_field!(destination::AbstractArray,root_values,tile::Tile2D,context::ParallelContext,
+                           scratch::AbstractVector;tag::Int=110)
+    _assert_mpi_thread(context)
+    n=ndims(destination)
+    if !context.enabled
+        copyto!(destination,root_values); return destination
+    end
+    if !isroot(context)
+        MPI.Recv!(destination,context.comm;source=context.root,tag=tag); return destination
+    end
+    for rank in 0:context.size-1
+        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
+        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
+        if rank==context.root
+            @views destination.=root_values[inds...]
+        else
+            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
+            buffer=view(scratch,1:prod(shape)); copyto!(reshape(buffer,shape),view(root_values,inds...))
+            MPI.Send(buffer,context.comm;dest=rank,tag=tag)
+        end
+    end
+    destination
+end
+
 _rank_at(tile::Tile2D,cx::Int,cy::Int) =
     0 <= cx < tile.process_grid[1] && 0 <= cy < tile.process_grid[2] ? cy*tile.process_grid[1]+cx : nothing
 

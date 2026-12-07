@@ -1,6 +1,6 @@
 # Multi-camera analytic LM example: SST Halpha/Ca II plus HMI Fe I 6173.
 # Instrument files and camera dimensions are examples; set them from measured data.
-# Uses the same model_factory.jl and input layout as inversion.toml, but excludes opaque Kurucz LTE lines.
+# Uses the same model_factory.jl and input layout as inversion.toml; Fe I 6173 uses the analytic Kurucz LTE derivatives.
 # 8 x 8 control maps, ten nodes each in T, vx, vy, vz and vturb: 3,200 controls.
 # For 252 x 252 independent columns set every control_nx/control_ny to 252 (3,175,200 controls).
 mode = "inversion"

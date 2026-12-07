@@ -152,15 +152,19 @@ end
     w1,w2,w3,-one(dt)+dt,one(dt)/2-2dt/3,one(dt)/2-dt/3
 end
 
-function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar)
+_formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar)=
+    _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver,chi,eta,z,output_bar,ColumnWorkspace(eltype(chi),size(chi,1),0))
+"""The pullback of `formal_solve!`; its sub-step arrays and the intensity entering each step are the workspace's."""
+function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar,work::ColumnWorkspace)
     nz,nlambda=size(chi); length(output_bar)==nlambda || throw(DimensionMismatch(
         "formal-solver cotangent wavelength count differs"))
     fill!(chi_bar,zero(eltype(chi_bar))); fill!(eta_bar,zero(eltype(eta_bar)))
-    T=eltype(chi); n=_MAX_SUBSTEPS+1
-    c=zeros(T,n); e=zeros(T,n); s=zeros(T,n); I=zeros(T,n); c_bar=zeros(T,n); s_bar=zeros(T,n)
+    T=eltype(chi)
+    c=work.c; e=work.e; s=work.s; I=work.I; c_bar=work.c_bar; s_bar=work.s_bar
+    intensity_before=work.intensity_before
     for l in 1:nlambda
         # forward: the intensity entering each step (sub-steps follow formal_solve!)
-        intensity_before=zeros(T,nz)
+        fill!(intensity_before,zero(T))
         intensity=eta[nz,l]/chi[nz,l]
         for k in nz-1:-1:1
             intensity_before[k]=intensity
@@ -262,7 +266,7 @@ function add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,population_lo
 end
 
 function add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,population_lookup,
-        chi_bar,eta_bar,model::KuruczLTEModel,wavelength,atmosphere,x,y,populations)
+        chi_bar,eta_bar,model::KuruczLTEModel,wavelength,atmosphere,x,y,populations;work=nothing)
     model.eos===nothing || return _analytic_wittmann_vjp!(atmosphere_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y)
     for line in model.lines,k in axes(chi_bar,1),l in axes(chi_bar,2)
         temp=atmosphere.temperature[k,x,y]; rho=atmosphere.rho[k,x,y]
@@ -384,20 +388,26 @@ function _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model::MixedIntensi
     _check_synthesis_columns(atmosphere)
     lookup(source)=_population_lookup(populations,population_bar,source)
     nz,nx,ny=size(atmosphere.temperature); nlambda=length(wavelength); T=eltype(intrinsic_bar)
-    columns=vec(CartesianIndices((nx,ny)))
-    chunks=threaded ? Iterators.partition(columns,max(1,cld(length(columns),4Threads.nthreads()))) : (columns,)
-    pull_chunk(chunk)=begin
-        local chi=zeros(T,nz,nlambda); local eta=similar(chi); local chi_bar=similar(chi); local eta_bar=similar(chi)
-        local z_bar=zeros(T,nz)
-        for I in chunk
-            _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,z_bar,
-                model,atmosphere,populations,wavelength,intrinsic_bar,I[1],I[2])
+    ncolumns=nx*ny;ntasks=threaded ? max(1,min(Threads.nthreads(),ncolumns)) : 1
+    # one task per thread, each with a pooled workspace, taking the next column from a shared counter (as the JVP)
+    works=_acquire_workspaces(T,nz,nlambda,ntasks)
+    try
+        next=Threads.Atomic{Int}(1)
+        pull(work)=begin
+            chi=@view(work.chi[:,1:nlambda]); eta=@view(work.eta[:,1:nlambda])
+            chi_bar=@view(work.chi_bar[:,1:nlambda]); eta_bar=@view(work.eta_bar[:,1:nlambda])
+            while (i=Threads.atomic_add!(next,1))<=ncolumns
+                _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,work.z_bar,
+                    model,atmosphere,populations,wavelength,intrinsic_bar,(i-1)%nx+1,(i-1)÷nx+1,work)
+            end
         end
-    end
-    if threaded
-        _wait_all_rethrow([Threads.@spawn(pull_chunk(chunk)) for chunk in chunks])
-    else
-        foreach(pull_chunk,chunks)
+        if threaded
+            _wait_all_rethrow([Threads.@spawn(pull(work)) for work in works])
+        else
+            pull(only(works))
+        end
+    finally
+        _release_workspaces!(works)
     end
     population_bar
 end
@@ -418,19 +428,26 @@ function _wait_all_rethrow(tasks)
 end
 
 function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,z_bar,
-        model,atmosphere,populations,wavelength,intrinsic_bar,x,y)
+        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work::ColumnWorkspace)
     T=eltype(chi)
     fill!(chi,zero(T)); fill!(eta,zero(T)); fill!(z_bar,zero(T))
     for contributor in model.contributors
         source=contributor.populations===nothing ? populations : contributor.populations
-        add_opacity_emissivity!(chi,eta,contributor.model,wavelength,atmosphere,x,y,source)
+        _add_opacity!(chi,eta,contributor.model,wavelength,atmosphere,x,y,source,work)
     end
     if _axis_integration(atmosphere)
         # formal_column!: χ' = wχ, η' = wη with w = τ500/χ500 integrated in s = -ln τ500, or w = m/ρ in s = -ln m (native, fixed)
-        weight=_axis_weight(atmosphere,x,y)
-        _formal_solve_vjp!(chi_bar,eta_bar,z_bar,model.solver,chi.*weight,eta.*weight,
-            _axis_coordinate(atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]))
-        weight_bar=vec(sum(chi_bar.*chi.+eta_bar.*eta;dims=2))
+        weight=_axis_weight!(work.weight,atmosphere,x,y);nl=size(chi,2)
+        chiw=@view(work.chiw[:,1:nl]); etaw=@view(work.etaw[:,1:nl]); chiw.=chi.*weight; etaw.=eta.*weight
+        _formal_solve_vjp!(chi_bar,eta_bar,z_bar,model.solver,chiw,etaw,
+            _axis_coordinate!(work.coordinate,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work)
+        # sum(chi_bar.*chi.+eta_bar.*eta; dims=2), in its order: sequential over wavelengths from zero
+        weight_bar=work.weight_bar
+        @inbounds for k in axes(chi,1)
+            acc=zero(T)
+            for l in axes(chi,2);acc+=chi_bar[k,l]*chi[k,l]+eta_bar[k,l]*eta[k,l];end
+            weight_bar[k]=acc
+        end
         if _mass_integration(atmosphere)
             @views atmosphere_bar.rho[:,x,y].-=weight_bar.*weight./atmosphere.rho[:,x,y]
         else
@@ -439,7 +456,7 @@ function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,e
         chi_bar.*=weight; eta_bar.*=weight
     else
         _formal_solve_vjp!(chi_bar,eta_bar,z_bar,model.solver,chi,eta,
-            _geometric_path(atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]))
+            _geometric_path!(work.path,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work)
         v=atmosphere.grid.view
         is_vertical(v) || (z_bar.*=T(path_factor(v)))       # path z/μ
         @views atmosphere_bar.z[:,x,y].+=z_bar
@@ -447,8 +464,7 @@ function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,e
     for contributor in model.contributors
         source=contributor.populations===nothing ? populations : contributor.populations
         source_bar=contributor.populations===nothing && populations isa AbstractDict ? nothing : lookup(source)
-        add_opacity_emissivity_vjp!(atmosphere_bar,source_bar,lookup,chi_bar,eta_bar,
-            contributor.model,wavelength,atmosphere,x,y,source)
+        _add_opacity_vjp!(atmosphere_bar,source_bar,lookup,chi_bar,eta_bar,contributor.model,wavelength,atmosphere,x,y,source,work)
     end
     nothing
 end

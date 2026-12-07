@@ -35,16 +35,31 @@ end
 
 FFNOInversion.build_muspel_continuum_model(λ_nm;eos=nothing)=FFNOInversion.MuspelContinuumModel(_continuum_itp(λ_nm),eos)
 
-"""Neutral H and protons of column (x, y): the atmosphere's when given, otherwise the EOS's at (T, P)."""
-function _continuum_hydrogen(model,atmosphere,x,y)
-    atmosphere.h_neutral!==nothing && return @view(atmosphere.h_neutral[:,x,y]),@view(atmosphere.h_proton[:,x,y])
-    model.eos===nothing && throw(ArgumentError("the Muspel continuum needs the EOS, or an atmosphere with given hydrogen"))
-    temp=Float64.(atmosphere.temperature[:,x,y]); pgas=Float64.(atmosphere.pgas[:,x,y])
-    FFNOInversion.eos_neutral_hydrogen!(zeros(length(temp)),model.eos,temp,pgas),FFNOInversion.eos_protons(model.eos,temp,pgas)
+FFNOInversion._uses_column_work(::FFNOInversion.MuspelContinuumModel)=true
+FFNOInversion._uses_column_work(::MuspelLineOpacityModel)=true
+
+"""Float64 copies of column (x, y)'s temperature and pressure: in the workspace, or new arrays without one."""
+function _column_tp(atmosphere,x,y,work)
+    work===nothing && return Float64.(atmosphere.temperature[:,x,y]),Float64.(atmosphere.pgas[:,x,y])
+    @views work.temp.=atmosphere.temperature[:,x,y]; @views work.pgas.=atmosphere.pgas[:,x,y]
+    work.temp,work.pgas
+end
+"""Neutral H and protons from the EOS at (T, P): into the workspace, or new arrays without one."""
+function _eos_hydrogen(state,temp,pgas,work)
+    work===nothing && return FFNOInversion.eos_neutral_hydrogen!(zeros(length(temp)),state,temp,pgas),FFNOInversion.eos_protons(state,temp,pgas)
+    FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,temp,pgas;lower=work.lower),FFNOInversion.eos_protons!(work.protons,state,temp,pgas,work)
 end
 
-function FFNOInversion.add_opacity_emissivity!(chi,eta,model::FFNOInversion.MuspelContinuumModel,wavelength,atmosphere,x,y,populations)
-    neutral,protons=_continuum_hydrogen(model,atmosphere,x,y)
+"""Neutral H and protons of column (x, y): the atmosphere's when given, otherwise the EOS's at (T, P)."""
+function _continuum_hydrogen(model,atmosphere,x,y,work=nothing)
+    atmosphere.h_neutral!==nothing && return @view(atmosphere.h_neutral[:,x,y]),@view(atmosphere.h_proton[:,x,y])
+    model.eos===nothing && throw(ArgumentError("the Muspel continuum needs the EOS, or an atmosphere with given hydrogen"))
+    temp,pgas=_column_tp(atmosphere,x,y,work)
+    _eos_hydrogen(model.eos,temp,pgas,work)
+end
+
+function FFNOInversion.add_opacity_emissivity!(chi,eta,model::FFNOInversion.MuspelContinuumModel,wavelength,atmosphere,x,y,populations;work=nothing)
+    neutral,protons=_continuum_hydrogen(model,atmosphere,x,y,work)
     @inbounds for k in axes(chi,1)
         temp=Float64(atmosphere.temperature[k,x,y])
         alpha=Muspel.α_cont(model.continuum,temp,Float64(atmosphere.ne[k,x,y]),Float64(neutral[k]),Float64(protons[k]))
@@ -56,11 +71,11 @@ end
 
 """Adjoint of the continuum, local in depth: α(T, nₑ, n_H, n_p) with n_H, n_p from the EOS at (T, P), and the Planck function in T. Forward only for given hydrogen."""
 function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,population_lookup,chi_bar,eta_bar,
-        model::FFNOInversion.MuspelContinuumModel,wavelength,atmosphere,x,y,populations)
+        model::FFNOInversion.MuspelContinuumModel,wavelength,atmosphere,x,y,populations;work=nothing)
     atmosphere.h_neutral===nothing || throw(ArgumentError("a given atmosphere is forward only: its continuum has no adjoint"))
-    temp=Float64.(atmosphere.temperature[:,x,y]); pgas=Float64.(atmosphere.pgas[:,x,y]); state=model.eos
-    hydrogen(t,p)=(FFNOInversion.eos_neutral_hydrogen!(zeros(length(t)),state,t,p),FFNOInversion.eos_protons(state,t,p))
-    neutral,protons=hydrogen(temp,pgas)
+    state=model.eos
+    temp,pgas=_column_tp(atmosphere,x,y,work)
+    neutral,protons=_eos_hydrogen(state,temp,pgas,work)
     @inbounds for k in axes(chi_bar,1)
         t=temp[k]; ne=Float64(atmosphere.ne[k,x,y])
         h=FFNOInversion.hydrogen_differential(state,t,pgas[k])
@@ -139,12 +154,11 @@ total to compare with."""
     nl,nu,scale,capped
 end
 
-function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityModel,wavelength,atmosphere,x,y,populations)
+function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityModel,wavelength,atmosphere,x,y,populations;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel FFNO line populations are required"))
     hp=model.hydrogen_populations; line=model.line; given=atmosphere.h_neutral!==nothing
     neutral=given ? @view(atmosphere.h_neutral[:,x,y]) : model.neutral_hydrogen===nothing ? nothing :
-        FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,size(chi,1)),model.neutral_hydrogen,
-            Float64.(atmosphere.temperature[:,x,y]),Float64.(atmosphere.pgas[:,x,y]))
+        _line_neutral_hydrogen(model.neutral_hydrogen,atmosphere,x,y,work)
     @inbounds for k in axes(chi,1)
         temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
         hi=neutral===nothing ? Float32(sum(@view hp[k,x,y,1:5])) : Float32(neutral[k]); proton=Float32(given ? atmosphere.h_proton[k,x,y] : hp[k,x,y,6])
@@ -210,6 +224,12 @@ function _level_coefficients(model,wavelength,chi_bar,eta_bar,temp,ne,vz,hi,vtur
     lower,upper_opacity,upper_emissivity
 end
 
+"""Neutral H of the line's broadening from the EOS at column (x, y)'s (T, P): into the workspace, or a new array."""
+function _line_neutral_hydrogen(state,atmosphere,x,y,work)
+    temp,pgas=_column_tp(atmosphere,x,y,work)
+    work===nothing ? FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(temp)),state,temp,pgas) :
+        FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,temp,pgas;lower=work.lower)
+end
 """Cell-local automatic/analytic VJP for Muspel's cached opacity primitives.
 
 Scalar opacity/emissivity derivatives follow the interpolation and broadening formulas. The formal solve,
@@ -217,12 +237,14 @@ the distributed forward model and FFNO inference are not repeated.
 """
 function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,
         population_lookup,chi_bar,eta_bar,model::MuspelLineOpacityModel,wavelength,
-        atmosphere,x,y,populations)
+        atmosphere,x,y,populations;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel VJP requires line populations"))
     hydrogen=model.hydrogen_populations; hydrogen_bar=population_lookup(hydrogen)
     line=model.line
-    state=model.neutral_hydrogen; column_T=Float64.(atmosphere.temperature[:,x,y]); column_P=Float64.(atmosphere.pgas[:,x,y])
-    neutral=state===nothing ? nothing : FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(column_T)),state,column_T,column_P)
+    state=model.neutral_hydrogen; column_T,column_P=_column_tp(atmosphere,x,y,work)
+    neutral=state===nothing ? nothing : work===nothing ?
+        FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(column_T)),state,column_T,column_P) :
+        FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,column_T,column_P;lower=work.lower)
     for k in axes(chi_bar,1)
         temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
         vz=Float32(FFNOInversion.los_velocity(atmosphere,k,x,y))

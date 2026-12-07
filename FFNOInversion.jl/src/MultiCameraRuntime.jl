@@ -4,83 +4,112 @@
 struct RaySamplingPlan
     shape::NTuple{3,Int}
     source_shape::NTuple{3,Int}
-    heights::Array{Float64,3}
+    heights::Array{Float64,3}   # the source heights (a reference: the cache updates them in place for every state)
     zaxis::Vector{Float64}
     shear::ShearPlan
 end
 function RaySamplingPlan(a::Atmosphere3D,zaxis::AbstractVector,view::ViewGeometry,dx::Real,dy::Real)
     z=a.z;z===nothing && throw(ArgumentError("camera views require equilibrium heights"))
-    all(<(0),diff(z;dims=1)) || throw(ArgumentError("ray heights must decrease in every column"))
+    _check_ray_heights(z)
     nz,nx,ny=size(z)
     RaySamplingPlan((length(zaxis),nx,ny),size(z),z,Float64.(zaxis),ShearPlan(zaxis,dx,dy,slant(view),1))
 end
+function _check_ray_heights(z)       # a loop: diff(z; dims=1) allocated a full array at every evaluation
+    @inbounds for j in axes(z,3),i in axes(z,2),k in 2:size(z,1)
+        z[k,i,j]<z[k-1,i,j] || throw(ArgumentError("ray heights must decrease in every column"))
+    end
+    true
+end
 @inline function _ray_bracket(plan,k,x,y)
-    column=@view(plan.heights[:,x,y]);target=plan.zaxis[k];nz=length(column)
-    # Explicit constant endpoint extension, with zero height derivative there.
-    target>=column[1] && return (1,1,0.0)
-    target<=column[end] && return (nz,nz,0.0)
-    lo=clamp(searchsortedlast(column,target;rev=true),1,nz-1);hi=lo+1
-    lo,hi,(target-column[lo])/(column[hi]-column[lo])
+    h=plan.heights;nz=size(h,1);target=plan.zaxis[k]
+    @inbounds begin
+        # Explicit constant endpoint extension, with zero height derivative there.
+        target>=h[1,x,y] && return (1,1,0.0)
+        target<=h[nz,x,y] && return (nz,nz,0.0)
+        # bisection on the decreasing column: lo is the last level at or above the target (no view, no keywords:
+        # searchsortedlast(view; rev=true) allocated on every call)
+        lo=1;hi=nz
+        while hi-lo>1
+            mid=(lo+hi)>>>1
+            if h[mid,x,y]>=target;lo=mid;else;hi=mid;end
+        end
+        lo,hi,(target-h[lo,x,y])/(h[hi,x,y]-h[lo,x,y])
+    end
 end
 @inline function _ray_neighbors(plan,k,i,j)
     nx,ny=plan.shape[2:3];sh=plan.shear;wx=sh.wx[k];wy=sh.wy[k]
     ia=mod1(i+sh.i0[k],nx);ib=mod1(ia+1,nx);ja=mod1(j+sh.j0[k],ny);jb=mod1(ja+1,ny)
     ((ia,ja,(1-wx)*(1-wy)),(ib,ja,wx*(1-wy)),(ia,jb,(1-wx)*wy),(ib,jb,wx*wy))
 end
-function _ray_field(plan,value;logarithmic=false)
-    value===nothing && return nothing
-    logarithmic && minimum(value)<=0 && throw(ArgumentError("positive ray-interpolated field contains zero or negative values"))
-    x=logarithmic ? log.(value) : value;out=zeros(eltype(value),plan.shape)
+
+# In-place kernels. A positive field is sampled in log: `x` is its log (precomputed once per state, not per point).
+"""out = ray samples of x (exp of them when `exponentiate`)."""
+function _ray_sample!(out,plan,x,exponentiate::Bool)
     Threads.@threads for j in axes(out,3)
         for i in axes(out,2),k in axes(out,1)
-            val=zero(eltype(value))
+            val=0.0
             for (xx,yy,w) in _ray_neighbors(plan,k,i,j)
                 w==0 && continue
                 lo,hi,t=_ray_bracket(plan,k,xx,yy);val+=w*((1-t)*x[lo,xx,yy]+t*x[hi,xx,yy])
             end
-            out[k,i,j]=logarithmic ? exp(val) : val
+            out[k,i,j]=exponentiate ? exp(val) : val
         end
     end
     out
 end
-function _ray_field_jvp(plan,value,dvalue,dz;logarithmic=false)
-    x=logarithmic ? log.(value) : value;xd=logarithmic ? dvalue./value : dvalue
-    out=zeros(eltype(value),plan.shape);primal=logarithmic ? _ray_field(plan,value;logarithmic=true) : nothing
+"""out = tangent of the ray samples: the field's tangent dvalue and the source heights' tangent dz. For a log field `x`
+is log(value), the tangent dvalue/value is formed per point and the result is multiplied by the ray value `primal`."""
+function _ray_sample_jvp!(out,plan,x,value,dvalue,dz,primal,logarithmic::Bool)
     Threads.@threads for j in axes(out,3)
         for i in axes(out,2),k in axes(out,1)
-            val=zero(eltype(value))
+            val=0.0
             for (xx,yy,w) in _ray_neighbors(plan,k,i,j)
                 w==0 && continue
                 lo,hi,t=_ray_bracket(plan,k,xx,yy)
+                dlo=logarithmic ? dvalue[lo,xx,yy]/value[lo,xx,yy] : dvalue[lo,xx,yy]
+                dhi=logarithmic ? dvalue[hi,xx,yy]/value[hi,xx,yy] : dvalue[hi,xx,yy]
                 slope=lo==hi ? 0.0 : (x[hi,xx,yy]-x[lo,xx,yy])/(plan.heights[hi,xx,yy]-plan.heights[lo,xx,yy])
-                val+=w*((1-t)*xd[lo,xx,yy]+t*xd[hi,xx,yy]-slope*((1-t)*dz[lo,xx,yy]+t*dz[hi,xx,yy]))
+                val+=w*((1-t)*dlo+t*dhi-slope*((1-t)*dz[lo,xx,yy]+t*dz[hi,xx,yy]))
             end
             out[k,i,j]=logarithmic ? val*primal[k,i,j] : val
         end
     end
     out
 end
-function _ray_field_vjp(plan,value,seed;logarithmic=false)
-    x=logarithmic ? log.(value) : value
-    g=logarithmic ? seed.*_ray_field(plan,value;logarithmic=true) : seed
-    xb=zeros(eltype(value),plan.source_shape);zb=zero(xb);nx,ny=plan.shape[2:3];sh=plan.shear
+"""xb += field cotangent, zb += source-height cotangent of the ray samples, for the ray cotangent `seed`."""
+function _ray_sample_vjp!(xb,zb,plan,x,value,seed,primal,logarithmic::Bool)
+    nx,ny=plan.shape[2:3];sh=plan.shear
     # Iterate source columns, reversing the periodic shear. Each thread owns
     # complete source columns, so scatter has no races and no private full cubes.
     Threads.@threads for y in 1:ny
-        for xcol in 1:nx,k in axes(g,1)
-            wx=sh.wx[k];wy=sh.wy[k];s=zero(eltype(value))
+        for xcol in 1:nx,k in axes(seed,1)
+            wx=sh.wx[k];wy=sh.wy[k];s=0.0
             for (di,dj,w) in ((0,0,(1-wx)*(1-wy)),(1,0,wx*(1-wy)),(0,1,(1-wx)*wy),(1,1,wx*wy))
-                i=mod1(xcol-sh.i0[k]-di,nx);j=mod1(y-sh.j0[k]-dj,ny);s+=w*g[k,i,j]
+                i=mod1(xcol-sh.i0[k]-di,nx);j=mod1(y-sh.j0[k]-dj,ny)
+                s+=w*(logarithmic ? seed[k,i,j]*primal[k,i,j] : seed[k,i,j])
             end
             lo,hi,t=_ray_bracket(plan,k,xcol,y)
-            xb[lo,xcol,y]+=(1-t)*s;xb[hi,xcol,y]+=t*s
+            xb[lo,xcol,y]+=(1-t)*s/(logarithmic ? value[lo,xcol,y] : 1.0)
+            xb[hi,xcol,y]+=t*s/(logarithmic ? value[hi,xcol,y] : 1.0)
             if lo!=hi
                 slope=(x[hi,xcol,y]-x[lo,xcol,y])/(plan.heights[hi,xcol,y]-plan.heights[lo,xcol,y])
                 zb[lo,xcol,y]-=(1-t)*s*slope;zb[hi,xcol,y]-=t*s*slope
             end
         end
     end
-    (logarithmic ? xb./value : xb),zb
+    xb,zb
+end
+# Allocating forms (tests and one-off use)
+function _ray_field(plan,value;logarithmic=false)
+    value===nothing && return nothing
+    logarithmic && minimum(value)<=0 && throw(ArgumentError("positive ray-interpolated field contains zero or negative values"))
+    _ray_sample!(zeros(eltype(value),plan.shape),plan,logarithmic ? log.(value) : value,logarithmic)
+end
+_ray_field_jvp(plan,value,dvalue,dz;logarithmic=false)=_ray_sample_jvp!(zeros(eltype(value),plan.shape),plan,
+    logarithmic ? log.(value) : value,value,dvalue,dz,logarithmic ? _ray_field(plan,value;logarithmic=true) : nothing,logarithmic)
+function _ray_field_vjp(plan,value,seed;logarithmic=false)
+    xb=zeros(eltype(value),plan.source_shape);zb=zero(xb)
+    _ray_sample_vjp!(xb,zb,plan,logarithmic ? log.(value) : value,value,seed,logarithmic ? _ray_field(plan,value;logarithmic=true) : nothing,logarithmic)
 end
 const _RAY_FIELDS=(:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne)
 _ray_log(name)=name in (:temperature,:pgas,:rho,:ne)
@@ -94,9 +123,41 @@ function _ray_atmosphere(a,plan,zaxis,view)
         pgas=sample(:pgas),rho=sample(:rho),ne=sample(:ne),z=repeat(reshape(zaxis,:,1,1),1,plan.shape[2],plan.shape[3]),
         magnetic_field=B,h_neutral=_ray_field(plan,a.h_neutral),h_proton=_ray_field(plan,a.h_proton))
 end
-function _ray_populations(plan,p)
-    mapone(value)=cat((_ray_field(plan,@view(value[:,:,:,l])) for l in axes(value,4))...;dims=4)
-    p isa AbstractDict ? Dict(k=>mapone(v) for (k,v) in p) : mapone(p)
+
+# populations as (species, array) pairs without building a Dict per call
+_population_pairs(p::AbstractDict)=p
+_population_pairs(p::AbstractArray)=((:_single,p),)
+
+"""Everything the views need, allocated once (on the first forward) and reused at every state: the root's gathered
+source fields, their logs and populations; each view's ray fields and populations on the root and rank-local; each
+view's synthesizer bound to them; tangent and cotangent scratch; one MPI tile buffer. `bytes` is the total, logged."""
+mutable struct MultiViewCache
+    fingerprint::Float64
+    names::Vector{Symbol}                                  # the sampled fields (B and h_* when present)
+    dnames::Vector{Symbol}                                 # those with a cotangent (all but h_*), then :z
+    source::Dict{Symbol,Array{Float64,3}}                  # root, (nz, nx, ny)
+    logsource::Dict{Symbol,Array{Float64,3}}               # root, log of the positive fields
+    sourcepop::Dict{Symbol,Array{Float64,4}}               # root, (nz, nx, ny, levels)
+    plans::Vector{RaySamplingPlan}                         # root
+    ray::Vector{Dict{Symbol,Array{Float64,3}}}             # root, per view, (nray, nx, ny)
+    raypop::Vector{Dict{Symbol,Array{Float64,4}}}         # root, per view
+    rayatmos::Vector{DistributedAtmosphere}                # rank-local, per view
+    localpop::Vector{Dict{Symbol,Array{Float64,4}}}        # rank-local, per view
+    synths::Vector{Any}                                    # per view: the base synthesizer bound to that view's populations
+    synthcache::Any
+    cube::Any                                              # one view's intrinsic spectra (rank-local)
+    dsource::Dict{Symbol,Array{Float64,3}}                 # root: gathered tangent of the source fields (and :z)
+    dsourcepop::Dict{Symbol,Array{Float64,4}}
+    dray::Dict{Symbol,Array{Float64,3}}                    # root: one view's ray tangent or ray cotangent
+    draypop::Dict{Symbol,Array{Float64,4}}
+    raytangent::Any                                        # rank-local AtmosphereCotangent on the ray grid
+    raypoptangent::Dict{Symbol,Array{Float64,4}}           # rank-local, ray grid
+    sourcebar::Dict{Symbol,Array{Float64,3}}               # root: accumulated source cotangent over the views
+    sourcepopbar::Dict{Symbol,Array{Float64,4}}
+    localbar::Dict{Symbol,Array{Float64,3}}                # rank-local, source grid: what is scattered back
+    localpopbar::Dict{Symbol,Array{Float64,4}}
+    scratch::Vector{Float64}
+    bytes::Int
 end
 
 mutable struct MultiViewSynthesizer{S,D,C} <: AbstractSynthesizer
@@ -109,8 +170,10 @@ mutable struct MultiViewSynthesizer{S,D,C} <: AbstractSynthesizer
     dx::Float64
     dy::Float64
     data_signature::String
+    cache::Union{Nothing,MultiViewCache}
 end
-MultiViewSynthesizer(args::Vararg{Any,8})=MultiViewSynthesizer(args...,"")
+MultiViewSynthesizer(args::Vararg{Any,8})=MultiViewSynthesizer(args...,"",nothing)
+MultiViewSynthesizer(args::Vararg{Any,9})=MultiViewSynthesizer(args...,nothing)
 supports_analytic_derivatives(m::MultiViewSynthesizer)=supports_analytic_derivatives(m.base)
 function _rebind_synthesizer(model::MixedIntensitySynthesizer,old,new)
     rebind(p)=p===nothing ? nothing : old isa AbstractDict ? new[only(k for k in keys(old) if old[k]===p)] : (p===old ? new : throw(ArgumentError("unknown synthesis population reference")))
@@ -125,103 +188,243 @@ _rebind_synthesizer(model::MockIntensitySynthesizer,old,new)=model
 _rebind_synthesizer(setups::AbstractVector{<:RegionSynthesisSetup},old,new)=
     [RegionSynthesisSetup(s.wavelength_air_m,s.wavelength_vacuum_m,_rebind_synthesizer(s.synthesizer,old,new)) for s in setups]
 
-function _ray_inputs(m,p,view)
-    ctx=m.context;d=m.distributed;a=gather_atmosphere(d,ctx)
-    pops=_gather_population_dict(_population_dict(p),d,ctx;tag=1600)
-    plan=isroot(ctx) ? RaySamplingPlan(a,m.zaxis,view,m.dx,m.dy) : nothing
-    ra=isroot(ctx) ? _ray_atmosphere(a,plan,m.zaxis,view) : nothing
-    rd=distribute_atmosphere(Float64,ra,ctx)
-    rp=isroot(ctx) ? Dict(k=>_ray_populations(plan,v) for (k,v) in pops) : nothing
-    localp=Dict(k=>zeros(Float64,length(m.zaxis),size(rd.local_atmosphere.temperature,2),size(rd.local_atmosphere.temperature,3),size(v,4)) for (k,v) in _population_dict(p))
-    _scatter_population_dict!(localp,rp,rd,ctx;tag=1620)
-    lp=p isa AbstractDict ? localp : localp[:_single]
-    (source=a,source_pop=pops,plan=plan,distributed=rd,populations=lp,root_ray=ra)
-end
-function synthesize!(cube::SpectralCube,m::MultiViewSynthesizer,redistribution,a,p,cache=nothing)
+_ray_local_pop(local_pop,p)=p isa AbstractDict ? local_pop : local_pop[:_single]
+
+function _multi_view_cache(m::MultiViewSynthesizer,a,p)
+    ctx=m.context;d=m.distributed;root=isroot(ctx);g=d.global_grid;nv=length(m.views)
+    nz=nlevels(g);nx=length(g.x);ny=length(g.y);nr=length(m.zaxis)
+    a.z===nothing && throw(ArgumentError("camera views require equilibrium heights"))
+    names=Symbol[n for n in (_RAY_FIELDS...,:Bx,:By,:Bz,:h_neutral,:h_proton) if _has_ray_field(a,n)]
+    rootarray(shape...)=root ? zeros(shape...) : zeros(ntuple(_->0,length(shape))...)
+    levels=Dict(k=>size(v,4) for (k,v) in _population_pairs(p))
+    source=Dict(n=>rootarray(nz,nx,ny) for n in (names...,:z));logsource=Dict(n=>rootarray(nz,nx,ny) for n in names if _ray_log(n))
+    sourcepop=Dict(k=>rootarray(nz,nx,ny,L) for (k,L) in levels)
+    plans=root ? [RaySamplingPlan((nr,nx,ny),(nz,nx,ny),source[:z],m.zaxis,ShearPlan(m.zaxis,m.dx,m.dy,slant(v),1)) for v in m.views] : RaySamplingPlan[]
+    ray=[Dict(n=>rootarray(nr,nx,ny) for n in names) for _ in 1:nv];raypop=[Dict(k=>rootarray(nr,nx,ny,L) for (k,L) in levels) for _ in 1:nv]
+    tile=d.tile;lx=length(tile.xrange);ly=length(tile.yrange)
+    rayatmos=DistributedAtmosphere[];localpop=Dict{Symbol,Array{Float64,4}}[];synths=Any[]
+    for v in m.views
+        grid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x,g.y,footprint_view(v))
+        localgrid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x[tile.xrange],g.y[tile.yrange],footprint_view(v))
+        # overwritten by every forward; positive fields start at 1 (the constructor checks them)
+        field()=zeros(nr,lx,ly);opt(n)=n in names ? (_ray_log(n) ? ones(nr,lx,ly) : field()) : nothing
+        B=:Bx in names ? MagneticField3D(field(),field(),field()) : nothing
+        atmos=Atmosphere3D(localgrid,ones(nr,lx,ly),field(),field(),field(),field();pgas=opt(:pgas),rho=opt(:rho),ne=opt(:ne),
+            z=repeat(reshape(m.zaxis,:,1,1),1,lx,ly),magnetic_field=B,h_neutral=opt(:h_neutral),h_proton=opt(:h_proton))
+        push!(rayatmos,DistributedAtmosphere(atmos,grid,tile))
+        pops=Dict(k=>zeros(nr,lx,ly,L) for (k,L) in levels);push!(localpop,pops)
+        push!(synths,_rebind_synthesizer(m.base,p,_ray_local_pop(pops,p)))
+    end
     n=length(m.wavelength)
-    for (i,v) in enumerate(m.views)
-        ray=_ray_inputs(m,p,v);model=_rebind_synthesizer(m.base,p,ray.populations)
-        dest=SpectralCube(zeros(eltype(cube.data),n,1,size(cube.data,3),size(cube.data,4)),m.wavelength,cube.stokes)
-        synthesize!(dest,model,redistribution,ray.distributed.local_atmosphere,ray.populations,
-            ThreadedSynthesisCache(eltype(cube.data),length(m.zaxis),n))
-        cube.data[(i-1)*n+1:i*n,:,:,:].=dest.data
+    cube=SpectralCube(zeros(n,1,lx,ly),m.wavelength,StokesSet(:I))
+    synthcache=ThreadedSynthesisCache(Float64,nr,n)
+    raytangent=AtmosphereCotangent(first(rayatmos).local_atmosphere)
+    tilemax=maximum(prod(length.((t.xrange,t.yrange))) for t in (tile_for_rank(nx,ny,r,ctx.size;grid=tile.process_grid) for r in 0:ctx.size-1))
+    scratch=zeros(max(nz,nr)*tilemax*maximum(values(levels);init=1))
+    dnames=Symbol[filter(n->!(n in (:h_neutral,:h_proton)),names);:z]
+    cache=MultiViewCache(NaN,names,dnames,source,logsource,sourcepop,plans,ray,raypop,rayatmos,localpop,synths,synthcache,cube,
+        Dict(n=>rootarray(nz,nx,ny) for n in dnames),Dict(k=>rootarray(nz,nx,ny,L) for (k,L) in levels),
+        Dict(n=>rootarray(nr,nx,ny) for n in dnames if n!==:z),Dict(k=>rootarray(nr,nx,ny,L) for (k,L) in levels),
+        raytangent,Dict(k=>zeros(nr,lx,ly,L) for (k,L) in levels),
+        Dict(n=>rootarray(nz,nx,ny) for n in dnames),Dict(k=>rootarray(nz,nx,ny,L) for (k,L) in levels),
+        Dict(n=>zeros(nz,lx,ly) for n in dnames),Dict(k=>zeros(nz,lx,ly,L) for (k,L) in levels),scratch,0)
+    rootbytes=_cache_bytes(source,logsource,sourcepop,ray,raypop,cache.dsource,cache.dsourcepop,cache.dray,cache.draypop,
+        cache.sourcebar,cache.sourcepopbar)
+    localbytes=_cache_bytes([[getfield(r.local_atmosphere,f) for f in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:h_neutral,:h_proton)]
+        for r in rayatmos],localpop,cube.data,cache.raypoptangent,cache.localbar,cache.localpopbar,scratch)+
+        _cache_bytes([getfield(raytangent,f) for f in fieldnames(typeof(raytangent)) if getfield(raytangent,f) isa AbstractArray])+
+        sum(Base.summarysize(w) for w in synthcache.workspaces;init=0)
+    cache.bytes=rootbytes+localbytes
+    peak=mpi_broadcast(root ? rootbytes : 0,ctx)
+    _log_line(ctx,"CAMERA multi-view buffers (allocated once): $(nv) views, source $(nz)×$(nx)×$(ny), rays $(nr) levels, "*
+        "$(length(names)) fields, $(sum(values(levels);init=0)) population levels; root $(round(peak/2^20;digits=1)) MiB, "*
+        "rank 0 local $(round(localbytes/2^20;digits=1)) MiB")
+    cache
+end
+_cache_bytes(x::AbstractArray{<:Number})=sizeof(x)
+_cache_bytes(::Nothing)=0
+_cache_bytes(x::AbstractDict)=sum(_cache_bytes,values(x);init=0)
+_cache_bytes(x::AbstractArray)=sum(_cache_bytes,x;init=0)     # arrays of arrays or dicts
+_cache_bytes(x::Tuple)=sum(_cache_bytes,x;init=0)
+_cache_bytes(x,y,rest...)=_cache_bytes((x,y,rest...))
+_has_ray_field(a,n)=n in (:Bx,:By,:Bz) ? a.magnetic_field!==nothing : getfield(a,n)!==nothing
+_local_field(a,n)=n in (:Bx,:By,:Bz) ? getfield(a.magnetic_field,n) : getfield(a,n)
+_bar_field(bar,n)=n in (:Bx,:By,:Bz) ? getfield(bar.magnetic_field,n) : getfield(bar,n)
+
+"""A cheap, collective identity of the state the rays were built from (heights, fields, populations)."""
+function _ray_fingerprint(m,a,p)
+    f=0.0
+    for (i,n) in enumerate((:temperature,:vx,:vy,:vz,:vturb,:z))
+        v=getfield(a,n);v===nothing || (f+=i*sum(v))
+    end
+    for (k,v) in _population_pairs(p);f+=sum(v);end
+    m.context.enabled ? MPI.Allreduce(f,+,m.context.comm) : f
+end
+
+"""Sample every view's rays from the current state into the cache (collective). Allocation-free after the first call."""
+function _update_rays!(m::MultiViewSynthesizer,a,p)
+    m.cache===nothing && (m.cache=_multi_view_cache(m,a,p))
+    c=m.cache;ctx=m.context;tile=m.distributed.tile;root=isroot(ctx)
+    for (i,n) in enumerate((c.names...,:z))
+        gather_field!(c.source[n],_local_field(a,n),tile,ctx,c.scratch;tag=1600+i)
+    end
+    for (k,v) in _population_pairs(p),l in axes(v,4)
+        gather_field!(root ? @view(c.sourcepop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=1640+l)   # non-root: unused
+    end
+    if root
+        _check_ray_heights(c.source[:z])
+        for n in keys(c.logsource)
+            src=c.source[n];minimum(src)>0 || throw(ArgumentError("positive ray-interpolated field $n contains zero or negative values"))
+            c.logsource[n].=log.(src)
+        end
+    end
+    for (vi,v) in enumerate(m.views)
+        if root
+            plan=c.plans[vi]
+            for n in c.names
+                log=haskey(c.logsource,n);_ray_sample!(c.ray[vi][n],plan,log ? c.logsource[n] : c.source[n],log)
+            end
+            for (k,P) in c.sourcepop,l in axes(P,4);_ray_sample!(@view(c.raypop[vi][k][:,:,:,l]),plan,@view(P[:,:,:,l]),false);end
+        end
+        ra=c.rayatmos[vi].local_atmosphere
+        for (i,n) in enumerate(c.names)
+            distribute_field!(_local_field(ra,n),root ? c.ray[vi][n] : nothing,tile,ctx,c.scratch;tag=1660+i)
+        end
+        for (k,P) in c.localpop[vi],l in axes(P,4)
+            distribute_field!(@view(P[:,:,:,l]),root ? @view(c.raypop[vi][k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1690+l)
+        end
+    end
+    c.fingerprint=_ray_fingerprint(m,a,p)
+    c
+end
+function _rays_at!(m,a,p)
+    c=m.cache
+    (c===nothing || c.fingerprint!=_ray_fingerprint(m,a,p)) && return _update_rays!(m,a,p)
+    c
+end
+
+function synthesize!(cube::SpectralCube,m::MultiViewSynthesizer,redistribution,a,p,cache=nothing)
+    c=_update_rays!(m,a,p);n=length(m.wavelength)
+    for vi in eachindex(m.views)
+        fill!(c.cube.data,0)
+        synthesize!(c.cube,c.synths[vi],redistribution,c.rayatmos[vi].local_atmosphere,_ray_local_pop(c.localpop[vi],p),c.synthcache)
+        @views cube.data[(vi-1)*n+1:vi*n,:,:,:].=c.cube.data
     end
     cube
 end
 
-function _gather_ray_bar(d,bar,ctx;tag=1700)
-    shape=size(d.local_atmosphere.temperature);globalshape=(shape[1],length(d.global_grid.x),length(d.global_grid.y))
-    result=Dict{Symbol,Any}()
-    for (i,n) in enumerate(_ray_names(bar))
-        result[n]=gather_field(_field(_ray_source(bar,n),d.tile,globalshape),ctx;tag=tag+i)
-    end
-    result
-end
-function _scatter_ray_bar!(out,fields,d,ctx;tag=1750)
-    shape=(nlevels(d.global_grid),length(d.global_grid.x),length(d.global_grid.y))
-    for (i,n) in enumerate(_ray_names(out))
-        value=distribute_field(Float64,isroot(ctx) ? fields[n] : nothing,shape,ctx;tag=tag+i).values
-        _ray_source(out,n).+=value
-    end
-    out
-end
 function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
-    ctx=m.context;n=length(m.wavelength)
-    globald=_gather_ray_bar(m.distributed,d,ctx)
-    globalpd=_gather_population_dict(_population_dict(pd),m.distributed,ctx;tag=1800)
-    for (i,v) in enumerate(m.views)
-        ray=_ray_inputs(m,p,v);rd=ray.distributed;rootd=isroot(ctx) ? Dict{Symbol,Any}() : nothing
-        if isroot(ctx)
-            for name in filter(!=(:z),_ray_names(ray.source))
-                rootd[name]=_ray_field_jvp(ray.plan,_ray_source(ray.source,name),globald[name],globald[:z];logarithmic=_ray_log(name))
+    c=_rays_at!(m,a,p);ctx=m.context;tile=m.distributed.tile;root=isroot(ctx);n=length(m.wavelength)
+    for (i,name) in enumerate(c.dnames)
+        gather_field!(c.dsource[name],_bar_field(d,name),tile,ctx,c.scratch;tag=1700+i)
+    end
+    for (k,v) in _population_pairs(pd),l in axes(v,4)
+        gather_field!(root ? @view(c.dsourcepop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=1740+l)
+    end
+    rt=c.raytangent;rpt=c.raypoptangent
+    for vi in eachindex(m.views)
+        if root
+            plan=c.plans[vi]
+            for name in c.dnames
+                name===:z && continue
+                log=haskey(c.logsource,name)
+                _ray_sample_jvp!(c.dray[name],plan,log ? c.logsource[name] : c.source[name],c.source[name],c.dsource[name],
+                    c.dsource[:z],c.ray[vi][name],log)
             end
-            rootd[:z]=zeros(ray.plan.shape) # the ray height mesh is fixed, not differentiated
+            for (k,P) in c.sourcepop,l in axes(P,4)
+                _ray_sample_jvp!(@view(c.draypop[k][:,:,:,l]),plan,@view(P[:,:,:,l]),@view(P[:,:,:,l]),
+                    @view(c.dsourcepop[k][:,:,:,l]),c.dsource[:z],nothing,false)
+            end
         end
-        tangent=AtmosphereCotangent(rd.local_atmosphere);_scatter_ray_bar!(tangent,rootd,rd,ctx)
-        rootpd=isroot(ctx) ? Dict(k=>cat((_ray_field_jvp(ray.plan,@view(ray.source_pop[k][:,:,:,l]),@view(globalpd[k][:,:,:,l]),globald[:z]) for l in axes(value,4))...;dims=4) for (k,value) in globalpd) : nothing
-        localpd=_population_bar(ray.populations);_scatter_population_dict!(_population_dict(localpd),rootpd,rd,ctx;tag=1820)
-        model=_rebind_synthesizer(m.base,p,ray.populations)
-        synthesis_jvp!(@view(output[(i-1)*n+1:i*n,:,:,:]),model,rd.local_atmosphere,ray.populations,tangent,localpd,m.wavelength)
+        _zero_cotangent!(rt)                        # the ray mesh is fixed: the ray tangent has no height component
+        for (i,name) in enumerate(c.dnames)
+            name===:z && continue
+            distribute_field!(_bar_field(rt,name),root ? c.dray[name] : nothing,tile,ctx,c.scratch;tag=1760+i)
+        end
+        for (k,P) in rpt,l in axes(P,4)
+            distribute_field!(@view(P[:,:,:,l]),root ? @view(c.draypop[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1790+l)
+        end
+        synthesis_jvp!(@view(output[(vi-1)*n+1:vi*n,:,:,:]),c.synths[vi],c.rayatmos[vi].local_atmosphere,
+            _ray_local_pop(c.localpop[vi],p),rt,_ray_local_pop(rpt,pd),m.wavelength)
     end
     output
 end
+
 function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistribution,a,p,intrinsic,seed,cache=nothing)
-    ctx=m.context;n=length(m.wavelength);pb=_population_bar(p)
-    for (i,v) in enumerate(m.views)
-        ray=_ray_inputs(m,p,v);rd=ray.distributed;rb=AtmosphereCotangent(rd.local_atmosphere)
-        model=_rebind_synthesizer(m.base,p,ray.populations)
-        cube=SpectralCube(copy(intrinsic.data[(i-1)*n+1:i*n,:,:,:]),m.wavelength,intrinsic.stokes)
-        rpb=synthesis_vjp!(rb,model,redistribution,rd.local_atmosphere,ray.populations,cube,@view(seed[(i-1)*n+1:i*n,:,:,:]))
-        globalbar=_gather_ray_bar(rd,rb,ctx);globalpb=_gather_population_dict(_population_dict(rpb),rd,ctx;tag=1840)
-        sourcebar=isroot(ctx) ? Dict(n=>zeros(size(ray.source.temperature)) for n in _ray_names(ray.source)) : nothing
-        sourcepb=isroot(ctx) ? Dict(k=>zeros(size(value)) for (k,value) in ray.source_pop) : nothing
-        if isroot(ctx)
-            for name in filter(!=(:z),_ray_names(ray.source))
-                xb,zb=_ray_field_vjp(ray.plan,_ray_source(ray.source,name),globalbar[name];logarithmic=_ray_log(name))
-                sourcebar[name].+=xb;sourcebar[:z].+=zb
+    c=_rays_at!(m,a,p);ctx=m.context;tile=m.distributed.tile;root=isroot(ctx);n=length(m.wavelength)
+    if root
+        foreach(v->fill!(v,0),values(c.sourcebar));foreach(v->fill!(v,0),values(c.sourcepopbar))
+    end
+    for vi in eachindex(m.views)
+        rb=c.raytangent;_zero_cotangent!(rb)
+        @views c.cube.data.=intrinsic.data[(vi-1)*n+1:vi*n,:,:,:]
+        rpb=synthesis_vjp!(rb,c.synths[vi],redistribution,c.rayatmos[vi].local_atmosphere,_ray_local_pop(c.localpop[vi],p),
+            c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]))
+        for (i,name) in enumerate(c.dnames)
+            name===:z && continue
+            gather_field!(c.dray[name],_bar_field(rb,name),tile,ctx,c.scratch;tag=1840+i)
+        end
+        for (k,v) in _population_pairs(rpb),l in axes(v,4)
+            gather_field!(root ? @view(c.draypop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=1880+l)
+        end
+        if root
+            plan=c.plans[vi]
+            for name in c.dnames
+                name===:z && continue
+                log=haskey(c.logsource,name)
+                _ray_sample_vjp!(c.sourcebar[name],c.sourcebar[:z],plan,log ? c.logsource[name] : c.source[name],
+                    c.source[name],c.dray[name],c.ray[vi][name],log)
             end
-            for (k,value) in globalpb,l in axes(value,4)
-                xb,zb=_ray_field_vjp(ray.plan,@view(ray.source_pop[k][:,:,:,l]),@view(value[:,:,:,l]))
-                sourcepb[k][:,:,:,l].+=xb;sourcebar[:z].+=zb
+            for (k,P) in c.sourcepop,l in axes(P,4)
+                _ray_sample_vjp!(@view(c.sourcepopbar[k][:,:,:,l]),c.sourcebar[:z],plan,@view(P[:,:,:,l]),@view(P[:,:,:,l]),
+                    @view(c.draypop[k][:,:,:,l]),nothing,false)
             end
         end
-        _scatter_ray_bar!(bar,sourcebar,m.distributed,ctx)
-        localpb=_population_bar(p);_scatter_population_dict!(_population_dict(localpb),sourcepb,m.distributed,ctx;tag=1860)
-        for (k,value) in _population_dict(localpb);_population_dict(pb)[k].+=value;end
     end
-    pb # one combined population VJP is called by the existing outer pullback
+    for (i,name) in enumerate(c.dnames)
+        distribute_field!(c.localbar[name],root ? c.sourcebar[name] : nothing,tile,ctx,c.scratch;tag=1900+i)
+        _bar_field(bar,name).+=c.localbar[name]
+    end
+    pb=_population_bar(p)    # one combined population VJP is called by the existing outer pullback
+    for (k,P) in c.localpopbar,l in axes(P,4)
+        distribute_field!(@view(P[:,:,:,l]),root ? @view(c.sourcepopbar[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1940+l)
+    end
+    for (k,v) in _population_pairs(pb);v.+=c.localpopbar[k];end
+    pb
+end
+function _zero_cotangent!(b::AtmosphereCotangent)
+    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500);fill!(getfield(b,name),0);end
+    b.magnetic_field===nothing || foreach(n->fill!(getfield(b.magnetic_field,n),0),(:Bx,:By,:Bz))
+    b
 end
 
+function _camera_work!(model::CameraObservation,distributed,context)
+    w=model.work;isempty(w.scratch) || return w
+    root=isroot(context);tile=distributed.tile;nx,ny=model.input_shape[3:4]
+    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    global4(shape)=root ? zeros(shape) : zeros(0,0,0,0)
+    w.gathered=global4(model.input_shape);w.inputbar=global4(model.input_shape)
+    w.packed=global4(model.packed_shape);w.packedbar=global4(model.packed_shape)
+    w.scratch=zeros(max(model.input_shape[1],model.packed_shape[1])*tilemax)
+    datasetbytes=sum(sum(sizeof(getfield(d.work,f)) for f in fieldnames(CameraDatasetWork))+sizeof(d.camera.weights.nzval)+
+        sizeof(d.camera.weights.rowval) for d in model.datasets;init=0)
+    bytes=sizeof(w.gathered)+sizeof(w.inputbar)+sizeof(w.packed)+sizeof(w.packedbar)+sizeof(w.scratch)+datasetbytes
+    _log_line(context,"CAMERA operator buffers (allocated once): $(length(model.datasets)) datasets, intrinsic $(model.input_shape), "*
+        "packed $(model.packed_shape); root $(round(bytes/2^20;digits=1)) MiB")
+    w
+end
 function _distributed_observation!(output,intrinsic,model::CameraObservation,distributed,context)
-    full=gather_spectrum(intrinsic,distributed,context)
-    result=isroot(context) ? _camera_forward(model,full.data) : nothing
-    output.data.=distribute_field(eltype(output.data),result,model.packed_shape,context;tag=1901).values
+    w=_camera_work!(model,distributed,context);root=isroot(context);tile=distributed.tile
+    gather_field!(root ? w.gathered : intrinsic.data,intrinsic.data,tile,context,w.scratch;tag=1901)
+    root && _camera_forward!(w.packed,model,w.gathered)
+    distribute_field!(output.data,root ? w.packed : nothing,tile,context,w.scratch;tag=1902)
     output
 end
 function observation_vjp!(intrinsic_bar,output_bar,model::CameraObservation,intrinsic,distributed,context)
-    seed=gather_field(_field(output_bar,distributed.tile,model.packed_shape),context;tag=1902)
-    full=isroot(context) ? _camera_transpose(model,seed) : nothing
-    intrinsic_bar.=distribute_field(eltype(intrinsic_bar),full,model.input_shape,context;tag=1903).values
+    w=_camera_work!(model,distributed,context);root=isroot(context);tile=distributed.tile
+    gather_field!(root ? w.packedbar : output_bar,output_bar,tile,context,w.scratch;tag=1903)
+    root && _camera_transpose!(w.inputbar,model,w.packedbar)
+    distribute_field!(intrinsic_bar,root ? w.inputbar : nothing,tile,context,w.scratch;tag=1904)
     intrinsic_bar
 end
 
@@ -419,7 +622,12 @@ end
 
 function _camera_checkpoint_signature(model)
     io=IOBuffer();m=model.synthesizer
-    serialize(io,(version=1,views=m.views,z=m.zaxis,wavelength=m.wavelength,observation=model.observation,data=m.data_signature))
+    # the operator's definition only: its work buffers change at every evaluation
+    o=model.observation
+    datasets=[(d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.output_shape,d.kernel,d.integration,
+        d.measured_m,d.scale,d.halo) for d in o.datasets]
+    serialize(io,(version=1,views=m.views,z=m.zaxis,wavelength=m.wavelength,
+        observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=m.data_signature))
     bytes2hex(sha256(take!(io)))
 end
 

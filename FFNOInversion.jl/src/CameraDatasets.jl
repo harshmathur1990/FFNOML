@@ -73,16 +73,20 @@ function camera_psf(raw,pixel_m)
     kernel./sum(kernel)
 end
 
-# Nonperiodic, edge-normalised convolution. Transpose scatters the identical weights.
-function _sky_psf(input,kernel;transpose=false)
-    size(kernel)==(1,1) && return copy(input)
-    out=zeros(eltype(input),size(input));rx,ry=(size(kernel).-1).÷2;nx,ny=size(input)[3:4]
+"""The edge normalisation of the nonperiodic PSF on an nx × ny sky grid: the kernel weight inside the grid."""
+function _psf_norm(kernel,nx,ny)
+    rx,ry=(size(kernel).-1).÷2
+    [sum(kernel[u+rx+1,v+ry+1] for u in -rx:rx,v in -ry:ry if 1<=i+u<=nx && 1<=j+v<=ny) for i in 1:nx,j in 1:ny]
+end
+# Nonperiodic, edge-normalised convolution, in place. The transpose scatters the identical weights.
+function _sky_psf!(out,input,kernel,norm;transpose=false)
+    if size(kernel)==(1,1);copyto!(out,input);return out;end
+    fill!(out,0);rx,ry=(size(kernel).-1).÷2;nx,ny=size(input)[3:4]
     Threads.@threads for l in axes(input,1)
-        for s in axes(input,2),j in 1:ny,i in 1:nx
-            norm=sum(kernel[u+rx+1,v+ry+1] for u in -rx:rx,v in -ry:ry if 1<=i+u<=nx && 1<=j+v<=ny)
+        @inbounds for s in axes(input,2),j in 1:ny,i in 1:nx
             for v in -ry:ry,u in -rx:rx
                 1<=i+u<=nx && 1<=j+v<=ny || continue
-                w=kernel[u+rx+1,v+ry+1]/norm
+                w=kernel[u+rx+1,v+ry+1]/norm[i,j]
                 if transpose;out[l,s,i+u,j+v]+=w*input[l,s,i,j]
                 else;out[l,s,i,j]+=w*input[l,s,i+u,j+v];end
             end
@@ -90,7 +94,18 @@ function _sky_psf(input,kernel;transpose=false)
     end
     out
 end
+_sky_psf(input,kernel;transpose=false)=_sky_psf!(zeros(eltype(input),size(input)),input,kernel,
+    _psf_norm(kernel,size(input,3),size(input,4));transpose)
 
+"""A dataset's work arrays and PSF normalisation, allocated once with the dataset."""
+struct CameraDatasetWork
+    source::Array{Float64,4}      # the selected intrinsic wavelengths, scaled (nλ, 1, nx, ny)
+    spectral::Array{Float64,4}    # after the spectral response (measured, 1, nx, ny)
+    sky::Array{Float64,4}         # on the (fine) sky grid
+    psf::Array{Float64,4}
+    image::Array{Float64,4}       # the dataset's detector image
+    norm::Matrix{Float64}         # PSF edge normalisation on the sky grid
+end
 struct CameraDataset
     name::String
     view_index::Int
@@ -102,29 +117,49 @@ struct CameraDataset
     measured_m::Vector{Float64}
     scale::Vector{Float64}
     halo::Tuple{Int,Int}
+    work::CameraDatasetWork
 end
 CameraDataset(args::Vararg{Any,9})=CameraDataset(args...,(0,0))
+function CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo::Tuple{Int,Int})
+    nx,ny=camera.input_shape;sx,sy=camera.output_shape;m=size(response,1);k=integration
+    shape=(m,1,(sx-2halo[1])÷k,(sy-2halo[2])÷k)
+    work=CameraDatasetWork(zeros(length(wavelength_indices),1,nx,ny),zeros(m,1,nx,ny),zeros(m,1,sx,sy),zeros(m,1,sx,sy),
+        zeros(shape),_psf_norm(kernel,sx,sy))
+    CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo,work)
+end
 _dataset_shape(d::CameraDataset)=(length(d.measured_m),1,(d.camera.output_shape[1]-2d.halo[1])÷d.integration,(d.camera.output_shape[2]-2d.halo[2])÷d.integration)
-function _dataset_forward(d,input)
-    source=input[d.wavelength_indices,:,:,:].*reshape(d.scale,:,1,1,1)
-    spectral=reshape(d.response*reshape(source,size(source,1),:),size(d.response,1),size(source)[2:4]...)
-    sky=_sky_psf(camera_apply(d.camera,spectral),d.kernel);k=d.integration
-    k==1 && d.halo==(0,0) && return sky
-    out=zeros(eltype(sky),_dataset_shape(d))
-    for j in axes(out,4),i in axes(out,3),s in axes(out,2),l in axes(out,1)
-        out[l,s,i,j]=sum(@view(sky[l,s,d.halo[1]+(i-1)*k+1:d.halo[1]+i*k,d.halo[2]+(j-1)*k+1:d.halo[2]+j*k]))/k^2
+"""The dataset's detector image of the intrinsic cube `input`, into `d.work.image` (returned)."""
+function _dataset_forward!(d,input)
+    w=d.work;k=d.integration
+    @inbounds for j in axes(w.source,4),i in axes(w.source,3),(q,index) in enumerate(d.wavelength_indices)
+        w.source[q,1,i,j]=input[index,1,i,j]*d.scale[q]
+    end
+    mul!(reshape(w.spectral,size(d.response,1),:),d.response,reshape(w.source,size(w.source,1),:))
+    camera_apply!(w.sky,d.camera,w.spectral);_sky_psf!(w.psf,w.sky,d.kernel,w.norm)
+    out=w.image
+    @inbounds for j in axes(out,4),i in axes(out,3),s in axes(out,2),l in axes(out,1)
+        acc=0.0
+        for b in d.halo[2]+(j-1)*k+1:d.halo[2]+j*k,a in d.halo[1]+(i-1)*k+1:d.halo[1]+i*k;acc+=w.psf[l,s,a,b];end
+        out[l,s,i,j]=acc/k^2
     end
     out
 end
-function _dataset_adjoint(d,seed,input_shape)
-    k=d.integration;sky=zeros(eltype(seed),size(seed,1),size(seed,2),d.camera.output_shape...)
-    for j in axes(seed,4),i in axes(seed,3)
-        sky[:,:,d.halo[1]+(i-1)*k+1:d.halo[1]+i*k,d.halo[2]+(j-1)*k+1:d.halo[2]+j*k].=seed[:,:,i:i,j:j]./k^2
+"""out += the transpose of the dataset's operator applied to its detector cotangent `seed`."""
+function _dataset_adjoint!(out,d,seed)
+    w=d.work;k=d.integration;fill!(w.psf,0)
+    @inbounds for j in axes(seed,4),i in axes(seed,3),s in axes(seed,2),l in axes(seed,1)
+        v=seed[l,s,i,j]/k^2
+        for b in d.halo[2]+(j-1)*k+1:d.halo[2]+j*k,a in d.halo[1]+(i-1)*k+1:d.halo[1]+i*k;w.psf[l,s,a,b]=v;end
     end
-    footprint=camera_adjoint(d.camera,_sky_psf(sky,d.kernel;transpose=true))
-    spectral=reshape(transpose(d.response)*reshape(footprint,size(footprint,1),:),length(d.wavelength_indices),size(footprint)[2:4]...)
-    out=zeros(eltype(seed),input_shape);out[d.wavelength_indices,:,:,:].=spectral.*reshape(d.scale,:,1,1,1);out
+    _sky_psf!(w.sky,w.psf,d.kernel,w.norm;transpose=true);camera_adjoint!(w.spectral,d.camera,w.sky)
+    mul!(reshape(w.source,size(w.source,1),:),transpose(d.response),reshape(w.spectral,size(d.response,1),:))
+    @inbounds for j in axes(w.source,4),i in axes(w.source,3),(q,index) in enumerate(d.wavelength_indices)
+        out[index,1,i,j]+=w.source[q,1,i,j]*d.scale[q]
+    end
+    out
 end
+_dataset_forward(d,input)=copy(_dataset_forward!(d,input))
+_dataset_adjoint(d,seed,input_shape)=_dataset_adjoint!(zeros(eltype(seed),input_shape),d,seed)
 
 """Camera residuals packed into a padded cube on the MPI atmosphere tiling.
 
@@ -133,34 +168,50 @@ an instrument image or a wavelength coordinate. Output files unpack datasets.
 """
 function _detector_coverage(d::CameraDataset)
     raw=reshape(d.camera.coverage,1,1,d.camera.output_shape...)
-    fine=_sky_psf(raw,d.kernel);k=d.integration;shape=_dataset_shape(d)
+    fine=_sky_psf!(zeros(size(raw)),raw,d.kernel,d.work.norm);k=d.integration;shape=_dataset_shape(d)
     [sum(@view(fine[1,1,d.halo[1]+(i-1)*k+1:d.halo[1]+i*k,d.halo[2]+(j-1)*k+1:d.halo[2]+j*k]))/k^2
         for i in 1:shape[3],j in 1:shape[4]]
 end
 
+"""The root's gathered intrinsic cube, packed output and their cotangents, and one MPI tile buffer: allocated on the
+first evaluation (on the root only for the global arrays) and reused."""
+mutable struct CameraObservationWork
+    gathered::Array{Float64,4}
+    packed::Array{Float64,4}
+    inputbar::Array{Float64,4}
+    packedbar::Array{Float64,4}
+    scratch::Vector{Float64}
+end
 struct CameraObservation <: AbstractObservationModel
     datasets::Vector{CameraDataset}
     ranges::Vector{UnitRange{Int}}
     packed_shape::NTuple{4,Int}
     input_shape::NTuple{4,Int}
+    work::CameraObservationWork
 end
 function CameraObservation(datasets,input_shape)
     offset=0;ranges=UnitRange{Int}[]
     for d in datasets
         n=prod(_dataset_shape(d));push!(ranges,offset+1:offset+n);offset+=n
     end
-    nx,ny=input_shape[3:4];CameraObservation(datasets,ranges,(cld(offset,nx*ny),1,nx,ny),input_shape)
+    nx,ny=input_shape[3:4];empty4()=zeros(0,0,0,0)
+    CameraObservation(datasets,ranges,(cld(offset,nx*ny),1,nx,ny),input_shape,
+        CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]))
 end
-function _camera_forward(model::CameraObservation,input)
-    out=zeros(eltype(input),model.packed_shape)
-    for (d,r) in zip(model.datasets,model.ranges);out[r].=vec(_dataset_forward(d,input));end
+function _camera_forward!(out,model::CameraObservation,input)
+    fill!(out,0)
+    for (d,r) in zip(model.datasets,model.ranges);copyto!(out,first(r),_dataset_forward!(d,input),1,length(r));end
     out
 end
-function _camera_transpose(model::CameraObservation,seed)
-    out=zeros(eltype(seed),model.input_shape)
-    for (d,r) in zip(model.datasets,model.ranges);out.+=_dataset_adjoint(d,reshape(seed[r],_dataset_shape(d)),model.input_shape);end
+function _camera_transpose!(out,model::CameraObservation,seed)
+    fill!(out,0)
+    for (d,r) in zip(model.datasets,model.ranges)
+        _dataset_adjoint!(out,d,reshape(view(seed,r),_dataset_shape(d)))
+    end
     out
 end
+_camera_forward(model::CameraObservation,input)=_camera_forward!(zeros(eltype(input),model.packed_shape),model,input)
+_camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype(seed),model.input_shape),model,seed)
 
 struct MultiCameraConfig
     line_names::Vector{String}

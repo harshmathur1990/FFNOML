@@ -25,7 +25,7 @@ YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 
 [sources]
 HSEMHS = {rev = "5da460408012decf6d375a85d0b3053d175f1daf", subdir = "HSEMHS", url = "https://github.com/harshmathur1990/1DHSE3dMHS.git"}
-WittBifrostEOS = {rev = "7206ad5a8022b9c401eab3767e4acf240993653e", url = "https://github.com/harshmathur1990/WittBifrostEOS.git"}
+WittBifrostEOS = {rev = "568577a94f8ffc4469d6beb0c4f728948c2c72ca", url = "https://github.com/harshmathur1990/WittBifrostEOS.git"}
 Muspel = {rev = "01ec68da389be75c9ce31494a910095d3590499a", url = "https://github.com/harshmathur1990/Muspel.jl.git"}
 
 [extensions]

@@ -1,5 +1,10 @@
 using Test, FFNOInversion, LinearAlgebra, Libdl
 import WittBifrostEOS
+# measured inside functions, after a warm-up call: neither globals nor compilation count
+_kurucz_vjp_bytes(bar,cb,eb,model,wave,a)=(FFNOInversion._analytic_wittmann_vjp!(bar,cb,eb,model,wave,a,1,1);
+    @allocated FFNOInversion._analytic_wittmann_vjp!(bar,cb,eb,model,wave,a,1,1))
+_kurucz_jvp_bytes(j,k,model,wave,a,d)=(FFNOInversion._analytic_wittmann_jvp!(j,k,model,wave,a,d,1,1);
+    @allocated FFNOInversion._analytic_wittmann_jvp!(j,k,model,wave,a,d,1,1))
 @testset "Production Wittmann/Kurucz analytic opacity products" begin
     F=FFNOInversion
     mktempdir() do dir
@@ -16,7 +21,7 @@ import WittBifrostEOS
         thermodynamics!(a.rho,a.ne,eos,a.temperature,a.pgas)
         d=F.AtmosphereCotangent(a)
         d.temperature.=100;d.pgas.=a.pgas.*.1;d.ne.=a.ne.*.1;d.vturb.=200;d.vx.=300;d.vy.=-200;d.vz.=100
-        models=[KuruczLTEModel(lines,eos;include_continuum=false),KuruczLTEModel(lines,eos;include_continuum=true),
+        models=Any[KuruczLTEModel(lines,eos;include_continuum=false),KuruczLTEModel(lines,eos;include_continuum=true),
             KuruczLTEModel(KuruczLine{Float64}[],eos;include_continuum=true)]
         table=get(ENV,"HSEMHS_NLTE_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_nlte.h5")
         if isfile(table)
@@ -34,6 +39,9 @@ import WittBifrostEOS
             bar=F.AtmosphereCotangent(a);F._analytic_wittmann_vjp!(bar,cb,eb,model,wave,a,1,1)
             rhs=sum(dot(getfield(d,n),getfield(bar,n)) for n in (:temperature,:pgas,:ne,:vturb,:vx,:vy,:vz))
             @test dot(j,cb)+dot(k,eb)≈rhs rtol=1e-11 atol=1e-12
+            # one small sink object per column and nothing per level (boxed duals once cost 87 MiB per 200 × 161 column)
+            @test _kurucz_vjp_bytes(F.AtmosphereCotangent(a),cb,eb,model,wave,a)<=128
+            @test _kurucz_jvp_bytes(zeros(size(c)),zeros(size(c)),model,wave,a,d)<=128
             function perturb(sign,h)
                 b=deepcopy(a)
                 for name in (:temperature,:pgas,:ne,:vturb,:vx,:vy,:vz);getfield(b,name).+=sign*h.*getfield(d,name);end

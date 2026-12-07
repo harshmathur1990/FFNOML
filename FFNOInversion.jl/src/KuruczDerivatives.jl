@@ -9,7 +9,11 @@ const _KURUCZ_AD_CONTEXTS=Dict{String,Any}()
 mutable struct KuruczDifferentialContext
     handle::Ptr{Cvoid}
     pointer::Ptr{Cvoid}
+    lower::Ptr{Cvoid}          # ffno_kurucz_ad_lower and ffno_kurucz_ad_continuum, resolved once
+    continuum::Ptr{Cvoid}
 end
+# the context of the last EOS: read on every column without a lock or a Dict lookup
+const _KURUCZ_AD_LAST=Ref{Any}(nothing)
 function _kurucz_ad_library()
     lock(_KURUCZ_AD_LOCK) do
         _KURUCZ_AD_LIBRARY[]!=C_NULL && return _KURUCZ_AD_LIBRARY[]
@@ -77,34 +81,41 @@ function _kurucz_ad_context(state)
     state isa NLTEKuruczState && return _kurucz_ad_context(state.wittmann)
     eos=state isa WittmannKuruczState ? state.eos : state
     path=eos.partition_functions
-    lock(_KURUCZ_AD_LOCK) do
-        get!(_KURUCZ_AD_CONTEXTS,path) do
+    last=_KURUCZ_AD_LAST[]
+    last!==nothing && last[1]===path && return last[2]::KuruczDifferentialContext
+    lock(_KURUCZ_AD_LOCK)
+    try
+        context=get(_KURUCZ_AD_CONTEXTS,path,nothing)
+        if context===nothing
             handle=_kurucz_ad_library();ptr=ccall(Libdl.dlsym(handle,:ffno_kurucz_ad_new),Ptr{Cvoid},(Cstring,),path)
             ptr==C_NULL && error("cannot initialise differentiable Kurucz EOS")
-            ctx=KuruczDifferentialContext(handle,ptr)
-            finalizer(ctx) do c
+            context=KuruczDifferentialContext(handle,ptr,Libdl.dlsym(handle,:ffno_kurucz_ad_lower),Libdl.dlsym(handle,:ffno_kurucz_ad_continuum))
+            finalizer(context) do c
                 c.pointer==C_NULL || ccall(Libdl.dlsym(c.handle,:ffno_kurucz_ad_free),Cvoid,(Ptr{Cvoid},),c.pointer)
                 c.pointer=C_NULL
             end
-            ctx
+            _KURUCZ_AD_CONTEXTS[path]=context
         end
+        _KURUCZ_AD_LAST[]=(path,context)
+        context::KuruczDifferentialContext
+    finally
+        unlock(_KURUCZ_AD_LOCK)
     end
 end
 _kurucz_supported_eos(eos)=eos===nothing || eos isa Union{WittmannEOS,WittmannKuruczState,NLTEKuruczState}
-function _kurucz_lower_derivatives(context,t,p,ne,line,given_ne)
-    out=zeros(7)
-    status=ccall(Libdl.dlsym(context.handle,:ffno_kurucz_ad_lower),Cint,
-        (Ptr{Cvoid},Cdouble,Cdouble,Cdouble,Cint,Cint,Cdouble,Cdouble,Cint,Ptr{Cdouble}),
+# Results on the stack: an NTuple behind a Ref passed to ccall is not heap-allocated
+function _kurucz_lower_derivatives(context::KuruczDifferentialContext,t,p,ne,line,given_ne)
+    out=Ref{NTuple{7,Float64}}()
+    status=ccall(context.lower,Cint,(Ptr{Cvoid},Cdouble,Cdouble,Cdouble,Cint,Cint,Cdouble,Cdouble,Cint,Ref{NTuple{7,Float64}}),
         context.pointer,t,p,ne,line.atomic_number,line.ion_stage,line.lower_energy_j,line.lower_g,given_ne ? 1 : 0,out)
     status==0 || error("analytic Kurucz populations failed at T=$t P=$p ne=$ne")
-    out
+    out[]
 end
-function _kurucz_continuum_derivatives(context,t,p)
-    out=zeros(3,20)
-    status=ccall(Libdl.dlsym(context.handle,:ffno_kurucz_ad_continuum),Cint,
-        (Ptr{Cvoid},Cdouble,Cdouble,Ptr{Cdouble}),context.pointer,t,p,out)
+function _kurucz_continuum_derivatives(context::KuruczDifferentialContext,t,p)
+    out=Ref{NTuple{60,Float64}}()
+    status=ccall(context.continuum,Cint,(Ptr{Cvoid},Cdouble,Cdouble,Ref{NTuple{60,Float64}}),context.pointer,t,p,out)
     status==0 || error("analytic Kurucz continuum state failed at T=$t P=$p")
-    out
+    out[]                       # (value, d/dT, d/dP) of rho, xna, ne and the 17 partial densities, in that order
 end
 
 Base.atan(x::Differential)=_unary(atan,(a,_)->inv(1+a*a),x)
@@ -113,69 +124,113 @@ Base.sin(x::Differential)=_unary(sin,(a,_)->cos(a),x)
 Base.floor(::Type{Int},x::Differential)=floor(Int,x.value)
 Base.trunc(::Type{Int},x::Differential)=trunc(Int,x.value)
 
-"""Opacity differentials in (T, Pgas, ne, vturb, vlos), each local to depth.
+const _KD=Differential{5}       # (T, Pgas, ne, vturb, vlos)
+@inline _kd(value,dt,dp,dne=0.0)=_KD(value,(dt,dp,dne,0.0,0.0))
+@inline _kd3(s,i)=_kd(s[3i+1],s[3i+2],s[3i+3])        # the i-th (0-based) quantity of a continuum state
 
-The primal equations and branch choices match `_add_wittmann_kurucz!`.
-The native derivatives include ionisation, partition functions and EOS closure.
-"""
-function _kurucz_column_differentials(model,wavelength,a,x,y)
-    context=_kurucz_ad_context(model.eos);nz=size(a.temperature,1);D=Differential{5}
-    chi=zeros(D,nz,length(wavelength));eta=zero(chi);nlte=model.eos isa NLTEKuruczState
-    nlte && model.include_continuum && throw(ArgumentError("Kurucz NLTE state does not support a Wittmann LTE continuum"))
-    for k in 1:nz
-        t=_seed(a.temperature[k,x,y],Val(5),1);p=_seed(a.pgas[k,x,y],Val(5),2)
-        ne=_seed(a.ne[k,x,y],Val(5),3);vt=_seed(a.vturb[k,x,y],Val(5),4);v=_seed(los_velocity(a,k,x,y),Val(5),5)
-        lift(value,dt,dp,dne=0.0)=D(value,(dt,dp,dne,0.,0.))
-        if model.include_continuum
-            state=_kurucz_continuum_derivatives(context,t.value,p.value)
-            q=[lift(state[1,j],state[2,j],state[3,j]) for j in 1:20]
-            for l in eachindex(wavelength)
-                extinction=100first(continuum_extinction_cm(t,wavelength[l]*1e10,q[2],q[3],q[4:20]))
-                chi[k,l]+=extinction;eta[k,l]+=extinction*source_planck(wavelength[l],t)
-            end
-        end
-        for line in model.lines
-            line.atomic_number>0 || throw(ArgumentError("analytic production Kurucz requires K94 species metadata"))
-            n=_kurucz_lower_derivatives(context,t.value,p.value,ne.value,line,nlte)
-            lower=lift(n[1],n[2],n[3],n[4]);nh=lift(n[5],n[6],n[7])
-            if nlte
-                hydrogen=hydrogen_differential(model.eos.hydrogen,t.value,p.value)
-                nh=lift(hydrogen[1],hydrogen[2],hydrogen[3])
-            end
-            a.h_neutral===nothing || (nh=D(a.h_neutral[k,x,y]))
-            λ0=line.wavelength0_m;Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
-            Bji=λ0^3/(2*_H*_C)*Aji;Bij=line.upper_g/line.lower_g*Bji
-            vb=sqrt(2*_KB*t/line.atomic_mass_kg+vt^2)
-            gamma=line.grad_s+line.gstark_m3_s*ne+(line.gvdwaals_m3_s+line.vdw_coefficient*t^line.vdw_exponent)*nh
-            damp=gamma*λ0/(4pi*vb);upper=line.upper_g/line.lower_g*lower*exp(-(_H*_C/λ0)/(_KB*t))
-            factor=_H*_C/(4pi)*Bij*line.lower_g
-            for l in eachindex(wavelength)
-                offset=(wavelength[l]/λ0-1)*_C/vb+v/vb
-                profile=_voigt_armstrong(damp,offset)/(sqrt(pi)*vb)
-                extinction=factor*(lower/line.lower_g-upper/line.upper_g)*profile
-                chi[k,l]+=extinction;eta[k,l]+=extinction*source_planck(wavelength[l],t)
-            end
+# What a level's opacity and emissivity differentials go to, one wavelength at a time. Sinks are immutable: the VJP
+# carries its running gradient as a tuple, so the per-level loop allocates nothing.
+mutable struct _KuruczJVPSink{A}     # one per column; the tangent is set level by level (no per-level allocation)
+    cd::A
+    ed::A
+    tangent::NTuple{5,Float64}
+end
+@inline function _consume(s::_KuruczJVPSink,k,l,chi::_KD,eta::_KD)
+    @inbounds begin
+        s.cd[k,l]+=sum(chi.partials[q]*s.tangent[q] for q in 1:5);s.ed[k,l]+=sum(eta.partials[q]*s.tangent[q] for q in 1:5)
+    end
+    s
+end
+mutable struct _KuruczVJPSink{A}     # one per column; the gradient is reset per level and accumulated in place
+    cb::A
+    eb::A
+    gradient::NTuple{5,Float64}
+end
+@inline function _consume(s::_KuruczVJPSink,k,l,chi::_KD,eta::_KD)
+    c=@inbounds s.cb[k,l];e=@inbounds s.eb[k,l]
+    s.gradient=ntuple(q->s.gradient[q]+c*chi.partials[q]+e*eta.partials[q],Val(5))
+    s
+end
+struct _KuruczValueSink{A}          # the differentials themselves (tests)
+    chi::A
+    eta::A
+end
+@inline _consume(s::_KuruczValueSink,k,l,chi::_KD,eta::_KD)=(s.chi[k,l]+=chi;s.eta[k,l]+=eta;s)
+
+"""Opacity and emissivity differentials of level k, in (T, Pgas, ne, vturb, vlos), passed to `sink` wavelength by
+wavelength (continuum first, then each line). The primal equations and branch choices match `_add_wittmann_kurucz!`;
+the native derivatives include ionisation, partition functions and EOS closure."""
+# the model's fields, not the model: passing the struct re-boxed it at every level
+_kurucz_level(sink,context::KuruczDifferentialContext,model,wavelength,a,k,x,y)=
+    _kurucz_level(sink,context,model.lines,model.include_continuum,model.eos,wavelength,a,k,x,y)
+function _kurucz_level(sink,context::KuruczDifferentialContext,lines,include_continuum::Bool,eos,wavelength,a,k,x,y)
+    nlte=eos isa NLTEKuruczState
+    t=_seed(a.temperature[k,x,y],Val(5),1);p=_seed(a.pgas[k,x,y],Val(5),2)
+    ne=_seed(a.ne[k,x,y],Val(5),3);vt=_seed(a.vturb[k,x,y],Val(5),4);v=_seed(los_velocity(a,k,x,y),Val(5),5)
+    if include_continuum
+        s=_kurucz_continuum_derivatives(context,t.value,p.value)
+        xna=_kd3(s,1);xne=_kd3(s,2);partial=ntuple(j->_kd3(s,j+2),Val(17))
+        for l in eachindex(wavelength)
+            extinction=100first(continuum_extinction_cm(t,wavelength[l]*1e10,xna,xne,partial))
+            sink=_consume(sink,k,l,extinction,extinction*source_planck(wavelength[l],t))
         end
     end
-    chi,eta
+    for line in lines
+        line.atomic_number>0 || throw(ArgumentError("analytic production Kurucz requires K94 species metadata"))
+        n=_kurucz_lower_derivatives(context,t.value,p.value,ne.value,line,nlte)
+        lower=_kd(n[1],n[2],n[3],n[4])
+        nh=if a.h_neutral!==nothing
+            _KD(a.h_neutral[k,x,y])
+        elseif nlte
+            hydrogen=hydrogen_differential(eos.hydrogen,t.value,p.value);_kd(hydrogen[1],hydrogen[2],hydrogen[3])
+        else
+            _kd(n[5],n[6],n[7])
+        end
+        λ0=line.wavelength0_m;Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
+        Bji=λ0^3/(2*_H*_C)*Aji;Bij=line.upper_g/line.lower_g*Bji
+        vb=sqrt(2*_KB*t/line.atomic_mass_kg+vt^2)
+        gamma=line.grad_s+line.gstark_m3_s*ne+(line.gvdwaals_m3_s+line.vdw_coefficient*t^line.vdw_exponent)*nh
+        damp=gamma*λ0/(4pi*vb);upper=line.upper_g/line.lower_g*lower*exp(-(_H*_C/λ0)/(_KB*t))
+        factor=_H*_C/(4pi)*Bij*line.lower_g;population=lower/line.lower_g-upper/line.upper_g
+        for l in eachindex(wavelength)
+            offset=(wavelength[l]/λ0-1)*_C/vb+v/vb
+            extinction=factor*population*_voigt_armstrong(damp,offset)/(sqrt(pi)*vb)
+            sink=_consume(sink,k,l,extinction,extinction*source_planck(wavelength[l],t))
+        end
+    end
+    sink
+end
+function _kurucz_check(model)
+    model.eos isa NLTEKuruczState && model.include_continuum && throw(ArgumentError("Kurucz NLTE state does not support a Wittmann LTE continuum"))
+    nothing
+end
+
+"""The differentials as arrays (nz × nλ), for tests: the production JVP and VJP never build them."""
+function _kurucz_column_differentials(model,wavelength,a,x,y)
+    _kurucz_check(model);context=_kurucz_ad_context(model.eos);nz=size(a.temperature,1)
+    sink=_KuruczValueSink(zeros(_KD,nz,length(wavelength)),zeros(_KD,nz,length(wavelength)))
+    for k in 1:nz;_kurucz_level(sink,context,model,wavelength,a,k,x,y);end
+    sink.chi,sink.eta
 end
 function _analytic_wittmann_jvp!(cd,ed,model,wavelength,a,d,x,y)
-    chi,eta=_kurucz_column_differentials(model,wavelength,a,x,y);n=view_direction(a.grid.view)
+    _kurucz_check(model);context=_kurucz_ad_context(model.eos);n=view_direction(a.grid.view)
+    sink=_KuruczJVPSink(cd,ed,ntuple(_->0.0,Val(5)));lines=model.lines;continuum=model.include_continuum;eos=model.eos
     for k in axes(cd,1)
         tangent=(d.temperature[k,x,y],d.pgas[k,x,y],d.ne[k,x,y],d.vturb[k,x,y],
             n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y])
-        for l in axes(cd,2),q in 1:5
-            cd[k,l]+=chi[k,l].partials[q]*tangent[q];ed[k,l]+=eta[k,l].partials[q]*tangent[q]
-        end
+        sink.tangent=Float64.(tangent)
+        _kurucz_level(sink,context,lines,continuum,eos,wavelength,a,k,x,y)
     end
     nothing
 end
 function _analytic_wittmann_vjp!(bar,cb,eb,model,wavelength,a,x,y)
-    chi,eta=_kurucz_column_differentials(model,wavelength,a,x,y)
+    _kurucz_check(model);context=_kurucz_ad_context(model.eos)
+    sink=_KuruczVJPSink(cb,eb,ntuple(_->0.0,Val(5)));lines=model.lines;continuum=model.include_continuum;eos=model.eos
     for k in axes(cb,1)
-        gradient=ntuple(q->sum(cb[k,l]*chi[k,l].partials[q]+eb[k,l]*eta[k,l].partials[q] for l in axes(cb,2)),5)
-        bar.temperature[k,x,y]+=gradient[1];bar.pgas[k,x,y]+=gradient[2];bar.ne[k,x,y]+=gradient[3];bar.vturb[k,x,y]+=gradient[4]
-        add_los_cotangent!(bar,a,k,x,y,gradient[5])
+        sink.gradient=ntuple(_->0.0,Val(5))
+        g=_kurucz_level(sink,context,lines,continuum,eos,wavelength,a,k,x,y).gradient
+        bar.temperature[k,x,y]+=g[1];bar.pgas[k,x,y]+=g[2];bar.ne[k,x,y]+=g[3];bar.vturb[k,x,y]+=g[4]
+        add_los_cotangent!(bar,a,k,x,y,g[5])
     end
     nothing
 end

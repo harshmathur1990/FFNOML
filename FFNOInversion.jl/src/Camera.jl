@@ -99,13 +99,36 @@ function CameraMap(x::AbstractVector,y::AbstractVector,dx::Real,dy::Real,v::View
     CameraMap(W,(nx,ny),(nxout,nyout),lo[1].+((1:nxout).-0.5).*p,lo[2].+((1:nyout).-0.5).*p,
         clamp.(coverage,0,1),A,c)
 end
-function camera_apply(map::CameraMap,input::AbstractArray{T,4}) where T
+# The sparse weights (detector pixel × footprint cell) applied entry by entry: no temporary arrays.
+"""out = the camera image of `input` (λ, Stokes, x, y on the footprint) on the detector, in place."""
+function camera_apply!(out::AbstractArray{<:Real,4},map::CameraMap,input::AbstractArray{<:Real,4})
     size(input)[3:4]==map.input_shape || throw(DimensionMismatch("camera footprint shape differs"))
-    n=size(input,1)*size(input,2)
-    reshape(reshape(input,n,:)*transpose(map.weights),size(input,1),size(input,2),map.output_shape...)
+    size(out)==(size(input,1),size(input,2),map.output_shape...) || throw(DimensionMismatch("camera output shape differs"))
+    fill!(out,0);W=map.weights;rows=rowvals(W);vals=nonzeros(W);nx=map.input_shape[1];ox=map.output_shape[1]
+    @inbounds for c in 1:size(W,2)
+        ci=(c-1)%nx+1;cj=(c-1)÷nx+1
+        for idx in nzrange(W,c)
+            r=rows[idx];w=vals[idx];ri=(r-1)%ox+1;rj=(r-1)÷ox+1
+            for s in axes(input,2),l in axes(input,1);out[l,s,ri,rj]+=w*input[l,s,ci,cj];end
+        end
+    end
+    out
 end
-function camera_adjoint(map::CameraMap,seed::AbstractArray{T,4}) where T
+"""out = the transpose of the camera map applied to the detector cotangent `seed`, in place."""
+function camera_adjoint!(out::AbstractArray{<:Real,4},map::CameraMap,seed::AbstractArray{<:Real,4})
     size(seed)[3:4]==map.output_shape || throw(DimensionMismatch("camera detector shape differs"))
-    n=size(seed,1)*size(seed,2)
-    reshape(reshape(seed,n,:)*map.weights,size(seed,1),size(seed,2),map.input_shape...)
+    size(out)==(size(seed,1),size(seed,2),map.input_shape...) || throw(DimensionMismatch("camera adjoint shape differs"))
+    fill!(out,0);W=map.weights;rows=rowvals(W);vals=nonzeros(W);nx=map.input_shape[1];ox=map.output_shape[1]
+    @inbounds for c in 1:size(W,2)
+        ci=(c-1)%nx+1;cj=(c-1)÷nx+1
+        for idx in nzrange(W,c)
+            r=rows[idx];w=vals[idx];ri=(r-1)%ox+1;rj=(r-1)÷ox+1
+            for s in axes(seed,2),l in axes(seed,1);out[l,s,ci,cj]+=w*seed[l,s,ri,rj];end
+        end
+    end
+    out
 end
+camera_apply(map::CameraMap,input::AbstractArray{T,4}) where T=
+    camera_apply!(zeros(T,size(input,1),size(input,2),map.output_shape...),map,input)
+camera_adjoint(map::CameraMap,seed::AbstractArray{T,4}) where T=
+    camera_adjoint!(zeros(T,size(seed,1),size(seed,2),map.input_shape...),map,seed)
