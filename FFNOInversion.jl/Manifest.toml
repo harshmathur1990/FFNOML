@@ -2,7 +2,7 @@
 
 julia_version = "1.12.3"
 manifest_format = "2.0"
-project_hash = "855bb4684394bf8681b5c667251fbd47a8362275"
+project_hash = "6b87fd33b330bc285e09c5ab770b4283636ccc99"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -164,7 +164,7 @@ uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.7.0"
 
 [[deps.FFNOInversion]]
-deps = ["AtomicData", "Dates", "FFTW", "HDF5", "HSEMHS", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "Muspel", "ProgressMeter", "SHA", "Serialization", "Sockets", "TOML", "WittBifrostEOS", "YAML"]
+deps = ["AtomicData", "Dates", "FFTW", "HDF5", "HSEMHS", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "Muspel", "ProgressMeter", "SHA", "Serialization", "Sockets", "SparseArrays", "TOML", "WittBifrostEOS", "YAML"]
 path = "."
 uuid = "5f657311-4af4-4e09-9b93-d21004ee51b8"
 version = "0.1.0"
@@ -724,8 +724,8 @@ version = "1.28.0"
 
 [[deps.WittBifrostEOS]]
 deps = ["HDF5", "Libdl", "Printf", "Random", "SHA", "Scratch", "Statistics"]
-git-tree-sha1 = "53361b156a3c24e0d129f27da4e134cca9e8d8c0"
-repo-rev = "7206ad5a8022b9c401eab3767e4acf240993653e"
+git-tree-sha1 = "eaa6b7e64c25291549c624624305aad476107f99"
+repo-rev = "568577a94f8ffc4469d6beb0c4f728948c2c72ca"
 repo-url = "https://github.com/harshmathur1990/WittBifrostEOS.git"
 uuid = "ae47c4ec-14cd-4845-8eff-b40a9f32171b"
 version = "0.1.0"

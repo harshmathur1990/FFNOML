@@ -3,6 +3,7 @@ module FFNOInversion
 using Dates
 using HDF5
 using LinearAlgebra
+using SparseArrays
 using ProgressMeter: Progress, next!, finish!
 using Libdl
 using Serialization
@@ -31,6 +32,8 @@ include("NativeEOSDerivatives.jl")
 include("AtomLines.jl")
 include("Synthesis.jl")
 include("Observations.jl")
+include("Camera.jl")
+include("CameraDatasets.jl")
 include("ForwardModel.jl")
 include("Objectives.jl")
 include("Regularization.jl")
@@ -44,6 +47,7 @@ include("ProductionGradients.jl")
 include("ScalableSolvers.jl")
 include("AnalyticJacobian.jl")
 include("ForwardTangents.jl")
+include("KuruczDerivatives.jl")
 include("MeshTangents.jl")
 include("LevenbergMarquardt.jl")
 include("MatrixFreeResiduals.jl")
@@ -52,6 +56,7 @@ include("IO.jl")
 include("IrisAtmosphere.jl")
 include("Multi3dAtmosphere.jl")
 include("Execution.jl")
+include("MultiCameraRuntime.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes
@@ -87,6 +92,7 @@ export KuruczLineCache, load_kurucz_linelist, select_kurucz_lines, add_opacity_e
 export AbstractSynthesizer, synthesize!, formal_solve!, ScalarFormalSolver, OpacityContributor, MixedIntensitySynthesizer, SynthesisCache, ThreadedSynthesisCache
 export RegionSynthesisSetup, build_synthesis_setup, output_intensity_scale
 export MockIntensitySynthesizer, MockPolarizedSynthesizer
+export CameraGeometry, CameraMap, camera_apply, camera_adjoint, spectral_response, CameraDataset, CameraObservation
 export AbstractObservationModel, apply_observation!, IdentityObservation
 export GaussianPSFObservation, build_inversion_weights
 export ForwardWorkspace, MockForwardModel, forward!

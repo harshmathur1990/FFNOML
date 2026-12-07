@@ -180,7 +180,7 @@ function _h2raop(h1,f,t,tkev,tlog)
 end
 
 """STiC-compatible total continuum extinction and scattering in cm⁻¹."""
-function continuum_extinction_cm(t::Real,wavelength_angstrom::Real,xna::Real,xne::Real,n::AbstractVector)
+function continuum_extinction_cm(t::Real,wavelength_angstrom::Real,xna::Real,xne::Real,n::Union{AbstractVector,NTuple{17}})
     length(n)==17 || throw(DimensionMismatch("continuum state needs 17 partial densities"))
     tk=t*_COP_BK; tkev=tk/_COP_EV; hkt=_COP_HH/tk; tl=log(t)
     f=2.997925e18/wavelength_angstrom; fl=log(f); eh=exp(-f*hkt); stim=1-eh

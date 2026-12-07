@@ -8,7 +8,7 @@ supports_analytic_derivatives(model::RootDistributedPopulationModel)=model.root_
 supports_analytic_derivatives(model::CompositeDistributedPopulationModel)=all(supports_analytic_derivatives,values(model.models))
 supports_analytic_derivatives(::TabulatedOpacityModel)=true
 supports_analytic_derivatives(::FFNOTransition)=true
-supports_analytic_derivatives(model::KuruczLTEModel)=model.eos===nothing
+supports_analytic_derivatives(model::KuruczLTEModel)=_kurucz_supported_eos(model.eos)
 supports_analytic_derivatives(::MockIntensitySynthesizer)=true
 supports_analytic_derivatives(model::MixedIntensitySynthesizer)=model.solver isa ScalarFormalSolver &&
     all(c->supports_analytic_derivatives(c.model),model.contributors)

@@ -122,6 +122,7 @@ struct RunConfig{T<:AbstractFloat}
     ffno_population_limit::Float64
     ffno_no_inversion::Bool
     given_populations::Union{Nothing,GivenPopulationsConfig}   # `[population.given]`, forward only (GivenPopulations.jl)
+    multi_camera::Union{Nothing,MultiCameraConfig}
     initial_controls_checkpoint::Union{Nothing,String}         # `[inputs]`: LM start controls from another run's checkpoint
 end
 
@@ -500,6 +501,7 @@ end
 
 function load_config(path::AbstractString)
     cfg = TOML.parsefile(path)
+    multi_camera = _multi_camera_config!(cfg,dirname(abspath(path)))
     inputs = _required(cfg,"inputs"); outputs_raw = _required(cfg,"outputs")
     atmos = _required(cfg,"atmosphere"); grid = get(cfg,"grid",Dict{String,Any}())
     requested_mode=Symbol(get(cfg,"mode","inversion"))
@@ -575,7 +577,7 @@ function load_config(path::AbstractString)
     forward_only || !given || throw(ArgumentError(
         "atmosphere.datasets.$(haskey(datasets,"rho") ? "rho" : "hydrogen_populations") is for forward synthesis only: an inversion always takes the density from the EOS"))
     observed=nothing; weights=nothing
-    if !forward_only
+    if !forward_only && (multi_camera===nothing || isempty(multi_camera.datasets))
         data = _required(obs,"datasets")
         observed = ObservedDataConfig(String(_required(inputs,"observation_file")),String(_required(data,"intensity")),String(_required(data,"sigma")))
         weights = WeightInputConfig(String(_required(data,"wavelength_weights")),String(_required(data,"spatial_weights")))
@@ -604,6 +606,7 @@ function load_config(path::AbstractString)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
+    multi_camera===nothing || isempty(multi_camera.datasets) || all(c->c.variable!==:vlos,controls) || throw(ArgumentError("camera datasets require Cartesian vx/vy/vz controls, not vlos"))
     if solver isa LMSolverOptions && solver.preconditioner===:block_diagonal && solver.curvature_probes>0 &&
             (solver.linear_solver===:krylov || (solver.linear_solver===:auto &&
              sum(length(c.nodes)*c.control_nx*c.control_ny for c in controls)>solver.maximum_parameters))
@@ -653,7 +656,7 @@ function load_config(path::AbstractString)
             inversion=!forward_only),view,vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
-        initial_controls_checkpoint)
+        multi_camera,initial_controls_checkpoint)
 end
 
 """`[inputs] initial_controls_checkpoint`: a fresh LM run starts its controls from this LM checkpoint, a path relative to the

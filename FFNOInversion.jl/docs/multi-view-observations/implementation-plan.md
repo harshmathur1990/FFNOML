@@ -1,160 +1,148 @@
-# Implementation plan: camera images, several datasets and viewpoints
+# Phased implementation: camera observations and multiple views
 
-**Status: nice to have, not scheduled.** Written 2026-12-04. Branch `multi-viewpoint` (from main 962c4e7). Requirements: `feature-request.md` (R1–R4).
+Branch: `multi-camera-observations`, based on main `75fccb2`. Requirements are in
+[feature-request.md](feature-request.md). This document describes implementation
+and validation gates; a phase is complete only after its checks pass.
 
-## 1. Design
+## Scientific contract
 
-### 1.1 Three layers
+The atmospheric grid is Cartesian. Optical-depth controls describe vertical
+columns; the equilibrium produces each column's geometrical heights. Instrument
+pixels remain square in the sky plane. Pixel scale, projection, inclined rays,
+spatial PSF, spectral transmission and uncertainty are separate concepts.
 
-```
-lines     what the Sun emits        wavelength window, sources (ffno, kurucz_lte)       → synthesis
-views     where it is seen from     μ, azimuth, geometry                               → rays, n·v, dz/μ
-datasets  who measured it           view × lines × instrument (response, PSF, pixels)  → residuals
-```
+SST and HMI Fe I 6173 use the existing Kurucz LTE source; SST Halpha and Ca II
+8542 use FFNO populations. Lines are independent of instruments. Only Stokes I
+is supported. HMI data mean intensity filtergrams, not derived magnetograms.
 
-### 1.2 Forward model and derivatives
+Every state uses one equilibrium reconstruction and one prediction per species.
+Every JVP uses one population tangent per species; view cotangents sum before
+one population VJP and one equilibrium adjoint. No numerical derivatives are
+introduced. Fixed population and ray meshes keep geometric derivatives defined.
 
-```
-controls → atmosphere (Cartesian) → equilibrium (HSEMHS) → FFNO populations on the height mesh     once per state
-  for each view v:      footprint atmosphere and populations (shear), n_v·v, path dz/μ_v
-    for each line ℓ used by a dataset of v:   I_vℓ = synthesis on ℓ's fine intrinsic grid        once per (v, ℓ)
-    for each dataset d of v:   m_d = C_d · S_d · R_d(I_vℓ)                                         linear
-                               r_d = √w_d · mask_d · (m_d − data_d) / σ_d
-objective = Σ_d ‖r_d‖² + regularization
-```
+## Phase 1: single-view camera projection
 
-- R_d: spectral response, a sparse matrix (measured points × intrinsic wavelengths) per (dataset, line).
-- S_d: spatial PSF on the sky grid (a 2-D kernel, any azimuth).
-- C_d: camera map, footprint grid → the dataset's square sky pixels (R1), including roll, offset, field of view.
-- VJP: each dataset's adjoint chain (Cᵀ, Sᵀ, Rᵀ) gives a cotangent on I_vℓ; the synthesis VJP of each view adds into
-  one footprint cotangent per view; `footprint_vjp!` maps each view to the Cartesian atmosphere and population
-  cotangents, which are **summed over views before the single FFNO VJP and equilibrium adjoint**.
-- JVP: one equilibrium and FFNO JVP; then per view the footprint shear, synthesis JVP and the linear chain.
-- LM: the residual is the stacked [r_d]; JᵀJ is the sum over datasets, so the matrix-free LM is unchanged apart from
-  the stacking.
+Implement square sky pixels, arbitrary azimuth and roll, pointing offsets,
+reflection and explicit or automatic field of view. Integrate exact polygon
+intersections of projected piecewise constant footprint pixels. Preserve
+intensity (surface brightness), and conserve area-weighted integrals on matching
+footprints. A bounding rectangle can contain pixels outside a rotated box:
+record their coverage and exclude periodic fill from default inversion masks.
+Do not claim unweighted means over unequal fields of view are conserved.
 
-### 1.3 The camera map (R1)
+Gates: disk-centre identity; 252 cells at mu=0.3 project onto 76 pixels at the
+same metre pixel scale; constants; exact area checks; rotated/flipped geometry;
+transpose dot products; no changes to legacy output.
 
-Observer direction n = (sin θ cos φ, sin θ sin φ, μ). A footprint point (ξ, η) at z_ref = 0 lands on the sky at
-s∥ = μ (ξ cos φ + η sin φ), s⊥ = −ξ sin φ + η cos φ, then rotated by the roll angle and shifted by the offset. A camera
-pixel is a square of side p in (s∥, s⊥) after roll. Its value is the mean of the footprint intensity over its preimage,
-computed by supersampling (k × k points per pixel, periodic bilinear interpolation on the footprint grid). The map is
-linear; its adjoint scatters with the same weights. Pixels whose centre maps outside one box period are flagged in the
-mask (their values come from the periodic wrap). The default pixel is min(dx, dy), the default roll 0 (image axes along
-and across the tilt), the default field of view the bounding rectangle of the projected box.
+## Phase 2: instrument operators
 
-For a dataset the camera is the instrument's: its pixel scale, roll angle (the detector axes relative to the box),
-pointing offset and, for mirrored images, a flip of one axis, all from the configuration. Observed images enter exactly
-as recorded; the code never asks the user to rotate, shear, deproject or resample them.
+Implement nonuniform measured wavelengths, Gaussian response, analytic or
+measured FPI transmission, and tabulated HMI filter profiles. Integrate
+transmission with wavelength quadrature and normalise each response row.
+Apply per-frequency unit conversion before spectral integration. Responses must
+not mix disjoint synthesis windows. Tabulated responses carry their own axes.
+Spatial PSFs operate on an optional finer sky grid before detector pixel
+integration. Support nonseparable measured kernels, rotated Gaussians and a finite Airy kernel.
+Add native analytic Wittmann/Kurucz opacity JVP/VJP (EOS closure, partition
+functions, populations, continuum, broadening and Voigt) so mixed 6173/FFNO
+datasets support LM without a numerical opacity fallback.
 
-### 1.4 Configuration
+Gates: constant spectra and images, independent quadrature checks, asymmetric
+PSF transpose tests, finite aperture integration, nonuniform wavelength samples.
+No assumption that a dataset's pixel sampling equals its optical resolution.
 
-```toml
-[[lines]]
-name = "ca8542"
-start_angstrom = 8539.0
-step_angstrom = 0.01
-count = 600
-normalization = 3.0e-05
-sources = [{ mode = "ffno" }]
+## Phase 3: single-view inversion and derivatives
 
-[[views]]
-name = "earth"
-mu = 0.92
-azimuth_deg = 12.0
-geometry = "inclined"
+Add named lines/views/datasets, allow each dataset its native detector shape,
+noise and masks, and stack residuals into the existing distributed solver.
+Internal transport padding carries zero weights and is not exposed as spectral
+data. Record each dataset's unweighted chi-square and weighted contribution.
+Continue supporting L-BFGS and analytic matrix-free LM. Include camera and
+spectral specifications in restart compatibility checks.
 
-[[datasets]]
-name = "crisp_8542"
-view = "earth"
-lines = ["ca8542"]
-file = "crisp_8542.h5"            # intensity, sigma, wavelength_m (measured points), optional mask, time
-stokes = ["I"]
-weight = 1.0
-spectral_response = { type = "fpi", file = "crisp_8542_profiles.h5" }   # gaussian | fpi | filters | file
-spatial = { psf = "file", psf_file = "crisp_psf.h5", pixel_arcsec = 0.058, observer_distance_au = 1.0,
-            roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", supersample = 4 }   # flip: none | x | y
+Gates: camera JVP/VJP dot products; complete objective gradients against central
+differences on small fixtures; masked/padded data contribute exactly zero;
+dataset shape, calibration and coordinate metadata round trips; old configs
+and outputs remain on their existing execution path.
 
-[outputs.camera]                  # forward and inversion outputs: camera image of every view (R1)
-pixel_m = 48e3
-roll_deg = 0.0
-supersample = 4
-```
+## Phase 4: inclined synthesis and moving heights
 
-- **Legacy translation.** A configuration with `[[regions]]`, `[view]`, `[observation]` and no `[[datasets]]` becomes
-  one view, one line per region and one dataset with the Gaussian observation model, its data on the footprint grid (a
-  camera map that is the identity). All existing paths run through this translation, and must give identical numbers.
-- `vlos` controls are refused with more than one view (R3).
-- **Native log τ with several views (decided).** The atmosphere and the control nodes stay on log τ₅₀₀ at μ = 1
-  (vertical columns). The equilibrium gives z(τ) in every column; from that height structure, on the population
-  height mesh, each view builds its rays: the footprint shear, n·v and path dz/μ of the native-z inclined path. A
-  vertical view keeps today's log-τ synthesis. A native log-τ input with μ < 1 (one view's rays) is refused when more
-  than one view is configured.
-- **Grid resolution (decided).** The atmosphere grid is built at the finest dataset's pixel on the Sun. At start-up
-  every dataset's footprint sampling is checked: pixel p (on the Sun, after the distance conversion) must satisfy
-  p ≥ min(dx, dy) across the tilt; a finer dataset is refused with the spacing it needs.
-- **Stray light (decided)** is corrected in the data before the run; it is not part of the dataset model.
+Sample rays through the Cartesian atmosphere onto a fixed top-first height mesh.
+Native-z uses its own mesh; vertical logtau/logm columns use equilibrium z.
+Interpolate positive thermodynamic fields in log and velocities/populations
+linearly. Differentiate interpolation weights with respect to source heights.
+Constant endpoint extension is explicit and reported; production configurations
+should specify a ray mesh with adequate top and bottom atmospheric support.
+Ray origins use the same z reference as the camera projection.
 
-### 1.5 Distribution
+Gates: analytical linear-field rays; native-z identity; height JVP and transpose
+checks away from interpolation knots; full residual Jacobian dot products at
+mu=0.9, 0.7 and 0.3; velocity sign; periodic wrap diagnostics; finite-difference
+validation only in tests. Fail clearly if an equilibrium/population backend
+cannot supply the requested analytic derivatives.
 
-The intrinsic spectra per (view, line) are small next to the atmosphere (252² × 600 × 4 B ≈ 150 MB). First version:
-gather them on the root rank (`gather_spectrum`), apply R, S and C there, and scatter the cotangents back; the
-footprint shear stays as now. Distributed camera maps and shear (halo exchange along the tilt) are Phase 7, only if
-measurements show the root as a bottleneck.
+## Phase 5: multiple instruments and viewpoints
 
-## 2. Code map
+Synthesize once per view on shared intrinsic line grids. Apply independent
+instrument operators to the resulting spectra. Build the atmosphere at a
+user-selected resolution at least as fine as the finest observation's projected
+sampling; never silently upsample an existing atmospheric file. Reject `vlos`
+controls in the multi-camera route: use Cartesian velocity components.
 
-| Piece | Where | Change |
-|---|---|---|
-| Views | `Types.jl` (`ViewGeometry`), `ViewAngle.jl` | named views; camera geometry (sky basis, footprint → sky) |
-| Camera map | new `Camera.jl` | `CameraMap`, apply, adjoint, mask, coordinates |
-| Spectral response | new `SpectralResponse.jl` | sparse matrices: Gaussian, FPI, filters, file; adjoint |
-| Spatial PSF | `Observations.jl` | 2-D kernels (Gaussian, Airy, file) on the sky grid; replaces the separability rule |
-| Datasets | new `Datasets.jl` | `DatasetConfig`, `DatasetObservation`, residual and its adjoint per dataset |
-| Config | `IO.jl` | `[[lines]]`, `[[views]]`, `[[datasets]]`, `[outputs.camera]`; legacy translation |
-| Forward | `DistributedForward.jl` | footprint state and synthesis per view; datasets after synthesis |
-| Gradients | `ProductionGradients.jl` | dataset adjoints; per-view `footprint_vjp!`; sum before population VJP |
-| Tangents / LM | `ForwardTangents.jl`, `MatrixFreeResiduals.jl`, `MatrixFreeLM.jl` | per-view JVP; stacked residuals |
-| Outputs | `Execution.jl` | camera images; per-dataset synthetic data, residuals, χ² |
+Root stages geometry and image operators initially; MPI distributes ray columns,
+threaded formal synthesis and native controls. RAM only. No separate population
+services, nested MPI launches or per-dataset FFNO predictions. Measure root
+memory before scaling; distribute image operators later if necessary.
 
-## 3. Phases
+Gates: duplicate datasets give predictable weighting; two-view products and
+objective gradients; synthesis/population-call counters; multi-rank agreement;
+6173 Kurucz and Halpha/Ca FFNO mixed-source execution; objective decrease using
+both solver options; dataset-specific output images and metrics.
 
-Every phase ends with the full Julia suite and the Python suite (the FFNO services are touched only through the
-inversion), and a check that legacy example configurations give identical outputs.
+## Validation and production readiness
 
-| Phase | Content | Exit |
-|---|---|---|
-| 1 | **Camera map and forward camera output (R1).** `Camera.jl`, `[outputs.camera]`, `intensity_sky` with coordinates, mask and mapping attributes. | 252² box at μ = 0.3 → 76 × 252; mean conserved; adjoint test; identity at μ = 1; a forward run of en024048 at μ = 0.3 written and plotted |
-| 2 | **Spectral responses.** Gaussian, FPI (CRISP-like Airy transmission from etalon parameters, or tabulated), filtergram sets, file; non-uniform measured points; adjoints. `regions.psf_type` finally applied. | Each response reproduces a direct convolution; adjoint tests; a Gaussian response equals today's spectral Gaussian |
-| 3 | **Datasets and legacy translation (R2, R4).** `[[lines]]`, `[[views]]` (one view), `[[datasets]]`; residual per dataset; χ² per dataset in outputs; data on instrument pixels through C_d. | Old configs identical to main; a one-view, two-dataset forward/inversion (CRISP-like 8542 + HMI-like 6173 from one synthesis) runs; gradient vs finite differences |
-| 4 | **Several views (R3).** Footprint state and synthesis per view, built from the equilibrium's z on the height mesh (also for a log-τ μ = 1 atmosphere); sum of cotangents before the FFNO VJP; per-view JVP; stacked LM; `vlos` refused. | Two-view gradient vs finite differences, for a native-z and a log-τ μ = 1 atmosphere; FFNO calls per iteration unchanged from one view |
-| 5 | **2-D spatial PSFs** on the sky grid (Gaussian at any azimuth, Airy, file). | Matches the separable Gaussian where that is allowed today; any azimuth accepted |
-| 6 | **Synthetic validation.** en024048 with MULTI3D populations → CRISP Hα, 8542; DKIST 8542; HMI 6173 (Earth view); PHI 6173 (second view), each with its response, PSF, pixels, roll and noise, written as the instruments would record them. The inversion grid at the finest dataset's resolution. Invert: CRISP alone, Earth datasets, all datasets. | Each dataset fitted within its noise; vx and vz errors with all datasets ≤ Earth-only |
-| 7 | **Scaling** (only if needed): distributed camera maps and shear. | Root memory and time per iteration within the run's budget on Olivia-sized cubes |
+Run focused CPU geometry and derivative tests first, then existing Julia tests
+and MPI regression. The Python service is unchanged; run its existing regression
+if adapter behaviour affects its call contract. Do not occupy active production
+GPUs or access Olivia for implementation tests.
 
-Later, separate requests: calibration parameters (intensity scale and co-alignment offsets per dataset; stray light is
-corrected beforehand), time differences between datasets, polarised synthesis, pointing from ephemerides.
+Use synthetic noisy observations of a known atmosphere for an end-to-end
+recovery experiment. Compare one Earth instrument, several Earth instruments,
+and two distinct viewpoints at matched noise and controls. Recovery of all
+velocity components is not guaranteed by two views: their directions span at
+most two independent combinations at a point. Report uncertainties and weakly
+constrained directions rather than require an unjustified recovery guarantee.
 
-## 4. Tests
+A large MULTI3D-backed instrument benchmark is a separate measured acceptance
+experiment, not something inferred from operator unit tests. Do not label the
+feature production validated until full solver, MPI and physical-line tests
+have passed. Stokes Q/U/V, temporal evolution, fitted pointing/calibration and
+curved-surface ray tracing remain separate extensions.
 
-- Camera: identity at μ = 1; shape and extent at μ = 0.3 for φ = 0°, 90°, 30°; mean intensity conserved; a delta at
-  footprint (ξ, η) lands at the predicted sky pixel; adjoint dot-product ⟨C x, y⟩ = ⟨x, Cᵀ y⟩; mask of the periodic
-  wrap.
-- Spectral responses: normalisation; Gaussian equals the current spectral convolution; adjoints; non-uniform points.
-- Datasets: legacy configs identical (synthesis and atmosphere outputs, objective); χ² sums to the total; per-dataset
-  weights; a dataset on another pixel grid; a rolled and a mirrored camera image fitted as recorded; a dataset finer
-  than the grid refused.
-- Views: two views at μ = 1 and the same azimuth give twice the one-view objective for duplicated data; gradient of a
-  two-view objective against finite differences; the population model is called once per state.
-- End to end: Phase 6.
+## Status (7 December 2026)
 
-## 5. Decisions (2026-12-04)
+Gates with their tests (`test/camera_observations.jl`, `test/camera_gates.jl`, `test/kurucz_analytic.jl`,
+`test/mpi_camera_worker.jl`):
 
-1. **Native log τ at μ = 1 with several views:** allowed. Nodes stay on log τ; z comes from the equilibrium; every
-   view is computed from that height structure (§1.4, Phase 4).
-2. **Resolution:** the atmosphere grid is always built at the best resolution of the datasets; a dataset finer than the
-   grid is refused (§1.4).
-3. **Stray light:** corrected in the data beforehand; not modelled. Intensity scale and co-alignment offsets remain a
-   later request.
-4. **Camera images as taken:** the code applies the instrument's scale, roll, offset and flip (§1.3); the user never
-   rotates, shears or resamples data.
+| Phase | Gate | Status |
+| --- | --- | --- |
+| 1 | identity at μ = 1; 76 × 252 at μ = 0.3; constants; exact areas; rotated and flipped transposes | passed |
+| 1 | legacy forward with `[outputs.camera]`: the footprint image at μ = 1 | passed |
+| 2 | Gaussian, FPI and asymmetric tabulated responses against independent quadrature (uniform and nonuniform grids, at least second order); Airy kernel against 2 J1(x)/x; asymmetric PSF transpose | passed |
+| 2 | analytic Kurucz JVP/VJP (LTE and NLTE EOS, with and without continuum) against finite differences | passed |
+| 3 | camera JVP/VJP dot products; objective gradients against central differences; padding and masks contribute zero | passed |
+| 3 | TOML-driven forward products read back as observations: shapes, orientation, wavelengths, masks, metrics | passed |
+| 4 | rays exact for fields linear in z and in x; identity for vertical rays on the native mesh; n·v on rays; height JVP/VJP against finite differences; residual Jacobian at μ = 0.3, 0.7 and 0.9 | passed |
+| 5 | two-view products and gradients; one population call per state; duplicate datasets weigh predictably; Kurucz 6173 with FFNO lines; objective decrease with LM and L-BFGS | passed |
+| 5 | 1 and 2 MPI ranks agree (objective, J′J v, two LM iterations) | passed |
+| — | allocations: the analytic Kurucz kernel allocates nothing; the camera route's per-evaluation allocations are fixed (task setup, ~0.1 MB), not growing with the problem | passed |
+| — | synthetic recovery experiment (one instrument, several, two viewpoints) and the MULTI3D-backed benchmark | open |
+
+The route is not production validated until the recovery experiment and a full-size run have been done.
+
+**Memory.** The multi-view synthesizer allocates its buffers once, at the first forward evaluation, and logs their size
+(`CAMERA multi-view buffers`): on the root, the gathered source fields, their logs and populations, and per view the
+ray fields and populations (about (fields + population levels) × rays × columns × 8 bytes per view), plus tangent and
+cotangent scratch; on every rank the local ray atmospheres. The camera operator logs its buffers the same way
+(`CAMERA operator buffers`). JVPs and VJPs reuse the rays of the forward evaluation at the same state (a collective
+fingerprint check), so a CG iteration gathers only the tangent.

@@ -131,8 +131,23 @@ function _nlte_hydrogen(state::NLTEHydrogenState,temp,pgas)
     end
     neutral,protons
 end
-eos_neutral_hydrogen!(nh,state::NLTEHydrogenState,temp,pgas)=(nh.=exp.(_nlte_hydrogen(state,temp,pgas)[1]); nh)
+# in place (no column arrays): the same values as exp.(_nlte_hydrogen(...)[1]) and [2]
+function _nlte_hydrogen_level(state::NLTEHydrogenState,t,p)
+    _,_,_,a,b=_nlte_eos(state,log(Float64(t)),log(Float64(p)))
+    isfinite(a)&&isfinite(b) || throw(ErrorException("NLTE hydrogen: the NLTE EOS fails at T = $t K, P = $p Pa"))
+    a,b
+end
+function eos_neutral_hydrogen!(nh,state::NLTEHydrogenState,temp,pgas;lower=nothing)
+    length(temp)==length(pgas) || throw(DimensionMismatch("temperature and pressure differ"))
+    for i in eachindex(temp);nh[i]=exp(_nlte_hydrogen_level(state,temp[i],pgas[i])[1]);end
+    nh
+end
 eos_protons(state::NLTEHydrogenState,temp,pgas)=exp.(_nlte_hydrogen(state,temp,pgas)[2])
+function eos_protons!(out,state::NLTEHydrogenState,temp,pgas,work=nothing)
+    length(temp)==length(pgas) || throw(DimensionMismatch("temperature and pressure differ"))
+    for i in eachindex(temp);out[i]=exp(_nlte_hydrogen_level(state,temp[i],pgas[i])[2]);end
+    out
+end
 
 """Kurucz LTE lines with the NLTE EOS: the metals in LTE at the atmosphere's nₑ (the equilibrium's, as HSEMHS's NLTE model has them)
 rather than at Wittmann's LTE pₑ of (T, P), and neutral H in broadening from the NLTE table. Lines only: Wittmann's continuum is LTE."""
@@ -280,11 +295,12 @@ const _VA_T=(0.2453407083,0.7374737285,1.2340762153,1.7385377121,2.2549740020,2.
 const _VA_W=(4.6224366960e-1,2.8667550536e-1,1.0901720602e-1,2.4810520887e-2,3.2437733422e-3,2.2833863601e-4,7.8025564785e-6,1.0860693707e-7,4.3993409922e-10,2.2293936455e-13)
 const _VA_C=(0.1999999999972224,-0.1840000000029998,0.1558399999965025,-0.1216640000043988,0.0877081599940391,-0.0585141248086907,0.0362157301623914,-0.0208497654398036,0.0111960116346270,-0.56231896167109e-2,0.26487634172265e-2,-0.11732670757704e-2,0.4899519978088e-3,-0.1933630801528e-3,0.722877446788e-4,-0.256555124979e-4,0.86620736841e-5,-0.27876379719e-5,0.8566873627e-6,-0.2518433784e-6,0.709360221e-7,-0.191732257e-7,0.49801256e-8,-0.12447734e-8,0.2997777e-9,-0.696450e-10,0.156262e-10,-0.33897e-11,0.7116e-12,-0.1447e-12,0.285e-13,-0.55e-14,0.10e-14,-0.2e-15)
 function _voigt_k1(a,v)
-    a2=a*a; v2=v*v; u1=(v2-a2)>70 ? 0.0 : exp(a2-v2)*cos(2v*a)
+    # accumulators start as zero(·) of the argument type, so dual numbers keep one type (no boxing); for Float64 this is 0.0
+    a2=a*a; v2=v*v; u1=(v2-a2)>70 ? zero(a2-v2) : exp(a2-v2)*cos(2v*a)
     if v>5
         vi=1/v2; d1=-vi*(.5+vi*(.75+vi*(1.875+vi*(6.5625+vi*(29.53125+vi*(1162.4218+vi*1055.7421)))))); d2=(1-d1)/(2v)
     else
-        b1=0.0; b2=0.0; v1=v/5; coef=4v1*v1-2; bn=0.0
+        b1=zero(v); b2=zero(v); v1=v/5; coef=4v1*v1-2; bn=zero(v)
         for n in length(_VA_C):-1:1; bn=coef*b1-b2+_VA_C[n]; b2=b1; b1=bn; end
         d2=v1*(bn-b2); d1=1-2v*d2
     end
@@ -301,7 +317,7 @@ end
 function _voigt_armstrong(a,v)
     v=abs(v)
     ((a<1&&v<4)||a<1.8/(v+1)) && return _voigt_k1(a,v)
-    a2=a*a; g=0.0
+    a2=a*a; g=zero(a*v)
     if a<2.5&&v<4
         for n in eachindex(_VA_T); t=_VA_T[n]; r=t-v; s=t+v; g+=(4t*t-2)*(r*atan(r/a)+s*atan(s/a)-.5a*(log(a2+r*r)+log(a2+s*s)))*_VA_W[n]; end
         return g/pi
@@ -326,10 +342,11 @@ function add_opacity_emissivity!(χ,η,model::FFNOTransition,wavelength,atmosphe
         χ[k,l]+=χline; η[k,l]+=χline*source_planck(wavelength[l],temp)
     end
 end
-function add_opacity_emissivity!(χ,η,model::KuruczLTEModel,wavelength,atmosphere,x,y,populations=nothing)
+_uses_column_work(model::KuruczLTEModel)=model.eos!==nothing
+function add_opacity_emissivity!(χ,η,model::KuruczLTEModel,wavelength,atmosphere,x,y,populations=nothing;work=nothing)
     atmosphere.ne===nothing && throw(ArgumentError("LTE Kurucz synthesis requires electron density"))
     atmosphere.rho===nothing && throw(ArgumentError("LTE Kurucz synthesis requires mass density"))
-    model.eos===nothing || return _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y)
+    model.eos===nothing || return _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;work)
     @inbounds for line in model.lines,k in axes(χ,1),l in axes(χ,2)
         temp=atmosphere.temperature[k,x,y]
         nl=atmosphere.rho[k,x,y]*exp(-line.lower_energy_j/(_KB*temp))
@@ -352,9 +369,9 @@ function continuum_state(state::WittmannKuruczState,temp::AbstractVector,pgas::A
     ContinuumState(rho,xna,xne,partials)
 end
 
-"""Neutral hydrogen [m⁻³] from the EOS at (T, P), one value per element."""
-function eos_neutral_hydrogen!(nh,state::WittmannKuruczState,temp,pgas)
-    lower=similar(nh); fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+"""Neutral hydrogen [m⁻³] from the EOS at (T, P), one value per element. `lower` is scratch of the same length."""
+function eos_neutral_hydrogen!(nh,state::WittmannKuruczState,temp,pgas;lower=similar(nh))
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
     status=ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Ptr{Cdouble},Csize_t),
         state.backend,temp,pgas,26,0,0.0,1.0,lower,nh,length(nh))
     status==0 || throw(ErrorException("Wittmann neutral hydrogen calculation failed"))
@@ -363,10 +380,30 @@ end
 
 """Protons [m⁻³] from the EOS at (T, P), one value per element."""
 eos_protons(state::WittmannKuruczState,temp,pgas)=continuum_state(state,temp,pgas;threads=1).partials[2,:].*1e6
+"""`eos_protons` into `out`, through the workspace's continuum-state arrays (Float64 `temp` and `pgas`)."""
+function eos_protons!(out,state::WittmannKuruczState,temp,pgas,work)
+    continuum_state!(work.rho,work.xna,work.xne,work.partials,state,temp,pgas)
+    for i in eachindex(out);out[i]=work.partials[2,i]*1e6;end
+    out
+end
+"""`continuum_state` into given arrays (lengths = length(temp); partials 17 × length(temp)); Float64 temp and pgas."""
+function continuum_state!(rho,xna,xne,partials,state::WittmannKuruczState,temp::Vector{Float64},pgas::Vector{Float64})
+    fn=Libdl.dlsym(state.library_handle,:witt_continuum_state;throw_error=false)
+    if fn===nothing
+        c=continuum_state(state.eos,temp,pgas;threads=1)
+        rho.=c.rho_kg_m3; xna.=c.xna_cm3; xne.=c.xne_cm3; partials.=c.partials; return nothing
+    end
+    n=length(temp); length(pgas)==n && length(rho)==n && size(partials)==(17,n) || throw(DimensionMismatch("continuum state arrays differ"))
+    status=ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Csize_t),
+        state.backend,temp,pgas,rho,xna,xne,partials,n)
+    status==0 || throw(ErrorException("Wittmann continuum-state calculation failed"))
+    nothing
+end
 
 """Add the Wittmann continuum and lines of `levels` of column (x, y); row i of `χ` and `η` is `levels[i]`."""
-function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes(atmosphere.temperature,1))
+function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes(atmosphere.temperature,1),work=nothing)
     atmosphere.pgas===nothing && throw(ArgumentError("Wittmann Kurucz synthesis requires gas pressure"))
+    work===nothing || levels!=axes(atmosphere.temperature,1) || return _add_wittmann_kurucz_work!(χ,η,model,wavelength,atmosphere,x,y,work)
     nz=length(levels); temp=Float64.(atmosphere.temperature[levels,x,y]); pgas=Float64.(atmosphere.pgas[levels,x,y])
     continuum=zeros(Float64,nz); lower=zeros(Float64,nz); nh=zeros(Float64,nz)
     nlte=model.eos isa NLTEKuruczState
@@ -413,6 +450,59 @@ function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes
             factor=_H*_C/(4pi)*Bij*line.lower_g
             χline=factor*(lower[i]/line.lower_g-nu/line.upper_g)*profile
             χ[i,l]+=χline; η[i,l]+=χline*source_planck(wavelength[l],temp[i])
+        end
+    end
+    nothing
+end
+
+"""`_add_wittmann_kurucz!` of a whole column through the workspace: the same arithmetic, no column arrays. The
+continuum is computed level by level as `continuum_extinction_m` does it."""
+function _add_wittmann_kurucz_work!(χ,η,model,wavelength,atmosphere,x,y,work)
+    nz=size(atmosphere.temperature,1)
+    temp=work.temp; pgas=work.pgas; lower=work.lower; nh=work.neutral
+    @views temp.=atmosphere.temperature[:,x,y]; @views pgas.=atmosphere.pgas[:,x,y]
+    fill!(lower,0.0); fill!(nh,0.0)
+    nlte=model.eos isa NLTEKuruczState
+    state=nlte ? model.eos.wittmann : model.eos isa WittmannKuruczState ? model.eos : WittmannKuruczState(model.eos)
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+    ne=work.ne;fn_ne=C_NULL
+    if nlte
+        model.include_continuum && throw(ArgumentError("Kurucz lines with the NLTE EOS take no Wittmann continuum"))
+        atmosphere.ne===nothing && throw(ArgumentError("Kurucz lines with the NLTE EOS need the electron density"))
+        fn_ne=Libdl.dlsym(state.library_handle,:witt_kurucz_populations_given_ne;throw_error=false)
+        fn_ne===nothing && throw(ArgumentError("the Wittmann library predates witt_kurucz_populations_given_ne; rebuild it (scripts/build_wittmann_backend.jl)"))
+        @views ne.=atmosphere.ne[:,x,y]; eos_neutral_hydrogen!(nh,model.eos.hydrogen,temp,pgas)
+    end
+    if model.include_continuum
+        continuum_state!(work.rho,work.xna,work.xne,work.partials,state,temp,pgas)
+        @inbounds for l in eachindex(wavelength)
+            λÅ=wavelength[l]*1e10
+            for k in 1:nz
+                continuum=100*first(continuum_extinction_cm(temp[k],λÅ,work.xna[k],work.xne[k],view(work.partials,:,k)))
+                χ[k,l]+=continuum; η[k,l]+=continuum*source_planck(wavelength[l],temp[k])
+            end
+        end
+    end
+    for line in model.lines
+        line.atomic_number>0 || throw(ArgumentError("production Kurucz synthesis requires K94 species metadata"))
+        status=nlte ? ccall(fn_ne,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Csize_t),
+                state.backend,temp,pgas,ne,line.atomic_number,line.ion_stage,line.lower_energy_j,line.lower_g,lower,nz) :
+            ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Ptr{Cdouble},Csize_t),
+                state.backend,temp,pgas,line.atomic_number,line.ion_stage,
+                line.lower_energy_j,line.lower_g,lower,nh,nz)
+        status==0 || throw(ErrorException("Wittmann Kurucz state calculation failed"))
+        atmosphere.h_neutral===nothing || (@views nh.=atmosphere.h_neutral[:,x,y])
+        λ0=line.wavelength0_m; Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
+        Bji=λ0^3/(2*_H*_C)*Aji; Bij=line.upper_g/line.lower_g*Bji
+        @inbounds for k in 1:nz,l in eachindex(wavelength)
+            vb=sqrt(2*_KB*temp[k]/line.atomic_mass_kg+atmosphere.vturb[k,x,y]^2)
+            v=(wavelength[l]/λ0-1)*_C/vb+los_velocity(atmosphere,k,x,y)/vb
+            gamma=line.grad_s+line.gstark_m3_s*atmosphere.ne[k,x,y]+(line.gvdwaals_m3_s+line.vdw_coefficient*temp[k]^line.vdw_exponent)*nh[k]
+            adamp=gamma*λ0/(4pi*vb); profile=_voigt_armstrong(adamp,v)/(sqrt(pi)*vb)
+            nu=line.upper_g/line.lower_g*lower[k]*exp(-(_H*_C/λ0)/(_KB*temp[k]))
+            factor=_H*_C/(4pi)*Bij*line.lower_g
+            χline=factor*(lower[k]/line.lower_g-nu/line.upper_g)*profile
+            χ[k,l]+=χline; η[k,l]+=χline*source_planck(wavelength[l],temp[k])
         end
     end
     nothing

@@ -1,6 +1,9 @@
 abstract type AbstractSynthesizer end
 function synthesize! end
 
+const _MAX_LOG_JUMP=1.0      # largest change of ln χ or ln η within one (sub-)step
+const _MAX_SUBSTEPS=256
+
 """When true (forward! sets it on the root rank), synthesis prints progress lines to stdout."""
 const SYNTHESIS_PROGRESS=Base.ScopedValues.ScopedValue(false)
 
@@ -14,9 +17,84 @@ struct MixedIntensitySynthesizer{S<:AbstractFormalSolver} <: AbstractSynthesizer
 end
 MixedIntensitySynthesizer(contributors)=MixedIntensitySynthesizer(OpacityContributor[contributors...],ScalarFormalSolver())
 MixedIntensitySynthesizer(contributors,solver::AbstractFormalSolver)=MixedIntensitySynthesizer(OpacityContributor[contributors...],solver)
+"""Every buffer one column needs in synthesis, its tangent (JVP) and its pullback (VJP): opacity matrices and their
+derivatives (sized for the widest region; used through views), the native-axis weight and coordinate, the formal
+solver's sub-steps, and Float64 column copies for the EOS. One per task, reused across columns and calls, so the
+column loops allocate nothing."""
+mutable struct ColumnWorkspace{T<:AbstractFloat}
+    nz::Int
+    nλ::Int
+    chi::Matrix{T}; eta::Matrix{T}; chi_bar::Matrix{T}; eta_bar::Matrix{T}   # VJP; the JVP's c, e, cd, ed
+    chiw::Matrix{T}; etaw::Matrix{T}                                          # native-axis weighted copies
+    cj::Matrix{Differential{1}}; ej::Matrix{Differential{1}}                  # JVP duals
+    zj::Vector{Differential{1}}; ij::Vector{Differential{1}}
+    weight::Vector{T}; coordinate::Vector{T}; path::Vector{T}; wd::Vector{T}; weight_bar::Vector{T}; z_bar::Vector{T}
+    intensity_before::Vector{T}
+    c::Vector{T}; e::Vector{T}; s::Vector{T}; I::Vector{T}; c_bar::Vector{T}; s_bar::Vector{T}   # formal-solver sub-steps
+    temp::Vector{Float64}; pgas::Vector{Float64}; ne::Vector{Float64}                          # EOS column scratch
+    neutral::Vector{Float64}; protons::Vector{Float64}; lower::Vector{Float64}
+    rho::Vector{Float64}; xna::Vector{Float64}; xne::Vector{Float64}; partials::Matrix{Float64}
+end
+function ColumnWorkspace(::Type{T},nz::Int,nλ::Int) where T<:AbstractFloat
+    m()=zeros(T,nz,nλ);v()=zeros(T,nz);f()=zeros(nz);n=_MAX_SUBSTEPS+1;D=Differential{1}
+    ColumnWorkspace{T}(nz,nλ,m(),m(),m(),m(),m(),m(),Matrix{D}(undef,nz,nλ),Matrix{D}(undef,nz,nλ),
+        Vector{D}(undef,nz),Vector{D}(undef,nλ),v(),v(),v(),v(),v(),v(),v(),
+        zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),
+        f(),f(),f(),f(),f(),f(),f(),f(),f(),zeros(17,nz))
+end
+_workspace_bytes(w::ColumnWorkspace)=sum(sizeof(getfield(w,f)) for f in fieldnames(ColumnWorkspace) if getfield(w,f) isa AbstractArray)
+
+# Workspaces persist between calls: a call takes one per task and gives them back (one lock per call, none per column).
+const _WORKSPACE_POOL=Dict{Tuple{DataType,Int},Vector{Any}}()
+const _WORKSPACE_LOCK=ReentrantLock()
+function _acquire_workspaces(::Type{T},nz::Int,nλ::Int,n::Int) where T
+    lock(_WORKSPACE_LOCK)
+    try
+        pool=get!(_WORKSPACE_POOL,(T,nz),Any[]);out=ColumnWorkspace{T}[];created=0
+        while length(out)<n
+            i=findfirst(w->w.nλ>=nλ,pool)
+            if i===nothing
+                push!(out,ColumnWorkspace(T,nz,nλ));created+=1
+            else
+                push!(out,popat!(pool,i))
+            end
+        end
+        created>0 && println("column workspaces: $created new for $(nz) levels × $(nλ) wavelengths, ",
+            round(_workspace_bytes(last(out))/2^20;digits=2)," MiB each (kept for reuse)")
+        out
+    finally
+        unlock(_WORKSPACE_LOCK)
+    end
+end
+function _release_workspaces!(workspaces::AbstractVector{<:ColumnWorkspace{T}}) where T
+    lock(_WORKSPACE_LOCK)
+    try
+        isempty(workspaces) || append!(get!(_WORKSPACE_POOL,(T,first(workspaces).nz),Any[]),workspaces)
+    finally
+        unlock(_WORKSPACE_LOCK)
+    end
+    nothing
+end
+"""Models whose opacity kernels take the column workspace (keyword `work`); the others need no scratch."""
+_uses_column_work(model)=false
+@inline _add_opacity!(chi,eta,model,wavelength,atmosphere,x,y,populations,work)=_uses_column_work(model) ?
+    add_opacity_emissivity!(chi,eta,model,wavelength,atmosphere,x,y,populations;work) :
+    add_opacity_emissivity!(chi,eta,model,wavelength,atmosphere,x,y,populations)
+function add_opacity_emissivity_vjp! end
+function add_opacity_emissivity_jvp! end
+@inline _add_opacity_vjp!(bar,population_bar,lookup,chi_bar,eta_bar,model,wavelength,atmosphere,x,y,populations,work)=
+    _uses_column_work(model) ?
+    add_opacity_emissivity_vjp!(bar,population_bar,lookup,chi_bar,eta_bar,model,wavelength,atmosphere,x,y,populations;work) :
+    add_opacity_emissivity_vjp!(bar,population_bar,lookup,chi_bar,eta_bar,model,wavelength,atmosphere,x,y,populations)
+@inline _add_opacity_jvp!(cd,ed,model,wavelength,a,p,d,pd,x,y,lookup,work)=_uses_column_work(model) ?
+    add_opacity_emissivity_jvp!(cd,ed,model,wavelength,a,p,d,pd,x,y,lookup;work) :
+    add_opacity_emissivity_jvp!(cd,ed,model,wavelength,a,p,d,pd,x,y,lookup)
+
 mutable struct SynthesisCache{T<:AbstractFloat}
     extinction::Matrix{T}; emissivity::Matrix{T}
+    column::ColumnWorkspace{T}
 end
+SynthesisCache(extinction::Matrix{T},emissivity::Matrix{T}) where T=SynthesisCache(extinction,emissivity,ColumnWorkspace(T,size(extinction)...))
 struct ThreadedSynthesisCache{T<:AbstractFloat}
     workspaces::Vector{SynthesisCache{T}}
 end
@@ -121,8 +199,7 @@ SynthesisCache(::Type{T},nz,nλ) where T<:AbstractFloat=SynthesisCache(zeros(T,n
 ThreadedSynthesisCache(::Type{T},nz,nλ;threads=Threads.maxthreadid()) where T<:AbstractFloat =
     ThreadedSynthesisCache([SynthesisCache(T,nz,nλ) for _ in 1:threads])
 
-const _MAX_LOG_JUMP=1.0      # largest change of ln χ or ln η within one (sub-)step
-const _MAX_SUBSTEPS=256
+
 
 """Sub-steps for the step between depth points `a` and `b`: one unless ln χ or ln η changes by more than
 `_MAX_LOG_JUMP`. Across a transition region on a 0.1 dex log τ grid, χ can rise 10⁸ and S fall 10⁵ in one step;
@@ -192,12 +269,31 @@ _axis_integration(atmosphere)=_tau_integration(atmosphere) || _mass_integration(
 optical depth is the trapezoid of (χ/χ500)·τ500 in ln τ500; off the vertical the axis is τ along the line of sight,
 so nothing changes. A native column-mass grid is the same with τ500 -> m and χ500 -> ρ (m along the line of sight off
 the vertical). Otherwise the path is the geometric height `z`, divided by μ off the vertical (ds = dz/μ)."""
-function formal_column!(out,solver,chi,eta,atmosphere,x,y)
+function formal_column!(out,solver,chi,eta,atmosphere,x,y,work=nothing)
+    work===nothing && return _formal_column_allocating!(out,solver,chi,eta,atmosphere,x,y)
+    _axis_integration(atmosphere) || return formal_solve!(out,solver,chi,eta,_geometric_path!(work.path,atmosphere,x,y))
+    coordinate=_axis_coordinate!(work.coordinate,atmosphere,x,y)
+    weight=_axis_weight!(work.weight,atmosphere,x,y)
+    chi.*=weight; eta.*=weight
+    formal_solve!(out,solver,chi,eta,coordinate)
+end
+function _formal_column_allocating!(out,solver,chi,eta,atmosphere,x,y)
     _axis_integration(atmosphere) || return formal_solve!(out,solver,chi,eta,_geometric_path(atmosphere,x,y))
     coordinate=_axis_coordinate(atmosphere,x,y)
     weight=_axis_weight(atmosphere,x,y)
     chi.*=weight; eta.*=weight
     formal_solve!(out,solver,chi,eta,coordinate)
+end
+# In place, into workspace vectors: the same expressions as the allocating forms below
+_axis_coordinate!(out,atmosphere,x,y)=_mass_integration(atmosphere) ?
+    (out.=-log(eltype(atmosphere.rho)(10)) .* native_depth(atmosphere.grid)) :
+    (out.=-log(eltype(atmosphere.chi500)(10)) .* @view(atmosphere.logtau500[:,x,y]))
+_axis_weight!(out,atmosphere,x,y)=_mass_integration(atmosphere) ?
+    (out.=exp10.(native_depth(atmosphere.grid)) ./ @view(atmosphere.rho[:,x,y])) :
+    (out.=exp10.(@view(atmosphere.logtau500[:,x,y])) ./ @view(atmosphere.chi500[:,x,y]))
+function _geometric_path!(out,atmosphere,x,y)
+    z=@view(atmosphere.z[:,x,y]); v=atmosphere.grid.view
+    is_vertical(v) ? z : (out.=z.*eltype(z)(path_factor(v)))
 end
 _axis_coordinate(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_coordinate(atmosphere) : _log_tau_coordinate(atmosphere,x,y)
 _axis_weight(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_weight(atmosphere,x,y) : _log_tau_weight(atmosphere,x,y)
@@ -288,10 +384,9 @@ function _synthesize_mixed!(data,wavelength,model::MixedIntensitySynthesizer,atm
         fill!(extinction,zero(eltype(extinction))); fill!(emissivity,zero(eltype(emissivity)))
         for contributor in model.contributors
             contributor_populations=contributor.populations===nothing ? populations : contributor.populations
-            add_opacity_emissivity!(extinction,emissivity,contributor.model,wavelength,
-                                    atmosphere,x,y,contributor_populations)
+            _add_opacity!(extinction,emissivity,contributor.model,wavelength,atmosphere,x,y,contributor_populations,work.column)
         end
-        formal_column!(@view(data[:,1,x,y]),model.solver,extinction,emissivity,atmosphere,x,y)
+        formal_column!(@view(data[:,1,x,y]),model.solver,extinction,emissivity,atmosphere,x,y,work.column)
         next!(progress)
     end
     finish!(progress)

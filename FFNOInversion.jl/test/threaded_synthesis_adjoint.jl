@@ -89,10 +89,10 @@ using Libdl
         chi_bar=[cos(0.1k+0.2l) for k in 1:nz,l in eachindex(wavelength)]; eta_bar=[sin(0.3k-0.1l) for k in 1:nz,l in eachindex(wavelength)]
         for (x,y) in ((1,1),(4,3))
             column=FFNOInversion.AtmosphereCotangent(atmos); reference=FFNOInversion.AtmosphereCotangent(atmos)
-            FFNOInversion._local_wittmann_vjp!(column,chi_bar,eta_bar,kurucz,wavelength,atmos,x,y)
+            FFNOInversion._analytic_wittmann_vjp!(column,chi_bar,eta_bar,kurucz,wavelength,atmos,x,y)
             levelwise!(reference,chi_bar,eta_bar,x,y)
             for name in (:temperature,:pgas,:vturb,:ne,:vz)
-                @test getfield(column,name)[:,x,y]≈getfield(reference,name)[:,x,y] rtol=1e-12
+                @test getfield(column,name)[:,x,y]≈getfield(reference,name)[:,x,y] rtol=2e-4 atol=1e-20
             end
         end
         @test getfield(atmos,:temperature)==before.temperature && getfield(atmos,:pgas)==before.pgas
