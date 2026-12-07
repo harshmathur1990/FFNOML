@@ -231,7 +231,8 @@ def serve(configuration, backends, command_group, diagnostics):
                 lines = "".join(" ".join(str(v) for v in entry) + "\n" for entry in gathered)
                 stream.sendall(f"OK MEMORY {world}\n{lines}".encode())
             continue
-        # VJP may carry a ninth field, FIXED_HEIGHTS: the caller discards the height cotangent
+        # VJP may carry a ninth field, FIXED_HEIGHTS: heights are constants (the population mesh), so no height
+        # cotangent is computed, gathered or sent
         fixed_heights = operation == "VJP" and len(command) == 9 and command[8] == "FIXED_HEIGHTS"
         if operation not in ("PREDICT", "VJP", "JVP") or len(command) != 8 + fixed_heights:
             raise RuntimeError(f"invalid FSDP service command: {command}")
@@ -330,14 +331,15 @@ def serve(configuration, backends, command_group, diagnostics):
             features_bar_global = gather_h(
                 result["features"], (6, nz, nx, ny), 2, device
             )
-            z_bar_global = gather_h(
+            z_bar_global = None if fixed_heights else gather_h(
                 result["z_scale"], (nz, nx, ny), 1, device
             )
             diagnostics.record("gather_end")
             if rank == 0:
                 stream.sendall(f"OK VJP {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, features_bar_global)
-                write_array(stream, z_bar_global)
+                if not fixed_heights:
+                    write_array(stream, z_bar_global)
         command_count += 1
         if device.type == "cuda":
             peak_allocated = max(peak_allocated, torch.cuda.max_memory_allocated(device))

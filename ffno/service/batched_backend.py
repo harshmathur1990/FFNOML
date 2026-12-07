@@ -27,7 +27,7 @@ import torch
 from ffno.distributed_inference import chunked_fuse_branches
 from ffno.service.fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
                                check_precision, linear_populations)
-from ffno.models.ffno_model import _to_spacing_value, depth_weights
+from ffno.models.ffno_model import _to_spacing_value, depth_weights, spectral_wavenumbers
 from ffno.train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
 
 
@@ -42,9 +42,7 @@ def spectral_by_frequency_rows(spec, x, dx, dy, weight_bytes=SPECTRAL_WEIGHT_BYT
     dx, dy = _to_spacing_value(dx, x), _to_spacing_value(dy, x)
     x = x * spec.input_gate(x)
     x_ft = torch.fft.rfft2(x, dim=(-2, -1))
-    ky, kx = torch.meshgrid(torch.fft.fftfreq(height, d=dy, device=x.device),
-                            torch.fft.rfftfreq(width, d=dx, device=x.device), indexing="ij")
-    k_feat = spec.k_features(ky, kx)
+    k_feat = spec.k_features(*spectral_wavenumbers(height, width, dx, dy, x.device))
     rows = max(1, int(weight_bytes // (4 * channels * channels * x_ft.shape[-1])))
     out = torch.empty_like(x_ft)
     for y0 in range(0, height, rows):

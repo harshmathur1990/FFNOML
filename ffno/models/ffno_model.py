@@ -188,6 +188,11 @@ class PointwiseMLP(nn.Module):
 # ============================================================
 # Vertical branch: the height operator
 # ============================================================
+# Level spacings equal to this relative tolerance make a uniform column (float32 rounding of a uniform mesh is ~1e-7;
+# a stretched mesh differs by ~1e-2 per level)
+UNIFORM_SPACING_RTOL = 1e-5
+
+
 class HeightSpectralConv(nn.Module):
     """
     The vertical branch of every block: a spectral convolution along height, the counterpart of SpectralConv2dFull in x
@@ -208,7 +213,8 @@ class HeightSpectralConv(nn.Module):
     0 .. 2 pi / min_wavelength, where W(k) is the trained function: between trained wavenumbers, never beyond them.
     The frequency MLPs see the wavenumber on the fixed physical scale feature_wavelength, t = q / (1 + q) with
     q = k feature_wavelength / 2 pi, so W(k) at a given wavenumber is the same function whatever min_wavelength is.
-    Each column keeps only the wavenumbers its own grid resolves, from its median level spacing dz (the spacing where
+    Each column keeps only the wavenumbers its own grid resolves, from its level spacing dz (one spacing on a
+    uniform column, else the median: the spacing where
     the lines form; only the coronal top is coarser): W(k) is tapered from k = 2 pi / (3 dz) to zero at the Nyquist
     wavenumber pi / dz, so modes no column sample can carry are not learned from interpolation.
 
@@ -263,9 +269,16 @@ class HeightSpectralConv(nn.Module):
 
     def cutoff(self, columns, k=None):
         """The per-column taper [..., M], for columns [..., D] of heights: 1 up to 2 pi / (3 dz),
-        a half cosine down to 0 at pi / dz, dz the column's median level spacing."""
+        a half cosine down to 0 at pi / dz, dz the column's level spacing. On a uniform column (every spacing equal
+        to UNIFORM_SPACING_RTOL, decided on the values outside autograd) dz is the one spacing
+        |z[-1] - z[0]| / (D - 1), as dx and dy are; otherwise the median spacing. The median has no derivative
+        where spacings tie, which on a uniform column they all do; the one spacing does."""
         k = self.k if k is None else k
-        dz = (columns[..., 1:] - columns[..., :-1]).abs().median(dim=-1).values[..., None]
+        steps = (columns[..., 1:] - columns[..., :-1]).abs()
+        with torch.no_grad():
+            uniform = ((steps - steps[..., :1]).abs() <= UNIFORM_SPACING_RTOL * steps[..., :1]).all(dim=-1, keepdim=True)
+        single = (columns[..., -1:] - columns[..., :1]).abs() / (columns.shape[-1] - 1)
+        dz = torch.where(uniform, single, steps.median(dim=-1).values[..., None])
         k_nyquist = math.pi / dz
         u = ((k - 2 * k_nyquist / 3) / (k_nyquist / 3)).clamp(0, 1)
         return 0.5 * (1 + torch.cos(math.pi * u))
@@ -343,6 +356,15 @@ class HeightSpectralConv(nn.Module):
 # ============================================================
 # Stronger Spectral Branch
 # ============================================================
+def spectral_wavenumbers(height, width, dx, dy, device=None):
+    """Wavenumber grids [H, Wf] (1/m) of an rfft2 over the last two axes (H, W) of the model's arrays, as the pair
+    (k_H, k_W) that SpectralConv2dFull.k_features takes. H is the x axis (spacing dx) and W the y axis (spacing dy):
+    the FSDP service and every route into the model hold (C, D, x, y)."""
+    k_h = torch.fft.fftfreq(height, d=dx, device=device)
+    k_w = torch.fft.rfftfreq(width, d=dy, device=device)
+    return torch.meshgrid(k_h, k_w, indexing="ij")
+
+
 class SpectralConv2dFull(nn.Module):
     """
     Full-spectrum metric-aware spectral convolution over (H, W),
@@ -405,7 +427,8 @@ class SpectralConv2dFull(nn.Module):
 
     @staticmethod
     def k_features(ky, kx):
-        """The frequency MLPs' input [H, Wf, 4] from the wavenumber grids ky, kx [H, Wf] (in 1/m)."""
+        """The frequency MLPs' input [H, Wf, 4] from the wavenumber grids along H (`ky`) and W (`kx`), [H, Wf] in
+        1/m (`spectral_wavenumbers`); the names are the training-time ones, the axes H and W are x and y."""
         freq_multiplier = 1e5
 
         ky = ky * freq_multiplier
@@ -472,11 +495,8 @@ class SpectralConv2dFull(nn.Module):
         x = x * g
         x_ft = torch.fft.rfft2(at_least_float32(x), dim=(-2, -1))
 
-        ky = torch.fft.fftfreq(H, d=dy, device=x.device)
-        kx = torch.fft.rfftfreq(W, d=dx, device=x.device)
-        ky, kx = torch.meshgrid(ky, kx, indexing="ij")
-
-        out = self.mix_spectrum(x_ft, self.k_features(ky, kx))  # k features [H, Wf, 4]
+        k_h, k_w = spectral_wavenumbers(H, W, dx, dy, x.device)
+        out = self.mix_spectrum(x_ft, self.k_features(k_h, k_w))  # k features [H, Wf, 4]
         y = torch.fft.irfft2(out, s=(H, W), dim=(-2, -1)).to(x.dtype)
         y = self.post(y)
         return y

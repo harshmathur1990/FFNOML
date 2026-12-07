@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ffno.models.ffno_model import SpectralConv2dFull as SpectralConv2dFull3D
-from ffno.models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp
+from ffno.models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp, spectral_wavenumbers
 
 try:
     from ffno.config import DEBUG_DIST_INFERENCE
@@ -456,13 +456,12 @@ class DistributedSpectralConv2dFull(nn.Module):
         if torch.cuda.is_available() and x.is_cuda:
             torch.cuda.empty_cache()
 
-        ky = torch.fft.fftfreq(h_global, d=dy, device=x.device)
-        kx = torch.fft.rfftfreq(w, d=dx, device=x.device)[wf_start:wf_stop]
-        ky, kx = torch.meshgrid(ky, kx, indexing="ij")
+        k_h, k_w = spectral_wavenumbers(h_global, w, dx, dy, x.device)
+        k_h, k_w = k_h[:, wf_start:wf_stop], k_w[:, wf_start:wf_stop]
 
         self._progress("spectral channel mix")
-        out = self.source.mix_spectrum(x_ft, self.source.k_features(ky, kx))
-        del x_ft, ky, kx
+        out = self.source.mix_spectrum(x_ft, self.source.k_features(k_h, k_w))
+        del x_ft, k_h, k_w
         self._progress("ifft over H")
         out = torch.fft.ifft(out, dim=-2)
 

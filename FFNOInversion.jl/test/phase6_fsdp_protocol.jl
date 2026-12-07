@@ -30,8 +30,7 @@ using Sockets
         FFNOInversion._read_float32_array(peer,(nz,nx,ny))
         FFNOInversion._read_float32_array(peer,(nz,nx,ny,levels))
         println(peer,"OK VJP $nz $nx $ny $levels")
-        FFNOInversion._write_float32_array(peer,fill(6f0,6,nz,nx,ny))
-        FFNOInversion._write_float32_array(peer,zeros(Float32,nz,nx,ny)); flush(peer)
+        FFNOInversion._write_float32_array(peer,fill(6f0,6,nz,nx,ny)); flush(peer)   # no height cotangent
 
         strip(readline(peer))=="SHUTDOWN" || error("missing service shutdown")
         println(peer,"BYE"); flush(peer); close(peer); close(listener)

@@ -38,6 +38,7 @@ from ffno.train_utils import (
 )
 from scipy.ndimage import gaussian_filter
 from ffno.model_builder import ModelBuilder
+from ffno.models.ffno_model import spectral_wavenumbers
 from ffno.distributed_inference import (
     block_depth_weights,
     chunked_fuse_branches,
@@ -183,9 +184,7 @@ def ffno_inspect_freq_gate(
     H = int(H)
     W = int(W)
 
-    ky_1d = torch.fft.fftfreq(H, d=dy, device=device)
-    kx_1d = torch.fft.rfftfreq(W, d=dx, device=device)
-    ky, kx = torch.meshgrid(ky_1d, kx_1d, indexing="ij")
+    ky, kx = spectral_wavenumbers(H, W, dx, dy, device)    # along H (x, dx) and W (y, dy)
 
     freq_multiplier = 1e5
     ky = ky * freq_multiplier

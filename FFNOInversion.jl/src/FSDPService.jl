@@ -117,7 +117,8 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
         flush(service.socket)
         _service_response(service.socket,"VJP",(nz,nx,ny,levels))
         feature_bar.=T.(_read_float32_array(service.socket,(6,nz,nx,ny)))
-        z_bar.=T.(_read_float32_array(service.socket,(nz,nx,ny)))
+        # FIXED_HEIGHTS: the heights are constants, the service sends no height cotangent
+        fixed_heights ? fill!(z_bar,zero(T)) : (z_bar.=T.(_read_float32_array(service.socket,(nz,nx,ny))))
     end
     all(isfinite,feature_bar)&&all(isfinite,z_bar) || error(
         "FSDP FFNO VJP returned NaN or Inf")
@@ -125,7 +126,8 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
 end
 
 # Without a height gradient the service's height operator keeps one shared quadrature for columns on equal heights
-# instead of per-column Fourier weights, which do not fit in GPU memory for a full-map VJP.
+# instead of per-column Fourier weights, which do not fit in GPU memory for a full-map VJP; the height cotangent is
+# neither computed nor sent.
 population_vjp_fixed_heights!(feature_bar,z_bar,model::FSDPFFNOModel,atmosphere,population_bar)=
     population_vjp!(feature_bar,z_bar,model,atmosphere,population_bar;fixed_heights=true)
 

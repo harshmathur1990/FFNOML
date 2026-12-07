@@ -112,7 +112,8 @@ def serve(configuration, backends):
         stream.sendall(f"OK {operation} {nz} {nx} {ny} {levels}\n".encode("utf-8"))
         if operation == "VJP":
             write_array(stream, result["features"])
-            write_array(stream, result["z_scale"])
+            if not fixed_heights:                     # FIXED_HEIGHTS: no height cotangent is sent
+                write_array(stream, result["z_scale"])
         else:
             write_array(stream, result)
         _log(f"FFNO_BATCHED_SERVICE_COMMAND_OK operation={operation} model={name} shape={nz}x{nx}x{ny} seconds={time.perf_counter()-started:.3f}")
