@@ -189,7 +189,7 @@ end
 
 function all_atom_configs(pred)
     snapshot_dir = dirname(pred.mesh_file)
-    atom_dir = normpath(joinpath(@__DIR__,"..","multi3d","input","atoms"))
+    atom_dir = normpath(joinpath(@__DIR__,"inputs","atoms"))     # the repository's atoms (H with linear Stark), as FFNOInversion
 
     return [
         (

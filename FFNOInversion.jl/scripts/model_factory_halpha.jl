@@ -71,13 +71,11 @@ function build_production_model(config, distributed, workspace, context)
         outcome = reconstruct_equilibrium!(equilibrium, distributed, context)
         outcome.valid || throw(ArgumentError(
             "the initial atmosphere has no valid equilibrium: $(outcome.reason); $(join(outcome.messages, "; "))"))
-        # The FFNO predicts on the Cartesian atmosphere. With an inclined view on a native height grid the synthesis
-        # reads footprint columns (rays), built from it; otherwise both are the atmosphere and its populations.
-        predict_distributed_populations!(cartesian_populations(workspace), populations, distributed, context)
-        footprint_state!(workspace, distributed, context)
+        # The FFNO predicts on the vertical columns; inclined [[views]] are sampled from them by the run itself.
+        predict_distributed_populations!(workspace.populations, populations, distributed, context)
         synthesizer = build_synthesis_setup(
             config,
-            synthesis_atmosphere(workspace, distributed),
+            distributed.local_atmosphere,
             workspace.populations,
             eos;
             atom_files=ATOM_FILES,

@@ -46,17 +46,9 @@ function _spectrum_fields_pullback(problem,output_bar,context,buffers::Derivativ
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,problem.workspace.intrinsic,
         problem.distributed,context)
     bar=_zero_cotangent!(buffers.bar)
-    if problem.workspace.footprint===nothing
-        populations_bar=synthesis_vjp!(bar,problem.model.synthesizer,problem.model.redistribution,
-            problem.distributed.local_atmosphere,problem.workspace.populations,
-            problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache;population_bar=buffers.population)
-    else
-        footprint_bar=AtmosphereCotangent(problem.workspace.footprint.atmosphere)
-        fp_populations=synthesis_vjp!(footprint_bar,problem.model.synthesizer,problem.model.redistribution,
-            problem.workspace.footprint.atmosphere,problem.workspace.populations,
-            problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache)
-        populations_bar=footprint_vjp!(bar,footprint_bar,fp_populations,problem.workspace,problem.distributed,context)
-    end
+    populations_bar=synthesis_vjp!(bar,problem.model.synthesizer,problem.model.redistribution,
+        problem.distributed.local_atmosphere,problem.workspace.populations,
+        problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache;population_bar=buffers.population)
     predict_distributed_populations_vjp!(bar,problem.model.populations,problem.distributed,populations_bar,context;
         exchange=_population_exchange(buffers))
     bar

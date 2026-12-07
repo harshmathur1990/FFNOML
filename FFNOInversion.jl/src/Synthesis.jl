@@ -266,9 +266,9 @@ _axis_integration(atmosphere)=_tau_integration(atmosphere) || _mass_integration(
 
 """Formal solution of one column. On a native log-tau grid the integration variable is s = -ln τ500
 (decreasing with depth index, like z): `chi` and `eta` are scaled in place by τ500/χ500, so each step's
-optical depth is the trapezoid of (χ/χ500)·τ500 in ln τ500; off the vertical the axis is τ along the line of sight,
-so nothing changes. A native column-mass grid is the same with τ500 -> m and χ500 -> ρ (m along the line of sight off
-the vertical). Otherwise the path is the geometric height `z`, divided by μ off the vertical (ds = dz/μ)."""
+optical depth is the trapezoid of (χ/χ500)·τ500 in ln τ500. A native column-mass grid is the same with τ500 -> m and
+χ500 -> ρ. Otherwise the path is the geometric height `z`, divided by μ off the vertical (ds = dz/μ: the rays of a view,
+on a height mesh)."""
 function formal_column!(out,solver,chi,eta,atmosphere,x,y,work=nothing)
     work===nothing && return _formal_column_allocating!(out,solver,chi,eta,atmosphere,x,y)
     _axis_integration(atmosphere) || return formal_solve!(out,solver,chi,eta,_geometric_path!(work.path,atmosphere,x,y))
@@ -345,21 +345,12 @@ function _region_ranges(wavelength_m,setups)
     ranges
 end
 
-"""An inclined native-z atmosphere has Cartesian columns, which are not rays: only its footprint atmosphere
-(`footprint_atmosphere`) may be synthesized."""
-function _check_synthesis_columns(atmosphere)
-    v=atmosphere.grid.view
-    vertical_coordinate(atmosphere.grid)===:z_m && is_slanted(v) && !v.footprint && throw(ArgumentError(
-        "inclined view on a native height grid: synthesize the footprint atmosphere (rays), not the Cartesian columns"))
-    nothing
-end
 
 function _mixed_synthesis_cache(cube::SpectralCube{T},redistribution,atmosphere,cache) where T
     redistribution isa NonPRD || throw(ArgumentError("mixed intensity synthesis currently supports non-PRD only"))
     cube.stokes.components==(:I,) || throw(ArgumentError("mixed synthesizer supports only Stokes I"))
     _axis_integration(atmosphere) || atmosphere.z!==nothing ||
         throw(ArgumentError("formal synthesis requires geometrical z, or chi500 on a log-tau grid, or rho on a log-m grid"))
-    _check_synthesis_columns(atmosphere)
     nz,nx,ny=size(atmosphere.temperature); nλ=length(cube.wavelength_m)
     size(cube.data)[3:4]==(nx,ny) || throw(DimensionMismatch("spectral spatial shape mismatch"))
     threaded=cache===nothing ? ThreadedSynthesisCache(T,nz,nλ) : cache

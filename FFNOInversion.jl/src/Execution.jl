@@ -21,14 +21,17 @@ struct InversionModelFactory{L,B}
     build_model::B
 end
 
-struct InversionRunResult{S,Y,A,P,O,V}
+struct InversionRunResult{S,Y,A,P,O,V,W}
     solver::S
     synthesis::Y
     atmosphere::A
     populations::P
     objective::O
     provenance::V
+    views::W         # `_gather_views`: every view's spectra and the inclined views' ray atmospheres, or nothing
 end
+InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)=
+    InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,nothing)
 
 function _read_dataset(file,path)
     haskey(file,path) || throw(ArgumentError("HDF5 dataset not found: $path"))
@@ -152,10 +155,10 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         bottom_first=kind===:z_m ? vertical[1]<vertical[end] : vertical[1]>vertical[end]
         flip(a)=bottom_first ? reverse(a;dims=1) : a
         bottom_first && (vertical=reverse(vertical))
-        file_view=read_view_attributes(HDF5.attributes(file))
-        check_input_view(file_view,config.view,kind,config.atmosphere.file)
-        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y,config.view)
-        is_slanted(config.view) && warn_view_travel(grid,kind===:z_m ? T.(vertical) : T[0],"input")
+        haskey(HDF5.attributes(file),"view_mu") && Float64(read(HDF5.attributes(file)["view_mu"]))!=1 && throw(ArgumentError(
+            "$(config.atmosphere.file) holds an atmosphere along the line of sight of a view with mu = "*
+            "$(read(HDF5.attributes(file)["view_mu"])); the input is always vertical columns (views are [[views]])"))
+        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y)
         magnetic=magnetic===nothing ? nothing : MagneticField3D(flip(magnetic.Bx),flip(magnetic.By),flip(magnetic.Bz))
         # a native height axis is also the atmosphere's (column-independent) z field
         column_heights=config.atmosphere.column_z_dataset!==nothing
@@ -216,25 +219,33 @@ function _output_view_attributes(config,view,columns)
     attrs
 end
 
-"""Write exactly the configured synthesis and atmosphere products on rank 0, with `vz` in the input's sign."""
+"""Write exactly the configured synthesis and atmosphere products on rank 0, with `vz` in the input's sign. The normal
+view (the vertical columns) is at the root of both files when it is written (`MultiCameraConfig.normal_output`); each
+inclined view is in `views/<name>`, each camera dataset in `datasets/<name>` of the synthesis file."""
 function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     result.synthesis===nothing && return nothing
     mkpath(dirname(abspath(config.outputs.synthesis_file)))
     mkpath(dirname(abspath(config.outputs.atmosphere_file)))
+    mc=config.multi_camera;normal=mc===nothing || mc.normal_output
     h5open(config.outputs.synthesis_file,"w") do file
-        if config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)
-            _write_camera_datasets(file,config,result)
-        else
-        # every Stokes parameter in the configured per-frequency unit, divided by its region's normalization
-        scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
-        length(scale)==size(result.synthesis.data,1) || throw(DimensionMismatch("synthesis and region grids differ"))
-        file["intensity"]=_with_time_slyx(result.synthesis.data.*scale)
-        attributes(file["intensity"])["units"]=first(INTENSITY_UNITS[config.outputs.intensity_units])
-        attributes(file["intensity"])["normalization"]="divided by the region normalization (dataset normalization)"
-        file["normalization"]=reduce(vcat,[fill(region.normalization,region.count) for region in config.regions])
-        file["wavelength_m"]=_output_wavelength(result.synthesis.wavelength_m,config.outputs.wavelength_frame)
+        if normal
+            # every Stokes parameter in the configured per-frequency unit, divided by its region's normalization; with
+            # datasets the observation is the cameras', so the normal view is its intrinsic spectra
+            nλ=length(config.synthesis.wavelength_m)
+            spectra=has_datasets(mc) ? result.views.intrinsic.data[1:nλ,:,:,:] : result.synthesis.data
+            scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
+            length(scale)==size(spectra,1) || throw(DimensionMismatch("synthesis and region grids differ"))
+            file["intensity"]=_with_time_slyx(spectra.*scale)
+            attributes(file["intensity"])["units"]=first(INTENSITY_UNITS[config.outputs.intensity_units])
+            attributes(file["intensity"])["normalization"]="divided by the region normalization (dataset normalization)"
+            file["normalization"]=reduce(vcat,[fill(region.normalization,region.count) for region in config.regions])
+            file["wavelength_m"]=_output_wavelength(config.synthesis.wavelength_m,config.outputs.wavelength_frame)
+            for (key,value) in _output_view_attributes(config,ViewGeometry(),"vertical"); attributes(file)[key]=value; end
         end
-        _write_forward_camera(file,config,result)
+        attributes(file)["normal_view_written"]=Int(normal)
+        mc===nothing || (attributes(file)["views"]=join(mc.view_names,","))
+        _write_view_spectra(file,config,result)
+        has_datasets(mc) && _write_camera_datasets(file,config,result)
         if result.objective!==nothing
             file["objective_total"]=result.objective.components.total
             file["objective_data"]=result.objective.components.data
@@ -246,44 +257,14 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["wavelength_frame"]=string(config.outputs.wavelength_frame)
         attributes(file)["ffno_population_limit"]=config.ffno_population_limit
         attributes(file)["ffno_no_inversion"]=Int(config.ffno_no_inversion)
-        # the synthesis is on the footprint grid (rays) whenever the view is off the vertical
-        for (key,value) in _output_view_attributes(config,result.atmosphere.grid.view,"rays"); attributes(file)[key]=value; end
     end
     atmosphere=result.atmosphere
     h5open(config.outputs.atmosphere_file,"w") do file
         kind=vertical_coordinate(atmosphere.grid)
-        attributes(file)["column_heights"]=Int(atmosphere.column_heights)
-        file[_native_axis_dataset(kind)]=native_depth(atmosphere.grid)
         file["x_m"]=atmosphere.grid.x; file["y_m"]=atmosphere.grid.y
-        for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
-            value=getfield(atmosphere,name)
-            value===nothing || (file[string(name)]=_with_time_zyx(name===:vz && config.vz_positive===:down ? -value : value))
-        end
-        if atmosphere.magnetic_field!==nothing
-            for name in (:Bx,:By,:Bz)
-                file[string(name)]=_with_time_zyx(getfield(atmosphere.magnetic_field,name))
-            end
-        end
-        if result.populations isa AbstractDict
-            group=create_group(file,"populations")
-            for (species,value) in result.populations
-                group[string(species)]=permutedims(value,(4,1,3,2))
-            end
-        elseif result.populations!==nothing
-            file["populations"]=permutedims(result.populations,(4,1,3,2))
-        end
-        if config.equilibrium.backend=="given"
-            file["column_mass"]=_with_time_zyx(given_column_mass(atmosphere,config.equilibrium.gravity_m_s2))
-            attributes(file["column_mass"])["units"]="kg m^-2"
-        end
-        attributes(file)["axis_order"]="time,z,y,x; populations=level,z,y,x"
-        attributes(file)["vertical_coordinate"]=string(kind)
-        attributes(file)["vertical_unit"]=vertical_unit(kind)
-        attributes(file)["vertical_order"]="top_first"
-        attributes(file)["native_axis_dataset"]=_native_axis_dataset(kind)
-        for (key,value) in _output_view_attributes(config,atmosphere.grid.view,view_columns(atmosphere.grid))
-            attributes(file)[key]=value
-        end
+        attributes(file)["normal_view_written"]=Int(normal)
+        _write_view_atmospheres(file,config,result)
+        normal && _write_normal_atmosphere(file,config,result)
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
         if result.solver!==nothing
@@ -294,6 +275,43 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         end
     end
     (synthesis=config.outputs.synthesis_file,atmosphere=config.outputs.atmosphere_file)
+end
+
+"""The normal view's atmosphere: the vertical columns, the root of the atmosphere file."""
+function _write_normal_atmosphere(file,config,result)
+    atmosphere=result.atmosphere;kind=vertical_coordinate(atmosphere.grid)
+    attributes(file)["column_heights"]=Int(atmosphere.column_heights)
+    file[_native_axis_dataset(kind)]=native_depth(atmosphere.grid)
+    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
+        value=getfield(atmosphere,name)
+        value===nothing || (file[string(name)]=_with_time_zyx(name===:vz && config.vz_positive===:down ? -value : value))
+    end
+    if atmosphere.magnetic_field!==nothing
+        for name in (:Bx,:By,:Bz)
+            file[string(name)]=_with_time_zyx(getfield(atmosphere.magnetic_field,name))
+        end
+    end
+    if result.populations isa AbstractDict
+        group=create_group(file,"populations")
+        for (species,value) in result.populations
+            group[string(species)]=permutedims(value,(4,1,3,2))
+        end
+    elseif result.populations!==nothing
+        file["populations"]=permutedims(result.populations,(4,1,3,2))
+    end
+    if config.equilibrium.backend=="given"
+        file["column_mass"]=_with_time_zyx(given_column_mass(atmosphere,config.equilibrium.gravity_m_s2))
+        attributes(file["column_mass"])["units"]="kg m^-2"
+    end
+    attributes(file)["axis_order"]="time,z,y,x; populations=level,z,y,x"
+    attributes(file)["vertical_coordinate"]=string(kind)
+    attributes(file)["vertical_unit"]=vertical_unit(kind)
+    attributes(file)["vertical_order"]="top_first"
+    attributes(file)["native_axis_dataset"]=_native_axis_dataset(kind)
+    for (key,value) in _output_view_attributes(config,ViewGeometry(),"vertical")
+        attributes(file)[key]=value
+    end
+    nothing
 end
 
 _factory_levels(factory::InversionModelFactory,config)=factory.population_levels isa Function ?
@@ -383,8 +401,8 @@ function run_inversion!(config::RunConfig,root_inputs,
             given===nothing || provenance===nothing || (provenance["given_populations"]=given.provenance)
             _forward_stage(context,"gather begin")
             gathered=InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
-                gather_atmosphere(distributed,context),_gather_populations(cartesian_populations(workspace),distributed,context),
-                nothing,provenance)
+                gather_atmosphere(distributed,context),_gather_populations(workspace.populations,distributed,context),
+                nothing,provenance,_gather_views(config,model,workspace,distributed,context))
             _forward_stage(context,"gather done")
             log_memory(context,model.populations); _end_log_section()
             return gathered
@@ -420,14 +438,15 @@ function run_inversion!(config::RunConfig,root_inputs,
             "regularization=$(objective.components.regularization)")
         synthesis=gather_spectrum(workspace.output,distributed,context)
         atmosphere=gather_atmosphere(distributed,context)
-        populations=_gather_populations(cartesian_populations(workspace),distributed,context)
+        populations=_gather_populations(workspace.populations,distributed,context)
         solver_capabilities=config.solver isa LMSolverOptions ? ["analytic_jacobian","lm"] : ["matrix_free_vjp","lbfgs"]
         provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(["intensity","non_prd",
             "fsdp_distributed_h_slab"],solver_capabilities))
         _equilibrium_provenance!(provenance,model,objective.equilibrium)
         _population_service_provenance!(provenance,model.populations)
         _end_log_section()
-        InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)
+        views=_gather_views(config,model,workspace,distributed,context)
+        InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views)
     catch exception
         abort_on_rank_failure(exception,catch_backtrace(),context)
         rethrow()

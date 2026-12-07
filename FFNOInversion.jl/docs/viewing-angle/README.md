@@ -1,5 +1,11 @@
 # Viewing angle (μ, azimuth) in FFNOInversion: design for review
 
+> **Removed.** The single-view `[view]` route described here (τ_LOS inputs tagged `view_*`, the footprint shear of the
+> synthesis state, the inclined population mesh) has been removed. The atmosphere input is always vertical columns,
+> the normal view (μ = 1) is always computed, and inclined views are listed in `[[views]]` and sampled along rays
+> from the vertical columns: see [`../multi-view-observations/README.md`](../multi-view-observations/README.md). The
+> text below is kept as a historical record.
+
 *Status: approved 2 Nov 2026 after the Codex review (`codex-review-2026-11-02.md`, folded in below); implemented on branch
 `inversions` (not committed); all of §9 done; ADR-013. Decisions in §11.*
 

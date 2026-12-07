@@ -130,26 +130,26 @@ Both GPU services run float32 by default. bf16 (`FFNO_FSDP_PRECISION`, `FFNO_BAT
 forward runs on GPUs with native bfloat16; its derivatives are not yet validated for inversions
 ([GPU-service precision](../../FFNOInversion.jl/README.md#gpu-service-precision-inference-only)). Training is float32 only.
 
-## Viewing angle (off disk centre)
+## Views (off disk centre)
 
-Add a `[view]` section (commented templates in all five configurations) to synthesize or invert at μ = cos θ < 1;
-without it, or at μ = 1, everything is the vertical run. Design, validation and the comparison with MULTI3D at
-μ = 0.8: [`FFNOInversion.jl/docs/viewing-angle/README.md`](../../FFNOInversion.jl/docs/viewing-angle/README.md).
+The input atmosphere is always vertical columns on its native axis (log10 tau500, log10 m or z); `[view]` and input
+files tagged with `view_mu` ≠ 1 are rejected. The normal view (μ = 1, named `"normal"`) is always computed on the
+vertical columns. To add an off-centre view, uncomment the `[[views]]` template (all six forward and inversion
+configurations) and give it a `name`, `mu` < 1 and `azimuth_deg`: it is sampled along rays from the vertical
+columns, on `[camera_rays] z_m` or, by default, the native z axis or the mean equilibrium heights. Several
+`[[views]]` tables give several views. Configuration, design and validation:
+[`FFNOInversion.jl/docs/multi-view-observations/README.md`](../../FFNOInversion.jl/docs/multi-view-observations/README.md).
 
-- **Native log tau** (`forward.toml`, `inversion.toml`): `inputs/initial_atmosphere.h5` must already be one line of
-  sight per pixel: T and velocities on log10 tau500 along the ray, on a regular deprojected footprint grid, with the
-  file attributes `view_mu`, `view_azimuth_deg` and `view_geometry` equal to the configuration (a file without them is
-  accepted only at μ = 1). Set `[grid] dx_m`, `dy_m` to the footprint spacings (a sky pixel p becomes p across the
-  tilt and p/μ along it). Use `geometry = "inclined"`: the FFNO then sees every ray point at its 3-D position.
-- **Native log m** (`forward_logm.toml`): the same contract as native log tau, with log10 m along the ray.
-- **Native z** (`forward_z.toml`, `inversion_z.toml`): the cube is used as it is; `inclined` synthesizes along the
-  slanted rays through it. This is the direct route for an off-centre view of a simulation.
-- **Inversions** at μ < 1 control `vlos` (n·v), not `vz` (see the comment in the inversion configurations).
-- **PSF:** `[observation.gaussian_psf]` FWHMs stay in sky metres; the run stretches them by 1/μ along the tilt and
-  accepts only azimuths 0, 90, 180 or 270° with a spatial PSF.
-- Outputs carry `view_*` attributes. `model_factory.jl` predicts the populations on the Cartesian atmosphere and
-  builds the synthesis setup on `synthesis_atmosphere(workspace, distributed)`, which is the footprint atmosphere for
-  an inclined height-grid run; keep that if you write your own factory.
+- **Outputs.** Each inclined view goes to `views/<name>/` of both files: spectra with `x_m`, `y_m` (ray origins at
+  z = 0) in the synthesis file, and the atmosphere and populations on the ray mesh `z_m` in the atmosphere file.
+  The normal view is written at the root when the run uses it (no inclined views, a dataset on `"normal"`, or an
+  inversion of the observation file), or always with `[outputs] normal_view = true`.
+- **Inversions** without `[[datasets]]` fit the observation file on the normal view; listed views are then
+  computed for the outputs only. To fit an inclined view, use `[[lines]]` and `[[datasets]]` with `view = "<name>"`
+  (or `"normal"`), as in `inversion_cameras.toml`. Camera datasets need `vx`, `vy`, `vz` controls, not `vlos`.
+- **Grid.** `[grid] dx_m` must equal `dy_m`. No camera pixel may be finer than the grid.
+- `model_factory.jl` predicts the populations into `workspace.populations` and builds the synthesis setup on
+  `distributed.local_atmosphere`; keep that if you write your own factory.
 
 ## Column response functions
 

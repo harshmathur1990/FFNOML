@@ -33,27 +33,25 @@ struct VerticalAxis{T<:AbstractFloat}
 end
 
 """
-Viewing angle of a run (docs/viewing-angle/README.md): `mu` = cos θ, `azimuth_deg` = φ from +x toward +y,
-`geometry` :plane_parallel (vertical columns, path dz/μ) or :inclined (rays x = ξ + t_x (z − z_ref), y = η + t_y (z − z_ref)
-through each footprint (ξ, η), t = tan θ (cos φ, sin φ), z_ref = 0). `footprint` marks an atmosphere whose columns are
-rays (a native-z atmosphere sheared to the footprint grid for the synthesis); the columns of a native log-τ or
-log-m atmosphere are rays by contract. The default is the vertical view, which every code path treats exactly as before the view existed.
+A view (docs/multi-view-observations): `mu` = cos θ, `azimuth_deg` = φ from +x toward +y, `geometry` :plane_parallel
+(vertical columns, path dz/μ) or :inclined (rays x = ξ + t_x (z − z_ref), y = η + t_y (z − z_ref) through each ray
+origin (ξ, η), t = tan θ (cos φ, sin φ), z_ref = 0). The atmosphere itself is always vertical columns (the default
+view, μ = 1); an atmosphere with another view holds the rays of that view, sampled from the columns by
+`MultiViewSynthesizer`.
 """
 struct ViewGeometry
     mu::Float64
     azimuth_deg::Float64
     geometry::Symbol
-    footprint::Bool
-    function ViewGeometry(mu::Real, azimuth_deg::Real, geometry::Symbol, footprint::Bool=false)
+    function ViewGeometry(mu::Real, azimuth_deg::Real, geometry::Symbol)
         isfinite(mu) && 0 < mu <= 1 || throw(ArgumentError("view mu must be in (0, 1], got $mu"))
         isfinite(azimuth_deg) || throw(ArgumentError("view azimuth_deg must be finite"))
         geometry in (:plane_parallel, :inclined) || throw(ArgumentError(
             "view geometry must be :plane_parallel or :inclined, got :$geometry"))
-        new(Float64(mu), Float64(azimuth_deg), geometry, footprint)
+        new(Float64(mu), Float64(azimuth_deg), geometry)
     end
 end
-ViewGeometry(; mu=1.0, azimuth_deg=0.0, geometry=:plane_parallel, footprint=false) =
-    ViewGeometry(mu, azimuth_deg, Symbol(geometry), footprint)
+ViewGeometry(; mu=1.0, azimuth_deg=0.0, geometry=:plane_parallel) = ViewGeometry(mu, azimuth_deg, Symbol(geometry))
 
 """True for μ = 1: no projection, no path factor, no shear (either geometry)."""
 is_vertical(v::ViewGeometry) = v.mu == 1.0
@@ -64,10 +62,7 @@ view_direction(v::ViewGeometry) = (s = sqrt(1 - v.mu^2); (s * cosd(v.azimuth_deg
 """Slant vector t = tan θ (cos φ, sin φ) of the rays; (0, 0) unless `is_slanted`."""
 slant(v::ViewGeometry) = is_slanted(v) ? (s = sqrt(1 - v.mu^2) / v.mu; (s * cosd(v.azimuth_deg), s * sind(v.azimuth_deg))) :
     (0.0, 0.0)
-"""The same view with the footprint flag set."""
-footprint_view(v::ViewGeometry) = ViewGeometry(v.mu, v.azimuth_deg, v.geometry, true)
-Base.:(==)(a::ViewGeometry, b::ViewGeometry) =
-    a.mu == b.mu && a.azimuth_deg == b.azimuth_deg && a.geometry === b.geometry && a.footprint == b.footprint
+Base.:(==)(a::ViewGeometry, b::ViewGeometry) = a.mu == b.mu && a.azimuth_deg == b.azimuth_deg && a.geometry === b.geometry
 
 """Three-dimensional inversion grid: a native vertical axis plus horizontal pixel
 coordinates. x and y must be finite and strictly increasing (one point allowed).

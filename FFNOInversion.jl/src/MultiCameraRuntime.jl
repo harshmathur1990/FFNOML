@@ -116,7 +116,7 @@ _ray_log(name)=name in (:temperature,:pgas,:rho,:ne)
 _ray_source(a,name)=name in (:Bx,:By,:Bz) ? getfield(a.magnetic_field,name) : getfield(a,name)
 _ray_names(a)=a.magnetic_field===nothing ? (_RAY_FIELDS...,:z) : (_RAY_FIELDS...,:z,:Bx,:By,:Bz)
 function _ray_atmosphere(a,plan,zaxis,view)
-    g=Grid3D(VerticalAxis(:z_m,Float64.(zaxis)),a.grid.x,a.grid.y,footprint_view(view))
+    g=Grid3D(VerticalAxis(:z_m,Float64.(zaxis)),a.grid.x,a.grid.y,view)
     sample(n)=_ray_field(plan,getfield(a,n);logarithmic=_ray_log(n))
     B=a.magnetic_field===nothing ? nothing : MagneticField3D((_ray_field(plan,getfield(a.magnetic_field,n)) for n in (:Bx,:By,:Bz))...)
     Atmosphere3D(g,sample(:temperature),sample(:vx),sample(:vy),sample(:vz),sample(:vturb);
@@ -129,10 +129,14 @@ _population_pairs(p::AbstractDict)=p
 _population_pairs(p::AbstractArray)=((:_single,p),)
 
 """Everything the views need, allocated once (on the first forward) and reused at every state: the root's gathered
-source fields, their logs and populations; each view's ray fields and populations on the root and rank-local; each
-view's synthesizer bound to them; tangent and cotangent scratch; one MPI tile buffer. `bytes` is the total, logged."""
+source fields, their logs and populations; each inclined view's ray fields and populations on the root and rank-local
+(by ray slot: `slots[view]`, 0 for the normal view); each slot's synthesizer bound to them; the normal view's synthesis
+cache and population cotangent; tangent and cotangent scratch; one MPI tile buffer. `bytes` is the total, logged."""
 mutable struct MultiViewCache
     fingerprint::Float64
+    slots::Vector{Int}
+    normalcache::Any                                       # the normal view's ThreadedSynthesisCache (source levels)
+    normalpopbar::Any                                      # rank-local population cotangent of the normal view
     names::Vector{Symbol}                                  # the sampled fields (B and h_* when present)
     dnames::Vector{Symbol}                                 # those with a cotangent (all but h_*), then :z
     source::Dict{Symbol,Array{Float64,3}}                  # root, (nz, nx, ny)
@@ -170,10 +174,14 @@ mutable struct MultiViewSynthesizer{S,D,C} <: AbstractSynthesizer
     dx::Float64
     dy::Float64
     data_signature::String
+    active::Vector{Bool}          # views whose spectra enter the fit; the derivatives skip the others
     cache::Union{Nothing,MultiViewCache}
 end
-MultiViewSynthesizer(args::Vararg{Any,8})=MultiViewSynthesizer(args...,"",nothing)
-MultiViewSynthesizer(args::Vararg{Any,9})=MultiViewSynthesizer(args...,nothing)
+"""Spectra of `views` (`views[1]` may be the normal view, synthesized on the source columns themselves; the others are
+sampled along rays onto the height mesh `zaxis`), stacked view after view."""
+MultiViewSynthesizer(base,distributed,context,views,wavelength,zaxis,dx,dy,signature::AbstractString="";
+        active=fill(true,length(views)))=
+    MultiViewSynthesizer(base,distributed,context,views,wavelength,zaxis,dx,dy,String(signature),collect(Bool,active),nothing)
 supports_analytic_derivatives(m::MultiViewSynthesizer)=supports_analytic_derivatives(m.base)
 function _rebind_synthesizer(model::MixedIntensitySynthesizer,old,new)
     rebind(p)=p===nothing ? nothing : old isa AbstractDict ? new[only(k for k in keys(old) if old[k]===p)] : (p===old ? new : throw(ArgumentError("unknown synthesis population reference")))
@@ -191,7 +199,10 @@ _rebind_synthesizer(setups::AbstractVector{<:RegionSynthesisSetup},old,new)=
 _ray_local_pop(local_pop,p)=p isa AbstractDict ? local_pop : local_pop[:_single]
 
 function _multi_view_cache(m::MultiViewSynthesizer,a,p)
-    ctx=m.context;d=m.distributed;root=isroot(ctx);g=d.global_grid;nv=length(m.views)
+    ctx=m.context;d=m.distributed;root=isroot(ctx);g=d.global_grid
+    slots=zeros(Int,length(m.views));rayviews=ViewGeometry[]
+    for (i,v) in enumerate(m.views); is_vertical(v) || (push!(rayviews,v); slots[i]=length(rayviews)); end
+    nv=length(rayviews)
     nz=nlevels(g);nx=length(g.x);ny=length(g.y);nr=length(m.zaxis)
     a.z===nothing && throw(ArgumentError("camera views require equilibrium heights"))
     names=Symbol[n for n in (_RAY_FIELDS...,:Bx,:By,:Bz,:h_neutral,:h_proton) if _has_ray_field(a,n)]
@@ -199,13 +210,14 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
     levels=Dict(k=>size(v,4) for (k,v) in _population_pairs(p))
     source=Dict(n=>rootarray(nz,nx,ny) for n in (names...,:z));logsource=Dict(n=>rootarray(nz,nx,ny) for n in names if _ray_log(n))
     sourcepop=Dict(k=>rootarray(nz,nx,ny,L) for (k,L) in levels)
-    plans=root ? [RaySamplingPlan((nr,nx,ny),(nz,nx,ny),source[:z],m.zaxis,ShearPlan(m.zaxis,m.dx,m.dy,slant(v),1)) for v in m.views] : RaySamplingPlan[]
+    plans=root ? [RaySamplingPlan((nr,nx,ny),(nz,nx,ny),source[:z],m.zaxis,ShearPlan(m.zaxis,m.dx,m.dy,slant(v),1)) for v in rayviews] : RaySamplingPlan[]
     ray=[Dict(n=>rootarray(nr,nx,ny) for n in names) for _ in 1:nv];raypop=[Dict(k=>rootarray(nr,nx,ny,L) for (k,L) in levels) for _ in 1:nv]
     tile=d.tile;lx=length(tile.xrange);ly=length(tile.yrange)
     rayatmos=DistributedAtmosphere[];localpop=Dict{Symbol,Array{Float64,4}}[];synths=Any[]
-    for v in m.views
-        grid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x,g.y,footprint_view(v))
-        localgrid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x[tile.xrange],g.y[tile.yrange],footprint_view(v))
+    for v in rayviews
+        grid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x,g.y,v)
+        root && warn_view_travel(grid,m.zaxis,"camera")
+        localgrid=Grid3D(VerticalAxis(:z_m,m.zaxis),g.x[tile.xrange],g.y[tile.yrange],v)
         # overwritten by every forward; positive fields start at 1 (the constructor checks them)
         field()=zeros(nr,lx,ly);opt(n)=n in names ? (_ray_log(n) ? ones(nr,lx,ly) : field()) : nothing
         B=:Bx in names ? MagneticField3D(field(),field(),field()) : nothing
@@ -218,11 +230,14 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
     n=length(m.wavelength)
     cube=SpectralCube(zeros(n,1,lx,ly),m.wavelength,StokesSet(:I))
     synthcache=ThreadedSynthesisCache(Float64,nr,n)
-    raytangent=AtmosphereCotangent(first(rayatmos).local_atmosphere)
+    raytangent=isempty(rayatmos) ? nothing : AtmosphereCotangent(first(rayatmos).local_atmosphere)
+    normal=any(==(0),slots)
+    normalcache=normal ? ThreadedSynthesisCache(Float64,nz,n) : nothing
+    normalpopbar=normal ? _population_bar(p) : nothing
     tilemax=maximum(prod(length.((t.xrange,t.yrange))) for t in (tile_for_rank(nx,ny,r,ctx.size;grid=tile.process_grid) for r in 0:ctx.size-1))
     scratch=zeros(max(nz,nr)*tilemax*maximum(values(levels);init=1))
     dnames=Symbol[filter(n->!(n in (:h_neutral,:h_proton)),names);:z]
-    cache=MultiViewCache(NaN,names,dnames,source,logsource,sourcepop,plans,ray,raypop,rayatmos,localpop,synths,synthcache,cube,
+    cache=MultiViewCache(NaN,slots,normalcache,normalpopbar,names,dnames,source,logsource,sourcepop,plans,ray,raypop,rayatmos,localpop,synths,synthcache,cube,
         Dict(n=>rootarray(nz,nx,ny) for n in dnames),Dict(k=>rootarray(nz,nx,ny,L) for (k,L) in levels),
         Dict(n=>rootarray(nr,nx,ny) for n in dnames if n!==:z),Dict(k=>rootarray(nr,nx,ny,L) for (k,L) in levels),
         raytangent,Dict(k=>zeros(nr,lx,ly,L) for (k,L) in levels),
@@ -232,11 +247,13 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
         cache.sourcebar,cache.sourcepopbar)
     localbytes=_cache_bytes([[getfield(r.local_atmosphere,f) for f in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:h_neutral,:h_proton)]
         for r in rayatmos],localpop,cube.data,cache.raypoptangent,cache.localbar,cache.localpopbar,scratch)+
-        _cache_bytes([getfield(raytangent,f) for f in fieldnames(typeof(raytangent)) if getfield(raytangent,f) isa AbstractArray])+
+        (raytangent===nothing ? 0 : _cache_bytes([getfield(raytangent,f) for f in fieldnames(typeof(raytangent)) if getfield(raytangent,f) isa AbstractArray]))+
+        (normalpopbar===nothing ? 0 : _population_bytes(normalpopbar))+
+        (normalcache===nothing ? 0 : sum(Base.summarysize(w) for w in normalcache.workspaces;init=0))+
         sum(Base.summarysize(w) for w in synthcache.workspaces;init=0)
     cache.bytes=rootbytes+localbytes
     peak=mpi_broadcast(root ? rootbytes : 0,ctx)
-    _log_line(ctx,"CAMERA multi-view buffers (allocated once): $(nv) views, source $(nz)×$(nx)×$(ny), rays $(nr) levels, "*
+    _log_line(ctx,"CAMERA multi-view buffers (allocated once): $(nv) inclined views$(normal ? " and the normal view" : ""), source $(nz)×$(nx)×$(ny), rays $(nr) levels, "*
         "$(length(names)) fields, $(sum(values(levels);init=0)) population levels; root $(round(peak/2^20;digits=1)) MiB, "*
         "rank 0 local $(round(localbytes/2^20;digits=1)) MiB")
     cache
@@ -278,7 +295,7 @@ function _update_rays!(m::MultiViewSynthesizer,a,p)
             c.logsource[n].=log.(src)
         end
     end
-    for (vi,v) in enumerate(m.views)
+    for vi in eachindex(c.rayatmos)            # ray slots
         if root
             plan=c.plans[vi]
             for n in c.names
@@ -306,8 +323,12 @@ end
 function synthesize!(cube::SpectralCube,m::MultiViewSynthesizer,redistribution,a,p,cache=nothing)
     c=_update_rays!(m,a,p);n=length(m.wavelength)
     for vi in eachindex(m.views)
-        fill!(c.cube.data,0)
-        synthesize!(c.cube,c.synths[vi],redistribution,c.rayatmos[vi].local_atmosphere,_ray_local_pop(c.localpop[vi],p),c.synthcache)
+        fill!(c.cube.data,0);r=c.slots[vi]
+        if r==0                                   # the normal view: the source columns themselves
+            synthesize!(c.cube,m.base,redistribution,a,p,c.normalcache)
+        else
+            synthesize!(c.cube,c.synths[r],redistribution,c.rayatmos[r].local_atmosphere,_ray_local_pop(c.localpop[r],p),c.synthcache)
+        end
         @views cube.data[(vi-1)*n+1:vi*n,:,:,:].=c.cube.data
     end
     cube
@@ -323,13 +344,16 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
     end
     rt=c.raytangent;rpt=c.raypoptangent
     for vi in eachindex(m.views)
+        out=@view(output[(vi-1)*n+1:vi*n,:,:,:]);r=c.slots[vi]
+        m.active[vi] || (fill!(out,0); continue)        # no dataset sees this view
+        r==0 && (synthesis_jvp!(out,m.base,a,p,d,pd,m.wavelength); continue)
         if root
-            plan=c.plans[vi]
+            plan=c.plans[r]
             for name in c.dnames
                 name===:z && continue
                 log=haskey(c.logsource,name)
                 _ray_sample_jvp!(c.dray[name],plan,log ? c.logsource[name] : c.source[name],c.source[name],c.dsource[name],
-                    c.dsource[:z],c.ray[vi][name],log)
+                    c.dsource[:z],c.ray[r][name],log)
             end
             for (k,P) in c.sourcepop,l in axes(P,4)
                 _ray_sample_jvp!(@view(c.draypop[k][:,:,:,l]),plan,@view(P[:,:,:,l]),@view(P[:,:,:,l]),
@@ -344,8 +368,8 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
         for (k,P) in rpt,l in axes(P,4)
             distribute_field!(@view(P[:,:,:,l]),root ? @view(c.draypop[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1790+l)
         end
-        synthesis_jvp!(@view(output[(vi-1)*n+1:vi*n,:,:,:]),c.synths[vi],c.rayatmos[vi].local_atmosphere,
-            _ray_local_pop(c.localpop[vi],p),rt,_ray_local_pop(rpt,pd),m.wavelength)
+        synthesis_jvp!(out,c.synths[r],c.rayatmos[r].local_atmosphere,
+            _ray_local_pop(c.localpop[r],p),rt,_ray_local_pop(rpt,pd),m.wavelength)
     end
     output
 end
@@ -356,10 +380,18 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
     if root
         foreach(v->fill!(v,0),values(c.sourcebar));foreach(v->fill!(v,0),values(c.sourcepopbar))
     end
+    normal=false
     for vi in eachindex(m.views)
-        rb=c.raytangent;_zero_cotangent!(rb)
+        r=c.slots[vi]
+        m.active[vi] || continue                      # no dataset sees this view: its seed is zero
         @views c.cube.data.=intrinsic.data[(vi-1)*n+1:vi*n,:,:,:]
-        rpb=synthesis_vjp!(rb,c.synths[vi],redistribution,c.rayatmos[vi].local_atmosphere,_ray_local_pop(c.localpop[vi],p),
+        if r==0                                       # the normal view: straight onto the source columns
+            synthesis_vjp!(bar,m.base,redistribution,a,p,c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]);
+                population_bar=c.normalpopbar)
+            normal=true; continue
+        end
+        rb=c.raytangent;_zero_cotangent!(rb)
+        rpb=synthesis_vjp!(rb,c.synths[r],redistribution,c.rayatmos[r].local_atmosphere,_ray_local_pop(c.localpop[r],p),
             c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]);population_bar=_ray_local_pop(c.raypoptangent,p))
         for (i,name) in enumerate(c.dnames)
             name===:z && continue
@@ -369,12 +401,12 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
             gather_field!(root ? @view(c.draypop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=1880+l)
         end
         if root
-            plan=c.plans[vi]
+            plan=c.plans[r]
             for name in c.dnames
                 name===:z && continue
                 log=haskey(c.logsource,name)
                 _ray_sample_vjp!(c.sourcebar[name],c.sourcebar[:z],plan,log ? c.logsource[name] : c.source[name],
-                    c.source[name],c.dray[name],c.ray[vi][name],log)
+                    c.source[name],c.dray[name],c.ray[r][name],log)
             end
             for (k,P) in c.sourcepop,l in axes(P,4)
                 _ray_sample_vjp!(@view(c.sourcepopbar[k][:,:,:,l]),c.sourcebar[:z],plan,@view(P[:,:,:,l]),@view(P[:,:,:,l]),
@@ -390,7 +422,10 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
     for (k,P) in c.localpopbar,l in axes(P,4)
         distribute_field!(@view(P[:,:,:,l]),root ? @view(c.sourcepopbar[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1940+l)
     end
-    for (k,v) in _population_pairs(pb);v.+=c.localpopbar[k];end
+    for (k,v) in _population_pairs(pb)
+        v.+=c.localpopbar[k]
+        normal && (v.+=c.normalpopbar isa AbstractDict ? c.normalpopbar[k] : c.normalpopbar)
+    end
     pb
 end
 
@@ -424,43 +459,57 @@ function observation_vjp!(intrinsic_bar,output_bar,model::CameraObservation,intr
     intrinsic_bar
 end
 
-function _multi_camera_config!(cfg,base)
-    modern=any(haskey(cfg,k) for k in ("lines","views","datasets"))
-    camera=get(get(cfg,"outputs",Dict()),"camera",nothing)
-    !modern && camera===nothing && return nothing
-    if modern
-        all(haskey(cfg,k) for k in ("lines","views","datasets")) || throw(ArgumentError("provide [[lines]], [[views]] and [[datasets]] together"))
-        any(haskey(cfg,k) for k in ("regions","view")) && throw(ArgumentError("do not combine named lines/views with legacy regions/view"))
-        isempty(cfg["lines"]) && throw(ArgumentError("at least one named line is required"))
-        names=String[String(_required(l,"name")) for l in cfg["lines"]]
-        vnames=String[String(_required(v,"name")) for v in cfg["views"]]
-        isempty(cfg["datasets"]) && throw(ArgumentError("at least one named dataset is required"))
-        isempty(vnames) && throw(ArgumentError("at least one named view is required"))
-        length(unique(names))==length(names) && length(unique(vnames))==length(vnames) || throw(ArgumentError("line and view names must be unique"))
-        views=ViewGeometry[_view(merge(Dict("geometry"=>"inclined"),Dict(k=>value for (k,value) in v if k!="name"))) for v in cfg["views"]]
-        cfg["regions"]=[merge(Dict("psf_type"=>"none"),l) for l in cfg["lines"]]
-        cfg["view"]=Dict("mu"=>1.0) # atmosphere/EOS/populations are always vertical Cartesian columns
-        datasets=Dict{String,Any}[Dict(d) for d in cfg["datasets"]]
-        dnames=[String(_required(d,"name")) for d in datasets]
-        length(unique(dnames))==length(dnames) || throw(ArgumentError("dataset names must be unique"))
-        all(n->!isempty(n) && !occursin('/',n),[names;vnames;dnames]) || throw(ArgumentError("names must be nonempty HDF5 group names without '/'"))
-        for d in datasets
-            d["view"] in vnames || throw(ArgumentError("unknown view $(d["view"])"))
-            ls=get(d,"lines",[get(d,"line","")]);length(ls)==1 && only(ls) in names || throw(ArgumentError("each dataset names one line; use separate datasets for different spectral windows"))
-            d["lines"]=ls
-            get(d,"stokes",["I"])==["I"] || throw(ArgumentError("camera route supports Stokes I only"))
-            w=Float64(get(d,"weight",1.0));isfinite(w) && w>=0 || throw(ArgumentError("dataset weight must be finite and nonnegative"))
-            for section in (d,get(d,"spatial",Dict()),get(d,"spectral_response",Dict()))
-                for key in ("file","psf_file")
-                    haskey(section,key) && (section[key]=isabspath(section[key]) ? section[key] : normpath(joinpath(base,section[key])))
-                end
+"""
+The views of a configuration (`MultiCameraConfig`), or `nothing` for a run on the normal view alone. `[[views]]` lists
+inclined views (name, mu < 1, azimuth_deg, geometry, default inclined); the normal view, named "normal", is implicit.
+`[[datasets]]` fit named `[[lines]]` seen from a view, "normal" included; without datasets an inversion fits the
+observation file on the model grid, which is the normal view.
+"""
+function _multi_camera_config!(cfg,base;forward_only::Bool=false)
+    haskey(cfg,"view") && throw(ArgumentError("[view] was removed: the atmosphere is always vertical columns, and the "*
+        "normal view (mu = 1) is always computed; list inclined views in [[views]] (name, mu, azimuth_deg) and fit them "*
+        "with [[datasets]]"))
+    haskey(get(cfg,"outputs",Dict()),"camera") && throw(ArgumentError("[outputs.camera] was removed: add a [[datasets]] "*
+        "entry for a camera image of a view"))
+    any(haskey(cfg,k) for k in ("lines","views","datasets")) || return nothing
+    haskey(cfg,"lines")==haskey(cfg,"regions") && throw(ArgumentError("give the spectral windows as [[lines]] or as [[regions]]"))
+    names=haskey(cfg,"lines") ? String[String(_required(l,"name")) for l in cfg["lines"]] : String[]
+    haskey(cfg,"lines") && isempty(names) && throw(ArgumentError("at least one named line is required"))
+    rawviews=get(cfg,"views",Dict{String,Any}[])
+    vnames=String[NORMAL_VIEW;[String(_required(v,"name")) for v in rawviews]]
+    views=ViewGeometry[ViewGeometry();[_view(merge(Dict("geometry"=>"inclined"),Dict(k=>value for (k,value) in v if k!="name")))
+        for v in rawviews]]
+    all(!is_vertical,views[2:end]) || throw(ArgumentError("[[views]] lists inclined views (mu < 1); the normal view "*
+        "(mu = 1, named \"$NORMAL_VIEW\") is always computed"))
+    length(unique(names))==length(names) && length(unique(vnames))==length(vnames) || throw(ArgumentError(
+        "line and view names must be unique, and \"$NORMAL_VIEW\" is the normal view's"))
+    haskey(cfg,"lines") && (cfg["regions"]=[merge(Dict("psf_type"=>"none"),l) for l in cfg["lines"]])
+    datasets=Dict{String,Any}[Dict(d) for d in get(cfg,"datasets",Dict{String,Any}[])]
+    isempty(datasets) || haskey(cfg,"lines") || throw(ArgumentError("[[datasets]] name their spectral window from [[lines]]"))
+    dnames=[String(_required(d,"name")) for d in datasets]
+    length(unique(dnames))==length(dnames) || throw(ArgumentError("dataset names must be unique"))
+    all(n->!isempty(n) && !occursin('/',n),[names;vnames;dnames]) || throw(ArgumentError("names must be nonempty HDF5 group names without '/'"))
+    for d in datasets
+        d["view"] in vnames || throw(ArgumentError("unknown view $(d["view"]) (views: $(join(vnames,", ")))"))
+        ls=get(d,"lines",[get(d,"line","")]);length(ls)==1 && only(ls) in names || throw(ArgumentError("each dataset names one line; use separate datasets for different spectral windows"))
+        d["lines"]=ls
+        get(d,"stokes",["I"])==["I"] || throw(ArgumentError("camera route supports Stokes I only"))
+        w=Float64(get(d,"weight",1.0));isfinite(w) && w>=0 || throw(ArgumentError("dataset weight must be finite and nonnegative"))
+        for section in (d,get(d,"spatial",Dict()),get(d,"spectral_response",Dict()))
+            for key in ("file","psf_file")
+                haskey(section,key) && (section[key]=isabspath(section[key]) ? section[key] : normpath(joinpath(base,section[key])))
             end
         end
-        z=get(get(cfg,"camera_rays",Dict()),"z_m",nothing)
-        z===nothing || VerticalAxis(:z_m,Float64.(z))
-        return MultiCameraConfig(names,vnames,views,datasets,camera,z===nothing ? nothing : Float64.(z),base)
     end
-    MultiCameraConfig(String[],String[],ViewGeometry[],Dict{String,Any}[],camera,nothing,base)
+    z=get(get(cfg,"camera_rays",Dict()),"z_m",nothing)
+    z===nothing || VerticalAxis(:z_m,Float64.(z))
+    # the calculation uses the normal view: no inclined view, a dataset on it, or the observation file of an inversion
+    used=length(views)==1 || any(d->d["view"]==NORMAL_VIEW,datasets) || (!forward_only && isempty(datasets))
+    requested=get(get(cfg,"outputs",Dict()),"normal_view",nothing)
+    requested===nothing || requested isa Bool || throw(ArgumentError("[outputs] normal_view must be true or false"))
+    used && requested===false && throw(ArgumentError("[outputs] normal_view = false, but this run computes its "*
+        "spectra on the normal view, which is therefore written"))
+    MultiCameraConfig(names,vnames,views,datasets,z===nothing ? nothing : Float64.(z),base,used || requested===true)
 end
 function _camera_geometry(raw;shape=nothing)
     haskey(raw,"pixel_m")==haskey(raw,"pixel_arcsec") && throw(ArgumentError("specify exactly one of camera pixel_m or pixel_arcsec"))
@@ -546,31 +595,131 @@ function _pack_camera_observations(model,observations,config)
     end
     ObservationCube(SpectralCube(data,collect(Float64,1:size(data,1)),StokesSet(:I)),sigma,weights)
 end
+"""The observation of the normal view alone (the observation file on the model grid, with its Gaussian PSF) when other
+views are only computed: `inner` applied to the first `n` spectra of the stacked views."""
+struct NormalViewObservation{O<:AbstractObservationModel,C} <: AbstractObservationModel
+    inner::O
+    n::Int
+    cube::C          # rank-local normal-view spectra (inner's input)
+    bar::Array{Float64,4}
+end
+function _distributed_observation!(output,intrinsic,model::NormalViewObservation,distributed,context)
+    @views model.cube.data.=intrinsic.data[1:model.n,:,:,:]
+    _distributed_observation!(output,model.cube,model.inner,distributed,context)
+end
+function observation_vjp!(intrinsic_bar,output_bar,model::NormalViewObservation,intrinsic,distributed,context)
+    @views model.cube.data.=intrinsic.data[1:model.n,:,:,:]
+    observation_vjp!(model.bar,output_bar,model.inner,model.cube,distributed,context)
+    fill!(intrinsic_bar,0); @views intrinsic_bar[1:model.n,:,:,:].=model.bar
+    intrinsic_bar
+end
+
+"""
+Set up the views of a run (collective): with inclined views the synthesizer becomes a `MultiViewSynthesizer` over the
+normal view and the `[[views]]`, its intrinsic spectra stacked view after view; with datasets the observation becomes
+their `CameraObservation`, else the normal view's observation of the observation file. The views no dataset sees are
+synthesized for the outputs only; the derivatives skip them.
+"""
 function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,context)
     mc=config.multi_camera
-    (mc===nothing || isempty(mc.datasets)) && return model,workspace,root_inputs
-    workspace.footprint===nothing || throw(ArgumentError("multi-camera atmosphere must be Cartesian, with a vertical base view"))
-    global_a=gather_atmosphere(distributed,context)
-    zaxis=mpi_broadcast(isroot(context) ? (mc.ray_z_m===nothing ? (vertical_coordinate(global_a.grid)===:z_m ? native_depth(global_a.grid) : vec(sum(global_a.z;dims=(2,3))./(size(global_a.z,2)*size(global_a.z,3)))) : mc.ray_z_m) : nothing,context)
-    VerticalAxis(:z_m,Float64.(zaxis))
-    obs=config.mode===:inversion ? mpi_broadcast(isroot(context) ? root_inputs.observation : nothing,context) : nothing
-    operator=_build_camera_operator(config,distributed.global_grid,obs)
-    if isroot(context)
+    (has_inclined_views(mc) || has_datasets(mc)) || return model,workspace,root_inputs
+    obs=config.mode===:inversion && has_datasets(mc) ? mpi_broadcast(isroot(context) ? root_inputs.observation : nothing,context) : nothing
+    operator=has_datasets(mc) ? _build_camera_operator(config,distributed.global_grid,obs) : nothing
+    nλ=length(config.synthesis.wavelength_m);nx,ny=size(workspace.intrinsic.data)[3:4]
+    synthesizer=model.synthesizer;nv=1;signature=""
+    if has_inclined_views(mc)
+        global_a=gather_atmosphere(distributed,context)
+        zaxis=mpi_broadcast(isroot(context) ? (mc.ray_z_m===nothing ? (vertical_coordinate(global_a.grid)===:z_m ? native_depth(global_a.grid) : vec(sum(global_a.z;dims=(2,3))./(size(global_a.z,2)*size(global_a.z,3)))) : mc.ray_z_m) : nothing,context)
+        VerticalAxis(:z_m,Float64.(zaxis))
+        _log_line(context,"VIEWS $(join(mc.view_names,", ")); ray_mesh_levels=$(length(zaxis)) top_m=$(first(zaxis)) "*
+            "bottom_m=$(last(zaxis)) endpoint_extension=constant")
+        active=[operator===nothing ? (i==1 && config.mode===:inversion) : any(d->d.view_index==i,operator.datasets)
+            for i in eachindex(mc.views)]
+        signature=mpi_broadcast(isroot(context) ? _camera_data_signature(mc,obs) : nothing,context)
+        synthesizer=MultiViewSynthesizer(model.synthesizer,distributed,context,mc.views,config.synthesis.wavelength_m,
+            Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature;active)
+        nv=length(mc.views)
+    end
+    if operator!==nothing && isroot(context)
         for d in operator.datasets
             _log_line(context,"CAMERA dataset=$(d.name) view=$(mc.view_names[d.view_index]) shape=$(_dataset_shape(d)) masked_partial_pixels=$(count(<(1-1e-8),d.camera.coverage))")
         end
-        _log_line(context,"CAMERA ray_mesh_levels=$(length(zaxis)) top_m=$(first(zaxis)) bottom_m=$(last(zaxis)) endpoint_extension=constant")
     end
-    signature=mpi_broadcast(isroot(context) ? _camera_data_signature(mc,obs) : nothing,context)
-    synthesizer=MultiViewSynthesizer(model.synthesizer,distributed,context,mc.views,config.synthesis.wavelength_m,Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature)
-    nλ=length(config.synthesis.wavelength_m);nv=length(mc.views);nx,ny=size(workspace.intrinsic.data)[3:4]
     intrinsic=SpectralCube(zeros(nλ*nv,1,nx,ny),repeat(config.synthesis.wavelength_m,nv),config.stokes)
-    output=SpectralCube(zeros(operator.packed_shape[1],1,nx,ny),collect(Float64,1:operator.packed_shape[1]),config.stokes)
+    observation,output=if operator!==nothing
+        operator,SpectralCube(zeros(operator.packed_shape[1],1,nx,ny),collect(Float64,1:operator.packed_shape[1]),config.stokes)
+    else
+        NormalViewObservation(model.observation,nλ,SpectralCube(zeros(nλ,1,nx,ny),config.synthesis.wavelength_m,config.stokes),
+            zeros(nλ,1,nx,ny)),workspace.output
+    end
     work=HybridForwardWorkspace(workspace.populations,intrinsic,output,workspace.synthesis_cache)
-    wrapped=HybridForwardModel(model.populations,model.redistribution,synthesizer,operator,model.equilibrium,model.capabilities;
+    wrapped=HybridForwardModel(model.populations,model.redistribution,synthesizer,observation,model.equilibrium,model.capabilities;
         prepared_equilibrium=model.prepared_equilibrium[])
-    inputs=isroot(context) && config.mode===:inversion ? InversionInputBundle(root_inputs.atmosphere,_pack_camera_observations(operator,obs,config)) : root_inputs
+    inputs=isroot(context) && config.mode===:inversion && operator!==nothing ?
+        InversionInputBundle(root_inputs.atmosphere,_pack_camera_observations(operator,obs,config)) : root_inputs
     wrapped,work,inputs
+end
+
+"""The spectra of every view (stacked) and each inclined view's atmosphere along its rays, on rank 0 (collective):
+what the outputs write besides the normal view. `nothing` for a run on the normal view alone."""
+function _gather_views(config,model,workspace,distributed,context)
+    mc=config.multi_camera
+    (has_inclined_views(mc) || has_datasets(mc)) || return nothing
+    intrinsic=gather_spectrum(workspace.intrinsic,distributed,context)
+    m=model.synthesizer;rays=nothing
+    if m isa MultiViewSynthesizer
+        c=_rays_at!(m,distributed.local_atmosphere,workspace.populations)
+        rays=isroot(context) ? [(fields=Dict(k=>copy(v) for (k,v) in c.ray[r]),populations=Dict(k=>copy(v) for (k,v) in c.raypop[r]),
+            zaxis=copy(m.zaxis)) for r in eachindex(c.ray)] : nothing
+    end
+    isroot(context) ? (intrinsic=intrinsic,rays=rays) : nothing
+end
+
+"""Each inclined view's spectra (`views/<name>` of the synthesis file) on the grid of its ray origins."""
+function _write_view_spectra(file,config,result)
+    mc=config.multi_camera;has_inclined_views(mc) || return nothing
+    nλ=length(config.synthesis.wavelength_m);scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
+    group=create_group(file,"views")
+    for vi in 2:length(mc.views)
+        g=create_group(group,mc.view_names[vi])
+        g["intensity"]=_with_time_slyx(result.views.intrinsic.data[(vi-1)*nλ+1:vi*nλ,:,:,:].*scale)
+        attributes(g["intensity"])["units"]=first(INTENSITY_UNITS[config.outputs.intensity_units])
+        g["normalization"]=reduce(vcat,[fill(region.normalization,region.count) for region in config.regions])
+        g["wavelength_m"]=_output_wavelength(config.synthesis.wavelength_m,config.outputs.wavelength_frame)
+        g["x_m"]=result.atmosphere.grid.x;g["y_m"]=result.atmosphere.grid.y
+        attributes(g)["axis_order"]="time,stokes,wavelength,y,x"
+        attributes(g)["x_y"]="ray origins at z = 0"
+        for (key,value) in _output_view_attributes(config,mc.views[vi],"rays");attributes(g)[key]=value;end
+    end
+    nothing
+end
+
+"""Each inclined view's atmosphere along its rays (`views/<name>` of the atmosphere file), on the ray height mesh."""
+function _write_view_atmospheres(file,config,result)
+    mc=config.multi_camera;has_inclined_views(mc) || return nothing
+    group=create_group(file,"views")
+    for (r,vi) in enumerate(2:length(mc.views))
+        g=create_group(group,mc.view_names[vi]);ray=result.views.rays[r]
+        g["z_m"]=ray.zaxis;g["x_m"]=result.atmosphere.grid.x;g["y_m"]=result.atmosphere.grid.y
+        for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:Bx,:By,:Bz,:h_neutral,:h_proton)
+            haskey(ray.fields,name) || continue
+            value=ray.fields[name]
+            g[string(name)]=_with_time_zyx(name===:vz && config.vz_positive===:down ? -value : value)
+        end
+        if !isempty(ray.populations)
+            if haskey(ray.populations,:_single)
+                g["populations"]=permutedims(ray.populations[:_single],(4,1,3,2))
+            else
+                pg=create_group(g,"populations")
+                for (species,value) in ray.populations;pg[string(species)]=permutedims(value,(4,1,3,2));end
+            end
+        end
+        attributes(g)["axis_order"]="time,z,y,x; populations=level,z,y,x"
+        attributes(g)["vertical_coordinate"]="z_m";attributes(g)["vertical_order"]="top_first"
+        attributes(g)["x_y"]="ray origins at z = 0"
+        for (key,value) in _output_view_attributes(config,mc.views[vi],"rays");attributes(g)[key]=value;end
+    end
+    nothing
 end
 
 function _write_camera_datasets(file,config,result)
@@ -600,30 +749,15 @@ function _write_camera_datasets(file,config,result)
     for entry in metrics;entry.g["objective_contribution"]=entry.sum/active;end
     attributes(file)["dataset_configuration_toml"]=sprint(io->TOML.print(io,Dict("datasets"=>config.multi_camera.datasets)))
 end
-function _write_forward_camera(file,config,result)
-    mc=config.multi_camera
-    (mc===nothing || mc.camera_output===nothing) && return nothing
-    isempty(mc.datasets) || return nothing # datasets already contain camera images for each configured view
-    geom=_camera_geometry(mc.camera_output);grid=result.atmosphere.grid
-    map=CameraMap(grid.x,grid.y,config.synthesis.dx_m,config.synthesis.dy_m,grid.view,geom)
-    camera=camera_apply(map,result.synthesis.data)
-    scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
-    file["intensity_sky"]=_with_time_slyx(camera.*scale)
-    file["sky_x_m"]=map.x_m;file["sky_y_m"]=map.y_m;file["sky_coverage"]=permutedims(map.coverage)
-    attributes(file["intensity_sky"])["pixel_m"]=geom.pixel_m
-    attributes(file["intensity_sky"])["roll_deg"]=geom.roll_deg
-    attributes(file["intensity_sky"])["footprint_to_sky"]=map.transform
-    nothing
-end
-
 function _camera_checkpoint_signature(model)
     io=IOBuffer();m=model.synthesizer
     # the operator's definition only: its work buffers change at every evaluation
     o=model.observation
     datasets=[(d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.output_shape,d.kernel,d.integration,
         d.measured_m,d.scale,d.halo) for d in o.datasets]
-    serialize(io,(version=1,views=m.views,z=m.zaxis,wavelength=m.wavelength,
-        observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=m.data_signature))
+    views=m isa MultiViewSynthesizer ? (m.views,m.zaxis,m.wavelength,m.data_signature) : ([ViewGeometry()],nothing,nothing,"")
+    serialize(io,(version=2,views=views[1],z=views[2],wavelength=views[3],
+        observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=views[4]))
     bytes2hex(sha256(take!(io)))
 end
 

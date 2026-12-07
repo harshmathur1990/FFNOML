@@ -320,7 +320,7 @@ function _configuration_details(io,config,run_dir)
     println(io,"  Physics:        redistribution=",config.redistribution," stokes=",join(config.stokes.components,","),
         " continuum_populations=",config.continuum_populations," line_center=",config.line_center,
         " ffno_population_limit=",config.ffno_population_limit," ffno_no_inversion=",config.ffno_no_inversion)
-    println(io,"  View:           ",_fields(config.view))
+    println(io,"  Views:          ",config.multi_camera===nothing ? "normal" : join(config.multi_camera.view_names,", "))
     println(io,"  Grid:           dx=",config.synthesis.dx_m," m dy=",config.synthesis.dy_m," m; ",
         length(config.synthesis.wavelength_m)," wavelengths")
     println(io,"  Observation model: ",_fields(config.observation_model))

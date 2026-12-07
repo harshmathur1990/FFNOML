@@ -26,7 +26,6 @@ end
         @test log10m_axis(grid)==[-3.0,0.0,2.0] && vertical_coordinate(grid)===:log10m
         @test_throws ArgumentError log_tau500_axis(grid)
         @test_throws ArgumentError z_axis(grid)
-        @test FFNOInversion.view_columns(grid)=="rays"
         shape=(3,2,1); zero3()=zeros(shape)
         # logtau500 and z are both derived here, so they may vary by column
         a=Atmosphere3D(grid,fill(6000.0,shape),zero3(),zero3(),zero3(),zero3();logtau500=[Float64(k+i) for k in 1:3,i in 1:2,j in 1:1])
@@ -118,10 +117,6 @@ end
         # no rho: the height path, or an error without heights
         no_rho=Atmosphere3D(atmos.grid,atmos.temperature,atmos.vx,atmos.vy,atmos.vz,atmos.vturb;z=atmos.z)
         @test !FFNOInversion._axis_integration(no_rho)
-        # the axis is along the line of sight: the view changes nothing in the formal solution
-        slanted=Atmosphere3D(Grid3D(VerticalAxis(:log10m,T.(logm)),T[0,1],T[0],ViewGeometry(mu=0.5)),atmos.temperature,atmos.vx,atmos.vy,atmos.vz,
-            atmos.vturb;z=atmos.z,rho=atmos.rho)
-        @test solve(slanted,chi,eta)==on_mass
 
         # Transition region in one grid step: hot gas of tiny χ/ρ above cool gas; the step's Δm stays optically thin
         logm=collect(range(-4.0,3.0,length=71)); m=exp10.(logm); hot=logm.<=-3.85
@@ -201,18 +196,7 @@ end
             close_equilibrium!(backend)
         end
 
-        @testset "line of sight: P = μ g m" begin
-            atmosphere=logm_atmosphere(;view=ViewGeometry(mu=0.5),magnetic=false)
-            distributed=distribute_atmosphere(Float64,atmosphere,context)
-            backend=prepare_equilibrium(config("none"),distributed,context)
-            @test reconstruct_equilibrium!(backend,distributed,context).valid
-            a=distributed.local_atmosphere
-            @test maximum(abs.(a.pgas ./ reshape(0.5 .* g .* exp10.(native_depth(a.grid)),:,1,1) .- 1))<1e-10
-            close_equilibrium!(backend)
-        end
-
-        @testset "objective gradient against finite differences ($(view.mu))" for view in (ViewGeometry(),
-                ViewGeometry(mu=0.8,azimuth_deg=30.0,geometry=:inclined))
+        @testset "objective gradient against finite differences" for view in (ViewGeometry(),)
             nz,nx,ny=24,4,3; axis=collect(range(-3.0,2.5;length=nz)); shape=(nz,nx,ny)
             grid=Grid3D(VerticalAxis(:log10m,axis),4.0e4 .* collect(0:nx-1),4.0e4 .* collect(0:ny-1),view)
             T0=[4800.0+900.0*exp10(min(axis[k],2.0)/6)+20.0*i-15.0*j for k in 1:nz,i in 1:nx,j in 1:ny]

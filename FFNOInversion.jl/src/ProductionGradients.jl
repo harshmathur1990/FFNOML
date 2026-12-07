@@ -490,7 +490,6 @@ function _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model::MixedIntensi
         populations,wavelength,intrinsic_bar;threaded::Bool=true)
     model.solver isa ScalarFormalSolver || throw(ArgumentError(
         "production synthesis VJP requires ScalarFormalSolver"))
-    _check_synthesis_columns(atmosphere)
     lookup(source)=_population_lookup(populations,population_bar,source)
     nz,nx,ny=size(atmosphere.temperature); nlambda=length(wavelength); T=eltype(intrinsic_bar)
     ncolumns=nx*ny;ntasks=threaded ? max(1,min(Threads.nthreads(),ncolumns)) : 1
@@ -572,52 +571,6 @@ function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,e
         _add_opacity_vjp!(atmosphere_bar,source_bar,lookup,chi_bar,eta_bar,contributor.model,wavelength,atmosphere,x,y,source,work)
     end
     nothing
-end
-
-# ---------------------------------------------------------------------------
-# Footprint shift (inclined view, native z): transpose of footprint_state!
-# ---------------------------------------------------------------------------
-
-"""
-Add the Cartesian cotangents of the footprint shift to `bar` and return the Cartesian population cotangents
-(collective). Footprint cotangents `fp_bar` and `population_bar` are gathered on the root rank, where each field goes
-through the transpose of its shift: Sᵀ(x̄) for velocities and heights, Sᵀ(x̄ x_fp)/x for the log-shifted fields.
-"""
-function footprint_vjp!(bar::AtmosphereCotangent,fp_bar::AtmosphereCotangent,population_bar,
-        workspace,distributed::DistributedAtmosphere,context::ParallelContext)
-    fp=workspace.footprint; grid=distributed.global_grid; tile=distributed.tile
-    shape=(nlevels(grid),length(grid.x),length(grid.y))
-    cartesian=gather_atmosphere(distributed,context)
-    footprint=gather_atmosphere(DistributedAtmosphere(fp.atmosphere,grid,tile),context)
-    plan=isroot(context) ? ShearPlan(grid,native_depth(grid),1) : nothing
-    shear_t(g)=shear_levels_transpose!(zero(g),g,plan)
-    for (i,name) in enumerate((_FOOTPRINT_LOG_FIELDS...,_FOOTPRINT_LINEAR_FIELDS...,:z))
-        g=gather_field(_field(getfield(fp_bar,name),tile,shape),context;tag=960+i)
-        root_values=if !isroot(context)
-            nothing
-        elseif name in _FOOTPRINT_LOG_FIELDS
-            shear_t(g.*getfield(footprint,name))./getfield(cartesian,name)
-        else
-            shear_t(g)
-        end
-        getfield(bar,name).+=distribute_field(eltype(getfield(bar,name)),root_values,shape,context;tag=980+i).values
-    end
-    bars=_population_dict(population_bar)
-    global_bar=_gather_population_dict(bars,distributed,context;tag=1000)
-    global_fp=_gather_population_dict(_population_dict(workspace.populations),distributed,context;tag=1020)
-    global_cart=_gather_population_dict(_population_dict(fp.populations),distributed,context;tag=1040)
-    # the footprint cotangent dict is keyed like the workspace (`:_single` for one array)
-    keyed(d,k)=haskey(d,k) ? d[k] : d[only(keys(d))]
-    cart_values=isroot(context) ? Dict(k=>begin
-            out=similar(v)
-            for l in axes(v,4)
-                out[:,:,:,l].=shear_t(v[:,:,:,l].*keyed(global_fp,k)[:,:,:,l])./keyed(global_cart,k)[:,:,:,l]
-            end
-            out
-        end for (k,v) in global_bar) : nothing
-    cart_bar=Dict(k=>zero(v) for (k,v) in bars)
-    _scatter_population_dict!(cart_bar,cart_values,distributed,context;tag=1060)
-    population_bar isa AbstractDict ? cart_bar : cart_bar[:_single]
 end
 
 # ---------------------------------------------------------------------------
@@ -803,21 +756,10 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,
         problem.workspace.intrinsic,problem.distributed,context); lap!(2)
     atmosphere_bar=_zero_cotangent!(buffers.bar)
-    population_bar=if problem.workspace.footprint===nothing
-        synthesis_vjp!(atmosphere_bar,problem.model.synthesizer,
-            problem.model.redistribution,problem.distributed.local_atmosphere,
-            problem.workspace.populations,problem.workspace.intrinsic,intrinsic_bar,
-            problem.workspace.synthesis_cache;population_bar=buffers.population)
-    else
-        # inclined view on a height grid: the synthesis read the footprint state (design §6)
-        footprint_bar=AtmosphereCotangent(problem.workspace.footprint.atmosphere)
-        footprint_population_bar=synthesis_vjp!(footprint_bar,problem.model.synthesizer,
-            problem.model.redistribution,problem.workspace.footprint.atmosphere,
-            problem.workspace.populations,problem.workspace.intrinsic,intrinsic_bar,
-            problem.workspace.synthesis_cache)
-        footprint_vjp!(atmosphere_bar,footprint_bar,footprint_population_bar,problem.workspace,
-            problem.distributed,context)
-    end
+    population_bar=synthesis_vjp!(atmosphere_bar,problem.model.synthesizer,
+        problem.model.redistribution,problem.distributed.local_atmosphere,
+        problem.workspace.populations,problem.workspace.intrinsic,intrinsic_bar,
+        problem.workspace.synthesis_cache;population_bar=buffers.population)
     lap!(3)
     predict_distributed_populations_vjp!(atmosphere_bar,problem.model.populations,
         problem.distributed,population_bar,context;exchange=_population_exchange(buffers)); lap!(4)

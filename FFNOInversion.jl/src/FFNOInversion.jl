@@ -60,7 +60,6 @@ include("MultiCameraRuntime.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes
-export ShearPlan, shear_levels!, shear_levels_transpose!
 export VerticalAxis, VERTICAL_KINDS, vertical_unit, vertical_coordinate, native_depth, nlevels
 export log_tau500_axis, z_axis, log10m_axis, check_coordinate_consistency
 export GivenAtmosphereBackend, set_given_inputs!, set_given_state!, set_given_density!, given_geometry!, given_column_mass, MuspelContinuumModel, build_muspel_continuum_model
@@ -100,7 +99,6 @@ export DistributedAtmosphere, distribute_atmosphere, gather_atmosphere
 export AbstractDistributedPopulationModel
 export LocalDistributedPopulationModel, RootDistributedPopulationModel, CompositeDistributedPopulationModel, predict_distributed_populations!
 export HybridForwardWorkspace, HybridForwardModel, HybridForwardTimings, gather_spectrum, distributed_chi2, distributed_regularization_penalty, distributed_regularization_vjp!
-export cartesian_populations, synthesis_atmosphere, footprint_state!
 export distributed_memory_report
 export FSDPModelSpec, FSDPServiceClient, FSDPFFNOModel
 export launch_fsdp_service, close_fsdp_service!, launch_fsdp_population_models

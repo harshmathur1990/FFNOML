@@ -23,6 +23,7 @@ CHECKPOINT = os.environ.get(
 )
 LEVELS = tuple(f"H level {i}" for i in range(1, 7))
 DX = 4.8e4
+DY = 1.5 * DX   # an anisotropic grid: the split along x must keep each axis's spacing
 
 
 def _free_port():
@@ -62,9 +63,9 @@ def _run(rank, world, port, output):
         tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3), keepdims=True)
         x0, x1 = partition_range(z.shape[1], rank, world)
         local = (features[:, :, x0:x1], z[:, x0:x1])
-        populations = backend.predict_local(*local, DX, DX)
-        vjp = backend.vjp_local(*local, DX, DX, cotangent[:, x0:x1] / populations)
-        jvp = backend.jvp_local(*local, DX, DX, tangent[:, :, x0:x1])
+        populations = backend.predict_local(*local, DX, DY)
+        vjp = backend.vjp_local(*local, DX, DY, cotangent[:, x0:x1] / populations)
+        jvp = backend.jvp_local(*local, DX, DY, tangent[:, :, x0:x1])
         np.savez(f"{output}/rank{rank}.npz", populations=populations, features_bar=vjp["features"],
                  z_bar=vjp["z_scale"], jvp=jvp, x0=x0, x1=x1, device=str(backend.device),
                  sharding=backend.describe()["sharding_strategy"])

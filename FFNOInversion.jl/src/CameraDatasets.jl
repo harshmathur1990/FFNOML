@@ -213,12 +213,20 @@ end
 _camera_forward(model::CameraObservation,input)=_camera_forward!(zeros(eltype(input),model.packed_shape),model,input)
 _camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype(seed),model.input_shape),model,seed)
 
+"""The views of a run: `views[1]` is the normal view (μ = 1, the vertical columns themselves, always computed), then the
+`[[views]]` (μ < 1, sampled along rays); the `[[datasets]]` fitted to them; `normal_output`: the normal view's spectra
+and atmosphere are written (always when the calculation uses it, else when `[outputs] normal_view = true`)."""
 struct MultiCameraConfig
     line_names::Vector{String}
     view_names::Vector{String}
     views::Vector{ViewGeometry}
     datasets::Vector{Dict{String,Any}}
-    camera_output::Union{Nothing,Dict{String,Any}}
     ray_z_m::Union{Nothing,Vector{Float64}}
     base_directory::String
+    normal_output::Bool
 end
+const NORMAL_VIEW="normal"
+"""True when the run computes views along rays (μ < 1) besides the normal view."""
+has_inclined_views(mc)=mc!==nothing && length(mc.views)>1
+"""True when the run fits camera datasets."""
+has_datasets(mc)=mc!==nothing && !isempty(mc.datasets)

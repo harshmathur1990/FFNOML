@@ -76,9 +76,8 @@ class AdaptiveService(unittest.TestCase):
             connection.sendall(b'VJP H 12 4 3 6 48000 48000 FIXED_HEIGHTS\n')
             write_array(connection,x);write_array(connection,z);write_array(connection,1/np.maximum(results[0],1e-30))
             self.assertEqual(reader.readline().decode().strip(),'OK VJP 12 4 3 6')
-            fixed_features,fixed_z=read_array(connection,x.shape),read_array(connection,z.shape)
+            fixed_features=read_array(connection,x.shape)              # and no height cotangent follows
             np.testing.assert_allclose(fixed_features,results[2],rtol=1e-4,atol=1e-4*np.abs(results[2]).max())
-            self.assertTrue(np.all(fixed_z==0))
             connection.sendall(b'MEMORY\n')
             self.assertEqual(reader.readline().decode().strip(),'OK MEMORY 1')
             self.assertEqual(len(reader.readline().split()),5)

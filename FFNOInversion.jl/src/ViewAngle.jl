@@ -1,9 +1,9 @@
 """
-Viewing angle (docs/viewing-angle/README.md): the line-of-sight velocity, the slanted path length and the periodic shear
-between Cartesian columns and the rays of an inclined view.
+Views: the line-of-sight velocity and the slanted path length of a ray atmosphere, the per-level shift of the rays of an
+inclined view, and the view attributes of the outputs.
 
-Every function here is the identity, or reads the same array as before, for a vertical view (μ = 1), so μ = 1 runs are
-unchanged bit for bit.
+Every function here is the identity, or reads the same array as before, for a vertical view (μ = 1), so the normal
+view is the vertical code path bit for bit.
 """
 
 const VIEW_Z_REF_M = 0.0              # ray origin: x = ξ + t_x (z − z_ref); the run's height origin (HSEMHS gauge)
@@ -48,53 +48,15 @@ function view_attributes(v::ViewGeometry, columns::AbstractString)
         "view_columns" => columns)
 end
 
-"""Columns of an atmosphere: rays for native log τ, native log m and footprint atmospheres, Cartesian for native z."""
-view_columns(grid) = vertical_coordinate(grid) !== :z_m || grid.view.footprint ? "rays" : "cartesian"
-
-"""HSEMHS `ViewOptions` of a view."""
-hsemhs_view(v::ViewGeometry) = HSEMHS.ViewOptions(mu = v.mu, azimuth_deg = v.azimuth_deg, geometry = v.geometry)
-
-"""
-The view recorded in a file's attributes, or `nothing` for a file without them (legacy: a disk-centre file).
-"""
-function read_view_attributes(attrs)
-    haskey(attrs, "view_mu") || return nothing
-    value(x) = x isa HDF5.Attribute ? read(x) : x          # HDF5 attribute dicts read on indexing; plain dicts too
-    ViewGeometry(Float64(value(attrs["view_mu"])), Float64(value(attrs["view_azimuth_deg"])),
-        Symbol(value(attrs["view_geometry"])))
-end
-
-"""
-Check that a native log-τ or log-m input file was built for the configured view (design §8): at μ < 1 the file must carry the
-same μ, azimuth and geometry; a file without view attributes is a disk-centre file and is accepted only at μ = 1.
-Native-z inputs are Cartesian and need no tag.
-"""
-function check_input_view(file_view, view::ViewGeometry, kind::Symbol, path)
-    kind === :z_m && return nothing
-    if file_view === nothing
-        is_vertical(view) || throw(ArgumentError(
-            "$path has no view attributes (a disk-centre, vertical file) but [view] mu = $(view.mu): a native $kind " *
-            "input at μ < 1 must hold its axis along the line of sight; build it for this view and tag it with view_mu, " *
-            "view_azimuth_deg and view_geometry"))
-        return nothing
-    end
-    same = file_view.mu == view.mu && (is_vertical(view) ||
-        (file_view.azimuth_deg == view.azimuth_deg && file_view.geometry === view.geometry))
-    same || throw(ArgumentError("$path was built for view mu=$(file_view.mu), azimuth=$(file_view.azimuth_deg), " *
-        "geometry=$(file_view.geometry); the configuration asks for mu=$(view.mu), azimuth=$(view.azimuth_deg), " *
-        "geometry=$(view.geometry)"))
-    nothing
-end
-
 # ---------------------------------------------------------------------------------------------------------------------
-# Periodic shear between Cartesian columns and footprint rays
+# Per-level shift of the rays of an inclined view
 # ---------------------------------------------------------------------------------------------------------------------
 
 """
 Per-level shift of a periodic bilinear shear: level k is read at the fractional cell offset
 s·(t_x (z_k − z_ref)/dx, t_y (z_k − z_ref)/dy), HSEMHS `ViewTau.shear_levels` convention:
     out[k, i, j] = A(k, i − 1 + f_x, j − 1 + f_y)   (0-based fractional indices, periodic).
-s = +1 maps Cartesian values to the footprint rays (ray (ξ, η) at height z sits at ξ + t z); s = −1 maps back.
+s = +1 maps Cartesian values to the rays (ray (ξ, η) at height z sits at ξ + t z); s = −1 maps back.
 The four weights of a level are the same for every cell, so they are computed once.
 """
 struct ShearPlan
@@ -113,55 +75,8 @@ function ShearPlan(z::AbstractVector, dx::Real, dy::Real, t::NTuple{2,Float64}, 
     ShearPlan(i0, j0, wx, wy)
 end
 
-"""Uniform horizontal spacing of a grid axis (the shear needs a regular periodic grid)."""
-function _shear_spacing(values, name)
-    length(values) >= 2 || throw(ArgumentError("an inclined view needs at least two points along $name"))
-    d = values[2] - values[1]
-    all(abs(diff(values)[i] - d) <= 1e-6 * abs(d) for i in 1:length(values)-1) || throw(ArgumentError(
-        "an inclined view needs a uniform $name spacing"))
-    Float64(d)
-end
-
-"""Shear plan of a grid's levels for its view (`s` = +1 Cartesian → rays, −1 rays → Cartesian) at heights `z`."""
-function ShearPlan(grid::Grid3D, z::AbstractVector, s::Real)
-    t = slant(grid.view)
-    ShearPlan(z, t[1] == 0 ? 1.0 : _shear_spacing(grid.x, "x"), t[2] == 0 ? 1.0 : _shear_spacing(grid.y, "y"), t, s)
-end
-
-"""`out = shear(A)` level by level (arrays (nz, nx, ny); `out` must not alias `A`)."""
-function shear_levels!(out::AbstractArray{<:Real,3}, A::AbstractArray{<:Real,3}, plan::ShearPlan)
-    nz, nx, ny = size(A); size(out) == size(A) || throw(DimensionMismatch("shear output shape differs"))
-    length(plan.i0) == nz || throw(DimensionMismatch("shear plan has $(length(plan.i0)) levels; the array has $nz"))
-    Threads.@threads for j in 1:ny
-        @inbounds for i in 1:nx, k in 1:nz
-            ia = mod(i - 1 + plan.i0[k], nx) + 1; ib = mod(ia, nx) + 1
-            ja = mod(j - 1 + plan.j0[k], ny) + 1; jb = mod(ja, ny) + 1
-            wx = plan.wx[k]; wy = plan.wy[k]
-            out[k, i, j] = (1 - wy) * ((1 - wx) * A[k, ia, ja] + wx * A[k, ib, ja]) +
-                           wy * ((1 - wx) * A[k, ia, jb] + wx * A[k, ib, jb])
-        end
-    end
-    out
-end
-
-"""Transpose of `shear_levels!`: adds the scatter of `out_bar` with the same weights to `A_bar` (not the inverse shear)."""
-function shear_levels_transpose!(A_bar::AbstractArray{<:Real,3}, out_bar::AbstractArray{<:Real,3}, plan::ShearPlan)
-    nz, nx, ny = size(out_bar); size(A_bar) == size(out_bar) || throw(DimensionMismatch("shear cotangent shape differs"))
-    # scatter by level: each level's plane is independent, so threads over levels never collide
-    Threads.@threads for k in 1:nz
-        wx = plan.wx[k]; wy = plan.wy[k]
-        @inbounds for j in 1:ny, i in 1:nx
-            ia = mod(i - 1 + plan.i0[k], nx) + 1; ib = mod(ia, nx) + 1
-            ja = mod(j - 1 + plan.j0[k], ny) + 1; jb = mod(ja, ny) + 1
-            g = out_bar[k, i, j]
-            A_bar[k, ia, ja] += (1 - wy) * (1 - wx) * g; A_bar[k, ib, ja] += (1 - wy) * wx * g
-            A_bar[k, ia, jb] += wy * (1 - wx) * g; A_bar[k, ib, jb] += wy * wx * g
-        end
-    end
-    A_bar
-end
-
-"""Horizontal travel of the rays over the heights `z` [m] and whether it exceeds the box (repeated periodic wraps)."""
+"""Horizontal travel of the rays of `grid.view` over the heights `z` [m] and whether it exceeds the box (repeated
+periodic wraps)."""
 function view_travel(grid::Grid3D, z::AbstractVector)
     t = slant(grid.view); span = maximum(z) - minimum(z)
     travel = span * hypot(t...)

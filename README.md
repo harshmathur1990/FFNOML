@@ -755,6 +755,9 @@ Population scores, error envelopes and paper figures (`errorplots.py`, `make_pap
 
 For ML mode, `Forward.jl` reads `output_3D_sim_s5_<NAME>_<MODEL>_<FORWARD_ATOMS>.hdf5` and writes intensity files with the same Forward atom tag.
 
+`Forward.jl` reads the atoms in `inputs/atoms` (H with linear Stark broadening), as FFNOInversion does;
+`FFNOInversion.jl/scripts/validate_muspel_reference.jl` checks that both synthesize the same spectra from the same populations.
+
 Set `FORWARD_ATOMS` near the top of `Forward.jl` to choose which atoms to synthesize, for example `["H"]`, `["CA"]`, or `["H", "CA"]`. The generated intensity filename uses that selection as its atom tag.
 
 `Forward.jl` skips atom outputs already present in the intensity HDF5. In Bifrost mode, if a required active-atom population folder or `out_pop` file is missing, it skips that atmosphere and prints the dataset/snapshot that could not run.
@@ -842,11 +845,11 @@ In brief:
   across opacity jumps. It runs on vacuum wavelengths: `[outputs] wavelength_frame` chooses
   the written axis (air by default), and `[physics] line_center` whether FFNO lines sit at
   their reference wavelengths (the default) or the atom file's.
-- **Viewing angle.** `[view]` μ, azimuth and `plane_parallel` or `inclined` geometry for
-  off-disk-centre observations, in all vertical coordinates, forward and inversion. Log-tau and log-m
-  inputs must already be lines of sight at that angle; height-grid cubes are used as they
-  are, with the synthesis along slanted rays. Validated against MULTI3D at μ = 0.8. See
-  [`FFNOInversion.jl/docs/viewing-angle/`](FFNOInversion.jl/docs/viewing-angle/README.md).
+- **Views.** The normal view (μ = 1) is always computed on the vertical input columns.
+  Off-disk-centre views are listed in `[[views]]` (name, μ, azimuth) and sampled along slanted
+  rays from the same vertical columns, in all vertical coordinates, forward and inversion; each is
+  written to `views/<name>/` of the output files. Camera datasets may fit any view. See
+  [`FFNOInversion.jl/docs/multi-view-observations/`](FFNOInversion.jl/docs/multi-view-observations/README.md).
 - **Inversion.** Temperature, velocity, microturbulence and magnetic field on coarse node maps, with STiC's node
   model by default (the node values are the atmosphere, cubic Hermite in depth; `node_model = "correction"` for
   corrections to the start), weighted chi-square plus vertical and horizontal regularization (default: all vertical
@@ -903,13 +906,9 @@ log10 column-mass input, with `log10m` [m in kg m⁻²] in place of `log10tau500
 
 Native-z inputs need `z_m`, `x_m` and `y_m` axes in metres in addition to the fields.
 
-For an off-disk-centre (μ < 1) log-tau or log-m run the input must hold its axis along the line of sight on
-a deprojected footprint grid, tagged with `view_mu`, `view_azimuth_deg` and
-`view_geometry`. `response_run/view_check/build_slanted_input.jl MU AZIMUTH STRIDE OUT.h5` (FFNOML-Paper-Scripts)
-builds one from the en024048 Bifrost cube (rays traced through the cube, written in the
-run-input layout with `storage_order = "julia"`); HSEMHS's
-`scripts/viewing/make_slanted_tau.jl` does the same for T and B. A height-grid cube needs
-no conversion: set `[view]` in a `forward_z.toml`-style run.
+Inputs are always vertical columns, also for off-disk-centre (μ < 1) runs: list the view in
+`[[views]]` and the run samples it along rays from those columns. A file tagged with `view_mu` ≠ 1
+(a line-of-sight input built for the removed `[view]` route) is rejected.
 
 ## Other Scripts
 
@@ -925,10 +924,17 @@ no conversion: set `[view]` in a `forward_z.toml`-style run.
 
 ## Tests
 
-Python:
+The complete regression is one command: `./run_regression.sh OUTPUT_DIR`. It runs every kind of test in parallel,
+each on a machine that can run it: the Julia suite and the multi-rank MPI checks on a CPU host, the Python suite and
+the cluster runtime tests (MPI ranks with GPU steps, FSDP service, phase 1-6 parity,
+`FFNOInversion.jl/scripts/run_runtime_tests.sh`) on an NVIDIA GPU host, and the bf16 tests on a GPU with native bf16.
+Its header lists the parts, the hosts and how to change them. Run it before every commit, push, pull request or
+cluster submission.
+
+Python alone (the tests are unittest; pytest also collects them):
 
 ```bash
-python -m pytest tests
+PYTHONPATH=. python -m unittest discover -s tests
 ```
 
 The tests cover the composite NLTE loss, spacing-grouped batches, checkpoint

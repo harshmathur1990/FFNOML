@@ -38,15 +38,14 @@ vz = "vz"
 # Bz = "Bz"
 
 
-# Viewing angle (docs/viewing-angle/README.md). Without this section, or with mu = 1, the view is vertical.
-# A height-grid cube is Cartesian and needs no special input: the FFNO sees it unchanged, the formal solution uses
-# the path dz/mu, and "inclined" synthesizes along the slanted rays (footprint columns, x = xi + tan(theta)
-# cos(azimuth) z, ...) while "plane_parallel" keeps the grid columns. The spectra are on the footprint grid. Spatial
-# PSF FWHMs are in sky metres and are stretched by 1/mu along the tilt.
-# [view]
-# mu = 0.8                     # cos(theta), 0 < mu <= 1
-# azimuth_deg = 0.0            # direction of the tilt, from +x toward +y; 0, 90, 180 or 270 with a spatial PSF
-# geometry = "inclined"        # or "plane_parallel"
+# Views (FFNOInversion.jl/docs/multi-view-observations/README.md). The input is always vertical columns, and the
+# normal view (mu = 1, named "normal") is always computed on them. [[views]] lists inclined views only, sampled along
+# rays from the vertical columns; each is written to views/<name>/ of both output files. The normal view is written at
+# the root when the run uses it, or always with [outputs] normal_view = true.
+# [[views]]
+# name = "inclined"
+# mu = 0.8                     # cos(theta), 0 < mu < 1
+# azimuth_deg = 0.0            # direction of the tilt, from +x toward +y
 
 [equilibrium]
 # HSEMHS reconstructs Pgas, rho, ne and the derived coordinate (log10 tau500 here) in process. The mode follows from
@@ -190,8 +189,7 @@ upper = 12000.0
 scale = 1000.0
 
 [[inversion.controls]]
-# With [view] mu < 1 use variable = "vlos": the line-of-sight velocity n.v, moving v along n and keeping the
-# perpendicular part at the starting atmosphere ("vz" is then only the vertical component). Not with vx/vy/vz controls.
+# "vlos" equals "vz" here (the normal view's line of sight is vertical); it is rejected with camera datasets.
 variable = "vz"
 z_nodes_m = [-2.0e5, 0.0, 6.0e5, 1.5e6]   # node heights [m]
 control_nx = 8

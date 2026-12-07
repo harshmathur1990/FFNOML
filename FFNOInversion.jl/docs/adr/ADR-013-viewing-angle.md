@@ -1,5 +1,10 @@
 # ADR-013: Viewing angle
 
+> **Superseded.** The single-view `[view]` route of this ADR (τ_LOS inputs tagged `view_*`, the footprint shear of
+> the synthesis state, the inclined population mesh) has been removed. The atmosphere input is always vertical columns,
+> the normal view (μ = 1) is always computed, and inclined views are listed in `[[views]]` and sampled along rays from
+> the vertical columns: see `docs/multi-view-observations/README.md`. The decision below is kept as a historical record.
+
 Status: accepted, 2 November 2026. Design, review and validation: `docs/viewing-angle/README.md` (Codex review
 `docs/viewing-angle/codex-review-2026-11-02.md`). HSEMHS pinned to `main` 5c8444e.
 

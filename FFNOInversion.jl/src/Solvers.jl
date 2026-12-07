@@ -317,16 +317,12 @@ function _physical_controls_valid(problem,layout,context)
     allreduce_sum(valid ? 1 : 0,context)==context.size
 end
 
-# Off the vertical the view is part of the mapping, so a restart under another view is rejected; vertical runs keep the
-# old mapping and their checkpoints.
+# Camera datasets are part of the mapping, so a restart with other datasets or views is rejected.
 function _checkpoint_mapping(problem)
-    view=problem.distributed.global_grid.view
     if problem.model.observation isa CameraObservation
         return (mapping=problem.correction_signature,reference_id=problem.reference_id,camera=_camera_checkpoint_signature(problem.model))
     end
-    is_vertical(view) && return (mapping=problem.correction_signature,reference_id=problem.reference_id)
-    (mapping=problem.correction_signature,reference_id=problem.reference_id,
-     view=(view.mu,view.azimuth_deg,String(view.geometry)))
+    (mapping=problem.correction_signature,reference_id=problem.reference_id)
 end
 function _check_checkpoint_mapping(payload,problem)
     hasproperty(payload,:control_mapping) && payload.control_mapping==_checkpoint_mapping(problem) ||

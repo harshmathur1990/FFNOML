@@ -89,7 +89,7 @@ The required one-dimensional `z_m` axis is a reference column; each physical col
 uses its own strictly decreasing `z_columns_m` for mesh interpolation and formal synthesis.
 MPI distribution/gather preserves this geometry. This input is currently restricted to
 vertical forward synthesis with supplied thermodynamics; it does not enable inversion
-nodes or inclined Cartesian footprints on an irregular column grid.
+nodes or inclined views (`[[views]]`) on an irregular column grid.
 
 Hidden fields stay in host RAM; dynamic GPU batching bounds GPU working memory.
 

@@ -173,8 +173,10 @@ try:
         features[0] = 5500.0 + 0.25 * global_rank
         features[4] = 17.0
         features[5] = -7.0
+        # Unequal level spacings: the height taper depends on the median spacing, which has a kink where spacings tie
+        # (a uniform column), so there the height derivative is one-sided and a central difference cannot check it.
         z_scale = np.broadcast_to(
-            np.linspace(-3.0e5, 0.0, local_shape[0], dtype=np.float32)[:, None, None],
+            np.array([-3.0e5, -1.8e5, -0.7e5, 0.0], dtype=np.float32)[:, None, None],
             local_shape,
         ).copy()
         populations = backend.predict_local(features, z_scale, 48000.0, 48000.0)

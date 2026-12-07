@@ -2,6 +2,7 @@
 height and nothing counts grid points, so the same atmosphere sampled on different vertical grids gives the same
 populations at the same heights. The batched backend and the FSDP route equal forward. Columns taller than half of
 z_reference_length take a longer periodic length. The final model's checkpoints load into ffno/config.py's defaults."""
+import math
 import os
 import sys
 import tempfile
@@ -251,6 +252,53 @@ class FinalModel(unittest.TestCase):
                 io = checkpoint["io_metadata"]
                 model = create_ffno3d(io["Cin"], io["Cout"], atoms=[atom])
                 model.load_state_dict(checkpoint["model_state"], strict=True)
+
+
+
+class UniformColumnHeightDerivative(unittest.TestCase):
+    """On a uniform column the taper's spacing is the one spacing (z[-1] - z[0]) / (D - 1), as dx and dy: the height
+    derivative exists there and autograd equals a five-point central difference in every direction. The median of
+    tied spacings had none (autograd and differences disagreed tenfold along random-sign directions). Non-uniform
+    columns keep the median, bit for bit."""
+
+    def setUp(self):
+        torch.manual_seed(7)
+        self.conv = HeightSpectralConv(4, 40.0, 0.3, 0.3, hidden=8).double()
+
+    def derivative_check(self, column):
+        conv = self.conv; generator = torch.Generator().manual_seed(3)
+        x = torch.randn(1, 4, column.numel(), 3, 3, generator=generator, dtype=torch.float64)
+        z = column[:, None, None].expand(-1, 3, 3)[None, None].clone()
+        weights = torch.randn(conv(x, z).shape, generator=generator, dtype=torch.float64)
+        J = lambda zz: float((weights * conv(x, zz)).sum())
+        zg = z.clone().requires_grad_(True); (weights * conv(x, zg)).sum().backward()
+        h = 1e-6 * float((column[1:] - column[:-1]).abs().min())   # the 2h points stay uniform to UNIFORM_SPACING_RTOL
+        for d in (torch.sign(torch.randn(z.shape, generator=generator, dtype=torch.float64)), z / z.abs().max(),
+                  torch.randn(z.shape, generator=generator, dtype=torch.float64)):
+            d = d / d.abs().max()
+            analytic = float((zg.grad * d).sum())
+            fd = (-J(z + 2 * h * d) + 8 * J(z + h * d) - 8 * J(z - h * d) + J(z - 2 * h * d)) / (12 * h)
+            self.assertLess(abs(analytic - fd), 1e-5 * max(abs(fd), 1e-12), (analytic, fd))
+
+    def test_uniform_column(self):
+        self.derivative_check(torch.linspace(0.3, 0.0, 4, dtype=torch.float64))
+        self.derivative_check(uniform(30))
+
+    def test_nonuniform_column(self):
+        self.derivative_check(stretched(30))
+
+    def test_median_kept_off_uniform_columns(self):
+        conv = HeightSpectralConv(4, 40.0, 0.3, 0.3, hidden=8)
+        columns = stretched(30).float()[None]
+        median = (columns[..., 1:] - columns[..., :-1]).abs().median(dim=-1).values[..., None]
+        k_nyquist = math.pi / median
+        u = ((conv.k - 2 * k_nyquist / 3) / (k_nyquist / 3)).clamp(0, 1)
+        self.assertTrue(torch.equal(conv.cutoff(columns), 0.5 * (1 + torch.cos(math.pi * u))))
+        flat = torch.linspace(0.3, 0.0, 4)[None]
+        single = (flat[..., -1:] - flat[..., :1]).abs() / 3
+        k_nyquist = math.pi / single
+        u = ((conv.k - 2 * k_nyquist / 3) / (k_nyquist / 3)).clamp(0, 1)
+        self.assertTrue(torch.equal(conv.cutoff(flat), 0.5 * (1 + torch.cos(math.pi * u))))
 
 
 if __name__ == "__main__":
