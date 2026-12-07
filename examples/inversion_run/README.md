@@ -36,12 +36,12 @@ cp -R "$repo/examples/inversion_run/." "$run/"
 
 ln -s /permanent/inputs/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
 ln -s /permanent/inputs/observations.h5 "$run/inputs/observations.h5"
-ln -s /permanent/multi3d/input/atoms/atom.h6_tiago2.yaml "$run/inputs/atoms/atom.h6_tiago2.yaml"
-ln -s /permanent/multi3d/input/atoms/atom.ca2.yaml "$run/inputs/atoms/atom.ca2.yaml"
+ln -s "$repo/inputs/atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
+ln -s "$repo/inputs/atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
 ln -s /permanent/models/3D_sim_train_H.pt "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
 ln -s /permanent/models/3D_sim_train_CA.pt "$run/training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
-ln -s /permanent/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s "$repo/inputs/kurucz_6302.list" "$run/inputs/kurucz_6302.list"
 ln -s /permanent/inputs/eos_table_fullz.h5 "$run/inputs/eos_table_fullz.h5"
 
 FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/inversion.toml" \

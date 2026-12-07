@@ -41,7 +41,7 @@ mkdir -p "$run"
 cp -R "$repo/examples/inversion_run/." "$run/"
 
 zaug=$data/ffnoml/models/zaug                                   # the model: zaug H and Ca II
-atoms=$zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms
+atoms=$repo/inputs/atoms
 ln -s "$atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
 ln -s "$atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"
@@ -51,7 +51,7 @@ ln -s "$zaug/CA/3D_sim_train_CA.pt" "$run/training_FFNO3D_zscale_expand_lognlte/
 # an HDF5 atmosphere (not needed for a MULTI3D or IRIS/MURaM snapshot, section 3):
 ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
 # only for the LTE Fe 6302 region of the templates:
-ln -s $data/ffnoml/reference/ffnoinversion_shared/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s "$repo/inputs/kurucz_6302.list" "$run/inputs/kurucz_6302.list"
 ```
 
 The factory needs both checkpoints and both atoms, even for a spectrum with one of the species. The template

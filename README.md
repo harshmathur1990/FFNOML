@@ -916,6 +916,8 @@ no conversion: set `[view]` in a `forward_z.toml`-style run.
 | --- | --- |
 | `scripts/convert_iris_sim_fits_to_ffno_hdf5.py` | MURaM FITS to prediction solving set (see above) |
 | `scripts/pf_Kurucz.input` | Partition functions. The Wittmann EOS, C++ and Python, is WittBifrostEOS's (`deps/witt/witt_shim.cpp`, found as `WittBifrostEOS.jl` next to this repository or through `WITTBIFROSTEOS_DIR`): the converter compiles it, and it is the inversion's `libwitt_ffno` |
+| `inputs/atoms/atom.h6_tiago2.yaml`, `inputs/atoms/atom.ca2.yaml` | Muspel atoms of the FFNO lines (H, Ca II), see `inputs/README.md` |
+| `inputs/kurucz_6302.list` | Kurucz line list of the LTE Fe I 6301/6302 region |
 | `scripts/atmosphere_resampler.cpp` | C++/Boost spatial resampler used by the MURaM converter |
 | `export_multi3d_depcoeff.py` | write MULTI3D departure coefficients in the FFNONet prediction layout |
 | `scripts/learning_curve.ini`, `scripts/learning_curve_eagle7.py`, `scripts/submit_learning_curve.py` | training experiments of the final model: build and score on eagle7, train on Olivia (see the ini's header) |

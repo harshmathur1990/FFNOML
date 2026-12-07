@@ -28,9 +28,9 @@ Replace `/path/to/initial_atmosphere.h5` with your atmosphere. An IRIS/MURaM FIT
 ```bash
 data=/mn/stornext/d9/data/harshm/data
 zaug=$data/ffnoml/models/zaug                                   # the model: zaug H and Ca II
-atoms=$zaug/ffnoinversion/en024048_hion_385_inv_halpha/inputs/atoms
+atoms=$repo/inputs/atoms
 ln -s /path/to/initial_atmosphere.h5 "$run/inputs/initial_atmosphere.h5"
-ln -s $data/ffnoml/reference/ffnoinversion_shared/inputs/kurucz_6302.list "$run/inputs/kurucz_6302.list"
+ln -s "$repo/inputs/kurucz_6302.list" "$run/inputs/kurucz_6302.list"
 ln -s "$atoms/atom.h6_tiago2.yaml" "$run/inputs/atoms/atom.h6_tiago2.yaml"
 ln -s "$atoms/atom.ca2.yaml" "$run/inputs/atoms/atom.ca2.yaml"
 ln -s "$repo/scripts/pf_Kurucz.input" "$run/inputs/pf_Kurucz.input"

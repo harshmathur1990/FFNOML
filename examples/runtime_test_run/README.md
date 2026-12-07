@@ -14,7 +14,7 @@ bash "$repo/FFNOInversion.jl/scripts/bootstrap_olivia_regression.sh" \
   --run-dir /path/to/hot/ffnoml_runtime_tests \
   --model-assets /permanent/training_FFNO3D_zscale_expand_lognlte \
   --atmosphere-dir /permanent/bifrost_data/en024048_hion/385 \
-  --atom-dir /permanent/multi3d/input/atoms \
+  --atom-dir "$repo/inputs/atoms" \
   --muspel-dir /permanent/julia-sources/Muspel.jl \
   --julia-depot /permanent/julia-depot-1.12.2
 ```
@@ -36,7 +36,7 @@ The prepared directory has this shape:
 ffnoml_runtime_tests/
 ├── reference/
 │   ├── atmosphere -> permanent snapshot directory (mesh and atm3d)
-│   └── atoms      -> permanent Multi3D atom directory
+│   └── atoms      -> the repository's inputs/atoms
 ├── training_FFNO3D_zscale_expand_lognlte/
 │   ├── 3D_sim_train_H.pt -> permanent checkpoint
 │   ├── output_..._H.hdf5 -> permanent H populations
