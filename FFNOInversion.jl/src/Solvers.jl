@@ -321,6 +321,9 @@ end
 # old mapping and their checkpoints.
 function _checkpoint_mapping(problem)
     view=problem.distributed.global_grid.view
+    if problem.model.observation isa CameraObservation
+        return (mapping=problem.correction_signature,reference_id=problem.reference_id,camera=_camera_checkpoint_signature(problem.model))
+    end
     is_vertical(view) && return (mapping=problem.correction_signature,reference_id=problem.reference_id)
     (mapping=problem.correction_signature,reference_id=problem.reference_id,
      view=(view.mu,view.azimuth_deg,String(view.geometry)))

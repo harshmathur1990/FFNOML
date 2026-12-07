@@ -282,3 +282,7 @@ FFNO_FSDP_DIAGNOSTICS=1 FFNO_FSDP_CORE_DUMPS=1 \
 FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/forward.toml" \
   bash "$repo/FFNOInversion.jl/scripts/submit_olivia_inversion.sh"
 ```
+
+## Camera datasets
+
+For camera images on their original detector pixels, use [inversion_cameras.toml](inversion_cameras.toml) and the [camera configuration guide](../../FFNOInversion.jl/docs/multi-view-observations/README.md). The existing CPU MPI launcher and GPU service setup are unchanged. Named views synthesize inclined rays from vertical atmospheric columns; datasets apply each instrument’s spectral response, PSF and pixel integration. Halpha/Ca use FFNO and Fe I 6173 uses Kurucz LTE. Both paths expose analytic opacity products for LM. Validate the ray mesh and image registration before fitting observations.

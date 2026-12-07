@@ -120,7 +120,7 @@ function add_opacity_emissivity_jvp!(cd,ed,model::FFNOTransition,wavelength,a,p,
     nothing
 end
 function add_opacity_emissivity_jvp!(cd,ed,model::KuruczLTEModel,wavelength,a,p,d,pd,x,y,lookup)
-    model.eos===nothing || throw(ArgumentError("opaque Wittmann Kurucz tangents are unsupported"))
+    model.eos===nothing || return _analytic_wittmann_jvp!(cd,ed,model,wavelength,a,d,x,y)
     D=Differential{1};n=view_direction(a.grid.view)
     for line in model.lines,k in axes(cd,1)
         t=D(a.temperature[k,x,y],(d.temperature[k,x,y],));rho=D(a.rho[k,x,y],(d.rho[k,x,y],))

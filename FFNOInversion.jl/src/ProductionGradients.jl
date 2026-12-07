@@ -263,7 +263,7 @@ end
 
 function add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,population_lookup,
         chi_bar,eta_bar,model::KuruczLTEModel,wavelength,atmosphere,x,y,populations)
-    model.eos===nothing || return _local_wittmann_vjp!(atmosphere_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y)
+    model.eos===nothing || return _analytic_wittmann_vjp!(atmosphere_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y)
     for line in model.lines,k in axes(chi_bar,1),l in axes(chi_bar,2)
         temp=atmosphere.temperature[k,x,y]; rho=atmosphere.rho[k,x,y]
         vz=los_velocity(atmosphere,k,x,y); vturb=atmosphere.vturb[k,x,y]; lambda=wavelength[l]
@@ -288,47 +288,11 @@ function add_opacity_emissivity_vjp!(atmosphere_bar,population_bar,population_lo
     nothing
 end
 
-"""Numerical pullback of the Wittmann opacities. They are local in depth: a level's opacity reads only that level, so every level
-of the column is perturbed at once and one column call per field and sign gives each level's central difference (the same
-differences as perturbing one level at a time, with 2 calls per field instead of 2 per field and level). The continuum reads T
-and P; lines also read velocities, vturb and ne, so for those the continuum, which cancels in the difference, is left out."""
-function _local_wittmann_vjp!(atmosphere_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y;relative_step=1e-5)
-    nz,nlambda=size(chi_bar); T=eltype(chi_bar)
-    chi=zeros(T,nz,nlambda); eta=zeros(T,nz,nlambda); plus=zeros(T,nz); minus=zeros(T,nz)
-    lines_only=KuruczLTEModel(model.lines,model.eos,false)     # the same EOS backend
-    function pairing!(out,kernel)
-        fill!(chi,zero(T)); fill!(eta,zero(T))
-        _add_wittmann_kurucz!(chi,eta,kernel,wavelength,atmosphere,x,y)
-        for k in 1:nz
-            out[k]=sum(chi[k,l]*chi_bar[k,l]+eta[k,l]*eta_bar[k,l] for l in 1:nlambda)
-        end
-        out
-    end
-    fields=Any[(:temperature,atmosphere_bar.temperature),(:pgas,atmosphere_bar.pgas)]
-    if !isempty(model.lines)
-        append!(fields,((:vturb,atmosphere_bar.vturb),(:ne,atmosphere_bar.ne),(:vz,atmosphere_bar.vz)))
-        is_vertical(atmosphere.grid.view) || append!(fields,((:vx,atmosphere_bar.vx),(:vy,atmosphere_bar.vy)))
-    end
-    for (name,bar) in fields
-        values=getfield(atmosphere,name); values===nothing && continue
-        kernel=name in (:temperature,:pgas) ? model : lines_only
-        center=values[:,x,y]; h=T(relative_step).*max.(abs.(center),one(T))
-        try
-            @views values[:,x,y].=center.+h; pairing!(plus,kernel)
-            @views values[:,x,y].=center.-h; pairing!(minus,kernel)
-        finally
-            @views values[:,x,y].=center
-        end
-        @views bar[:,x,y].+=(plus.-minus)./(2 .*h)
-    end
-    nothing
-end
-
 """Numerical local pullback for opaque C-backed opacity kernels.
 
 This perturbs one column scalar at a time but never reruns force balance,
 population inference, the formal solution, or the distributed forward model.
-The whole-column check on the Wittmann adjoint (`_local_wittmann_vjp!`).
+Retained only as a validation oracle; production Kurucz uses native forward AD.
 """
 function _opaque_opacity_vjp!(atmosphere_bar,chi_bar,eta_bar,model,wavelength,
         atmosphere,x,y,populations;relative_step=1e-5)

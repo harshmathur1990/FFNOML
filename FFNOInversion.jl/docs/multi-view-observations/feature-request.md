@@ -1,6 +1,6 @@
 # Feature request: observations from several viewpoints and instruments, and camera images
 
-**Status: nice to have, not scheduled.** Written 2026-12-04. Branch `multi-viewpoint` (from main 962c4e7). Implementation: `implementation-plan.md`.
+**Status: implementation and validation on `multi-camera-observations`.** Requirements written 2026-12-04; implementation started 2026-12-07 from main `75fccb2`. See [the phased plan](implementation-plan.md) and [configuration guide](README.md).
 
 ## 1. Summary
 

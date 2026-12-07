@@ -1381,3 +1381,7 @@ is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper.
   0, 90, 180 or 270°. The inclined shifts run on the root rank (a gather and a scatter per forward and per gradient).
   `plane_parallel` with log-τ inputs feeds the FFNO the rays as vertical columns, which does not reproduce 3-D NLTE
   at μ = 0.8.
+
+### Camera observations and several viewpoints
+
+The opt-in `[[lines]]`, `[[views]]`, `[[datasets]]` route fits each instrument on its own detector pixels, with inclined rays, spectral response and sky-plane PSF. Kurucz Fe I and FFNO Halpha/Ca sources retain their existing physics. See the [configuration and backend limitations](docs/multi-view-observations/README.md), [phased validation plan](docs/multi-view-observations/implementation-plan.md) and [multi-camera example](../examples/inversion_run/inversion_cameras.toml). Legacy configurations retain their existing path.

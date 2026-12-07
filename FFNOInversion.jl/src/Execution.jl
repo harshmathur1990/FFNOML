@@ -170,6 +170,9 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         (atmosphere=atmosphere,)
     end
     config.mode===:forward && return InversionInputBundle(atmosphere_data.atmosphere,nothing)
+    if config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)
+        return InversionInputBundle(atmosphere_data.atmosphere,_read_camera_observations(config))
+    end
     observation=h5open(config.observed.file,"r") do file
         intensity=T.(_slyx_to_lsxy(_time_slice(_read_dataset(file,config.observed.intensity_dataset),
             config.time_index,4,"observed intensity")))
@@ -219,6 +222,9 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     mkpath(dirname(abspath(config.outputs.synthesis_file)))
     mkpath(dirname(abspath(config.outputs.atmosphere_file)))
     h5open(config.outputs.synthesis_file,"w") do file
+        if config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)
+            _write_camera_datasets(file,config,result)
+        else
         # every Stokes parameter in the configured per-frequency unit, divided by its region's normalization
         scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
         length(scale)==size(result.synthesis.data,1) || throw(DimensionMismatch("synthesis and region grids differ"))
@@ -227,6 +233,8 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file["intensity"])["normalization"]="divided by the region normalization (dataset normalization)"
         file["normalization"]=reduce(vcat,[fill(region.normalization,region.count) for region in config.regions])
         file["wavelength_m"]=_output_wavelength(result.synthesis.wavelength_m,config.outputs.wavelength_frame)
+        end
+        _write_forward_camera(file,config,result)
         if result.objective!==nothing
             file["objective_total"]=result.objective.components.total
             file["objective_data"]=result.objective.components.data
@@ -346,7 +354,7 @@ function run_inversion!(config::RunConfig,root_inputs,
     metadata=mpi_broadcast(if isroot(context)
         root_inputs isa InversionInputBundle || throw(ArgumentError("rank 0 must provide InversionInputBundle"))
         (atmosphere_shape=size(root_inputs.atmosphere.temperature),
-            observation_shape=config.mode===:forward ? nothing : size(root_inputs.observation.spectrum.data),
+            observation_shape=config.mode===:forward || (config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)) ? nothing : size(root_inputs.observation.spectrum.data),
             reference_id=_atmosphere_reference_id(root_inputs.atmosphere))
     else nothing end,context)
     distributed=distribute_atmosphere(Float64,isroot(context) ? root_inputs.atmosphere : nothing,context)
@@ -356,6 +364,7 @@ function run_inversion!(config::RunConfig,root_inputs,
     model=Base.ScopedValues.with(()->factory.build_model(config,distributed,workspace,context),GIVEN_POPULATIONS=>given)
     model isa HybridForwardModel || throw(ArgumentError("model factory must return HybridForwardModel"))
     try
+        model,workspace,root_inputs=_prepare_multi_camera(config,model,workspace,distributed,root_inputs,context)
         _require_production_population_backend(model.populations,context)
         if given!==nothing
             used=mpi_broadcast(isroot(context) ? _given_in_use(model.populations,given) : nothing,context)
@@ -381,7 +390,8 @@ function run_inversion!(config::RunConfig,root_inputs,
             return gathered
         end
         local_observation=distribute_observation(Float64,isroot(context) ? root_inputs.observation : nothing,
-            metadata.observation_shape,config.synthesis.wavelength_m,config.stokes,context)
+            model.observation isa CameraObservation ? model.observation.packed_shape : metadata.observation_shape,
+            workspace.output.wavelength_m,config.stokes,context)
         layout=mpi_broadcast(isroot(context) ? build_control_layout(root_inputs.atmosphere,config.controls) : nothing,context)
         problem=DistributedInversionProblem(model,workspace,distributed,local_observation,
             config.regularization,config.synthesis.dx_m,config.synthesis.dy_m,context;
