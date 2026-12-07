@@ -16,6 +16,9 @@ import torch.distributed as dist
 sys.path.insert(0, os.getcwd())
 from ffno.distributed_inference import enable_distributed_inference, partition_range  # noqa: E402
 from ffno.models.ffno_model import FFNO3D  # noqa: E402
+from ffno.config import ATOM_CONFIG  # noqa: E402
+
+H_SPECIES = {k: ATOM_CONFIG["H"][k] for k in ("levels", "log10_particle_mass", "multi3d_lte")}   # the level-fraction head's species
 
 
 def main():
@@ -24,7 +27,7 @@ def main():
     torch.set_default_dtype(torch.float64)      # the spectral layers build their k features in the default dtype
     torch.manual_seed(0)
     model = FFNO3D(in_channels=6, out_channels=6, width=8, n_layers=2, dropout=0.0,
-                   checkpoint_blocks=True, hidden_spectral=16, hidden_vertical=16).double().eval()
+                   checkpoint_blocks=True, hidden_spectral=16, hidden_vertical=16, species=[H_SPECIES]).double().eval()
     serial = copy.deepcopy(model)
     distributed = enable_distributed_inference(model)
 
