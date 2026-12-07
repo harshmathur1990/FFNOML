@@ -40,12 +40,10 @@ The repository has a Python half and a Julia half, and they meet at a checkpoint
 \code{distributed_inference.py}&H-slab versions of FFT, GroupNorm and depthwise convolution\\
 \code{ffno_fsdp_service.py}, \code{ffno_fsdp_runtime.py}, \code{ffno_fsdp_diagnostics.py}, \code{ffno_model_factory.py}&Persistent GPU service\\
 \code{Forward.jl}&Older stand-alone synthesis from predicted HDF5 populations\\
-\code{errorplots.py}, \code{make_paper_plots.py}, \code{compare_population_models.py}&Evaluation and figures\\
-\code{scripts/}&Input builders (\code{build_input_ltau.py}, \code{build_input_logm.py}), Wittmann EOS (\code{witt_eos_cpp.cpp}, \code{witt.py}), UQ tools (\code{uq_*})\\
-\code{uq/}&UQ driver scripts; outputs are git-ignored\\
+\code{scripts/}&Input builders (\code{build_input_ltau.py}, \code{build_input_logm.py}), Wittmann EOS (\code{witt_eos_cpp.cpp}, \code{witt.py})\\
+\code{inputs/}&Muspel atoms of the FFNO lines, Kurucz line lists\\
 \code{FFNOInversion.jl/}&Julia package: \code{src/}, \code{ext/}, \code{scripts/}, \code{test/}, \code{docs/}\\
 \code{examples/}&Run-directory templates: \code{inversion_run}, \code{python_run}, \code{runtime_test_run}\\
-\code{response_run/}, \code{figures/}&Experiments and plotting scripts; data and images are not tracked\\
 \code{tests/}&Python tests\\\bottomrule
 \end{longtable}
 
@@ -698,6 +696,7 @@ Six NVIDIA T4s without Slurm. Source \code{~/loadnvidia.sh}, use \code{~/nvidiae
 CPU only. Source \code{~/loadgcc.sh}. Use node-local Julia at \code{/tmp/julia-1.12.3} where present, since Julia on stornext intermittently fails with ``failed to map segment''. Set \code{CXX=g++} (and \code{CC=gcc}) for anything that builds the Wittmann library, including \code{Pkg.test()}: \code{loadgcc.sh}'s compilers are MPI wrappers that link the hcoll OpenMPI. Use Zen\,2/Zen\,3 nodes (hyades2--16) and one CPU type per MPI job, and pin the MPICH interface. Inversions can run their MPI ranks on a hyades node with the FSDP service on eagle7's GPUs: \code{FFNO_FSDP_LAUNCHER=scripts/ffno_fsdp_service_ssh.sh}, \code{FFNO_FSDP_SERVICE_HOST=eagle7}, \code{FFNO_FSDP_SERVICE_PORT} free there, \code{FFNO_GPU_CONTROL_HOST=127.0.0.1}, and \code{FFNO_FSDP_REMOTE_SETUP} for the model environment; a 21$\times$21 crop with 7 ranks $\times$ 4 threads took about 18\,s per iteration. The network runs on hyades CPUs through the batched service (\code{FFNO_BATCHED_DEVICES=cpu,cpu}), e.g.\ for the population-mesh experiments in \code{data/ffnoml/models/zaug/falc/adaptive_mesh}.
 
 \subsection{Reproducing the FAL-C comparison}
+In FFNOML-Paper-Scripts, which holds the studies, analyses and figures made with this code:
 \begin{lstlisting}
 python response_run/falc/build_falc_cmp.py     # inputs and RH run directories
 bash response_run/falc/run_cmp_rh.sh           # hyades2
@@ -723,6 +722,7 @@ Entry&Coverage\\\midrule
 \end{table}
 
 \section{UQ tooling}
+In FFNOML-Paper-Scripts.
 \begin{table}[H]\centering\small
 \begin{tabularx}{\linewidth}{lY}
 \toprule
@@ -747,7 +747,7 @@ These come from reading the source. Unless a measurement is mentioned, they have
 \textbf{Scale weights have no effect}&\code{train_utils.compute_loss}: \code{(loss*weight).sum()/(weight.sum()+1e-12)} with scalar \code{loss} from \code{WeightedMSE_L1} returns \code{loss}. So \code{weights} in the dataset, and the reweighting in \code{TRAINSELECT}, do not change the optimization. Coarse scales are therefore weighted by their patch counts (121 at $s=1$, 1 at $s=6$).\\
 \textbf{$H$/$W$ spacing swap}&\code{SpectralConv2dFull}: \code{ky} is built from axis $H$ with \code{d=dy} and \code{kx} from $W$ with \code{d=dx}, but $H=n_x$ and $W=n_y$ in the data and in the service. Harmless when $\Delta x=\Delta y$, as in all training data. Anisotropic grids, such as deprojected footprints at $\mu<1$ on log $\tau$, get swapped spacings in the frequency features.\\
 \textbf{\code{reject_trial} is not implemented in the objective}&\code{Solvers.evaluate_objective!} throws on an invalid equilibrium, with the comment ``the reject-trial policy arrives in Phase 4'', although the README says the solver rejects that trial.\\
-\textbf{Stale documents}&\code{docs/paper_draft_ffno_nlte.md} says the target is $\log_{10}b_i$; the code predicts $\log_{10}n_i$. \code{docs/ffno_full_forward.*} shows checkpointing conditioned on training; it is conditioned on gradient mode. The \code{logb} variable names in the loss are historical.\\
+\textbf{Stale documents}&The paper draft (FFNOML-Paper-Scripts \code{docs/paper_draft_ffno_nlte.md}) says the target is $\log_{10}b_i$; the code predicts $\log_{10}n_i$. \code{docs/ffno_full_forward.*} shows checkpointing conditioned on training; it is conditioned on gradient mode. The \code{logb} variable names in the loss are historical.\\
 \textbf{Inert loss cost}&Source term computed each step with weight 0 (\code{lam_S=0}), and the line and stage ratios with \code{lam_ratio=lam_ion=0}.\\
 \textbf{Unused table in the line model}&\code{build_muspel_line_model} still builds a continuum table from FFNO hydrogen when \code{include_continuum=false}. It is not read, so this only costs setup time. Its default remains \code{include_continuum=true} for direct callers.\\
 \textbf{Region PSF}&\code{psf_type}, \code{psf_file} are validated but no per-region PSF is applied.\\

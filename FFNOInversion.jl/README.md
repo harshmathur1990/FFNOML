@@ -862,7 +862,7 @@ All off by default; set them when submitting:
   speed-up. JVPs and VJPs differ from float32 by about 10 % (relative L2, cosine ≥ 0.996): **not yet validated for
   inversions** (adjoint consistency, finite differences and LM convergence untested). Use float32 for inversions.
 - Training is float32 only; bf16 applies to trained weights. In float32 the services are bit-for-bit what they were
-  before bf16 existed ([report](../docs/bf16-inference-model-identity.md)).
+  before bf16 existed (report: `docs/bf16-inference-model-identity.md` in FFNOML-Paper-Scripts).
 
 ## Physics and numerics
 
@@ -1317,8 +1317,8 @@ reference), and `../scripts/compare_service_with_ffnonet.py` (service population
 versus a direct `FFNONet.py` prediction on the same atmosphere; they should agree to
 float32 round-off).
 
-Comparison with RH on FALC (`../response_run/falc/build_falc_cmp.py`, `run_cmp_rh.sh`, `run_cmp_ffno.sh`,
-`../figures/falc/plot_falc_cmp.py`): `FALC_82.atmos` and the centre pixel of `FALC_82_5x5.hdf5`, each with its own nₑ and hydrogen populations, on the mesh,
+Comparison with RH on FALC (FFNOML-Paper-Scripts: `response_run/falc/build_falc_cmp.py`, `run_cmp_rh.sh`, `run_cmp_ffno.sh`,
+`figures/falc/plot_falc_cmp.py`): `FALC_82.atmos` and the centre pixel of `FALC_82_5x5.hdf5`, each with its own nₑ and hydrogen populations, on the mesh,
 with `line_center = "atom"` and each code's atoms. RH gives 0.04% between the two atmospheres and FFNO about 1%. Against RH, on 4 November 2026, FFNO's median difference
 is about 2% at H alpha and 5% at Ca II 8542, with cores about 10% and 6% deeper. RH treats H Lyman alpha and beta and Ca II H and K in PRD.
 

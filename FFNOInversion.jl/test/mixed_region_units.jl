@@ -48,7 +48,7 @@ import Muspel
     @test l_abut.lower_energy_j ≈ l_fe.lower_energy_j && l_abut.upper_energy_j ≈ l_fe.upper_energy_j
     @test l_abut.lower_g == l_fe.lower_g && l_abut.upper_g == l_fe.upper_g
 
-    # ABO tables (RH's cubic convolution, checked against RH's C to 1e-15 in response_run/mixed_region/abo_check):
+    # ABO tables (RH's cubic convolution, checked against RH's C to 1e-15 in FFNOML-Paper-Scripts response_run/mixed_region/abo_check):
     # nodes return the table, the level order does not matter, outside the table there is no value
     sp = FFNOInversion.barklem_table(0, 1)
     for i in (1, 4, 21), j in (1, 7, 18)
