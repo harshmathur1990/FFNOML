@@ -1,47 +1,62 @@
 #!/usr/bin/env julia
+# The pipeline's synthesis (Forward.jl) against FFNOInversion's, both computed now on the same columns of Bifrost
+# en024048_hion 385 with the FFNO's populations: the repository's atoms (inputs/atoms), the snapshot's T, v, nₑ, mass
+# density and hydrogen (the continuum), Forward.jl's Voigt table and population limit. Hα and Ca II 8542 must agree to
+# MUSPEL_REFERENCE_RTOL. Forward.jl is included, in its own module, for its functions (its run is guarded by PROGRAM_FILE).
+# usage: validate_muspel_reference.jl FFNOML_ROOT    (the repository: Forward.jl, inputs/atoms)
+# environment: FFNO_REFERENCE_ATMOSPHERE_DIR (mesh, atm3d; default FFNOML_ROOT/../bifrost_data/en024048_hion/385),
+#              FFNO_REFERENCE_MODEL_DIR (output_3D_sim_s5_en024048_hion_385_FFNO3D_{H,CA}.hdf5), FFNO_ATOM_DIR
 
-using Muspel
-using AtomicData
-using HDF5
+using FFNOInversion
+import Muspel
 
-length(ARGS) == 1 || error("usage: validate_muspel_reference.jl FNOML_ROOT")
+length(ARGS) == 1 || error("usage: validate_muspel_reference.jl FFNOML_ROOT")
+# abspath can retain a trailing slash for the batch script's FFNOInversion.jl/.. argument
 root = abspath(ARGS[1])
-# abspath can retain a trailing slash for the batch script's FFNOInversion.jl/..
-# argument. Use an explicit parent component: dirname(root) then names FFNOML itself.
-atmosphere_dir = abspath(get(ENV,"FFNO_REFERENCE_ATMOSPHERE_DIR",
-    joinpath(root,"..","bifrost_data","en024048_hion","385")))
-atmos = read_atmos_multi3d(joinpath(atmosphere_dir,"mesh"),
-                           joinpath(atmosphere_dir,"atm3d"))
-atom_dir = abspath(get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms")))
-run_root = abspath(get(ENV,"FFNOML_RUN_DIR",root))
-model_dir = abspath(get(ENV,"FFNO_REFERENCE_MODEL_DIR",
-    joinpath(run_root,"training_FFNO3D_zscale_expand_lognlte")))
-background = [joinpath(AtomicData.get_atom_dir(),name) for name in
-    ("Al.yaml","C.yaml","Ca.yaml","Fe.yaml","H_6.yaml","He.yaml","KI.yaml",
-     "Mg.yaml","N.yaml","Na.yaml","NiI.yaml","O.yaml","S.yaml","Si.yaml")]
-voigt = create_voigt_itp(LinRange(1f-4,1f1,20000),LinRange(0f0,5f2,2500))
+module ForwardPipeline; include(joinpath(Main.root, "Forward.jl")); end
+const FP = ForwardPipeline
+atmosphere_dir = abspath(get(ENV, "FFNO_REFERENCE_ATMOSPHERE_DIR", joinpath(root, "..", "bifrost_data", "en024048_hion", "385")))
+model_dir = abspath(get(ENV, "FFNO_REFERENCE_MODEL_DIR",
+    joinpath(get(ENV, "FFNOML_RUN_DIR", root), "training_FFNO3D_zscale_expand_lognlte")))
+atom_dir = abspath(get(ENV, "FFNO_ATOM_DIR", joinpath(root, "inputs", "atoms")))
+const MUSPEL_REFERENCE_RTOL = 1e-4
+const COLUMNS = ((1, 1), (17, 120), (200, 45))     # (x, y), 1-based: three columns of the 252 × 252 snapshot
 
-cases = (("H","atom.h6_tiago2.yaml",2,3),("CA","atom.ca2.yaml",3,5))
-for (name,atom_name,lower,upper) in cases
-    atom = read_atom(joinpath(atom_dir,atom_name)); line = atom.lines[5]
-    sigma = get_σ_itp(atmos,line.λ0,background)
-    column = atmos[:,1,1]; buffer = RTBuffer(atmos.nz,line.nλ,Float32)
-    calc_line_prep!(line,buffer,column,sigma)
-    population_path = joinpath(model_dir,
-        "output_3D_sim_s5_en024048_hion_385_FFNO3D_$(name).hdf5")
-    h5open(population_path) do file
-        populations = file["nlte_populations"]
-        calc_line_1D!(line,buffer,line.λ,column,populations[upper,:,1,1],
-                      populations[lower,:,1,1],voigt)
-    end
-    intensity_path = joinpath(model_dir,
-        "intensity_ml_en024048_hion_385_FFNO3D_$(name).h5")
-    reference = h5open(intensity_path) do file
-        file["$name/intensity"][:,1,1]
-    end
-    maxabs = maximum(abs.(buffer.intensity-reference))
-    maxrel = maximum(abs.(buffer.intensity-reference)./max.(abs.(reference),eps(Float32)))
-    println("$name maxabs=$maxabs maxrel=$maxrel")
-    maxabs == 0 && maxrel == 0 || error("$name Muspel reference parity failed")
+full = Muspel.read_atmos_multi3d(joinpath(atmosphere_dir, "mesh"), joinpath(atmosphere_dir, "atm3d"))
+# Muspel holds (z, y, x): the three columns as an nx = 3, ny = 1 atmosphere for Forward.jl
+strip(a) = cat((a[:, y:y, x:x] for (x, y) in COLUMNS)...; dims=3)
+muspel = Muspel.Atmosphere3D(length(COLUMNS), 1, full.nz, Float32.(collect(1:length(COLUMNS))), Float32[1],
+    full.z isa AbstractVector ? full.z : strip(full.z), strip(full.temperature), strip(full.velocity_x),
+    strip(full.velocity_y), strip(full.velocity_z), strip(full.electron_density), strip(full.hydrogen1_density),
+    strip(full.proton_density), strip(full.plasma_density))
+
+# the same columns for FFNOInversion, (z, x, y), with the snapshot's hydrogen for the continuum
+zxy(a) = permutedims(Float64.(a), (1, 3, 2))
+heights = Float64.(full.z isa AbstractVector ? full.z : full.z[:, COLUMNS[1][2], COLUMNS[1][1]])
+grid = Grid3D(VerticalAxis(:z_m, heights), collect(0.0:length(COLUMNS)-1) .* 1e5, [0.0])
+shape = (full.nz, length(COLUMNS), 1)
+atmosphere = FFNOInversion.Atmosphere3D(grid, zxy(muspel.temperature), zxy(muspel.velocity_x), zxy(muspel.velocity_y),
+    zxy(muspel.velocity_z), zeros(shape); ne=zxy(muspel.electron_density), rho=zxy(muspel.plasma_density),
+    z=repeat(reshape(heights, :, 1, 1), 1, length(COLUMNS), 1),
+    h_neutral=zxy(muspel.hydrogen1_density), h_proton=zxy(muspel.proton_density))
+
+cases = (("H", "atom.h6_tiago2.yaml", 5, 2, 3), ("CA", "atom.ca2.yaml", 5, 3, 5))
+for (name, atom_name, line_index, lower, upper) in cases
+    atom_file = joinpath(atom_dir, atom_name)
+    full_pops = FP.load_pred_depcoeff(joinpath(model_dir, "output_3D_sim_s5_en024048_hion_385_FFNO3D_$(name).hdf5"),
+        "nlte_populations")                                                    # (z, y, x, level)
+    pops = cat((full_pops[:, y:y, x:x, :] for (x, y) in COLUMNS)...; dims=3)   # (z, 1, 3, level)
+    forward = FP.synthesize_intensity_3d(muspel, Muspel.read_atom(atom_file), line_index, pops, lower, upper;
+        voigt_cfg=FP.base_voigt_config())
+    populations = permutedims(Float64.(pops), (1, 3, 2, 4))                    # (z, x, y, level)
+    model = build_muspel_line_model(atmosphere, populations, atom_file, line_index, lower, upper;
+        voigt=FP.base_voigt_config(), population_limit=FP.POPULATION_LIMIT)
+    wavelength = Float64.(forward.wave) .* 1e-9
+    cube = SpectralCube(zeros(length(wavelength), 1, length(COLUMNS), 1), wavelength, StokesSet(:I))
+    synthesize!(cube, MixedIntensitySynthesizer([OpacityContributor(model, populations)]), NonPRD(), atmosphere)
+    ours = cube.data[:, 1, :, 1]; theirs = Float64.(forward.intensity[:, 1, :])
+    maxrel = maximum(abs.(ours .- theirs) ./ max.(abs.(theirs), eps()))
+    println("$name columns=$(length(COLUMNS)) maxrel=$maxrel (Forward.jl vs FFNOInversion, tolerance $MUSPEL_REFERENCE_RTOL)")
+    maxrel <= MUSPEL_REFERENCE_RTOL || error("$name: Forward.jl and FFNOInversion differ by $maxrel")
 end
-println("PHASE3_MUSPEL_REFERENCE_OK cases=$(length(cases)) atmosphere=$atmosphere_dir")
+println("PHASE3_MUSPEL_REFERENCE_OK cases=$(length(cases)) columns=$(length(COLUMNS)) atmosphere=$atmosphere_dir")
