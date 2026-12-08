@@ -19,8 +19,10 @@ try
     wave=base.workspace.intrinsic.wavelength_m;n=length(wave)
     synth=F.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[200e3,100e3,0.],40e3,40e3)
     nx,ny=size(dist.local_atmosphere.temperature)[2:3]
+    # Finer detector sampling exercises the same MPI packing and transpose.
+    pixel_m=parse(Float64,get(ENV,"FFNO_CAMERA_TEST_PIXEL_M","40000"))
     datasets=[CameraDataset("camera$i",i,collect((i-1)*n+1:i*n),[.2 .6 .2;.5 .3 .2],
-        CameraMap(grid.x,grid.y,40e3,40e3,v,CameraGeometry(pixel_m=40e3)),ones(1,1),1,wave[1:2],ones(n)) for (i,v) in enumerate(views)]
+        CameraMap(grid.x,grid.y,40e3,40e3,v,CameraGeometry(pixel_m=pixel_m)),ones(1,1),1,wave[1:2],ones(n)) for (i,v) in enumerate(views)]
     op=CameraObservation(datasets,(2n,1,length(grid.x),length(grid.y)))
     ws=HybridForwardWorkspace(base.workspace.populations,SpectralCube(zeros(2n,1,nx,ny),repeat(wave,2),StokesSet(:I)),
         SpectralCube(zeros(op.packed_shape[1],1,nx,ny),collect(Float64,1:op.packed_shape[1]),StokesSet(:I)),base.workspace.synthesis_cache)
