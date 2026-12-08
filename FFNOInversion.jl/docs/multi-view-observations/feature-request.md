@@ -78,7 +78,8 @@ applies the instrument's scale, roll, offset and flip.
   a flip.
 - **The atmosphere grid is built at the best resolution** of the datasets: its spacing is no coarser than the finest
   dataset's pixel on the Sun (for DKIST about 22 km). Coarser instruments average over it through their camera
-  operator. A dataset whose pixels are finer than the grid is refused.
+  operator. A dataset whose pixels are finer than the grid emits a warning and
+  uses conservative piecewise-constant resampling, without adding physical resolution.
 - **Stray light is corrected in the data beforehand**; the inversion does not model it.
 
 ### R3 Several viewpoints

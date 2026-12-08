@@ -554,7 +554,9 @@ function _build_camera_operator(config,grid,observations=nothing)
         measured=ob===nothing ? Float64.(_required(raw,"wavelength_angstrom")).*1e-10 : ob.wavelength
         spatial=get(raw,"spatial",Dict());shape=ob===nothing ? nothing : size(ob.intensity)[3:4]
         geom=_camera_geometry(spatial;shape)
-        geom.pixel_m+1e-9>=max(config.synthesis.dx_m,config.synthesis.dy_m) || throw(ArgumentError("dataset $(raw["name"]) pixels are finer than the atmospheric grid; supply a finer atmosphere"))
+        if geom.pixel_m+1e-9<max(config.synthesis.dx_m,config.synthesis.dy_m)
+            @warn "Camera pixels are finer than the atmospheric grid; conservative piecewise-constant resampling preserves the supplied footprint resolution and does not add physical resolution" dataset=raw["name"] pixel_m=geom.pixel_m dx_m=config.synthesis.dx_m dy_m=config.synthesis.dy_m
+        end
         coarse=CameraMap(grid.x,grid.y,config.synthesis.dx_m,config.synthesis.dy_m,mc.views[vi],geom)
         shape===nothing || coarse.output_shape==shape || throw(DimensionMismatch("configured camera shape differs from data"))
         k=Int(get(spatial,"integration_subpixels",1));k>=1 || throw(ArgumentError("integration_subpixels must be positive"))

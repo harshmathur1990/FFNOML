@@ -22,6 +22,24 @@ const MC=FFNOInversion
     @test geom.pixel_m≈42790.98568432708 rtol=1e-5
 end
 
+@testset "Finer detector pixels: conservative resampling without per-call buffers" begin
+    x=collect(0.:5.);y=collect(0.:3.);rng=MersenneTwister(452)
+    input=randn(rng,3,1,6,4)
+    for mu in (1.0,0.5)
+        map=CameraMap(x,y,1.,1.,ViewGeometry(mu,0.,:inclined),CameraGeometry(pixel_m=0.25))
+        out=zeros(3,1,map.output_shape...);bar=zeros(size(input));seed=randn(rng,size(out))
+        MC.camera_apply!(out,map,input);MC.camera_adjoint!(bar,map,seed)
+        @test map.output_shape==(round(Int,6mu/0.25),16)
+        @test all(isapprox.(map.coverage,1;atol=1e-12))
+        @test sum(out)*0.25^2≈mu*sum(input) atol=1e-12
+        @test dot(out,seed)≈dot(input,bar) atol=1e-12
+        @test camera_apply(map,ones(size(input)))≈ones(size(out)) atol=1e-12
+        # Warmed in-place calls must not allocate image-sized temporaries.
+        @test (@allocated MC.camera_apply!(out,map,input))<1024
+        @test (@allocated MC.camera_adjoint!(bar,map,seed))<1024
+    end
+end
+
 @testset "Spectral and spatial instrument response" begin
     wave=[1.,1.2,1.7,2.,2.1].*1e-6;measured=[1.3,1.8].*1e-6
     R=spectral_response(wave,measured)

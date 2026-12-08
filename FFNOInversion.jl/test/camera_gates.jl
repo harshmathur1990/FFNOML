@@ -212,6 +212,14 @@ begin
             "atmosphere_file"=>joinpath(directory,"forward","atmosphere.h5"))
         config=load_config(write_config("forward.toml",forward))
         @test config.multi_camera!==nothing && length(config.multi_camera.datasets)==2
+        # Fine detector sampling must warn at operator construction, then use the
+        # same conservative map and its exact transpose without refining the cube.
+        fine=deepcopy(forward)
+        fine["datasets"]=fine["datasets"][1:1]
+        fine["datasets"][1]["spatial"]["pixel_m"]=20e3
+        fine_config=load_config(write_config("fine.toml",fine))
+        fine_operator=@test_logs (:warn,r"Camera pixels are finer") F._build_camera_operator(fine_config,grid)
+        @test only(fine_operator.datasets).camera.geometry.pixel_m==20e3
         server=Ref{Any}()
         result=run_inversion!(config,F.InversionInputBundle(atmosphere(),nothing),factory(server),context)
         wait(server[]);write_inversion_outputs(config,result)

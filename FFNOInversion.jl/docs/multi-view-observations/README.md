@@ -167,11 +167,14 @@ for inclined-ray travel and PSF support. An intensity map on a bounding
 rectangle does not have the same unweighted mean as a rotated footprint;
 conservation refers to area integrals over matching physical domains.
 
-The supplied atmospheric grid must resolve the finest detector sampling. The
-loader refuses a dataset finer than the atmospheric spacing; it does not
-invent a finer atmosphere by interpolation. A finer grid than the detector is
-fine (use a PSF); χ² is computed on the detector grid only. A
-refinement/regridding workflow is a separate explicit preprocessing decision.
+Detector pixels finer than either atmospheric spacing are allowed with a
+setup warning. The existing conservative overlap map resamples the piecewise
+constant footprint onto those pixels; this does not add physical resolution
+or smooth subcell structure. Its sparse weights are built once, and its forward
+and transpose applications reuse their buffers. The atmosphere and populations
+remain on their original grid; no refined 3-D cubes are allocated. An atmospheric
+grid finer than the detector is also supported (use a PSF); χ² is computed on
+the detector grid only.
 
 ## Height mesh and derivatives
 
