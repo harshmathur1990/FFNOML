@@ -5,8 +5,8 @@ and the figures in [figures/](figures/).
 - A phase is complete only when its gates pass.
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
-Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs) and Phase 5 (planner, initialisation) implemented
-(8 Dec 2026); the design was
+Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs), Phase 5 (planner, initialisation) and Phase 6
+(comparing the geometries) implemented (8 Dec 2026); the design was
 revised after two reviews.
 
 **Approved, and unchanged by this revision:**
@@ -522,11 +522,11 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | File | Change |
 | --- | --- |
 | `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
-| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); re-indexing to a work unit's columns (Phase 4) |
+| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); re-indexing to a work unit's columns (Phase 4); the planar reference rays on the same weights (Phase 6) |
 | `src/SphericalViews.jl` (new) | Detectors and subpixel rays, the ray table, work units (tiles or strips), the memory model, the engine with its streamed forward, JVP and VJP, detector images with PSF and masks (Phase 4) |
 | `src/SphericalRuntime.jl` (new) | `[spherical]` configuration, FITS pointing and its agreement with the TOML, the PSF in angle, the mesh atmosphere of each state, the spherical synthesizer and datasets, outputs (Phase 4) |
 | `src/ForwardTangents.jl` | The per-column mixed JVP factored out, with the incident intensity, so a ray reuses it |
-| `src/SphericalSynthesis.jl` (new) | A ray as an equivalent one-column vertical atmosphere (z = path s, vz = n̂·v), contributors re-bound to the ray's populations, the solve with the class's incident intensity; masked rays NaN (Phase 3) |
+| `src/SphericalSynthesis.jl` (new) | A ray as an equivalent one-column vertical atmosphere (z = path s, vz = n̂·v), contributors re-bound to the ray's populations, the solve with the class's incident intensity; masked rays NaN (Phase 3); the planar reference synthesis and `geometry_difference` (Phase 6) |
 | `src/Synthesis.jl`, `src/ProductionGradients.jl` | Incident-intensity option of `formal_solve!` and its VJP (`incident = nothing`, the default, is today's I = S); the Dual JVP takes it unchanged |
 | `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
@@ -539,8 +539,9 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | `tools/observer.py` (new) | Observer keys from Carrington or a place (SunPy) |
 | `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new, Phase 5) | The planner and the initial atmosphere in the box, from a run configuration |
 | `scripts/spherical_memory_check.jl` (new) | The memory gate: the model against measured buffers on a CRISP-sized field |
-| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
+| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/spherical_geometry_comparison.jl`, `test/spherical_comparison_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
+| `test/scripts/geometry_difference_table.jl` (new, Phase 6) | The table of the spherical-planar difference against L, H and μ |
 
 ## 12. Validation gates
 
@@ -752,6 +753,82 @@ Results (8 Dec 2026, `test/spherical_planning.jl`):
   μ (1 down to 0.1).
 - **The normal view separately:** the difference from the normal view is a discretisation difference (native log τ
   against mesh). It is reported separately, and its convergence under mesh refinement is shown.
+
+Results (8 Dec 2026, `test/spherical_geometry_comparison.jl`):
+- **The planar reference** (`PlanarRay`, `planar_ray_geometry!`, `synthesize_planar_ray!`) samples the same box columns
+  and mesh shells with the same weights as a spherical ray, and is solved by the same solver.
+  - A planar ray crosses z = 0 at (x₀, y₀) along a fixed direction n, like every ray of a Cartesian view.
+  - Its samples are every shell crossing, with each interval subdivided so that the horizontal step is at most
+    `max_step_m` (the rule of `ray_samples!`). Every planar ray enters with I = S at the bottom.
+  - `planar_ray(box, ray)` is the counterpart of a spherical ray. It passes through the spherical ray's photosphere
+    crossing, along that ray's direction in the box frame at the box centre.
+  - Checks: a vertical ray samples exactly the shells; a slanted ray stays on its line, with the step bounded; fields
+    linear in (x, y, z) are reproduced to 1e-12. On a horizontally uniform atmosphere the spectrum equals the column
+    solved on the path z/μ (1e-13: the direction is normalised).
+- **The test atmosphere.** A continuum (τ = 1 at z = 0 at μ = 1) and one Doppler-shifted line forming near 0.86 H.
+  - ρ has scale height H/8; T rises and vz grows with height. Every height scales with the mesh top H.
+  - Optional horizontal structure in T, ρ and v.
+  - The difference is the largest |I_sph − I_pl| / I_pl over 14 wavelengths and 9 rays through the box (its centre,
+    and ±0.4 L along each axis), on a 16 × 16 box.
+- **Small boxes at disc centre** (real R and D). The central ray is the same ray in both geometries.
+  - **Horizontally uniform:** only the rays' tilt from the local vertical remains, so the difference is second order
+    in L. The fitted orders are 2.000 ± 10⁻⁴ from 4 to 0.5 Mm. The difference is 2.9 × 10⁻⁸ at 1 Mm, with H = 2 and
+    8 Mm alike.
+  - **With horizontal structure** (period 4 Mm), an off-centre ray drifts across the radial columns by z x/R, so the
+    difference is first order.
+    - At 1 Mm it is 8 × 10⁻⁵ (H = 2 Mm) and 2.6 × 10⁻⁴ (H = 8 Mm), above the planned 10⁻⁵. That bound holds for the
+      curvature of a uniform atmosphere, not for structure seen across tilted columns.
+    - From 4 Mm down to 62 km the orders climb from 0.5–0.7 to 0.99, once L ≪ the structure's period.
+  - The test gates the uniform orders at 2 ± 0.01, the difference below 10⁻⁵ at 1 Mm, and the structured last
+    order at 1 ± 0.05.
+- **Inclined views: the floor set by ℓ** (horizontally uniform, so that only the curvature along the ray counts).
+  - The floor is the difference extrapolated to L → 0, from 1 and 0.5 Mm (the box term is first order in L).
+  - μ = 0.5: the floor falls with H at orders 0.95, 0.97, 0.99, 0.99 (15 → 1 Mm), with a fitted order of 0.97 over
+    2–15 Mm. C = floor · R/ℓ = 0.081 … 0.087.
+  - μ = 0.2: orders 0.79, 0.87, 0.92, 0.98, with a fitted order of 0.86 over 2–15 Mm. They approach 1 as ℓ/R falls
+    from 0.1, and C = 0.15 … 0.20.
+  - The box adds at most L/ℓ of the floor: at H = 15 Mm, 1.9–15% for L = 1–8 Mm at μ = 0.5 (L/ℓ = 3.8–31%), and
+    0.6–4.8% at μ = 0.2.
+  - The test gates the fitted order at 1 ± 0.15, the orders rising to 0.9–1.05 at 1 Mm, and the box term ≤ L/ℓ.
+- **The full planar limit** (Phase 1's case: L = 4 Mm, H = 15 Mm, the box at (40°, 10°), rotation 25°, D = 2R, with
+  horizontal structure). R runs from 10⁹ to 10¹³ m.
+  - Orders 0.83, 1.02, 0.94 and 1.000; d · R converges to 1.44 × 10⁷ m, to 0.07% between the last two R.
+  - The difference is 1.4 × 10⁻⁶ at R = 10¹³ m.
+- **Growth of the difference** (`test/scripts/geometry_difference_table.jl`, uniform atmosphere, 7 s on 16 threads):
+
+  | μ | H [Mm] | ℓ [Mm] | L = 1 Mm | 2 | 4 | 8 | 16 | 24 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1.0 | 2–15 | 0 | 2.9e-8 | 1.2e-7 | 4.6e-7 | 1.8e-6 | 7.4e-6 | 1.7e-5 |
+  | 0.5 | 2 | 3.5 | 4.9e-4 | 5.6e-4 | 6.9e-4 | 9.7e-4 | 1.6e-3 | 2.1e-3 |
+  | 0.5 | 4 | 6.9 | 9.1e-4 | 9.8e-4 | 1.1e-3 | 1.4e-3 | 1.9e-3 | 2.5e-3 |
+  | 0.5 | 8 | 13.9 | 1.7e-3 | 1.8e-3 | 1.9e-3 | 2.2e-3 | 2.7e-3 | 3.2e-3 |
+  | 0.5 | 15 | 26.0 | 3.1e-3 | 3.1e-3 | 3.3e-3 | 3.5e-3 | 4.0e-3 | 4.4e-3 |
+  | 0.3 | 2 | 6.4 | 1.4e-3 | 1.5e-3 | 1.7e-3 | 2.2e-3 | 3.1e-3 | 4.0e-3 |
+  | 0.3 | 4 | 12.7 | 2.6e-3 | 2.7e-3 | 2.9e-3 | 3.3e-3 | 4.2e-3 | 5.1e-3 |
+  | 0.3 | 8 | 25.4 | 4.8e-3 | 4.9e-3 | 5.1e-3 | 5.5e-3 | 6.3e-3 | 7.1e-3 |
+  | 0.3 | 15 | 47.7 | 8.2e-3 | 8.3e-3 | 8.5e-3 | 8.9e-3 | 9.6e-3 | 9.9e-3 |
+  | 0.2 | 2 | 9.8 | 3.0e-3 | 3.1e-3 | 3.4e-3 | 4.0e-3 | 5.3e-3 | 6.4e-3 |
+  | 0.2 | 4 | 19.6 | 5.5e-3 | 5.6e-3 | 5.9e-3 | 6.5e-3 | 7.6e-3 | 8.7e-3 |
+  | 0.2 | 8 | 39.2 | 9.9e-3 | 1.0e-2 | 1.0e-2 | 1.1e-2 | 1.2e-2 | 1.3e-2 |
+  | 0.2 | 15 | 73.5 | 1.6e-2 | 1.6e-2 | 1.7e-2 | 1.7e-2 | 1.8e-2 | 1.8e-2 |
+  | 0.1 | 2 | 19.9 | 9.9e-3 | 1.0e-2 | 1.1e-2 | 1.1e-2 | 1.3e-2 | 1.5e-2 |
+  | 0.1 | 4 | 39.8 | 1.7e-2 | 1.7e-2 | 1.7e-2 | 1.8e-2 | 1.9e-2 | 2.0e-2 |
+  | 0.1 | 8 | 79.6 | 2.7e-2 | 2.7e-2 | 2.7e-2 | 2.7e-2 | 2.8e-2 | 2.9e-2 |
+  | 0.1 | 15 | 149.2 | 3.8e-2 | 3.8e-2 | 3.8e-2 | 3.8e-2 | 3.9e-2 | 4.0e-2 |
+
+  - At μ = 1 the difference grows as L² and does not depend on H.
+  - Off disc centre it is set by ℓ, and L adds to it only once L is comparable with ℓ.
+  - At μ ≤ 0.3 with a chromosphere-deep mesh (8–15 Mm) it is 0.5–4% of the intensity. That is above typical noise,
+    so the planar geometry is not adequate there.
+- **The normal view** (horizontally uniform, H = 4 Mm): the column on its native log τ500 axis, as `synthesize!`
+  makes it, against the central ray of a disc-centre box on the mesh. Both are compared with the native axis at
+  0.1/64 dex.
+  - The mesh converges at second order: errors from 3.2 × 10⁻³ (21 shells) to 1.3 × 10⁻⁵ (321 shells), orders
+    2.06, 2.03, 2.02 and 2.02.
+  - The native axis converges at second order: errors from 2.7 × 10⁻³ (0.2 dex) to 4.3 × 10⁻⁵ (0.025 dex), orders
+    1.92, 2.03 and 2.00.
+  - Against the 0.1 dex normal view, the finest mesh differs by 6.9 × 10⁻⁴, the normal view's own error (7.0 × 10⁻⁴).
+    The difference from the normal view is discretisation, not geometry.
 
 **Phase 7: inversion**
 - Full-residual JVP/VJP dot products and finite differences with spherical datasets.

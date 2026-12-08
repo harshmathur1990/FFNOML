@@ -295,6 +295,42 @@ function synthesize_ray!(out::AbstractVector, model, m::SphericalMeshAtmosphere,
     incident === :masked && return fill!(out, NaN)
     _synthesize_ray_regions!(out, model, workspace, m, wavelength, incident, populations)
 end
+
+"""
+    synthesize_planar_ray!(out, model, mesh, box, ray::PlanarRay, wavelength; max_step_m, populations=nothing,
+                           workspace=RayColumnWorkspace())
+
+`synthesize_ray!` in the planar reference geometry (Phase 6, §12): the same mesh, sampler and solver along the straight
+`ray`, which enters with I = S at the bottom, as columns do.
+"""
+function synthesize_planar_ray!(out::AbstractVector, model, m::SphericalMeshAtmosphere, box::SphericalBox,
+                                p::PlanarRay, wavelength::AbstractVector; max_step_m::Real, populations=nothing,
+                                workspace::RayColumnWorkspace=RayColumnWorkspace())
+    length(out) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
+    planar_ray_geometry!(workspace.geometry, box, p, m.z; max_step_m)
+    _synthesize_ray_regions!(out, model, workspace, m, wavelength, nothing, populations)
+end
+"""
+    geometry_difference(model, mesh, box, rays, wavelength; max_step_m, populations=nothing)
+        -> (; difference, spherical, planar)
+
+Every ray of `rays` (on-disc `SolarRay`s) synthesised in the spherical geometry and in the planar reference geometry
+(`planar_ray`) on the same mesh: the spectra (nλ, nrays) and `difference`, the largest |I_spherical − I_planar| /
+|I_planar| over the rays and wavelengths.
+"""
+function geometry_difference(model, m::SphericalMeshAtmosphere, box::SphericalBox, rays::AbstractVector{SolarRay},
+                             wavelength::AbstractVector; max_step_m::Real, populations=nothing)
+    nλ = length(wavelength); spherical = zeros(nλ, length(rays)); planar = zeros(nλ, length(rays))
+    workspace = RayColumnWorkspace()
+    for (i, r) in enumerate(rays)
+        synthesize_ray!(view(spherical, :, i), model, m, box, r, wavelength; max_step_m, populations, workspace)
+        synthesize_planar_ray!(view(planar, :, i), model, m, box, planar_ray(box, r), wavelength; max_step_m,
+            populations, workspace)
+    end
+    all(isfinite, spherical) || throw(ArgumentError("a ray is masked: compare on-disc rays only"))
+    (; difference=maximum(abs.(spherical .- planar) ./ abs.(planar)), spherical, planar)
+end
+
 _synthesize_ray_regions!(out, model::MixedIntensitySynthesizer, rw, m, wavelength, incident, old) =
     ray_forward!(out, rw, model, m, wavelength, incident; populations=old)
 function _synthesize_ray_regions!(out, setups::AbstractVector{<:RegionSynthesisSetup}, rw, m, wavelength, incident, old)
