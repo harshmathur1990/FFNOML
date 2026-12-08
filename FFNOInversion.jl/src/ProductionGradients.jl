@@ -254,10 +254,12 @@ end
     w1,w2,w3,-one(dt)+dt,one(dt)/2-2dt/3,one(dt)/2-dt/3
 end
 
-_formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar)=
-    _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver,chi,eta,z,output_bar,ColumnWorkspace(eltype(chi),size(chi,1),0))
-"""The pullback of `formal_solve!`; its sub-step arrays and the intensity entering each step are the workspace's."""
-function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar,work::ColumnWorkspace)
+_formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar;incident=nothing)=
+    _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver,chi,eta,z,output_bar,ColumnWorkspace(eltype(chi),size(chi,1),0);incident)
+"""The pullback of `formal_solve!`; its sub-step arrays and the intensity entering each step are the workspace's. A given
+`incident` intensity is a constant: nothing flows back from it."""
+function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar,work::ColumnWorkspace;
+        incident=nothing)
     nz,nlambda=size(chi); length(output_bar)==nlambda || throw(DimensionMismatch(
         "formal-solver cotangent wavelength count differs"))
     fill!(chi_bar,zero(eltype(chi_bar))); fill!(eta_bar,zero(eltype(eta_bar)))
@@ -267,7 +269,7 @@ function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z
     for l in 1:nlambda
         # forward: the intensity entering each step (sub-steps follow formal_solve!)
         fill!(intensity_before,zero(T))
-        intensity=eta[nz,l]/chi[nz,l]
+        intensity=incident===nothing ? eta[nz,l]/chi[nz,l] : T(incident)
         for k in nz-1:-1:1
             intensity_before[k]=intensity
             m=_substeps(chi[k+1,l],chi[k,l],eta[k+1,l],eta[k,l]); h=abs(z[k+1]-z[k])/m
@@ -318,8 +320,10 @@ function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z
                 end
             end
         end
-        eta_bar[nz,l]+=intensity_bar/chi[nz,l]
-        chi_bar[nz,l]-=intensity_bar*eta[nz,l]/chi[nz,l]^2
+        if incident===nothing
+            eta_bar[nz,l]+=intensity_bar/chi[nz,l]
+            chi_bar[nz,l]-=intensity_bar*eta[nz,l]/chi[nz,l]^2
+        end
     end
     chi_bar,eta_bar,z_bar
 end

@@ -227,11 +227,13 @@ end
 end
 
 """Short-characteristic formal solution, source function linear in τ per (sub-)step, from the bottom point
-`nz` (I = S) to the top point 1. Steps where χ or η jump are sub-stepped (see `_substeps`)."""
-function formal_solve!(out,::ScalarFormalSolver,χ,η,z)
+`nz` to the top point 1. Steps where χ or η jump are sub-stepped (see `_substeps`). The intensity entering at `nz` is
+the source function there (`incident = nothing`), or the given constant (for example 0 for a ray that crosses the
+whole atmosphere); a constant has no derivative."""
+function formal_solve!(out,::ScalarFormalSolver,χ,η,z;incident=nothing)
     nz,nλ=size(χ); length(z)==nz || throw(DimensionMismatch("z column length mismatch"))
     @inbounds for l in 1:nλ
-        source=η[nz,l]/χ[nz,l]; intensity=source
+        source=η[nz,l]/χ[nz,l]; intensity=incident===nothing ? source : oftype(source,incident)
         for k in nz-1:-1:1
             m=_substeps(χ[k+1,l],χ[k,l],η[k+1,l],η[k,l])
             h=abs(z[k+1]-z[k])/m; chi_prev=χ[k+1,l]

@@ -60,6 +60,7 @@ include("IrisAtmosphere.jl")
 include("Multi3dAtmosphere.jl")
 include("Execution.jl")
 include("MultiCameraRuntime.jl")
+include("SphericalSynthesis.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS, RayWorkspace, SphericalMeshAtmosphere

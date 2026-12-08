@@ -5,7 +5,7 @@ and the figures in [figures/](figures/).
 - A phase is complete only when its gates pass.
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
-Status: Phases 1 and 2 implemented (8 Dec 2026); the design was revised after two reviews.
+Status: Phases 1–3 implemented (8 Dec 2026); the design was revised after two reviews.
 
 **Approved, and unchanged by this revision:**
 - the fixed population mesh;
@@ -443,8 +443,9 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | File | Change |
 | --- | --- |
 | `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
-| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); the solve, the ordered scatter, the decomposition and the memory model (Phases 3–4) |
-| `src/Synthesis.jl` | Incident-intensity option for the formal solver (default unchanged), and its JVP/VJP |
+| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); the ordered scatter, the decomposition and the memory model (Phase 4) |
+| `src/SphericalSynthesis.jl` (new) | A ray as an equivalent one-column vertical atmosphere (z = path s, vz = n̂·v), contributors re-bound to the ray's populations, the solve with the class's incident intensity; masked rays NaN (Phase 3) |
+| `src/Synthesis.jl`, `src/ProductionGradients.jl` | Incident-intensity option of `formal_solve!` and its VJP (`incident = nothing`, the default, is today's I = S); the Dual JVP takes it unchanged |
 | `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
 | `src/MultiCameraRuntime.jl` | Configuration, per-view geometry, spherical view slots, strip redistribution, outputs, checkpoint signature |
@@ -452,7 +453,7 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | `src/IO.jl` | Box attributes; per-ray and optional per-sample outputs |
 | `Project.toml` | FITSIO.jl |
 | `tools/observer.py`, `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new) | Observer (SunPy), box planner, maps into the box |
-| `test/solar_geometry.jl`, `test/spherical_rays.jl`, `test/spherical_views.jl`, `test/mpi_spherical_worker.jl` (new) | Gates below |
+| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/mpi_spherical_worker.jl` (new) | Gates below |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
 
 ## 12. Validation gates
@@ -536,8 +537,17 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   - `grazing` (incident 0): I(0) = a(1 − e^(−T)) + b(1 − (1 + T)e^(−T)).
   - The linear short characteristic is exact for linear S, so both hold to 1e-12. Because the chord L enters through
     T, this checks the path lengths too.
-- **Convergence:** for an exponential atmosphere, the emergent intensity converges at second order as the mesh is
-  refined, and as `max_step_m` goes through h, h/2 and h/4 for slanted rays.
+  - Exactness needs every step to have Δτ > 0.01. Below that the solver uses a series that drops Δτ³/6 from e^(−Δτ)
+    per step, a relative error up to τΔτ²/6 (second order; 2.3 × 10⁻⁶ measured on a subdivided grazing chord). The
+    gate therefore samples the shell crossings only (every Δτ > 0.01). The same series is used by the Cartesian
+    columns; it is left unchanged so that the default stays bit-identical.
+- **The ray pipeline on a uniform atmosphere:** deep rays give I = S, grazing rays S(1 − e^(−κρL)) over the whole chord
+  (10⁻¹² on the crossings, 5 × 10⁻⁶ subdivided, as above), vz = μ(s)v₀, masked rays NaN.
+- **Convergence:** for an exponential atmosphere (μ ≈ 0.5), the emergent intensity converges as box, mesh and step are
+  refined together: order 2 without horizontal structure (1.97, 1.99 measured). With it, the bilinear kinks at cell
+  faces make one ray's error non-monotone (2.27, 1.57), so the mean order per ray is gated (1.8–2.2), with 1.4 for
+  every step. With `max_step_m` at h, h/2 and h/4 on a mesh whose crossings are coarser than h, the change at h is
+  below 10⁻³ and the order at least 1 (1.68 measured).
 - **Zero-length steps:** the solver's weights at Δτ = 0 are (1, 0, 0), with zero derivative contributions. This is a
   unit test.
 - **Incident intensity:** the option leaves today's default bit-identical, and its JVP/VJP dot products and finite
