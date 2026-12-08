@@ -53,6 +53,8 @@ include("run_log.jl")
 
 include("view_angle.jl")
 include("solar_geometry.jl")
+include("spherical_sampling.jl")
+include("spherical_mesh_atmosphere.jl")
 include("vz_positive.jl")
 include("mixed_region_units.jl")
 include("z_mesh.jl")

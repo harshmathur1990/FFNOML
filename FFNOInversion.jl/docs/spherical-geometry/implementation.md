@@ -5,7 +5,7 @@ and the figures in [figures/](figures/).
 - A phase is complete only when its gates pass.
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
-Status: design, revised 8 Dec 2026 after two reviews. Phase 1 is approved; no code has been written yet.
+Status: Phases 1 and 2 implemented (8 Dec 2026); the design was revised after two reviews.
 
 **Approved, and unchanged by this revision:**
 - the fixed population mesh;
@@ -195,12 +195,23 @@ Today `MeshPopulationModel` builds the fixed mesh only as FFNO input: T, v, log 
 deep extension. It then interpolates the populations back to the native columns, where the synthesis runs.
 Spherical rays sample the mesh itself.
 
-- **New:** `mesh_atmosphere!` gives every synthesis field on the mesh, with the existing extension rules:
-  - T, vx, vy, vz, vturb, pgas, ρ and ne;
-  - the hydrogen fields: from the EOS at (T, P), or interpolated where they are given;
-  - B when present.
+- **New** (`SphericalMesh.jl`, `spherical_mesh_atmosphere`): every synthesis field on one height grid shared by all
+  columns.
+  - **HSE columns** (log τ500, or columns with their own heights) use the fixed population mesh.
+    - T, v, nₑ and ρ are the FFNO features, with the corona and the deep extension as today.
+    - vturb and B are interpolated like the velocities, linear or cubic, and held above and below a column.
+    - P = P_EOS(T, ρ) from the same HSEMHS table everywhere. Both extensions already use this rule, and inside the
+      columns HSE ties P and ρ by the same table, so it agrees to the Newton tolerance. Its derivatives are
+      ∂ln P/∂ln T = −ρ_T/ρ_P and ∂ln P/∂ln ρ = 1/ρ_P, from the table's own derivatives.
+  - **A native height grid shared by every column** (for example MULTI3D or IRIS files) is used as it is. Nothing is
+    extended, so given hydrogen fields (`h_neutral`, `h_proton`) are simply interpolated in their log.
+  - **Refused:** given hydrogen on columns with their own heights. The mesh extends each column above and below, and
+    there is no rule for given hydrogen there. The given backend allows this combination (any axis, or
+    `column_z_dataset`), so the refusal is a real guard. The message names the alternatives.
 - **The populations stay on the mesh** for spherical views. The normal view keeps its back-interpolation.
-- **JVP and VJP:** those of the new fields are added in `MeshTangents.jl`.
+- **JVP and VJP** (`spherical_mesh_jvp`, `spherical_mesh_vjp`): column tangents of the FFNO features, the heights,
+  vturb and B map to the tangents of every mesh field. The populations go through the FFNO's own JVP and VJP on the
+  mesh. The Cartesian maps in `PopulationMesh.jl` and `MeshTangents.jl` are untouched.
 - **A fixed mesh is required.** An adaptive mesh is rejected in spherical mode, because it changes per state and
   breaks the gradient.
 
@@ -233,8 +244,8 @@ derivative terms.
 
 | Field at a sample | Forward | JVP | VJP (added to the mesh cotangent) |
 | --- | --- | --- | --- |
-| Linear (vx, vy, vz, B, populations) | f = Σ w_k f_k | δf = Σ w_k δf_k | f̄_k += w_k f̄ |
-| Positive, interpolated in its log (T, ρ, pgas, ne, vturb, hydrogen) | f = exp(Σ w_k log f_k) | δf = f Σ w_k δf_k / f_k | f̄_k += w_k f f̄ / f_k |
+| Linear (vx, vy, vz, vturb, B) | f = Σ w_k f_k | δf = Σ w_k δf_k | f̄_k += w_k f̄ |
+| Positive, interpolated in its log (T, ρ, pgas, ne, populations, hydrogen) | f = exp(Σ w_k log f_k) | δf = f Σ w_k δf_k / f_k | f̄_k += w_k f f̄ / f_k |
 | Already stored as a log on the mesh (for example log ne) | ℓ = Σ w_k ℓ_k, f = e^ℓ | δℓ = Σ w_k δℓ_k | ℓ̄_k += w_k ℓ̄, with ℓ̄ = f f̄ |
 | Line-of-sight velocity | v_los = n_x vx + n_y vy + n_z vz | δv_los = Σ n_i δv_i | v̄_i += n_i v̄_los |
 
@@ -243,8 +254,8 @@ derivative terms.
 - **One rule per field.** Each field has exactly one of these forms. It is the same form the mesh model already uses
   for it, so the chain into `MeshTangents.jl` adds no second log or exp. The JVP and VJP dot-product gate of Phase 2
   covers every row of the table.
-- **Positivity.** f_k > 0 is required on the mesh, as for today's log-mesh fields. A zero (vturb = 0) uses the linear
-  row instead, chosen per field at setup.
+- **Positivity.** f_k > 0 is required on the mesh, as for today's log-mesh fields. vturb can be zero, so it is
+  linear. Populations are log-interpolated, as in today's mesh-to-column back-map.
 
 ## 7. Memory, parallel decomposition and reproducibility
 
@@ -432,9 +443,9 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | File | Change |
 | --- | --- |
 | `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
-| `src/SphericalRays.jl` (new) | Streamed per-ray sampling, projections and solve; JVP; ordered VJP scatter; strip decomposition; memory model |
+| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); the solve, the ordered scatter, the decomposition and the memory model (Phases 3–4) |
 | `src/Synthesis.jl` | Incident-intensity option for the formal solver (default unchanged), and its JVP/VJP |
-| `src/PopulationMesh.jl`, `src/MeshTangents.jl` | `mesh_atmosphere!` with every synthesis field, its tangents and cotangents; populations kept on the mesh |
+| `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
 | `src/MultiCameraRuntime.jl` | Configuration, per-view geometry, spherical view slots, strip redistribution, outputs, checkpoint signature |
 | `src/Camera.jl`, `src/CameraDatasets.jl` | Spherical datasets: PSF on the subpixel ray grid, subpixel average, validity and masks |
@@ -491,14 +502,25 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   - It requires an error below 10⁻⁵ at R = 10¹⁴ m.
 
 **Phase 2: mesh atmosphere and sampling**
-- **Fields:** `mesh_atmosphere!` holds every synthesis field.
+- **Fields:** the mesh atmosphere holds every synthesis field.
+  - T, v, nₑ, ρ and the populations equal the mesh features and the mesh prediction.
+  - P_EOS(T, ρ) reproduces ρ to 10⁻¹⁰ in ln.
+  - vturb and B are held above and below the columns.
+  - It works with and without B, and on a shared native height grid, with given hydrogen there.
+  - The refusals: an adaptive mesh, and given hydrogen on per-column heights.
+- **Mesh-atmosphere derivatives**, for linear and cubic interpolation: the JVP matches central differences to 10⁻⁵ of
+  every field, and the VJP is its transpose to 10⁻¹⁰.
+  - The test heights are moved 3.7 m off the 20 km mesh heights. Where a column point sits exactly on a mesh height,
+    linear interpolation has a kink, and a central difference averages the two one-sided slopes.
 - **Linear fields are reproduced exactly.** Fields linear in (x, y, z) on the mesh are reproduced to round-off by the
   bilinear and linear interpolation (log-linear for positive fields that are exponential in z).
 - **Smooth fields converge at second order.** For smooth analytic fields, the error converges at second order as dx,
   dy and the mesh spacing are halved: the fitted order is 2.0 ± 0.2.
 - **Ray sampling resolution:** `max_step_m` = h, h/2 and h/4, with h = min(dx, dy). The test uses a smooth field and
   an en024048 crop, at μ = 1, 0.5 and 0.2.
-  - Observed order: 2.0 ± 0.3 on the smooth field.
+  - Smooth field, ray integrals ∫ f ds: the change from the h/64 reference is below 10⁻³ relative at h and falls at
+    order ≥ 1 through h/2 and h/4. Measured: 4–7 × 10⁻⁵ at h, orders 1.4–1.7, not 2. The bilinear interpolant has
+    kinks at the cell faces, and these fall between samples.
   - Reported on en024048: the maximum change of the sampled fields and of the emergent spectra between h and h/4.
   - The default h is kept only if its spectral change is below 10⁻³ of the line depth. Otherwise the default is
     lowered.

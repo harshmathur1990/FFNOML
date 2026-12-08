@@ -19,6 +19,7 @@ import YAML
 include("Types.jl")
 include("ViewAngle.jl")
 include("SolarGeometry.jl")
+include("SphericalRays.jl")
 include("Parallel.jl")
 include("Diagnostics.jl")
 include("Nodes.jl")
@@ -50,6 +51,7 @@ include("AnalyticJacobian.jl")
 include("ForwardTangents.jl")
 include("KuruczDerivatives.jl")
 include("MeshTangents.jl")
+include("SphericalMesh.jl")
 include("LevenbergMarquardt.jl")
 include("MatrixFreeResiduals.jl")
 include("MatrixFreeLM.jl")
@@ -60,7 +62,7 @@ include("Execution.jl")
 include("MultiCameraRuntime.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
-export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS
+export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS, RayWorkspace, SphericalMeshAtmosphere
 export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes
 export VerticalAxis, VERTICAL_KINDS, vertical_unit, vertical_coordinate, native_depth, nlevels
 export log_tau500_axis, z_axis, log10m_axis, check_coordinate_consistency
