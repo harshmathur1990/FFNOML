@@ -510,6 +510,9 @@ function load_config(path::AbstractString)
     isfinite(temperature_floor_k) && temperature_floor_k>=0 || throw(ArgumentError("atmosphere.temperature_floor_k must be finite and not negative"))
     # IRIS cubes (T, velocities, rho, P) and MULTI3D files (nₑ, T, velocities, rho, perhaps hydrogen) are on heights, so they are a given atmosphere on a native z grid
     atmosphere_source=snapshot ? String(_required(atmos,"atmos_directory")) : String(_required(inputs,"initial_atmosphere_file"))
+    # spherical views: where on the Sun the atmosphere's columns stand, from its file and/or [spherical.box]
+    has_spherical_views(multi_camera) && (multi_camera=_with_spherical(multi_camera,
+        _spherical_file_box(multi_camera.spherical,model_format,atmosphere_source)))
     datasets = iris ? copy(IRIS_DATASETS) : multi3d ? _multi3d_datasets(atmosphere_source) : _required(atmos,"datasets")
     iris && (grid=_iris_grid(atmosphere_source,grid))
     multi3d && (grid=_multi3d_grid(atmosphere_source,grid))

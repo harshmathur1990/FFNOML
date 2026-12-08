@@ -265,6 +265,10 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["normal_view_written"]=Int(normal)
         _write_view_atmospheres(file,config,result)
         normal && _write_normal_atmosphere(file,config,result)
+        # spherical views: where on the Sun the columns stand, so that the output can start the next run
+        if has_spherical_views(mc)
+            write_spherical_box!(file,first(d for d in result.views.observation.datasets if d isa SphericalCameraDataset).view.box)
+        end
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
         if result.solver!==nothing

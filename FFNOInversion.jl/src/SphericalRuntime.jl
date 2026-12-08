@@ -14,7 +14,7 @@ layout, as the camera route's packed output); the observation reads them back as
 # ---------------------------------------------------------------------------------------------------------------------
 
 const _SPHERICAL_KEYS = ("rsun_m", "max_step_m", "max_ray_memory_gib", "work_unit_cells", "box")
-const _SPHERICAL_BOX_KEYS = ("center_hgs_deg", "center_hpc_arcsec", "center_view", "rotation_deg")
+const _SPHERICAL_BOX_KEYS = ("center_hgs_deg", "center_hpc_arcsec", "center_view", "rotation_deg", "nx", "ny")
 const _SPHERICAL_VIEW_KEYS = ("name", "geometry", "observer_hgs")
 const _SPHERICAL_SPATIAL_KEYS = ("wcs_fits", "wcs_hdu", "wcs", "nx", "ny", "integration_subpixels", "psf", "fwhm_arcsec",
     "fwhm_x_arcsec", "fwhm_y_arcsec", "psf_angle_deg", "aperture_m", "wavelength_m", "airy_radius_lambdad", "psf_file",
@@ -33,28 +33,94 @@ function _spherical_view(raw)
     SphericalViewConfig((Float64(_required(o, "lon_deg")), Float64(_required(o, "lat_deg")), d))
 end
 
-function _spherical_config(raw, spherical_names)
+"""
+`[spherical]` with its optional `[spherical.box]` (the box may come from the initial atmosphere file instead, which
+`load_config` reads into `file_box`), and the `[outputs]` keys of the per-sample outputs.
+"""
+function _spherical_config(raw, spherical_names, outputs=Dict{String,Any}())
     unknown = setdiff(collect(keys(raw)), collect(_SPHERICAL_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [spherical]: $(join(sort(unknown), ", "))"))
-    box = get(raw, "box", nothing)
-    box === nothing && throw(ArgumentError("spherical views need [spherical.box] (center_hgs_deg or center_hpc_arcsec, " *
-        "rotation_deg): where the atmosphere box sits on the Sun"))
+    box = get(raw, "box", Dict{String,Any}())
     unknown = setdiff(collect(keys(box)), collect(_SPHERICAL_BOX_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [spherical.box]: $(join(sort(unknown), ", "))"))
-    haskey(box, "center_hgs_deg") == haskey(box, "center_hpc_arcsec") && throw(ArgumentError(
-        "[spherical.box] needs exactly one of center_hgs_deg and center_hpc_arcsec"))
-    frame = haskey(box, "center_hgs_deg") ? :hgs : :hpc
-    c = Float64.(box[frame === :hgs ? "center_hgs_deg" : "center_hpc_arcsec"]); length(c) == 2 ||
-        throw(ArgumentError("the box centre is two numbers"))
-    view = frame === :hpc ? String(get(box, "center_view", length(spherical_names) == 1 ? only(spherical_names) : "")) : nothing
-    view === nothing || view in spherical_names || throw(ArgumentError(
-        "[spherical.box] center_hpc_arcsec is seen from a spherical view: set center_view to one of $(join(spherical_names, ", "))"))
+    frame, c, view = if isempty(box)
+        nothing, (0.0, 0.0), nothing
+    else
+        haskey(box, "center_hgs_deg") == haskey(box, "center_hpc_arcsec") && throw(ArgumentError(
+            "[spherical.box] needs exactly one of center_hgs_deg and center_hpc_arcsec"))
+        f = haskey(box, "center_hgs_deg") ? :hgs : :hpc
+        x = Float64.(box[f === :hgs ? "center_hgs_deg" : "center_hpc_arcsec"]); length(x) == 2 ||
+            throw(ArgumentError("the box centre is two numbers"))
+        v = f === :hpc ? String(get(box, "center_view", length(spherical_names) == 1 ? only(spherical_names) : "")) : nothing
+        v === nothing || v in spherical_names || throw(ArgumentError(
+            "[spherical.box] center_hpc_arcsec is seen from a spherical view: set center_view to one of $(join(spherical_names, ", "))"))
+        f, (x[1], x[2]), v
+    end
+    n(key) = haskey(box, key) ? (Int(box[key]) >= 1 ? Int(box[key]) : throw(ArgumentError("[spherical.box] $key >= 1"))) : nothing
     step = get(raw, "max_step_m", nothing); step === nothing || Float64(step) > 0 || throw(ArgumentError(
         "[spherical] max_step_m must be positive"))
     cells = Int(get(raw, "work_unit_cells", 32)); cells >= 1 || throw(ArgumentError("[spherical] work_unit_cells >= 1"))
+    samples = get(outputs, "spherical_samples", false); samples isa Bool || throw(ArgumentError(
+        "[outputs] spherical_samples must be true or false"))
+    limit = Float64(get(outputs, "max_sample_output_gib", 1.0)); limit > 0 || throw(ArgumentError(
+        "[outputs] max_sample_output_gib must be positive"))
     SphericalConfig(Float64(get(raw, "rsun_m", SOLAR_RADIUS_M)), step === nothing ? nothing : Float64(step),
-        Float64(get(raw, "max_ray_memory_gib", 64.0)), cells, frame, (c[1], c[2]), view,
-        Float64(get(box, "rotation_deg", 0.0)))
+        Float64(get(raw, "max_ray_memory_gib", 64.0)), cells, frame, c, view, Float64(get(box, "rotation_deg", 0.0)),
+        n("nx"), n("ny"), nothing, samples, limit)
+end
+
+"""The spherical configuration with the box its initial atmosphere file records (§10)."""
+_with_file_box(s::SphericalConfig, box) = SphericalConfig(s.rsun_m, s.max_step_m, s.max_ray_memory_gib, s.work_unit_cells,
+    s.center_frame, s.center, s.center_view, s.rotation_deg, s.nx, s.ny, box, s.samples, s.max_sample_output_gib)
+
+"""
+The box of a spherical run's initial atmosphere (§10): an HDF5 file must record it (`spherical_box`, written by
+tools/map_to_box.jl and by every spherical run's atmosphere output); a snapshot directory (IRIS, MULTI3D) is placed by
+`[spherical.box]` alone. A file without its box is accepted in Cartesian runs only.
+"""
+function _spherical_file_box(s::SphericalConfig, model_format::Symbol, path::AbstractString)
+    if model_format === :hdf5
+        isfile(path) || throw(ArgumentError("initial atmosphere file not found: $path"))
+        box = read_spherical_box(path)
+        box === nothing && throw(ArgumentError("spherical views: the initial atmosphere $path does not record its box " *
+            "(group spherical_box); write the atmosphere into the box with tools/map_to_box.jl, which records it"))
+        return _with_file_box(s, box)
+    end
+    s.center_frame === nothing && throw(ArgumentError("spherical views need [spherical.box] (center_hgs_deg or " *
+        "center_hpc_arcsec, rotation_deg): a $model_format snapshot does not say where on the Sun it stands"))
+    s
+end
+
+"""Writes the box into an atmosphere file: the group `spherical_box`, with its centre, rotation, R, dx, dy, nx, ny and
+its STG WCS header (§3, §10)."""
+function write_spherical_box!(file, box::SphericalBox)
+    a = attributes(create_group(file, "spherical_box"))
+    a["center_hgs_deg"] = [rad2deg(box.lon), rad2deg(box.lat)]; a["rotation_deg"] = rad2deg(box.rotation)
+    a["rsun_m"] = box.rsun_m; a["dx_m"] = box.dx_m; a["dy_m"] = box.dy_m; a["nx"] = box.nx; a["ny"] = box.ny
+    for (k, v) in box_wcs_header(box); a[k] = v; end
+    a["note"] = "the atmosphere box on the Sun: radial columns on the STG grid of this header"
+    file
+end
+"""The box an atmosphere file records, or nothing."""
+function read_spherical_box(file)
+    haskey(file, "spherical_box") || return nothing
+    a = attributes(file["spherical_box"]); r(k) = read(a[k]); c = r("center_hgs_deg")
+    SphericalBox(deg2rad(c[1]), deg2rad(c[2]); rotation=deg2rad(r("rotation_deg")), rsun_m=r("rsun_m"), dx_m=r("dx_m"),
+        dy_m=r("dy_m"), nx=r("nx"), ny=r("ny"))
+end
+read_spherical_box(path::AbstractString) = h5open(read_spherical_box, path, "r")
+
+"""Refuses two descriptions of the box that differ: the centres and axes by more than 1e-9 (unit vectors, about 0.7 m on
+the Sun), R, dx and dy by more than 1e-9 relative, nx and ny at all."""
+function _check_same_box(a::SphericalBox, b::SphericalBox, what)
+    close(x, y) = abs(x - y) <= 1e-9 * max(abs(x), abs(y))
+    _norm(_sub(a.c, b.c)) <= 1e-9 && _norm(_sub(a.xc, b.xc)) <= 1e-9 && close(a.rsun_m, b.rsun_m) &&
+        close(a.dx_m, b.dx_m) && close(a.dy_m, b.dy_m) && (a.nx, a.ny) == (b.nx, b.ny) || throw(ArgumentError(
+        "spherical views: $what differ: centre (lon, lat) = ($(rad2deg(a.lon)), $(rad2deg(a.lat)))° and " *
+        "($(rad2deg(b.lon)), $(rad2deg(b.lat)))°, rotation $(rad2deg(a.rotation))° and $(rad2deg(b.rotation))°, " *
+        "R $(a.rsun_m) and $(b.rsun_m), dx $(a.dx_m) and $(b.dx_m), dy $(a.dy_m) and $(b.dy_m), " *
+        "nx × ny $(a.nx) × $(a.ny) and $(b.nx) × $(b.ny)"))
+    a
 end
 
 """Checks a spherical dataset's `spatial` keys (the pointing is a FITS WCS, the PSF in angle)."""
@@ -365,12 +431,27 @@ end
 # Setup of a run's spherical views (collective)
 # ---------------------------------------------------------------------------------------------------------------------
 
-"""The run's box: [spherical.box] with [grid] dx, dy and the atmosphere's nx, ny."""
+"""
+The run's box (§10): [spherical.box] with [grid] dx, dy and the atmosphere's nx, ny, or the box the initial atmosphere
+file records; where both are given they must agree, and the file's box must have the atmosphere's grid.
+"""
 function _spherical_box(config, observers, nx, ny)
     s = config.multi_camera.spherical; rot = deg2rad(s.rotation_deg)
+    for (key, n, value) in (("nx", nx, s.nx), ("ny", ny, s.ny))
+        value === nothing || value == n || throw(ArgumentError("[spherical.box] $key = $value, but the atmosphere has $n"))
+    end
     kw = (rotation=rot, rsun_m=s.rsun_m, dx_m=config.synthesis.dx_m, dy_m=config.synthesis.dy_m, nx=nx, ny=ny)
-    s.center_frame === :hgs ? SphericalBox(deg2rad(s.center[1]), deg2rad(s.center[2]); kw...) :
+    toml = s.center_frame === nothing ? nothing : s.center_frame === :hgs ?
+        SphericalBox(deg2rad(s.center[1]), deg2rad(s.center[2]); kw...) :
         spherical_box_from_hpc(observers[s.center_view], s.center[1] * ARCSEC, s.center[2] * ARCSEC; kw...)
+    file = s.file_box
+    if file !== nothing
+        grid = SphericalBox(file.lon, file.lat; kw..., rotation=file.rotation)
+        _check_same_box(file, grid, "the box of the atmosphere file and the run's grid ([spherical] rsun_m, [grid] dx_m, " *
+            "dy_m, the atmosphere's nx, ny)")
+        toml === nothing || _check_same_box(toml, file, "[spherical.box] and the box of the atmosphere file")
+    end
+    something(toml, file)
 end
 
 """
@@ -437,6 +518,12 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             "$(round(peak / 2^30; sigdigits=4)) GiB on its largest rank, above [spherical] max_ray_memory_gib = " *
             "$(s.max_ray_memory_gib): use more ranks, a smaller work_unit_cells, coarser detector subpixels " *
             "(integration_subpixels) or a larger max_step_m"))
+        if s.samples
+            bytes = mpi_broadcast(root ? _sample_output_bytes(e.table) : nothing, context)
+            bytes <= s.max_sample_output_gib * 2^30 || throw(ArgumentError("spherical view $name: the per-sample outputs " *
+                "would take $(round(bytes / 2^30; sigdigits=4)) GiB, above [outputs] max_sample_output_gib = " *
+                "$(s.max_sample_output_gib); they are for small debugging fields of view"))
+        end
         push!(engines, e); o = Int[]
         for (d, i) in enumerate(byview[v])
             push!(o, total); n = length(rays[d].response[:, 1]) * prod(fine_shape(detectors[d]))
@@ -488,8 +575,9 @@ function _spherical_synthesizer(inner, planes, spherical, populations, distribut
 end
 
 """A spherical dataset's group of the synthesis file: the detector image (masked pixels NaN), its validity and mask, the
-pixel centres in HPC, and per ray (on the subpixel grid, halo included) the geometry of `spherical_ray_outputs`."""
-function _write_spherical_dataset(g, config, d::SphericalCameraDataset, image)
+pixel centres in HPC, per ray (on the subpixel grid, halo included) the geometry of `spherical_ray_outputs`, and with
+`[outputs] spherical_samples` every sample of `mesh`, the mesh atmosphere of the written state."""
+function _write_spherical_dataset(g, config, d::SphericalCameraDataset, image; mesh=nothing)
     image = copy(image); image[:, :, d.op.mask] .= NaN
     g["intensity"] = _with_time_slyx(image)
     g["wavelength_m"] = _output_wavelength(d.measured_m, config.outputs.wavelength_frame)
@@ -517,6 +605,10 @@ function _write_spherical_dataset(g, config, d::SphericalCameraDataset, image)
     attributes(g)["rsun_m"] = b.rsun_m; attributes(g)["max_step_m"] = d.view.max_step_m
     attributes(g)["masked"] = "pixels whose truncated PSF support holds a ray that is not solved (miss, off-limb, or " *
         "wrapped unless include_periodic_fill): NaN here, zero weight in an objective"
+    if config.multi_camera.spherical.samples
+        mesh === nothing && throw(ArgumentError("the per-sample outputs need the mesh atmosphere of the written state"))
+        _write_spherical_samples(g, d, mesh)
+    end
     nothing
 end
 
@@ -573,4 +665,57 @@ function spherical_ray_outputs(d::SphericalCameraDataset)
         out.lat_deepest_deg[i] = rad2deg(lat)
     end
     out
+end
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Per-sample outputs (§10): on request, for small debugging fields of view
+# ---------------------------------------------------------------------------------------------------------------------
+
+const _SAMPLE_FIELDS = (:s_m, :x_m, :y_m, :z_m, :mu, :temperature, :v_los, :vturb, :pgas, :rho, :ne)
+"""Bytes of the per-sample outputs of a view's rays: every field of every sample of a solved ray, and two integers per ray."""
+_sample_output_bytes(t::RayTable) = 8length(_SAMPLE_FIELDS) * sum(Int, t.nsamples[t.valid]; init=0) + 16length(t.valid)
+
+"""
+Every sample of a spherical dataset's solved rays (§10): the geometry (s along the ray, the unwrapped box coordinates
+x, y, z, μ) and the sampled atmosphere of `mesh` (T, v_los positive toward the observer, vturb, P, ρ, nₑ), as the rays
+sample them. Ray i (fine grid, column-major) holds samples `start[i] + 1 : start[i] + count[i]` (none when not solved).
+"""
+function spherical_sample_outputs(d::SphericalCameraDataset, mesh::SphericalMeshAtmosphere)
+    v = d.view; t = d.table; box = v.box; o = v.offsets[d.detector]; n = prod(fine_shape(v.detectors[d.detector]))
+    count = [t.valid[o+i] ? Int(t.nsamples[o+i]) : 0 for i in 1:n]; start = cumsum([0; count])[1:n]
+    out = (; start, count, (f => zeros(sum(count; init=0)) for f in _SAMPLE_FIELDS)...)
+    w = RayWorkspace()
+    for i in 1:n
+        count[i] == 0 && continue
+        r = solar_ray(v, o + i); ray_geometry!(w, box, r, v.z; max_step_m=v.max_step_m, radii=v.radii)
+        length(w) == count[i] || error("ray $i: $(length(w)) samples, $(count[i]) when traced")
+        q = start[i]+1:start[i]+count[i]
+        for (j, s) in enumerate(w.samples.s)
+            x, y, z = box_coordinates(box, ray_point(r, s)); k = q[j]
+            out.s_m[k] = s; out.x_m[k] = x; out.y_m[k] = y; out.z_m[k] = z; out.mu[k] = ray_mu(r, s)
+        end
+        sample_log!(view(out.temperature, q), mesh.log_temperature, w)
+        sample_los_velocity!(view(out.v_los, q), mesh.vx, mesh.vy, mesh.vz, w)
+        sample_linear!(view(out.vturb, q), mesh.vturb, w)
+        sample_log!(view(out.pgas, q), mesh.log_pgas, w); sample_log!(view(out.rho, q), mesh.log_rho, w)
+        sample_log!(view(out.ne, q), mesh.log_ne, w)
+    end
+    out
+end
+
+const _SAMPLE_UNITS = Dict(:s_m => "m, along the ray toward the observer from its closest approach to Sun centre",
+    :x_m => "m, box x (unwrapped)", :y_m => "m, box y (unwrapped)", :z_m => "m, height above the photosphere",
+    :mu => "cosine between the local vertical and the line of sight", :temperature => "K",
+    :v_los => "m/s, positive toward the observer", :vturb => "m/s", :pgas => "Pa", :rho => "kg/m^3", :ne => "m^-3")
+
+"""Writes `spherical_sample_outputs` into the group `samples` of a dataset's group."""
+function _write_spherical_samples(g, d::SphericalCameraDataset, mesh)
+    out = spherical_sample_outputs(d, mesh); shape = fine_shape(d.view.detectors[d.detector]); s = create_group(g, "samples")
+    s["ray_start"] = permutedims(reshape(out.start, shape)); s["ray_count"] = permutedims(reshape(out.count, shape))
+    for f in _SAMPLE_FIELDS
+        s[String(f)] = getfield(out, f); attributes(s[String(f)])["units"] = _SAMPLE_UNITS[f]
+    end
+    attributes(s)["layout"] = "ray (y, x) of the subpixel grid holds samples ray_start + 1 : ray_start + ray_count " *
+        "(1-based) of every field, from the top of the atmosphere inward; rays that are not solved hold none"
+    nothing
 end

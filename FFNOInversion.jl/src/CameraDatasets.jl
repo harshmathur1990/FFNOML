@@ -223,16 +223,24 @@ _camera_forward(model::CameraObservation,input)=_camera_forward!(zeros(eltype(in
 _camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype(seed),model.input_shape),model,seed)
 
 """`[spherical]` and `[spherical.box]`: the solar radius, ray step (nothing: min(dx, dy)), the memory ceiling per rank,
-the work-unit size, and the box centre (HGS [deg], or HPC [arcsec] seen from the view `center_view`) and rotation."""
+the work-unit size, and the box centre (HGS [deg], or HPC [arcsec] seen from the view `center_view`; `center_frame`
+nothing when the TOML gives no box), rotation and, optionally, nx and ny. `file_box` is the box the initial atmosphere
+file records (`load_config`); the two must agree where both are given. `samples`: `[outputs] spherical_samples`, every
+ray sample written, refused above `max_sample_output_gib`."""
 struct SphericalConfig
     rsun_m::Float64
     max_step_m::Union{Nothing,Float64}
     max_ray_memory_gib::Float64
     work_unit_cells::Int
-    center_frame::Symbol
+    center_frame::Union{Nothing,Symbol}
     center::NTuple{2,Float64}
     center_view::Union{Nothing,String}
     rotation_deg::Float64
+    nx::Union{Nothing,Int}
+    ny::Union{Nothing,Int}
+    file_box::Union{Nothing,SphericalBox}
+    samples::Bool
+    max_sample_output_gib::Float64
 end
 
 """A spherical view's observer from the TOML (`observer_hgs`: lon_deg, lat_deg, distance_au or distance_m), or nothing
@@ -257,6 +265,9 @@ struct MultiCameraConfig
     spherical_views::Vector{SphericalViewConfig}   # view_names[length(views)+1:end]
     spherical::Union{Nothing,SphericalConfig}
 end
+"""The configuration with another `[spherical]` (with the box of the initial atmosphere file, `_spherical_file_box`)."""
+_with_spherical(mc::MultiCameraConfig,spherical)=MultiCameraConfig(mc.line_names,mc.view_names,mc.views,mc.datasets,
+    mc.ray_z_m,mc.base_directory,mc.normal_output,mc.spherical_views,spherical)
 const NORMAL_VIEW="normal"
 """True when the run computes views along rays (μ < 1) besides the normal view."""
 has_inclined_views(mc)=mc!==nothing && length(mc.views)>1

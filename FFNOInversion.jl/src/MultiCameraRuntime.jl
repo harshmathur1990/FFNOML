@@ -485,8 +485,11 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     views=ViewGeometry[ViewGeometry();[_view(merge(Dict("geometry"=>"inclined"),Dict(k=>value for (k,value) in v if k!="name" &&
         !(k=="geometry" && lowercase(String(value))=="cartesian")))) for v in cartesian]]
     spherical_views=[_spherical_view(v) for v in sphericals]
+    outputs=get(cfg,"outputs",Dict{String,Any}())
+    isempty(sphericals) && any(haskey(outputs,k) for k in ("spherical_samples","max_sample_output_gib")) && throw(ArgumentError(
+        "[outputs] spherical_samples and max_sample_output_gib are for spherical views, and no view is spherical"))
     spherical=isempty(sphericals) ? (haskey(cfg,"spherical") ? throw(ArgumentError("[spherical] is given, but no view is spherical")) : nothing) :
-        _spherical_config(get(cfg,"spherical",Dict{String,Any}()),vnames[length(views)+1:end])
+        _spherical_config(get(cfg,"spherical",Dict{String,Any}()),vnames[length(views)+1:end],outputs)
     all(!is_vertical,views[2:end]) || throw(ArgumentError("[[views]] lists inclined views (mu < 1); the normal view "*
         "(mu = 1, named \"$NORMAL_VIEW\") is always computed"))
     length(unique(names))==length(names) && length(unique(vnames))==length(vnames) || throw(ArgumentError(
@@ -702,13 +705,15 @@ function _gather_views(config,model,workspace,distributed,context)
     (has_inclined_views(mc) || has_datasets(mc)) || return nothing
     intrinsic=gather_spectrum(workspace.intrinsic,distributed,context)
     m=model.synthesizer;rays=nothing
+    # the spherical views' mesh atmosphere of the last synthesis (the root's), for their per-sample outputs
+    mesh=m isa SphericalViewsSynthesizer ? m.mesh : nothing
     m isa SphericalViewsSynthesizer && (m=m.inner)
     if m isa MultiViewSynthesizer
         c=_rays_at!(m,distributed.local_atmosphere,workspace.populations)
         rays=isroot(context) ? [(fields=Dict(k=>copy(v) for (k,v) in c.ray[r]),populations=Dict(k=>copy(v) for (k,v) in c.raypop[r]),
             zaxis=copy(m.zaxis)) for r in eachindex(c.ray)] : nothing
     end
-    isroot(context) ? (intrinsic=intrinsic,rays=rays,observation=model.observation) : nothing
+    isroot(context) ? (intrinsic=intrinsic,rays=rays,observation=model.observation,mesh=mesh) : nothing
 end
 
 """Each inclined view's spectra (`views/<name>` of the synthesis file) on the grid of its ray origins."""
@@ -766,7 +771,8 @@ function _write_camera_datasets(file,config,result)
     group=create_group(file,"datasets");active=0;metrics=NamedTuple[]
     for (i,(d,r)) in enumerate(zip(model.datasets,model.ranges))
         if d isa SphericalCameraDataset
-            _write_spherical_dataset(create_group(group,d.name),config,d,reshape(result.synthesis.data[r],_dataset_shape(d)))
+            _write_spherical_dataset(create_group(group,d.name),config,d,reshape(result.synthesis.data[r],_dataset_shape(d));
+                mesh=result.views.mesh)
             continue
         end
         g=create_group(group,d.name);image=reshape(result.synthesis.data[r],_dataset_shape(d))

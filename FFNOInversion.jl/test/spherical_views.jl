@@ -185,10 +185,16 @@ end
     end
 end
 
-"""A spherical run's TOML document (forward, normal + an inclined Cartesian view + a spherical view), as a Dict."""
+"""An initial atmosphere file that records only its box (what `load_config` reads; the tests pass the atmosphere)."""
+_box_file(path, box) = (SG.HDF5.h5open(f -> SG.write_spherical_box!(f, box), path, "w"); path)
+const _DOCUMENT_BOX = SG.SphericalBox(deg2rad(20), deg2rad(5); rotation=deg2rad(10), dx_m=4.8e4, dy_m=4.8e4, nx=12, ny=10)
+
+"""A spherical run's TOML document (forward, normal + an inclined Cartesian view + a spherical view), as a Dict; its
+initial atmosphere file records the box of [spherical.box], with 12 × 10 columns."""
 function _spherical_document(dir, fits)
     doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml"))
     foreach(k -> delete!(doc, k), ("regions", "view"))
+    doc["inputs"]["initial_atmosphere_file"] = _box_file(joinpath(dir, "box_atmosphere.h5"), _DOCUMENT_BOX)
     doc["mode"] = "forward"; doc["observation"] = Dict("stokes" => ["I"]); doc["grid"] = Dict("dx_m" => 4.8e4, "dy_m" => 4.8e4)
     doc["equilibrium"]["eos_table_file"] = MESH_EOS_TABLE
     doc["lines"] = [Dict("name" => "ha", "start_angstrom" => 6562.6, "step_angstrom" => 0.05, "count" => 5,
@@ -226,7 +232,22 @@ _write_document(dir, name, doc) = (path = joinpath(dir, name); open(io -> SG.TOM
         refused(b -> b["population"]["mesh"]["refinement"] = "adaptive")                       # an adaptive mesh
         refused(b -> b["datasets"][1]["spatial"]["pixel_m"] = 4e4)                               # a Cartesian camera key
         refused(b -> delete!(b["datasets"][1]["spatial"], "wcs_fits"))                           # no pointing
-        refused(b -> delete!(b, "spherical"))                                                    # no box
+        # the box: the file records it, and [spherical.box] may only repeat it
+        nobox = _box_file(joinpath(dir, "nobox.h5"), _DOCUMENT_BOX); SG.HDF5.h5open(f -> SG.HDF5.delete_object(f, "spherical_box"), nobox, "r+")
+        refused(b -> (b["inputs"]["initial_atmosphere_file"] = nobox))                          # a file without its box
+        refused(b -> (b["inputs"]["initial_atmosphere_file"] = joinpath(dir, "absent.h5")))     # no file
+        filebox = deepcopy(doc); delete!(filebox, "spherical")
+        fromfile = SG.load_config(_write_document(dir, "filebox.toml", filebox))
+        @test SG._spherical_box(fromfile, Dict(), 12, 10) === fromfile.multi_camera.spherical.file_box
+        @test SG._spherical_box(config, Dict(), 12, 10).lon == deg2rad(20)                       # TOML and file agree
+        @test_throws ArgumentError SG._spherical_box(config, Dict(), 13, 10)                    # not the atmosphere's grid
+        for (key, value) in (("center_hgs_deg", [20.0, 5.0 + 1e-6]), ("rotation_deg", 10.001), ("nx", 13))
+            moved = deepcopy(doc); moved["spherical"]["box"][key] = value
+            @test_throws ArgumentError SG._spherical_box(SG.load_config(_write_document(dir, "moved.toml", moved)), Dict(), 12, 10)
+        end
+        refused(b -> (b["outputs"]["spherical_samples"] = "yes"))                                # per-sample outputs: a Bool
+        refused(b -> (b["views"] = b["views"][1:1]; delete!(b, "spherical"); delete!(b, "datasets");
+            b["outputs"]["spherical_samples"] = true))                                             # without spherical views
         refused(b -> (b["views"] = b["views"][1:1]))                                             # [spherical] without the view
         refused(b -> (push!(b["views"], Dict("name" => "far", "geometry" => "spherical"))))      # a view without dataset
         refused(b -> (b["mode"] = "inversion"))                                                  # derivatives: Phase 7

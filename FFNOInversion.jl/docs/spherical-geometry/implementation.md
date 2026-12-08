@@ -5,7 +5,8 @@ and the figures in [figures/](figures/).
 - A phase is complete only when its gates pass.
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
-Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs) implemented (8 Dec 2026); the design was
+Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs) and Phase 5 (planner, initialisation) implemented
+(8 Dec 2026); the design was
 revised after two reviews.
 
 **Approved, and unchanged by this revision:**
@@ -360,9 +361,11 @@ max_step_m = 48000.0                   # default min(dx, dy)
 max_ray_memory_gib = 64.0
 work_unit_cells = 32                   # tile side / strip width of a work unit, in cells (§7)
 
-[spherical.box]                        # checked against the atmosphere file from Phase 5
+[spherical.box]                        # optional when the atmosphere file records the box; must agree with it
 center_hgs_deg = [12.0, -20.0]         # or center_hpc_arcsec = [Tx, Ty] with center_view (not at a pole)
 rotation_deg = 0.0                     # box +x from local west toward local north
+nx = 240                               # optional: the atmosphere's columns (the planner writes them)
+ny = 180
 
 [[views]]
 name = "sst"
@@ -375,6 +378,10 @@ view = "sst"
 include_periodic_fill = false          # default: rays that wrap through the periodic box are masked
 spatial = {wcs_fits = "inputs/sst_halpha_wcs.fits", integration_subpixels = 2, psf = "airy",
            aperture_m = 0.97, wavelength_m = 6.563e-7}
+
+[outputs]
+spherical_samples = false              # every ray sample's geometry and atmosphere (§10)
+max_sample_output_gib = 1.0
 ```
 
 **Keys.** Unknown keys are refused in `[spherical]`, `[spherical.box]`, spherical `[[views]]` (`name`, `geometry`,
@@ -398,7 +405,12 @@ operators (tested on their own) are in place, but the objective's JVP and VJP do
   - Cartesian views: through the native columns;
   - spherical views: through the mesh atmosphere's VJP and then the mesh model's VJP.
 - The checkpoint signature includes every view's geometry.
-- Spherical views need `[spherical.box]` and a fixed mesh. Cartesian views need neither.
+- Spherical views need a fixed mesh and the box. Cartesian views need neither.
+  - **The box** is recorded in the HDF5 initial atmosphere (group `spherical_box`, written by `tools/map_to_box.jl`
+    and by every spherical run's atmosphere output). A file without it is refused for spherical views.
+  - `[spherical.box]` may repeat it and must agree: centre and axes to 1e-9 (unit vectors, about 0.7 m on the Sun), R,
+    dx and dy to 1e-9 relative, nx and ny exactly. The file's box must have the run's grid.
+  - A snapshot directory (IRIS, MULTI3D: a simulation with no place on the Sun) is placed by `[spherical.box]` alone.
 
 **FITS.** FITSIO.jl (a new dependency) reads headers only. The header is used first, and the TOML must agree with it
 where both give a value. The tolerances are:
@@ -429,6 +441,19 @@ to HGS round trip agrees to 6e-14°.
   - the inversion size: the controls (columns × nodes × variables), the residuals (valid pixels × measured samples),
     and the size of the LM vectors.
 - It writes the `[spherical.box]` TOML and the `[grid]` spacings.
+- **As implemented** (`src/SphericalPlanning.jl`):
+  - The footprint of a pixel along x is |a_x| + |b_x|, where a and b are the box displacements between the
+    photosphere points of the middles of the pixel's opposite sides; dx is the minimum over every pixel, and dy
+    likewise.
+  - Without a given rotation the box is aligned with the detector's x axis at its centre, so that this extent is the
+    pixel's own footprint. Without a given centre, the centre moves to the middle of the samples' extent until it stays
+    there (to 1e-6 of a cell).
+  - nx = ⌊2 max|x| / dx⌋ + 2 + 2 × margin: every sample's bilinear stencil strictly inside the box (a sample on the last
+    cell centre would read one column beyond it). The default margin is 2 cells.
+  - The report and the counts are computed with the run's own functions: `trace_rays`, `decompose_rays`, and the masks
+    of `SphericalDetectorImage`.
+  - Options: the view, margin, dx and dy, ranks, threads, the population levels (0: not counted in the memory), and the
+    thresholds of weak coverage.
 
 **Columns that only provide coverage.** Slanted rays cross columns whose own emergent radiation is not observed, for
 example in the upper layers of the box margins on the side facing the observer. The planner computes a coverage map:
@@ -439,6 +464,15 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   well-observed neighbours.
   - The planner reports the weakly constrained fraction.
   - It warns when the configured horizontal weights are zero while that fraction is above 5%.
+- **As implemented:**
+  - A sample touches a mesh node when its interpolation weight there is nonzero.
+  - The rays counted are those of valid pixels: solved, and inside the truncated PSF support of an unmasked pixel.
+  - A column is weakly constrained when fewer rays than one pixel's (integration²) touch it, or when it is touched
+    only above z = 0. Both thresholds are options.
+  - A control node on a coarser control grid is a control when a covered column lies within one control spacing of it
+    (its hat function).
+  - The planner's control count leaves out the untouched nodes. The inversion's control layout applies the same mask
+    in Phase 7, when spherical inversions are enabled.
 - **No new kind of regularisation.** Phase 7 measures, on the synthetic recovery, whether the margins are recovered or
   only regularised, and reports both.
 
@@ -452,6 +486,18 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   - The tool records the reference height used and states that this is an approximation for slanted rays.
   - Velocities follow `velocity_projection = "los"` (the default) or `"radial"`.
 - Nothing from the truth is used.
+- **As implemented:**
+  - The tool takes the box from the run configuration ([spherical.box] with its centre, rotation, nx and ny, and [grid]
+    dx_m and dy_m, as the planner writes them). It writes the datasets named in [atmosphere.datasets], in their storage
+    order, with x_m and y_m at the cell centres.
+  - `--prior`: one column of every field, the same in every column.
+  - `--maps`: observer-frame columns (z, y, x) on detector pixels, such as a 1.5-D inversion's atmosphere. Their
+    pointing is a FITS header; by default it is that of the view's first dataset.
+    - Columns whose crossing lies outside the maps take the nearest edge value, and they are counted in the file.
+    - The maps' vz is the line-of-sight velocity, in the run's vz_positive sign; their vx and vy are not used.
+    - `radial` is refused where μ < 0.1.
+    - A magnetic field and given hydrogen populations are not carried.
+  - The reference height is a fixed option (default 0 m). Taking the τ = 1 height of the 1.5-D model is left for later.
 
 **Outputs.**
 - **Per ray, always:** Tx, Ty, the class, μ at entry, μ at the deepest point, `wrapped`, and HGS at entry and at the
@@ -460,8 +506,16 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   every sample. Because of their size this is refused above `max_sample_output_gib` (default 1 GiB), which limits it
   to small debugging fields of view.
 - **Datasets** keep their detector images, validity and masks.
-- **Implemented in Phase 4:** the per-ray outputs and the datasets (intensity with masked pixels NaN, Tx and Ty of the
-  pixel centres, validity, mask). The per-sample outputs and the box in the atmosphere file come with Phase 5.
+- **Implemented:**
+  - The per-ray outputs and the datasets (Phase 4): intensity with masked pixels NaN, Tx and Ty of the pixel centres,
+    validity and mask.
+  - The per-sample outputs (Phase 5), in `datasets/<name>/samples`, for every sample of the solved rays:
+    - the geometry: s, the unwrapped box x and y, z and μ;
+    - the sampled atmosphere of the written state: T, v_los positive toward the observer, vturb, P, ρ and nₑ;
+    - `ray_start` and `ray_count` per ray.
+
+    The size limit is checked at setup.
+  - The atmosphere output records the box, so it can start the next run.
 
 ## 11. Code changes
 
@@ -476,14 +530,16 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | `src/Synthesis.jl`, `src/ProductionGradients.jl` | Incident-intensity option of `formal_solve!` and its VJP (`incident = nothing`, the default, is today's I = S); the Dual JVP takes it unchanged |
 | `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
-| `src/MultiCameraRuntime.jl` | Top-level and per-view geometry, spherical views and datasets, their planes in the intrinsic cube, the inversion refusal (until Phase 7), outputs, checkpoint signature |
+| `src/MultiCameraRuntime.jl` | Top-level and per-view geometry, spherical views and datasets, their planes in the intrinsic cube, the inversion refusal (until Phase 7), outputs, checkpoint signature; the mesh of the written state for the per-sample outputs (Phase 5) |
+| `src/SphericalPlanning.jl` (new) | The planner (pixel footprints, the box, the summary and report with the memory model), the coverage of the columns and the control mask, carrying maps and velocities into the box, `map_to_box` (Phase 5) |
+| `src/Execution.jl` | The atmosphere output of a spherical run records its box (Phase 5) |
 | `src/CameraDatasets.jl` | `AbstractCameraDataset`, so an observation holds both kinds; `SphericalConfig`, `SphericalViewConfig` |
-| `src/IO.jl` | Spherical views default to the fixed population mesh and refuse an adaptive one; box attributes and per-sample outputs (Phase 5) |
+| `src/IO.jl` | Spherical views default to the fixed population mesh and refuse an adaptive one; the box of the initial atmosphere file (Phase 5) |
 | `Project.toml` | FITSIO.jl (headers only) |
 | `tools/observer.py` (new) | Observer keys from Carrington or a place (SunPy) |
-| `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new, Phase 5) | Box planner, maps into the box |
+| `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new, Phase 5) | The planner and the initial atmosphere in the box, from a run configuration |
 | `scripts/spherical_memory_check.jl` (new) | The memory gate: the model against measured buffers on a CRISP-sized field |
-| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
+| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
 
 ## 12. Validation gates
@@ -631,6 +687,49 @@ Results (8 Dec 2026):
   - The weakly constrained fraction is reported, with the warning when the horizontal regularisation is zero.
 - A map carried into the box and re-imaged with a uniform atmosphere gives back its footprint, at μ = 1 and 0.3, as a
   convergence test in the pixel scale.
+
+Results (8 Dec 2026, `test/spherical_planning.jl`):
+- **The planned box holds every sample** of every ray, halo included: none wraps, at μ = 1, μ ≈ 0.3, and with both
+  axes inclined. It is the smallest such box: with one column fewer along either axis, a sample reads beyond it.
+  - dx and dy equal the minimum footprints along each axis, and the box's own footprints reproduce them to 1e-12.
+  - At μ ≈ 0.3, dx/dy = 1/μ to 5%: foreshortened across the limb, not along it.
+  - Given dx, dy, centre and rotation are kept, and each margin cell adds a column on both sides.
+- **Disc centre.** An N × N detector with no PSF and no margin gives dx = dy equal to the exact footprint of the
+  central pixel: to 1e-12 against a 256-bit computation. That is (D − R)p, the plane-parallel value, to 1.7e-8.
+  - The box is centred on disc centre and unrotated, to 1e-12.
+  - It has N + 1 columns: today's N, plus one for the edge rays' lean (the rays tilt by about X/R from the radial
+    columns, which moves them less than half a cell here).
+- **The plan matches the run.** A run planned from its own configuration, with its atmosphere written by `map_to_box`,
+  has:
+  - the planned box, mesh and ray step;
+  - the same ray table (classes, samples, wrapped, solved), bit for bit;
+  - the same total samples, masked pixels and residuals, and the same decomposition and peak memory per rank.
+
+  The control counts of an inversion are checked against an independent count over the coverage; the run's own
+  control layout comes with Phase 7.
+- **Coverage.** The coverage equals an independent ray-by-ray count over every stencil: samples per node, rays per
+  column, and the lowest height. A ray that is not solved masks exactly the pixels whose support holds it, and the
+  rays of the other pixels are those counted.
+  - The margins hold untouched columns.
+  - The control count leaves them out (3 × covered columns + 2, against 3 × all + 2).
+  - The warning appears at 18% weakly constrained with no horizontal weights. It does not appear when the
+    temperature has a horizontal weight, when nothing is weak, or in a forward run.
+- **Maps.** A 6″ wave carried into the box at z = 0 and seen again by the pixel-centre rays converges at second order.
+  Measured from 6 to 48 pixels per wavelength:
+  - μ = 1: orders 1.53, 1.90 and 1.97, with errors from 0.36 down to 0.0085;
+  - μ ≈ 0.3: orders 1.79, 1.70 and 2.03, with errors from 0.35 down to 0.0078.
+
+  The test runs 12 to 96 pixels per wavelength. It gates the last two orders at 1.8–2.2 and the finest error below
+  3e-3.
+
+  Velocities: along the line of sight |v| = |v_los| and vz = μ v_los; radially vz = v_los/μ, refused at μ < 0.1.
+- **The box in the file** round-trips (centre and rotation to 1e-15 rad, with the STG header). A file without it, a
+  missing file, a box that differs from [spherical.box] (1e-6° in latitude, 0.001° in rotation, one column) and a box
+  on another grid are refused.
+- **Per-sample outputs** equal the rays' own sampling of the state's mesh atmosphere: s, μ, T and v_los of a ray bit
+  for bit, and the counts per ray equal the ray table's.
+- **The tools** ran from the command line on a 20 × 16 detector at (35°, −10°): a plan of 80 × 44 × 177, then the
+  atmosphere from a prior and from 1.5-D maps; `load_config` and the reader take the result.
 
 **Phase 6: comparing the geometries (the user's check)**
 - **The comparison is against the planar reference geometry.** Both run on the same mesh, with the same sampler and
