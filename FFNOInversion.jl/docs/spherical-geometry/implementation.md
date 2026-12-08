@@ -1,0 +1,601 @@
+# Implementation: spherical solar geometry for the formal solution
+
+Branch `spherical-geometry`, based on main `56060e8`. The requirements are in [feature-request.md](feature-request.md),
+and the figures in [figures/](figures/).
+- A phase is complete only when its gates pass.
+- Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
+
+Status: design, revised 8 Dec 2026 after two reviews. Phase 1 is approved; no code has been written yet.
+
+**Approved, and unchanged by this revision:**
+- the fixed population mesh;
+- the STG projection;
+- unwrapped spherical geometry with periodic sampling of the atmosphere;
+- reuse of the existing formal solver through equivalent vertical ray atmospheres.
+
+**What the review changed:**
+- **Integration range:** the full mesh first; the log τ500 window becomes a later optimisation (§13).
+- **Ray classes:** an on-disc ray that misses the bottom shell is still on-disc, and it is solved (§4.2).
+- **Memory:** a streaming, matrix-free design (§6, §7). Nothing is stored per sample, there is no padding, and
+  constants are stored per ray.
+- **Tests:** the validation tests were corrected, and exact equalities were replaced by convergence tests where
+  interpolation or discretisation is involved (§12).
+- **Clarified:**
+  - the STG centre and exact polar centres (§3);
+  - mixed runs (§9);
+  - PSF interaction with masked pixels (§8);
+  - MPI and thread reproducibility (§7).
+
+**Second review (8 Dec 2026): Phase 1 approved, with these refinements:**
+- **Decomposition:** strips are not assumed to be optimal for every geometry. Near disc centre the horizontal part of
+  the line of sight vanishes, so the decomposition is chosen from the rays' actual horizontal travel, and halos set a
+  floor on the memory per rank (§7).
+- **Derivatives:** the chain-rule factors of log-interpolated fields are written out (§6.1).
+- **Ray sampling resolution:** validated at max_step = h, h/2 and h/4 rather than assumed (§4.3, §12).
+- **PSF:** truncation, normalisation and mask semantics are defined (§8).
+- **Box:** dx and dy are set independently. The planner reports memory, the computational dimensions and the number of
+  inversion parameters (§10).
+- **Inversions:** columns that only provide coverage for the rays get a defined treatment (§10).
+- **Validation corrected:** a smaller field of view does not remove the curvature along inclined rays. The comparisons
+  between the geometries therefore account for the mesh thickness and the ray length (§12).
+- **New tests:** basis handedness, and STG WCS with unequal dx and dy under rotation (§3, §12).
+
+## 1. Overview
+
+```
+ setup (once)                                          every state
+ ─────────────────────────────────────────────         ──────────────────────────────────────────────────────────────
+ FITS WCS / TOML → detector subpixel rays (Tx, Ty)      controls (log τ500 nodes)
+ observer (HGS), box centre + rotation, dx, dy         → column HSE / MHS                     (unchanged)
+ fixed population mesh                                 → fixed mesh + corona + deep extension  (MeshPopulationModel)
+   │                                                   → FFNO populations on the mesh          (unchanged)
+   ▼                                                   → mesh atmosphere (every synthesis field)
+ per-ray constants only: d̂, b, class, sample count    → redistributed to LOS-aligned strips (per view)
+ LOS-aligned strip decomposition, masks, memory model  → per ray, streamed: recompute samples → sample the mesh
+                                                         → existing formal solver → spectral response
+                                                       → PSF + subpixel average → detector → residuals
+```
+
+Derivatives follow the same streamed path. The JVP samples the tangents; the VJP scatters the cotangents into the
+mesh in a fixed order. Nothing per sample is stored between calls.
+
+![Figure 1: observer, Sun and box. Rays are straight lines from the observer, one per detector subpixel. Rays reaching the bottom shell end there (I = S); on-disc rays that miss it (grazing) are solved over the whole chord; off-limb rays are masked. Not to scale.](figures/fig1_observer_sun_box.png)
+
+## 2. Coordinate frames
+
+The frames follow SunPy (checked in SunPy 7.0.2, `sunpy/coordinates/_transformations.py`).
+
+| Frame | Definition | Used for |
+| --- | --- | --- |
+| HGS (heliographic Stonyhurst) | Sun centre. +Z is the north pole. +X is the projection of the Sun–Earth line onto the equator. (lon, lat, r) | The observer, the box centre, positions on the Sun |
+| HCC (heliocentric Cartesian) | Sun centre. +Z points to the observer, +Y is projected north, +X is west. | Ray tracing |
+| HPC (helioprojective) | The observer. Tx is west +, Ty north +. Tx = atan2(x, D − z), Ty = asin(y/d) | Detector pixels |
+| Local box frame | x̂, ŷ are the box axes (`rotation_deg` from local west), r̂ is radial | vx, vy, vz and Bx, By, Bz |
+
+- **HGS → HCC:** HCC = (R_z(−L_obs) R_y(B_obs) A)ᵀ · HGS, with SunPy's axis permutation A.
+- **HCC → HPC:** shift the origin to the observer and take the angles above.
+- **R:** 695 700 km (SunPy's `rsun`), configurable.
+- **No ephemeris in Julia.** The observer comes from the FITS header (`HGLN_OBS`, `HGLT_OBS`, `DSUN_OBS`) or from the
+  TOML. `tools/observer.py` (SunPy) converts other header frames.
+- **Constant along a ray:** a ray's HPC coordinates (Tx, Ty) and its direction n̂ (in HCC) are the same for every
+  sample. They are stored once per ray, or recomputed from the pixel index, never per sample.
+
+![Figure 5: the coordinate frames and the transformations between them.](figures/fig5_coordinate_frames.png)
+
+## 3. Placing the box: stereographic projection (STG)
+
+**The local frame at the box centre.** The centre is given as HGS (lon_c, lat_c), or as HPC (Tx, Ty), which is mapped
+onto r = R by SunPy's near root. With ĉ = (cos lat_c cos lon_c, cos lat_c sin lon_c, sin lat_c) and
+ϱ = `rotation_deg`:
+
+    ê_w = (−sin lon_c, cos lon_c, 0)              local west (increasing longitude), from lon_c
+    ê_n = ĉ × ê_w                                  local north
+    x̂_c =  cos ϱ ê_w + sin ϱ ê_n,   ŷ_c = −sin ϱ ê_w + cos ϱ ê_n
+
+**Exact polar centres.** This ê_w equals ẑ_⊙ × ĉ / |ẑ_⊙ × ĉ| wherever that is defined. It stays defined at
+lat_c = ±90°, where "west" is taken along the meridian lon_c. A polar box therefore needs its centre in HGS, with
+lon_c fixing the orientation. An HPC-given centre that maps to within 10⁻⁹ rad of a pole is refused, because its
+longitude, and with it the box orientation, would be arbitrary. The refusal names the HGS form.
+
+**Forward map, with no singularity at the centre.** With t² = (x² + y²)/(4R²):
+
+    r̂(x, y) = [ (1 − t²) ĉ + (x x̂_c + y ŷ_c)/R ] / (1 + t²),     P = (R + z) r̂
+
+This is the stereographic map rewritten so that it never divides by √(x² + y²). At the centre it gives r̂ = ĉ, with
+continuous derivatives.
+
+**Inverse map.** It is singular only at the antipode, which is never visible together with the box:
+
+    x = 2R (r̂·x̂_c)/(1 + r̂·ĉ),   y = 2R (r̂·ŷ_c)/(1 + r̂·ĉ),   z = |P| − R
+
+**Local basis and spacing.**
+- ∂r̂/∂x and ∂r̂/∂y are evaluated analytically from the forward map, again with no division by ρ.
+- They are orthogonal, and |∂r̂/∂x| = |∂r̂/∂y| = 1/(R(1 + t²)). So dx_phys = dx (1 + z/R)/(1 + t²), and the same for dy.
+- The distortion is 1 − 1/(1 + t²). It is evaluated over the full extent of every ray, unwrapped, with a warning
+  above 1% and a strong warning above 5%.
+- **Handedness:** (x̂, ŷ, r̂) is right-handed, x̂ × ŷ = r̂, for every rotation and at the poles. vz is positive
+  outward. At disc centre, with μ = 1, v_los equals the Cartesian code's vz with the same sign.
+- **Standards check:** FITS WCS `HGLN-STG / HGLT-STG` with `CRVAL` = (lon_c, lat_c), compared with `astropy.wcs`.
+  - The pixel-to-plane map is a CD matrix, CD = (180/π)/R · Rot(ϱ) · diag(dx, dy) in degrees: the cells are scaled
+    first, then rotated.
+  - The alternative form, `CDELT` = (dx, dy)/R with a PC matrix of ϱ, scales after rotating. With dx ≠ dy and ϱ ≠ 0
+    it would shear the cells, so it is not used. Headers that carry it are read as FITS defines them, and the
+    agreement check compares the resulting maps, not the keywords.
+
+**Periodicity.**
+- Only the lookup of atmospheric values wraps: (x mod Lx, y mod Ly).
+- Positions, r̂, x̂, ŷ, μ and path lengths always use the unwrapped (x, y) and the true P.
+
+![Figure 3: the stereographic projection about the box centre, and box cells drawn at their physical size (box exaggerated to ±0.8 R), with the 1% and 5% warning levels.](figures/fig3_stereographic_box.png)
+
+![Figure 4: periodic boundary. The atmosphere is looked up at the wrapped position; the geometry uses the true, unwrapped position.](figures/fig4_periodic_boundary.png)
+
+## 4. Rays
+
+### 4.1 Launching and crossings
+
+**Launching.** One ray per detector subpixel, at its HPC (Tx, Ty), from the full FITS TAN WCS. In HCC:
+O = (0, 0, D) and d̂ = (cos Ty sin Tx, sin Ty, −cos Ty cos Tx).
+
+**Closest approach.** Written about the closest approach, so that no precision is lost when D ≫ R:
+P_ca = O − (O·d̂) d̂ and b = |P_ca|. A point on the ray is P(s) = P_ca − s d̂, where s is the distance toward the
+observer from the closest approach. Shell r is crossed at s = ±√(r² − b²).
+
+**Relations exact to round-off,** used by the tests:
+- n̂ = −d̂ along the whole ray;
+- μ(s) = n̂·r̂ = s/|P(s)| (negative on the far half of a chord);
+- the path lengths are Δs.
+
+![Figure 2: inside the box. Concentric shells and radial columns that spread with height; samples where the ray crosses each shell; μ = cos θ changes along the ray because r̂ turns. Curvature exaggerated.](figures/fig2_inside_box.png)
+
+### 4.2 Ray classes
+
+r_b, R and r_t are the bottom shell, the photosphere and the top shell.
+
+| Class | Condition | Path | Boundary |
+| --- | --- | --- | --- |
+| `miss` | b ≥ r_t | none | masked |
+| `deep` (on-disc) | b < r_b | s from √(r_t² − b²) down to √(r_b² − b²) | I = S at the bottom-shell crossing, as for columns |
+| `grazing` (on-disc) | r_b ≤ b < R | the whole chord: s from +√(r_t² − b²) through the tangent point (s = 0) to −√(r_t² − b²) | I = 0 incident at the far exit (exact) |
+| `off_limb` | R ≤ b < r_t | none (out of scope) | masked |
+
+- **Grazing rays are on-disc.** They reach the photosphere, but the mesh's bottom shell lies below their tangent
+  point. With r_b = R − 1 Mm, they fill an annulus about 1.4″ wide just inside the limb.
+- **Why the whole chord with I = 0 is right.** Their near half crosses so much photospheric gas that the far half
+  hardly contributes. Integrating it anyway costs little and is exact, whereas a boundary at the tangent point would
+  be an approximation.
+- **One small solver change:** the formal solver gains an explicit incident intensity, either `:source` (today's
+  I = S at the far point, the default) or a given value (0). A constant incident intensity has no derivative, so its
+  JVP and VJP terms vanish.
+
+### 4.3 Samples, without padding
+
+- **Which samples.** A ray's samples are its crossings of every mesh shell, plus the tangent point for grazing rays,
+  plus subdivisions so that the horizontal displacement between consecutive samples (the great-circle distance at
+  z = 0) does not exceed `max_step_m`.
+  - A ray lies in a plane through Sun centre, where the polar angle of P(s) is ψ = atan(s, b). The subdivisions are
+    uniform in ψ (s = b tan ψ), so each step is exactly R Δψ.
+  - The default, h = min(dx, dy), is a starting value, not an assumption that one sample per cell is enough. Between
+    samples the solver treats the atmosphere as linear along the ray, while the bilinear interpolant has kinks at cell
+    faces.
+  - The gates of §12 run h, h/2 and h/4 and report the spectral change. The default is lowered if the change at h
+    exceeds the gate.
+- **Strictly ordered.** Coincident crossings are merged: crossings closer than 10⁻⁶ m, or a tangent point at a shell.
+  Consecutive samples therefore always have Δs > 0.
+- **Recomputed, not stored.** All of this is a pure function of the ray constants (d̂, b, class) and the fixed mesh.
+  The forward, JVP and VJP call the same function, so they see bit-identical geometry.
+- **No padding.** Each ray is solved on views of length n_ray into per-thread workspaces sized for the longest ray.
+  The zero-length-step question therefore never arises. The solver's weights at Δτ = 0 are (1, 0, 0): the intensity
+  passes through unchanged and the derivatives through the step vanish. A unit test asserts this in case a future
+  change introduces such steps.
+
+## 5. The mesh atmosphere
+
+Today `MeshPopulationModel` builds the fixed mesh only as FFNO input: T, v, log ne and log ρ, with the corona and the
+deep extension. It then interpolates the populations back to the native columns, where the synthesis runs.
+Spherical rays sample the mesh itself.
+
+- **New:** `mesh_atmosphere!` gives every synthesis field on the mesh, with the existing extension rules:
+  - T, vx, vy, vz, vturb, pgas, ρ and ne;
+  - the hydrogen fields: from the EOS at (T, P), or interpolated where they are given;
+  - B when present.
+- **The populations stay on the mesh** for spherical views. The normal view keeps its back-interpolation.
+- **JVP and VJP:** those of the new fields are added in `MeshTangents.jl`.
+- **A fixed mesh is required.** An adaptive mesh is rejected in spherical mode, because it changes per state and
+  breaks the gradient.
+
+## 6. Sampling, projections and the formal solution (streamed, matrix-free)
+
+For each ray, in a fixed order within its work unit (§7):
+
+1. **Generate** the samples (§4.3) and, per sample, the wrapped box position, the vertical bracket and the eight
+   interpolation weights (four columns × two levels). A sample at a shell crossing has vertical weight 1.
+2. **Sample the mesh** into the thread's ray workspace:
+   - velocities and populations linearly;
+   - positive fields linearly in their log (log-mesh copies are made once per state).
+3. **Project:** v_los = n_x vx + n_y vy + n_z vz goes into the workspace's `vz`, and B_los = n·B into the outputs.
+   (n_x, n_y, n_z) are n̂ in the sample's local basis.
+4. **Solve:** call the existing synthesis kernel on the ray as an equivalent vertical column (z = path coordinate,
+   μ = 1). Use `deep` → I = S at the far point, or `grazing` → I = 0 incident.
+5. **Apply the spectral response** of every dataset that sees the ray, and keep only the measured samples. That is
+   about 30 per ray for CRISP or CHROMIS, instead of several hundred intrinsic wavelengths.
+
+**JVP:** the same steps, with the tangents. Step 2 applies the same weights to the mesh tangents.
+
+**VJP:** the steps run in reverse for each ray. The ray's cotangents are scattered into the mesh cotangent with the
+same weights, in the fixed order of §7. There is no stored sparse matrix and no transpose copy.
+
+### 6.1 Chain-rule factors
+
+**The weights are constant.** The geometry and the mesh are fixed for the run, so the interpolation weights w_k (the
+eight per sample) and the projection components (n_x, n_y, n_z) do not depend on the state. They contribute no
+derivative terms.
+
+| Field at a sample | Forward | JVP | VJP (added to the mesh cotangent) |
+| --- | --- | --- | --- |
+| Linear (vx, vy, vz, B, populations) | f = Σ w_k f_k | δf = Σ w_k δf_k | f̄_k += w_k f̄ |
+| Positive, interpolated in its log (T, ρ, pgas, ne, vturb, hydrogen) | f = exp(Σ w_k log f_k) | δf = f Σ w_k δf_k / f_k | f̄_k += w_k f f̄ / f_k |
+| Already stored as a log on the mesh (for example log ne) | ℓ = Σ w_k ℓ_k, f = e^ℓ | δℓ = Σ w_k δℓ_k | ℓ̄_k += w_k ℓ̄, with ℓ̄ = f f̄ |
+| Line-of-sight velocity | v_los = n_x vx + n_y vy + n_z vz | δv_los = Σ n_i δv_i | v̄_i += n_i v̄_los |
+
+- **The second row.** The factor f/f_k uses the interpolated value at the sample and the mesh value at the node. Both
+  come from the forward pass. The VJP recomputes f from the same log-mesh copy, so nothing per sample is stored.
+- **One rule per field.** Each field has exactly one of these forms. It is the same form the mesh model already uses
+  for it, so the chain into `MeshTangents.jl` adds no second log or exp. The JVP and VJP dot-product gate of Phase 2
+  covers every row of the table.
+- **Positivity.** f_k > 0 is required on the mesh, as for today's log-mesh fields. A zero (vturb = 0) uses the linear
+  row instead, chosen per field at setup.
+
+## 7. Memory, parallel decomposition and reproducibility
+
+**Why per-sample storage is out.** A full-resolution CRISP2 or CHROMIS map, for example a 2048 × 2048 detector with
+2 × 2 subpixels, has about 17 million rays. With about 400 mesh levels that is about 7 × 10⁹ samples. Storing the
+geometry per sample (both frames, the weights, n̂) costs about 200 B per sample, which is 1.4 TB. Storing ray
+atmospheres would add about 2 TB, and a CSR plus CSC operator would double the weights. None of that is kept.
+
+**What is kept:**
+
+| Item | Size | Example |
+| --- | --- | --- |
+| Per-ray constants (d̂, b, class, n_samples, dataset links) | about 48 B per ray | 0.8 GB for 17 M rays, divided over the ranks |
+| Per-ray measured spectra and their cotangents (after the spectral response) | n_measured × 8 B × 2 | 8 GB for 17 M rays and 30 samples, divided over the ranks |
+| Per-thread workspaces (one ray: fields, opacities, spectra) | about n_ray × (n_fields + n_λ) × 8 B | ≈ 10–20 MB per thread |
+| The mesh atmosphere, its log copies and its cotangent, with a halo | n_x n_y n_z × n_fields × 8 B × 3 / n_ranks + halo | the term that dominates; the same order as the existing Cartesian inversion |
+
+The setup logs this model and refuses above `max_ray_memory_gib`, naming the settings that reduce it.
+
+**Choosing the decomposition.** Slanted rays travel far horizontally: (z_top − z_bot)·tan θ, which is about 48 Mm at
+μ = 0.3 over a 15 Mm mesh. With square tiles the halo would then approach the whole box. Strips parallel to the
+horizontal projection of n̂ avoid that. But strips are not always the best choice: near disc centre the horizontal
+part of n̂ vanishes, so the strip direction is undefined and tiles are better. The setup therefore chooses from the
+actual rays:
+- It traces every ray once, at setup, and records each ray's horizontal footprint: the set of (x, y) cells its
+  samples touch, including the bilinear stencil.
+- It evaluates two candidates with the memory model below:
+  - **Tiles:** square tiles, each with a halo of the largest footprint radius.
+  - **Strips:** strips along the mean horizontal direction of the rays, weighted by footprint length, with the
+    lateral halo measured from the rays (the stencil, the azimuth spread across the field of view, and the
+    curvature).
+  The candidate with the smaller peak memory per rank is used. The choice and both estimates are logged.
+- At or near disc centre, with footprints under a few cells, tiles win automatically. A direction is never derived
+  from a vanishing vector.
+
+**In either case:**
+- Rays belong to the work unit (tile or strip) that contains their entry point.
+- Once per state, the mesh atmosphere is redistributed from the equilibrium tiles into the view's work units. This is
+  one all-to-all exchange, with its transpose for the cotangents.
+
+**Halos set a floor on the memory per rank.** Each rank holds its owned area plus a halo. The owned part falls as
+1/n_ranks, but the halo does not: for strips, the halo is a fixed lateral width times the strip length. The memory per
+rank therefore approaches a floor, and the redistribution volume grows with the total halo area.
+- The memory model reports owned and halo memory separately, and the halo fraction, for the requested rank count.
+- It warns when the halo exceeds the owned area, because more ranks then help little.
+- The ceiling `max_ray_memory_gib` is checked per rank, including the halo.
+
+**Fixed, deterministic order.** The decomposition is fixed by the geometry and does not depend on the number of
+ranks or threads.
+- Ranks own contiguous groups of work units.
+- Inside a rank, threads process work units in colours, so that no two threads write the same mesh columns. Strips
+  use two colours (even, then odd). Tiles use four colours, as a 2 × 2 pattern. Work units are at least twice the halo
+  wide.
+- Within a work unit, rays go in a fixed index order.
+- Halo cotangents are summed into their owners in work-unit index order.
+- Every floating-point sum therefore has the same order for any number of ranks and threads. Gate: spherical-view
+  spectra, JVP and VJP are bit-identical for 1, 2 and 3 ranks and for 1 and 8 threads. The whole inversion stays
+  within the existing 1e-10 tolerance across rank counts.
+
+## 8. Detectors, PSF and masks
+
+- **Rays per subpixel.** Each detector subpixel has its own ray, so there is no resampling between grids. The
+  spatial operator is the PSF on the subpixel grid followed by the subpixel average.
+
+**PSF truncation and normalisation.** These are the same as for today's camera datasets (`camera_psf`,
+`CameraDatasets.jl`), so that the two geometries use one PSF:
+- **Truncation:** Gaussian kernels at 4σ of the larger FWHM; Airy kernels at `airy_radius_lambdad` (default 4 λ/D);
+  file kernels at their stored size.
+- **Normalisation:** the truncated kernel is normalised to unit sum on the subpixel grid. The weight lost outside the
+  truncation radius is reported at setup.
+- **The detector edge:** the existing edge normalisation (dividing by the kernel weight inside the grid) applies only
+  at the detector's own edges, as today.
+- **Masked rays are not renormalised away.** Dividing by the valid weight would bias pixels next to the limb toward
+  their valid neighbours.
+
+**Mask semantics.**
+- **Invalid rays:** the classes `miss` and `off_limb`, and rays that wrapped unless `include_periodic_fill = true`.
+  Invalid rays are not solved.
+- **Validity of a detector pixel:** the weight of valid rays, under the truncated PSF and the subpixel average,
+  divided by the total weight. A pixel is valid only when its validity is 1 to within 10⁻¹², that is, when every ray
+  inside its truncated PSF support is valid.
+- **Masked pixels:** they get zero weight in the objective and are written as NaN in forward outputs, together with a
+  validity map.
+- **The PSF widens the masked border** by the truncation radius, near the limb and around wrapped regions. The setup
+  reports how many pixels this masks.
+- **No derivative terms.** Masks are fixed per run because the geometry is fixed. Masked pixels have zero residual
+  weight, so no cotangent reaches an invalid ray.
+
+## 9. Configuration and mixed runs
+
+```toml
+geometry = "spherical"                 # default for listed views; "cartesian" (default) keeps today's code
+
+[spherical]
+rsun_m = 6.957e8
+max_step_m = 48000.0                   # default min(dx, dy)
+max_ray_memory_gib = 64.0
+
+[spherical.box]                        # also written to / checked against the atmosphere file
+center_hgs_deg = [12.0, -20.0]         # or center_hpc_arcsec = [Tx, Ty] (needs the observer; not at a pole)
+rotation_deg = 0.0                     # box +x from local west toward local north
+
+[[views]]
+name = "sst"
+observer_hgs = {lon_deg = 0.0, lat_deg = -1.2, distance_au = 0.9853}   # optional when the FITS header has it
+
+[[datasets]]
+name = "sst_halpha"
+view = "sst"
+spatial = {wcs_fits = "inputs/sst_halpha_wcs.fits", integration_subpixels = 2, psf = "airy"}
+```
+
+**Mixed runs.** Geometry is set per view. The top-level `geometry` is the default, and `[[views]] geometry =
+"spherical" | "inclined"` overrides it.
+- A spherical view samples the mesh atmosphere.
+- A Cartesian inclined view samples the native columns through today's route. Its μ and azimuth are given explicitly
+  and are not derived from the box's place on the Sun.
+- The normal view is always the native vertical columns.
+- In an inversion, the cotangents of both kinds reach the same equilibrium:
+  - Cartesian views: through the native columns;
+  - spherical views: through the mesh atmosphere's VJP and then the mesh model's VJP.
+- The checkpoint signature includes every view's geometry.
+- Spherical views need `[spherical.box]` and a fixed mesh. Cartesian views need neither.
+
+**FITS.** FITSIO.jl (a new dependency) reads headers only. The header is used first, and the TOML must agree with it
+where both give a value. The tolerances are:
+- `CRVAL`: 1e-3″;
+- `CRPIX`: 1e-6 pixel;
+- `CDELT` and D: 1e-9 relative;
+- angles: 1e-6°.
+
+A header with only Carrington observer keys is refused, with a pointer to `tools/observer.py`.
+
+## 10. Box planning, initial atmospheres and outputs
+
+**Box planner** (`tools/plan_spherical_box.jl`).
+- It traces every detector ray with the same geometry functions and proposes the smallest box (in the chosen
+  orientation) that holds every sample, plus the PSF support and a margin.
+- **dx and dy are independent**, as `[grid] dx_m` and `dy_m` are today.
+  - The planner proposes each one separately, from the finest pixel footprint along that box axis.
+  - Either can be overridden. Near the limb the footprint is much longer across the radial direction than along it,
+    so unequal spacings are often the economical choice.
+- **It reports:**
+  - the footprints, the ray classes, the wrapped rays, the masked pixels and the distortion;
+  - the computational dimensions: n_x × n_y × n_z, the number of rays, the samples per ray (mean and maximum) and the
+    total samples per state;
+  - the memory model of §7 for the requested ranks: owned and halo memory, and the chosen decomposition;
+  - the inversion size: the controls (columns × nodes × variables), the residuals (valid pixels × measured samples),
+    and the size of the LM vectors.
+- It writes the `[spherical.box]` TOML and the `[grid]` spacings.
+
+**Columns that only provide coverage.** Slanted rays cross columns whose own emergent radiation is not observed, for
+example in the upper layers of the box margins on the side facing the observer. The planner computes a coverage map:
+for each column and height, the number of valid-pixel ray samples that touch it.
+- **Columns touched by no valid sample** are not controls. They keep the initial atmosphere and are reported.
+- **Weakly constrained columns** are seen only through high layers, or by few rays. They are controls, held by the
+  existing horizontal regularisation (`[regularization] horizontal`, order 1 or 2). It ties them to their
+  well-observed neighbours.
+  - The planner reports the weakly constrained fraction.
+  - It warns when the configured horizontal weights are zero while that fraction is above 5%.
+- **No new kind of regularisation.** Phase 7 measures, on the synthetic recovery, whether the margins are recovered or
+  only regularised, and reports both.
+
+**Initial atmospheres** (`tools/map_to_box.jl`).
+- **The box in the file:** the atmosphere file records its box (centre, rotation, R, dx, dy) and the STG WCS header.
+  Files without it are accepted in Cartesian mode only.
+- **Sources:** a 1-D prior replicated over the box, or observer-frame maps carried into the box through the same
+  geometry.
+  - Each column takes the value seen where its radial line crosses a reference height (configured, or the τ = 1
+    height of a 1.5-D model), interpolated bilinearly in (Tx, Ty).
+  - The tool records the reference height used and states that this is an approximation for slanted rays.
+  - Velocities follow `velocity_projection = "los"` (the default) or `"radial"`.
+- Nothing from the truth is used.
+
+**Outputs.**
+- **Per ray, always:** Tx, Ty, the class, μ at entry, μ at the deepest point, `wrapped`, and HGS at entry and at the
+  deepest point.
+- **Per sample, on request:** `[outputs] spherical_samples = true` writes the geometry and the sampled atmosphere of
+  every sample. Because of their size this is refused above `max_sample_output_gib` (default 1 GiB), which limits it
+  to small debugging fields of view.
+- **Datasets** keep their detector images, validity and masks.
+
+## 11. Code changes
+
+| File | Change |
+| --- | --- |
+| `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
+| `src/SphericalRays.jl` (new) | Streamed per-ray sampling, projections and solve; JVP; ordered VJP scatter; strip decomposition; memory model |
+| `src/Synthesis.jl` | Incident-intensity option for the formal solver (default unchanged), and its JVP/VJP |
+| `src/PopulationMesh.jl`, `src/MeshTangents.jl` | `mesh_atmosphere!` with every synthesis field, its tangents and cotangents; populations kept on the mesh |
+| `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
+| `src/MultiCameraRuntime.jl` | Configuration, per-view geometry, spherical view slots, strip redistribution, outputs, checkpoint signature |
+| `src/Camera.jl`, `src/CameraDatasets.jl` | Spherical datasets: PSF on the subpixel ray grid, subpixel average, validity and masks |
+| `src/IO.jl` | Box attributes; per-ray and optional per-sample outputs |
+| `Project.toml` | FITSIO.jl |
+| `tools/observer.py`, `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new) | Observer (SunPy), box planner, maps into the box |
+| `test/solar_geometry.jl`, `test/spherical_rays.jl`, `test/spherical_views.jl`, `test/mpi_spherical_worker.jl` (new) | Gates below |
+| `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
+
+## 12. Validation gates
+
+**What the tolerances mean.**
+- **Exact or round-off tolerances** (1e-12 relative, or bit-identical) apply only where no interpolation or
+  discretisation is involved: coordinate transformations, analytic geometry, operator adjointness, and determinism.
+- **Convergence tests** apply wherever interpolation or discretisation is involved. They check the observed order
+  under refinement, and an error bound at the production resolution.
+
+**Phase 1: geometry**
+- **SunPy fixture:** HGS → HCC → HPC and HPC → photosphere for observers with B0 = ±7.25°, observer longitudes ≠ 0,
+  D = 1 AU and 0.3 AU. Agreement to 1e-9″ and 1e-3 m.
+  - HPC → photosphere is checked to 1e-5 m against a 256-bit reference. SunPy's near root solves the quadratic in D,
+    which cancels for D ≫ R. It carries up to 2 cm of round-off itself (measured), so it is compared at 5 cm.
+- **`astropy.wcs` fixtures:**
+  - the TAN detector WCS (`PCi_j` and `CROTA2`) to 1e-9″;
+  - STG against `HGLN-STG / HGLT-STG` to 1e-9°. This covers centres at disc centre, near the limb, near the poles and
+    exactly at a pole (HGS form), rotations, points beyond the box, and the exact centre (x = y = 0).
+  - **Unequal dx and dy under rotation:** dx ≠ dy (ratios 1:2 and 3:1) at ϱ = 0°, 30°, 90° and −135°.
+    - The CD-matrix header agrees with `astropy.wcs` to 1e-9°.
+    - Cell edges stay orthogonal at the centre to round-off.
+    - A header in the CDELT + PC form, which shears these cells, is read as FITS defines it. When it disagrees with
+      the box, the agreement check reports the mismatch.
+- **Round-off identities:**
+  - round trips;
+  - orthonormal bases;
+  - **handedness:** x̂ × ŷ = r̂ for every rotation, near the limb, and at both poles; the HCC and HPC sign conventions
+    (west +Tx, north +Ty);
+  - **velocity sign:** a pure outward vz gives v_los = vz at disc centre (μ = 1), and v_los = μ vz elsewhere. A pure
+    westward vx at rotation 0 moves toward the observer on the east half of the disc and away from it on the west
+    half, with the Doppler sign the Cartesian code uses;
+  - x̂ west at rotation 0;
+  - |∂r̂/∂x| = 1/(R(1 + t²)), checked at the centre and away from it;
+  - μ(s) = s/|P|;
+  - chords √(r_t² − b²) − √(r_b² − b²) for `deep` rays and 2√(r_t² − b²) for `grazing` rays;
+  - the class boundaries at b = r_b, R and r_t;
+  - Δs > 0 for every pair of consecutive samples;
+  - a ray through a periodic copy has the same geometry as in a box twice as large. This is pure geometry, with no
+    interpolation.
+- **Planar limit, as a convergence test.** R = 10⁹ … 10¹⁴ m, with the observer at D = 2R (so D − R = R ≫ box), and the
+  box, mesh and the observer's angle above the box fixed. Sample positions and μ converge to the planar reference
+  geometry at first order, as C (L + ℓ)/R, where ℓ = H tan θ is the horizontal travel of the rays.
+  - The test fits the slope (expected 1.0 ± 0.1).
+  - It requires the coefficient C to have converged to 1% between the last two R, with C < 10 (measured: C ≈ 3.4 at
+    μ ≈ 0.35, with ℓ ≈ 39 Mm).
+  - It requires an error below 10⁻⁵ at R = 10¹⁴ m.
+
+**Phase 2: mesh atmosphere and sampling**
+- **Fields:** `mesh_atmosphere!` holds every synthesis field.
+- **Linear fields are reproduced exactly.** Fields linear in (x, y, z) on the mesh are reproduced to round-off by the
+  bilinear and linear interpolation (log-linear for positive fields that are exponential in z).
+- **Smooth fields converge at second order.** For smooth analytic fields, the error converges at second order as dx,
+  dy and the mesh spacing are halved: the fitted order is 2.0 ± 0.2.
+- **Ray sampling resolution:** `max_step_m` = h, h/2 and h/4, with h = min(dx, dy). The test uses a smooth field and
+  an en024048 crop, at μ = 1, 0.5 and 0.2.
+  - Observed order: 2.0 ± 0.3 on the smooth field.
+  - Reported on en024048: the maximum change of the sampled fields and of the emergent spectra between h and h/4.
+  - The default h is kept only if its spectral change is below 10⁻³ of the line depth. Otherwise the default is
+    lowered.
+- **Derivatives:** JVP/VJP dot products to 1e-12, covering every row of the chain-rule table (§6.1): linear fields,
+  log-interpolated fields, stored logs, and v_los. Finite differences from the controls to the ray samples, away from
+  interpolation knots.
+- **Resources:** no allocations after the first call.
+
+**Phase 3: formal solution on rays**
+- **A linear source function, with the incident intensity included.** Take constant χ and S = a + bτ along a ray of
+  total optical depth T = χL, where L is the analytic chord.
+  - `deep` (incident I = S(T)): I(0) = a + b(1 − e^(−T)).
+  - `grazing` (incident 0): I(0) = a(1 − e^(−T)) + b(1 − (1 + T)e^(−T)).
+  - The linear short characteristic is exact for linear S, so both hold to 1e-12. Because the chord L enters through
+    T, this checks the path lengths too.
+- **Convergence:** for an exponential atmosphere, the emergent intensity converges at second order as the mesh is
+  refined, and as `max_step_m` goes through h, h/2 and h/4 for slanted rays.
+- **Zero-length steps:** the solver's weights at Δτ = 0 are (1, 0, 0), with zero derivative contributions. This is a
+  unit test.
+- **Incident intensity:** the option leaves today's default bit-identical, and its JVP/VJP dot products and finite
+  differences pass.
+
+**Phase 4: runtime**
+- **Configuration and FITS:** header and TOML agreement and disagreement, mixed per-view geometries, and an adaptive
+  mesh refused.
+- **PSF and masks:**
+  - The truncated kernel sums to 1 on the subpixel grid. It is the same kernel as the Cartesian camera path for the
+    same configuration.
+  - A ray masked inside a PSF support masks exactly the pixels whose truncated support contains it.
+  - Masked pixels are NaN in outputs and have zero weight in the objective. Valid pixels next to them are not
+    renormalised.
+- **Decomposition:**
+  - Tiles are chosen at disc centre, and no direction is derived from a vanishing horizontal n̂.
+  - Strips are chosen at μ = 0.3.
+  - Both estimates are logged.
+- **Reproducibility:** bit-identical for 1/2/3 ranks and 1/8 threads, with both tiles and strips.
+- **Memory:**
+  - The logged model, owned and halo parts, is within 10% of the measured peak on a CRISP-sized test field.
+  - Measured at 2, 4 and 8 ranks, the halo floor appears as predicted.
+- **Default unchanged:** the Cartesian default is bit-identical to main (crop21).
+- **The full regression passes.**
+
+**Phase 5: planner and initialisation**
+- The planned box contains every sample and the PSF support, and the resolution rule holds for dx and dy separately.
+- A disc-centre plan reproduces today's box.
+- The reported dimensions, memory and parameter counts match those of the run that uses the plan.
+- **Coverage map:**
+  - Columns touched by no valid sample are excluded from the controls.
+  - The weakly constrained fraction is reported, with the warning when the horizontal regularisation is zero.
+- A map carried into the box and re-imaged with a uniform atmosphere gives back its footprint, at μ = 1 and 0.3, as a
+  convergence test in the pixel scale.
+
+**Phase 6: comparing the geometries (the user's check)**
+- **The comparison is against the planar reference geometry.** Both run on the same mesh, with the same sampler and
+  solver, so only the curvature differs.
+- **What controls the difference.** Shrinking the field of view does not remove curvature along an inclined ray. A
+  ray crosses the mesh of thickness H over a horizontal distance ℓ ≈ H tan θ, whatever the box size L. Over that
+  distance r̂ turns by about ℓ/R, so μ changes along the ray, and the shells depart from planes by about ℓ²/(2R).
+  - At μ = 0.5 with H = 15 Mm, ℓ ≈ 26 Mm, so μ changes by about 0.03 along the ray, even in a 1 Mm box.
+  - The difference is therefore governed by ε = max(L, ℓ, H)/R, not by L/R. It vanishes only when all three are small.
+    Near disc centre ℓ → 0, which is why a small box agrees there (R8.1).
+- **Small boxes at disc centre:** 1–4 Mm boxes, with the real R and D. The difference converges as the box shrinks.
+  The test fits the order and requires an error below 10⁻⁵ at 1 Mm.
+- **Inclined views, by the ray length:** at μ = 0.5 and 0.2, the difference against box size L levels off at a floor
+  set by ℓ. The floor is measured with mesh tops of 2, 4, 8 and 15 Mm on an exponential atmosphere, so that ℓ scales
+  with H. The test checks that the floor converges as O(ℓ/R) as H decreases (fitted order 1.0 ± 0.15), and that it
+  does not depend on L once L is below ℓ.
+- **The full planar limit:** the Phase 1 test with R → ∞ at fixed L, H and viewing angle sends all three ratios to
+  zero together, and the spectra must converge to the planar reference at first order.
+- **Growth of the difference:** a table of the difference against box size (1–24 Mm), mesh thickness (2–15 Mm) and
+  μ (1 down to 0.1).
+- **The normal view separately:** the difference from the normal view is a discretisation difference (native log τ
+  against mesh). It is reported separately, and its convergence under mesh refinement is shown.
+
+**Phase 7: inversion**
+- Full-residual JVP/VJP dot products and finite differences with spherical datasets.
+- Matrix-free LM on a synthetic recovery whose truth comes from a spherical synthesis and whose start is planned from
+  the synthetic observations.
+- Recovery is reported separately for well-covered and for weakly constrained (margin) columns, with the horizontal
+  regularisation on and off.
+- A mixed spherical and Cartesian run.
+- Rank independence within 1e-10.
+- The full regression passes.
+
+**Phase 8: demonstration and documentation**
+- en024048 Hα at μ = 1, 0.3, 0.2 and 0.1, including grazing rays near the limb, in both geometries, with a report.
+- A README section and an example configuration.
+
+## 13. Later
+
+- **The log τ500 integration window.** Integrate each ray only where −8 ≤ log τ500 (accumulated along the ray from the
+  observer) ≤ +1, for every μ; at μ = 1 that is the column's own log τ500 range. It is deferred for two reasons:
+  - Continuum optical depth does not guarantee that line opacity outside the window is negligible. A line-aware
+    criterion, or a fixed per-run window with a margin, are alternatives to evaluate.
+  - Window ends that move with the state need extra derivative terms.
+
+  It will come with its own gates: windowed and full-mesh spectra agree, and the derivatives stay continuous.
+- **Off-limb rays and prominences:** long chords, the boundary I = 0 behind, the tangent point, and the periodic box
+  seen many times along one chord.
+- **Other:** Float32 storage of the read-only strip copies, WCS distortion keywords, and polarisation.
