@@ -537,12 +537,14 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   - `grazing` (incident 0): I(0) = a(1 − e^(−T)) + b(1 − (1 + T)e^(−T)).
   - The linear short characteristic is exact for linear S, so both hold to 1e-12. Because the chord L enters through
     T, this checks the path lengths too.
-  - Exactness needs every step to have Δτ > 0.01. Below that the solver uses a series that drops Δτ³/6 from e^(−Δτ)
-    per step, a relative error up to τΔτ²/6 (second order; 2.3 × 10⁻⁶ measured on a subdivided grazing chord). The
-    gate therefore samples the shell crossings only (every Δτ > 0.01). The same series is used by the Cartesian
-    columns; it is left unchanged so that the default stays bit-identical.
+  - Both hold on the shell crossings (every Δτ > 0.01, the closed-form weights) and on finely subdivided chords
+    (every Δτ < 0.01, the series weights). The solver's weights and their derivatives match 256-bit closed forms to
+    10⁻¹³ at every Δτ from 10⁻⁸ to 40. Before this was gated, the series for Δτ < 0.01 stopped at Δτ² and was off by
+    up to 7.5 × 10⁻⁵ in the derivative weights; it now carries terms to Δτ⁸, and the closed forms use `expm1`. This
+    changes Cartesian emergent intensities by 1–2 × 10⁻⁸ relative (measured on 0.1 and 0.02 dex log τ grids and a
+    20 km height mesh), because the thin steps lie high in the atmosphere.
 - **The ray pipeline on a uniform atmosphere:** deep rays give I = S, grazing rays S(1 − e^(−κρL)) over the whole chord
-  (10⁻¹² on the crossings, 5 × 10⁻⁶ subdivided, as above), vz = μ(s)v₀, masked rays NaN.
+  (10⁻¹², on the crossings and subdivided), vz = μ(s)v₀, masked rays NaN.
 - **Convergence:** for an exponential atmosphere (μ ≈ 0.5), the emergent intensity converges as box, mesh and step are
   refined together: order 2 without horizontal structure (1.97, 1.99 measured). With it, the bilinear kinks at cell
   faces make one ray's error non-monotone (2.27, 1.57), so the mean order per ray is gated (1.8–2.2), with 1.4 for

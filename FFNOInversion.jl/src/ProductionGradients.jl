@@ -244,14 +244,12 @@ end
         w1=zero(dt); w2=inv(dt); w3=one(dt)-w2
         return w1,w2,w3,zero(dt),-inv(dt^2),inv(dt^2)
     elseif dt>0.01
-        w1=exp(-dt); u0=(one(dt)-w1)/dt; w2=u0-w1; w3=one(dt)-u0
-        dw1=-w1; du0=((dt+one(dt))*w1-one(dt))/dt^2
+        w1=exp(-dt); e=-expm1(-dt); u0=e/dt; w2=u0-w1; w3=one(dt)-u0
+        dw1=-w1; du0=(dt*w1-e)/dt^2
         return w1,w2,w3,dw1,du0-dw1,-du0
     end
-    w1=one(dt)-dt+dt^2/2
-    w2=(one(dt)/2-dt/3)*dt
-    w3=(one(dt)/2-dt/6)*dt
-    w1,w2,w3,-one(dt)+dt,one(dt)/2-2dt/3,one(dt)/2-dt/3
+    w1=evalpoly(dt,_W1_SERIES)
+    w1,evalpoly(dt,_W2_SERIES),evalpoly(dt,_W3_SERIES),-w1,evalpoly(dt,_DW2_SERIES),evalpoly(dt,_DW3_SERIES)
 end
 
 _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar;incident=nothing)=

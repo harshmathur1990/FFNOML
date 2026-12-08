@@ -75,8 +75,8 @@ end
 
 @testset "spherical synthesis: linear source function on real chords ($class)" for (class, b) in
         ((:deep, 0.6_R), (:grazing, _R - 0.75e6))
-    # constant χ, S = a + bτ (τ from the observer) along a chord of the mesh shells; samples are the shell crossings, so
-    # every step has Δτ > 0.01 and the short characteristic is exact
+    # constant χ, S = a + bτ (τ from the observer) along a chord of the mesh shells, where the short characteristic is
+    # exact: on the shell crossings (every Δτ > 0.01, the closed-form weights) and subdivided (Δτ < 0.01, the series)
     z = collect(range(-1e6, 14e6; length=31)); radii = SG.shell_radii(z); r = _ray_at(b)
     @test SG.ray_class(r.b, radii[1], _R, radii[end]) === class
     w = SG.ray_samples!(SG.RaySamples(), r, radii; max_step_m=1e12); s = w.s; n = length(s)
@@ -84,14 +84,16 @@ end
     L = class === :deep ? half(radii[end]) - half(radii[1]) : 2half(radii[end])
     @test isapprox(s[1] - s[end], L; rtol=1e-13)
     incident = SG._ray_incident(class)
-    for T in (3.0, 8.0, 25.0)
+    fine = SG.ray_samples!(SG.RaySamples(), r, radii; max_step_m=class === :deep ? 1e3 : 2e4).s
+    for T in (3.0, 8.0, 25.0), path in (s, fine)
         χ0 = T / L; a0, b0 = 5000.0, 700.0
-        @test minimum(χ0 .* (s[1:end-1] .- s[2:end])) > 0.01
-        χ = fill(χ0, n, 1); η = χ .* (a0 .+ b0 .* χ0 .* (s[1] .- s))
-        I = SG.formal_solve!(zeros(1), SG.ScalarFormalSolver(), χ, η, s; incident)[1]
+        path === s && @test minimum(χ0 .* (s[1:end-1] .- s[2:end])) > 0.01
+        χ = fill(χ0, length(path), 1); η = χ .* (a0 .+ b0 .* χ0 .* (path[1] .- path))
+        I = SG.formal_solve!(zeros(1), SG.ScalarFormalSolver(), χ, η, path; incident)[1]
         exact = class === :deep ? a0 + b0 * (1 - exp(-T)) : a0 * (1 - exp(-T)) + b0 * (1 - (1 + T) * exp(-T))
         @test isapprox(I, exact; rtol=1e-12)
     end
+    @test maximum(25 / L .* (fine[1:end-1] .- fine[2:end])) < 0.01
 end
 
 @testset "spherical synthesis: the ray pipeline on a uniform atmosphere" begin
@@ -105,13 +107,11 @@ end
         r = _ray_at(b)
         L = class === :deep ? sqrt(radii[end]^2 - r.b^2) - sqrt(radii[1]^2 - r.b^2) : 2sqrt(radii[end]^2 - r.b^2)
         exact = class === :deep ? 6000.0 : 6000.0 * (1 - exp(-κ * 1e-6 * L))
-        # on the shell crossings alone every Δτ exceeds 0.01, where the solver's weights are exact
+        # on the shell crossings alone (every Δτ > 0.01) and subdivided to the cell size (Δτ ≈ 0.008, the series weights)
         @test all(isapprox.(SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=1e12, workspace=w), exact;
             rtol=1e-12))
-        # subdivided to the cell size, Δτ ≈ 0.008: the solver's series for Δτ < 0.01 drops Δτ³/6 from e^(−Δτ) per step,
-        # a relative error up to τ Δτ²/6 (2.3e-6 measured here; exact for constant S on deep rays)
         out = SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=box.dx_m, workspace=w)
-        @test all(isapprox.(out, exact; rtol=class === :deep ? 1e-12 : 5e-6))
+        @test all(isapprox.(out, exact; rtol=1e-12))
         a, p = SG.ray_atmosphere(m, w)
         @test p === nothing && all(a.temperature .≈ 6000.0) && vec(a.z) == w.samples.s
         @test maximum(abs.(vec(a.vz) .- 2e3 .* SG.ray_mu.(Ref(r), w.samples.s))) < 1e-9

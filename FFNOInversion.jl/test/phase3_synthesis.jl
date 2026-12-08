@@ -135,6 +135,31 @@ end
     @test solve(reshape(chi,:,1),reshape(eta,:,1),z)[1]==old_solve(chi,eta,z)
 end
 
+@testset "Formal-solver weights and their derivatives at every step optical depth" begin
+    # against 256-bit closed forms: w1 = e^(-x), w2 = u0 - w1, w3 = 1 - u0 with u0 = (1 - e^(-x))/x, and d/dx of each.
+    # Below Δτ = 0.01 a series replaces the closed forms, whose cancellation would otherwise cost up to 1e-4 there.
+    function exact(x)
+        x=big(x); w1=exp(-x); u0=-expm1(-x)/x; du0=(x*w1+expm1(-x))/x^2
+        (w1,u0-w1,1-u0,-w1,du0+w1,-du0)
+    end
+    setprecision(BigFloat,256) do
+        worst=zeros(6)
+        for x in exp10.(range(-8,log10(40);length=2001))
+            e=exact(x); w=FFNOInversion._formal_weights_derivative(x)
+            @test w[1:3]==FFNOInversion._formal_weights(x)
+            for j in 1:6
+                # dw2 changes sign near x = 1.79; there the error is measured against the weight's scale
+                worst[j]=max(worst[j],Float64(abs(w[j]-e[j])/max(abs(e[j]),j==5 ? 1e-2 : 0)))
+            end
+        end
+        @test maximum(worst)<1e-13
+        # the switch at 0.01: both sides agree to round-off
+        a=FFNOInversion._formal_weights_derivative(prevfloat(0.01));b=FFNOInversion._formal_weights_derivative(nextfloat(0.01))
+        @test maximum(abs.(a.-b)./abs.(b))<1e-13
+    end
+    @test FFNOInversion._formal_weights(0.0)==(1.0,0.0,0.0)
+end
+
 @testset "Log-tau formal integration (native log10 tau500 grid with chi500)" begin
     T=Float64; nx,ny=2,1
     column(v,nz)=repeat(reshape(T.(v),nz,1,1),1,nx,ny)

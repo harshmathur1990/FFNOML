@@ -215,13 +215,23 @@ end
 """Value at sub-point `q` of `m` between `a` (q = 0) and `b` (q = m), log-linear in between."""
 @inline _substep_value(a,b,q,m)=q==0 ? a : q==m ? b : (t=oftype(a,q/m); exp((1-t)*log(a)+t*log(b)))
 
+# Taylor coefficients (x⁰ … x⁸) of the short-characteristic weights for Δτ ≤ 0.01, where the closed forms lose
+# precision to cancellation (their derivatives as ε/Δτ²): w1 = e^(−x), w2 = u0 − w1 and w3 = 1 − u0 with
+# u0 = (1 − e^(−x))/x, and the derivatives of w2 and w3. Truncation is below 10⁻¹⁶ relative there, and the closed forms
+# above 0.01 agree with them to round-off at the switch.
+const _W1_SERIES=ntuple(k->Float64((-1)^(k-1)//factorial(k-1)),9)
+const _W2_SERIES=ntuple(k->Float64((-1)^k*(k-1)//factorial(k)),9)
+const _W3_SERIES=ntuple(k->k==1 ? 0.0 : Float64((-1)^k//factorial(k)),9)
+const _DW2_SERIES=ntuple(k->Float64((-1)^(k+1)*k^2//factorial(k+1)),9)
+const _DW3_SERIES=ntuple(k->Float64((-1)^(k+1)*k//factorial(k+1)),9)
+
 @inline function _formal_weights(dt)
     if dt>40
         w1=zero(dt); w2=one(dt)/dt; w3=one(dt)-w2
     elseif dt>0.01
-        w1=exp(-dt); u0=(one(dt)-w1)/dt; w2=u0-w1; w3=one(dt)-u0
+        w1=exp(-dt); u0=-expm1(-dt)/dt; w2=u0-w1; w3=one(dt)-u0
     else
-        w1=one(dt)-dt+dt^2/2; w2=(one(dt)/2-dt/3)*dt; w3=(one(dt)/2-dt/6)*dt
+        w1=evalpoly(dt,_W1_SERIES); w2=evalpoly(dt,_W2_SERIES); w3=evalpoly(dt,_W3_SERIES)
     end
     w1,w2,w3
 end
