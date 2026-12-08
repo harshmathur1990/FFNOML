@@ -106,7 +106,10 @@ struct CameraDatasetWork
     image::Array{Float64,4}       # the dataset's detector image
     norm::Matrix{Float64}         # PSF edge normalisation on the sky grid
 end
-struct CameraDataset
+"""A dataset of the camera operator: a Cartesian camera (`CameraDataset`) or a spherical view's detector
+(`SphericalCameraDataset`, SphericalRuntime.jl)."""
+abstract type AbstractCameraDataset end
+struct CameraDataset <: AbstractCameraDataset
     name::String
     view_index::Int
     wavelength_indices::Vector{Int}
@@ -161,6 +164,12 @@ end
 _dataset_forward(d,input)=copy(_dataset_forward!(d,input))
 _dataset_adjoint(d,seed,input_shape)=_dataset_adjoint!(zeros(eltype(seed),input_shape),d,seed)
 
+"""The pixels of a dataset that enter the objective: every pixel whose PSF support lies inside the camera's coverage."""
+_dataset_valid(d::CameraDataset)=_detector_coverage(d).>=1-1e-8
+"""Bytes of a dataset's buffers (logged)."""
+_dataset_bytes(d::CameraDataset)=sum(sizeof(getfield(d.work,f)) for f in fieldnames(CameraDatasetWork))+sizeof(d.camera.weights.nzval)+
+    sizeof(d.camera.weights.rowval)
+
 """Camera residuals packed into a padded cube on the MPI atmosphere tiling.
 
 Padding has zero observation weights. It is an internal transport layout, never
@@ -183,7 +192,7 @@ mutable struct CameraObservationWork
     scratch::Vector{Float64}
 end
 struct CameraObservation <: AbstractObservationModel
-    datasets::Vector{CameraDataset}
+    datasets::Vector{AbstractCameraDataset}
     ranges::Vector{UnitRange{Int}}
     packed_shape::NTuple{4,Int}
     input_shape::NTuple{4,Int}
@@ -213,20 +222,45 @@ end
 _camera_forward(model::CameraObservation,input)=_camera_forward!(zeros(eltype(input),model.packed_shape),model,input)
 _camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype(seed),model.input_shape),model,seed)
 
+"""`[spherical]` and `[spherical.box]`: the solar radius, ray step (nothing: min(dx, dy)), the memory ceiling per rank,
+the work-unit size, and the box centre (HGS [deg], or HPC [arcsec] seen from the view `center_view`) and rotation."""
+struct SphericalConfig
+    rsun_m::Float64
+    max_step_m::Union{Nothing,Float64}
+    max_ray_memory_gib::Float64
+    work_unit_cells::Int
+    center_frame::Symbol
+    center::NTuple{2,Float64}
+    center_view::Union{Nothing,String}
+    rotation_deg::Float64
+end
+
+"""A spherical view's observer from the TOML (`observer_hgs`: lon_deg, lat_deg, distance_au or distance_m), or nothing
+when its datasets' FITS headers give it."""
+struct SphericalViewConfig
+    observer::Union{Nothing,NTuple{3,Float64}}       # lon [deg], lat [deg], distance [m]
+end
+
 """The views of a run: `views[1]` is the normal view (μ = 1, the vertical columns themselves, always computed), then the
-`[[views]]` (μ < 1, sampled along rays); the `[[datasets]]` fitted to them; `normal_output`: the normal view's spectra
-and atmosphere are written (always when the calculation uses it, else when `[outputs] normal_view = true`)."""
+Cartesian `[[views]]` (μ < 1, sampled along rays through the columns), then the spherical ones (`spherical_views`, rays
+from an observer, docs/spherical-geometry; `spherical` is `[spherical]`); the `[[datasets]]` fitted to them;
+`normal_output`: the normal view's spectra and atmosphere are written (always when the calculation uses it, else when
+`[outputs] normal_view = true`)."""
 struct MultiCameraConfig
     line_names::Vector{String}
-    view_names::Vector{String}
-    views::Vector{ViewGeometry}
+    view_names::Vector{String}          # the normal view, the Cartesian [[views]], then the spherical ones
+    views::Vector{ViewGeometry}         # the normal and Cartesian views (view_names[1:length(views)])
     datasets::Vector{Dict{String,Any}}
     ray_z_m::Union{Nothing,Vector{Float64}}
     base_directory::String
     normal_output::Bool
+    spherical_views::Vector{SphericalViewConfig}   # view_names[length(views)+1:end]
+    spherical::Union{Nothing,SphericalConfig}
 end
 const NORMAL_VIEW="normal"
 """True when the run computes views along rays (μ < 1) besides the normal view."""
 has_inclined_views(mc)=mc!==nothing && length(mc.views)>1
+"""True when the run has spherical views (docs/spherical-geometry)."""
+has_spherical_views(mc)=mc!==nothing && !isempty(mc.spherical_views)
 """True when the run fits camera datasets."""
 has_datasets(mc)=mc!==nothing && !isempty(mc.datasets)

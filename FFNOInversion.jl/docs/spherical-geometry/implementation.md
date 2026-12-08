@@ -5,7 +5,8 @@ and the figures in [figures/](figures/).
 - A phase is complete only when its gates pass.
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
-Status: Phases 1–3 implemented (8 Dec 2026); the design was revised after two reviews.
+Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs) implemented (8 Dec 2026); the design was
+revised after two reviews.
 
 **Approved, and unchanged by this revision:**
 - the fixed population mesh;
@@ -306,11 +307,12 @@ rank therefore approaches a floor, and the redistribution volume grows with the 
 **Fixed, deterministic order.** The decomposition is fixed by the geometry and does not depend on the number of
 ranks or threads.
 - Ranks own contiguous groups of work units.
-- Inside a rank, threads process work units in colours, so that no two threads write the same mesh columns. Strips
-  use two colours (even, then odd). Tiles use four colours, as a 2 × 2 pattern. Work units are at least twice the halo
-  wide.
-- Within a work unit, rays go in a fixed index order.
-- Halo cotangents are summed into their owners in work-unit index order.
+- Each work unit holds its own copy of the mesh columns its rays read and, for the pullback, its own cotangent; one
+  task runs a unit's rays in index order. The root folds the units' cotangents into the mesh cotangent in unit order.
+  (Threads writing in colours into one shared buffer per rank would group each cell's sum differently for different
+  rank counts, so it would not be bit-identical across ranks.) Work units are at least twice the rays' reach wide.
+- The choice between tiles and strips uses the bytes of all units together, which do not depend on the number of
+  ranks; the peak per rank for the requested ranks is logged and checked against `max_ray_memory_gib`.
 - Every floating-point sum therefore has the same order for any number of ranks and threads. Gate: spherical-view
   spectra, JVP and VJP are bit-identical for 1, 2 and 3 ranks and for 1 and 8 threads. The whole inversion stays
   within the existing 1e-10 tolerance across rank counts.
@@ -330,6 +332,9 @@ ranks or threads.
   at the detector's own edges, as today.
 - **Masked rays are not renormalised away.** Dividing by the valid weight would bias pixels next to the limb toward
   their valid neighbours.
+- **The PSF is given in angle** (`fwhm_arcsec`, `fwhm_x_arcsec`, `fwhm_y_arcsec`; Airy from `aperture_m` and
+  `wavelength_m`; or a kernel file). Angles are converted to metres at the observer distance D and passed to
+  `camera_psf`, so for the same configuration the kernel is the Cartesian path's own, bit for bit.
 
 **Mask semantics.**
 - **Invalid rays:** the classes `miss` and `off_limb`, and rays that wrapped unless `include_periodic_fill = true`.
@@ -353,20 +358,35 @@ geometry = "spherical"                 # default for listed views; "cartesian" (
 rsun_m = 6.957e8
 max_step_m = 48000.0                   # default min(dx, dy)
 max_ray_memory_gib = 64.0
+work_unit_cells = 32                   # tile side / strip width of a work unit, in cells (§7)
 
-[spherical.box]                        # also written to / checked against the atmosphere file
-center_hgs_deg = [12.0, -20.0]         # or center_hpc_arcsec = [Tx, Ty] (needs the observer; not at a pole)
+[spherical.box]                        # checked against the atmosphere file from Phase 5
+center_hgs_deg = [12.0, -20.0]         # or center_hpc_arcsec = [Tx, Ty] with center_view (not at a pole)
 rotation_deg = 0.0                     # box +x from local west toward local north
 
 [[views]]
 name = "sst"
-observer_hgs = {lon_deg = 0.0, lat_deg = -1.2, distance_au = 0.9853}   # optional when the FITS header has it
+geometry = "spherical"
+observer_hgs = {lon_deg = 0.0, lat_deg = -1.2, distance_au = 0.9853}   # or distance_m; optional when the FITS header has it
 
 [[datasets]]
 name = "sst_halpha"
 view = "sst"
-spatial = {wcs_fits = "inputs/sst_halpha_wcs.fits", integration_subpixels = 2, psf = "airy"}
+include_periodic_fill = false          # default: rays that wrap through the periodic box are masked
+spatial = {wcs_fits = "inputs/sst_halpha_wcs.fits", integration_subpixels = 2, psf = "airy",
+           aperture_m = 0.97, wavelength_m = 6.563e-7}
 ```
+
+**Keys.** Unknown keys are refused in `[spherical]`, `[spherical.box]`, spherical `[[views]]` (`name`, `geometry`,
+`observer_hgs`: μ and azimuth follow from the observer and the box) and in a spherical dataset's `spatial`:
+- the pointing: `wcs_fits` with `wcs_hdu` (default 1), or a `wcs` table of FITS keys (it fills keys the header lacks);
+- the detector shape: `nx`, `ny`, the FITS image (`NAXIS1`, `NAXIS2`) or the observation; every source given must
+  agree;
+- `integration_subpixels`, and the PSF in angle (§8): `psf`, `fwhm_arcsec`, `fwhm_x_arcsec`, `fwhm_y_arcsec`,
+  `psf_angle_deg`, `aperture_m`, `wavelength_m`, `airy_radius_lambdad`, `psf_file`, `storage_order`.
+
+**Inversions are refused** with spherical datasets until Phase 7: the forward run, its outputs and the derivative
+operators (tested on their own) are in place, but the objective's JVP and VJP do not yet route through them.
 
 **Mixed runs.** Geometry is set per view. The top-level `geometry` is the default, and `[[views]] geometry =
 "spherical" | "inclined"` overrides it.
@@ -387,7 +407,10 @@ where both give a value. The tolerances are:
 - `CDELT` and D: 1e-9 relative;
 - angles: 1e-6°.
 
-A header with only Carrington observer keys is refused, with a pointer to `tools/observer.py`.
+A header with only Carrington observer keys is refused, with a pointer to `tools/observer.py`. That tool (SunPy) writes
+`HGLN_OBS`, `HGLT_OBS` and `DSUN_OBS` at `DATE-OBS`, from the header's Carrington observer or from a given place (the
+Earth's centre, SST, or longitude, latitude and height); it prints them, or writes them with `--write`. Its Carrington
+to HGS round trip agrees to 6e-14°.
 
 ## 10. Box planning, initial atmospheres and outputs
 
@@ -437,23 +460,30 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   every sample. Because of their size this is refused above `max_sample_output_gib` (default 1 GiB), which limits it
   to small debugging fields of view.
 - **Datasets** keep their detector images, validity and masks.
+- **Implemented in Phase 4:** the per-ray outputs and the datasets (intensity with masked pixels NaN, Tx and Ty of the
+  pixel centres, validity, mask). The per-sample outputs and the box in the atmosphere file come with Phase 5.
 
 ## 11. Code changes
 
 | File | Change |
 | --- | --- |
 | `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
-| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); the ordered scatter, the decomposition and the memory model (Phase 4) |
+| `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); re-indexing to a work unit's columns (Phase 4) |
+| `src/SphericalViews.jl` (new) | Detectors and subpixel rays, the ray table, work units (tiles or strips), the memory model, the engine with its streamed forward, JVP and VJP, detector images with PSF and masks (Phase 4) |
+| `src/SphericalRuntime.jl` (new) | `[spherical]` configuration, FITS pointing and its agreement with the TOML, the PSF in angle, the mesh atmosphere of each state, the spherical synthesizer and datasets, outputs (Phase 4) |
+| `src/ForwardTangents.jl` | The per-column mixed JVP factored out, with the incident intensity, so a ray reuses it |
 | `src/SphericalSynthesis.jl` (new) | A ray as an equivalent one-column vertical atmosphere (z = path s, vz = n̂·v), contributors re-bound to the ray's populations, the solve with the class's incident intensity; masked rays NaN (Phase 3) |
 | `src/Synthesis.jl`, `src/ProductionGradients.jl` | Incident-intensity option of `formal_solve!` and its VJP (`incident = nothing`, the default, is today's I = S); the Dual JVP takes it unchanged |
 | `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
-| `src/MultiCameraRuntime.jl` | Configuration, per-view geometry, spherical view slots, strip redistribution, outputs, checkpoint signature |
-| `src/Camera.jl`, `src/CameraDatasets.jl` | Spherical datasets: PSF on the subpixel ray grid, subpixel average, validity and masks |
-| `src/IO.jl` | Box attributes; per-ray and optional per-sample outputs |
-| `Project.toml` | FITSIO.jl |
-| `tools/observer.py`, `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new) | Observer (SunPy), box planner, maps into the box |
-| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/mpi_spherical_worker.jl` (new) | Gates below |
+| `src/MultiCameraRuntime.jl` | Top-level and per-view geometry, spherical views and datasets, their planes in the intrinsic cube, the inversion refusal (until Phase 7), outputs, checkpoint signature |
+| `src/CameraDatasets.jl` | `AbstractCameraDataset`, so an observation holds both kinds; `SphericalConfig`, `SphericalViewConfig` |
+| `src/IO.jl` | Spherical views default to the fixed population mesh and refuse an adaptive one; box attributes and per-sample outputs (Phase 5) |
+| `Project.toml` | FITSIO.jl (headers only) |
+| `tools/observer.py` (new) | Observer keys from Carrington or a place (SunPy) |
+| `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new, Phase 5) | Box planner, maps into the box |
+| `scripts/spherical_memory_check.jl` (new) | The memory gate: the model against measured buffers on a CRISP-sized field |
+| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
 
 ## 12. Validation gates
@@ -574,6 +604,23 @@ for each column and height, the number of valid-pixel ray samples that touch it.
   - Measured at 2, 4 and 8 ranks, the halo floor appears as predicted.
 - **Default unchanged:** the Cartesian default is bit-identical to main (crop21).
 - **The full regression passes.**
+
+Results (8 Dec 2026):
+- **Configuration, PSF and masks:** every check passes. The PSF kernels equal the Cartesian ones bit for bit; a masked
+  ray masks exactly the pixels whose support holds it; valid pixels are not renormalised.
+- **The engine:** its forward equals the plain ray synthesis bit for bit, and the view-level JVP/VJP dot product holds
+  to 1e-11. A TOML forward run with normal, inclined and spherical views gives the spherical image of an independent
+  ray-by-ray computation, bit for bit.
+- **Decomposition:** tiles at disc centre, strips at μ = 0.3. The choice uses the total memory of the units, so it does
+  not depend on the rank count.
+- **Reproducibility:** spectra, JVP and VJP bit-identical for 1, 2 and 3 ranks and 1, 2 and 8 threads, with tiles and
+  with strips.
+- **Memory** (1000² detector, about 1 M rays, strips, 32 units): measured buffers over the model 1.0006–1.0019 at 2, 4
+  and 8 ranks; 2.76, 1.42 and 0.73 GiB per rank, approaching the floor of the largest unit (0.18 GiB). Root holds
+  7 GiB more. At 8 ranks: setup 34 s, forward 8 s, VJP 18 s.
+- **Allocation:** about 64–96 B per ray, from dispatch over the contributors, independent of the ray length.
+- **Default unchanged:** crop21 (two L-BFGS iterations with the zaug models) against 57fee20 is bit-identical: every
+  dataset of `synthesis.h5` (6) and `inverted_atmosphere.h5` (16), and their attributes.
 
 **Phase 5: planner and initialisation**
 - The planned box contains every sample and the PSF support, and the resolution rule holds for dx and dy separately.

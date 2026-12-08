@@ -4,18 +4,22 @@ The formal solution of spherical views along rays (docs/spherical-geometry/imple
 A ray, sampled on the mesh atmosphere (`SphericalRays.jl`), becomes an equivalent one-column vertical atmosphere: index
 1 is the sample nearest the observer, the height axis is the path coordinate s (descending, so top first, as the
 columns are) and vz is the line-of-sight velocity n̂·v. The existing opacity models and `formal_solve!` then run on it
-unchanged. Deep rays enter with I = S at the bottom-shell crossing, as columns do; grazing rays cross the whole
-atmosphere and enter with I = 0 at the far exit. Masked rays (miss, off-limb) give NaN.
+unchanged, and so do their tangents and pullbacks (`_mixed_synthesis_column_jvp!`, `_mixed_synthesis_column_vjp!`).
+Deep rays enter with I = S at the bottom-shell crossing, as columns do; grazing rays cross the whole atmosphere and
+enter with I = 0 at the far exit. Masked rays (miss, off-limb) give NaN.
+
+Every buffer of one ray lives in a `RayColumnWorkspace`, one per task and reused across rays (§7).
 """
 
 """
     ray_atmosphere(mesh, w) -> (atmosphere, populations)
 
-The ray of workspace `w` (after `ray_geometry!`) as a one-column vertical `Atmosphere3D`, and its populations
-(n, 1, 1, levels), or `nothing`. Positive fields are interpolated in their log, velocities linearly (§6.1); vx = vy = 0
-and vz = n̂·v, positive toward the observer.
+The ray of workspace `w` (after `ray_geometry!`) as a new one-column vertical `Atmosphere3D`, and its populations
+(n, 1, 1, levels), a Dict of them, or `nothing`. Positive fields are interpolated in their log, velocities linearly
+(§6.1); vx = vy = 0 and vz = n̂·v, positive toward the observer. For inspection; the synthesis uses
+`RayColumnWorkspace`, which allocates nothing per ray.
 """
-function ray_atmosphere(m::SphericalMeshAtmosphere, w::RayWorkspace)
+function ray_atmosphere(m, w::RayWorkspace)
     n = length(w); n >= 2 || throw(ArgumentError("a ray needs at least two samples"))
     column() = zeros(n, 1, 1)
     logfield(f) = f === nothing ? nothing : (out = column(); sample_log!(vec(out), f, w); out)
@@ -26,29 +30,257 @@ function ray_atmosphere(m::SphericalMeshAtmosphere, w::RayWorkspace)
     a = Atmosphere3D(grid, logfield(m.log_temperature), column(), column(), vlos, vturb; pgas=logfield(m.log_pgas),
         rho=logfield(m.log_rho), ne=logfield(m.log_ne), z=reshape(s, n, 1, 1), h_neutral=logfield(m.log_h_neutral),
         h_proton=logfield(m.log_h_proton))
-    m.populations === nothing && return a, nothing
-    p = zeros(n, 1, 1, size(m.populations, 4))
-    for l in axes(p, 4); sample_log!(@view(p[:, 1, 1, l]), m.log_populations, w, l); end
-    a, p
+    sample(logp) = (p = zeros(n, 1, 1, size(logp, 4));
+        for l in axes(p, 4); sample_log!(@view(p[:, 1, 1, l]), logp, w, l); end; p)
+    a, _map_populations(sample, m.log_populations)
 end
 
 """Incident intensity of a ray class: the source function at the bottom shell (deep), or 0 (grazing)."""
 _ray_incident(class::Symbol) = class === :grazing ? 0.0 : nothing
 
-"""Opacity, emissivity and formal solution of one ray atmosphere at `wavelength`. `old` is the population reference
-the synthesizer's contributors were built with; it is re-bound to the ray's `p`."""
-function _synthesize_ray_column!(out, model::MixedIntensitySynthesizer, a, p, wavelength, incident, old)
-    model = old === nothing ? model : _rebind_synthesizer(model, old, p)
-    n = nlevels(a.grid); nλ = length(wavelength)
-    χ = zeros(n, nλ); η = zeros(n, nλ); work = ColumnWorkspace(Float64, n, nλ)
-    for c in model.contributors
-        _add_opacity!(χ, η, c.model, wavelength, a, 1, 1, c.populations === nothing ? p : c.populations, work)
-    end
-    formal_solve!(out, model.solver, χ, η, native_depth(a.grid); incident)
+"""
+Tangents or cotangents of the mesh atmosphere's fields in the form rays sample them (§6.1): for the positive fields
+δ ln f (tangent) or (ln f)‾ (cotangent), for the velocities and vturb δf or f̄. Arrays as the mesh's: (nz, nx, ny), and
+(nz, nx, ny, levels) per population species.
+"""
+struct SphericalMeshDual{P}
+    log_temperature::Array{Float64,3}
+    vx::Array{Float64,3}
+    vy::Array{Float64,3}
+    vz::Array{Float64,3}
+    vturb::Array{Float64,3}
+    log_pgas::Array{Float64,3}
+    log_rho::Array{Float64,3}
+    log_ne::Array{Float64,3}
+    log_populations::P
+end
+"""A zero dual shaped as the mesh `m`."""
+function SphericalMeshDual(m)
+    z() = zeros(size(m.vx))
+    SphericalMeshDual(z(), z(), z(), z(), z(), z(), z(), z(), _map_populations(zero, m.log_populations))
+end
+function Base.fill!(d::SphericalMeshDual, v)
+    for f in (:log_temperature, :vx, :vy, :vz, :vturb, :log_pgas, :log_rho, :log_ne); fill!(getfield(d, f), v); end
+    _map_populations(p -> fill!(p, v), d.log_populations); d
 end
 
 """
-    synthesize_ray!(out, model, mesh, box, ray, wavelength; max_step_m, populations=nothing, workspace=RayWorkspace())
+Every buffer one ray needs in synthesis, tangent and pullback, reused across rays (one per task): its samples and
+weights, the ray as a one-column atmosphere with its tangent or cotangent and populations, the opacities, the duals and
+the opacity kernels' column workspace. The backing vectors are resized to the ray's sample count, which keeps their
+capacity, so nothing is allocated once the longest ray and the widest window have been seen; the one-column arrays are
+re-wrapped only when the count or the window changes. The atmosphere's grid fixes only the height coordinate and the
+vertical view (v_los = vz): the kernels read the ray's path from `z`, never the grid's levels.
+"""
+mutable struct RayColumnWorkspace
+    geometry::RayWorkspace
+    n::Int
+    nλ::Int
+    store::Dict{Symbol,Vector{Float64}}             # backing vectors of the column fields (and :bar_*), opacities, seed
+    pstore::Dict{Symbol,Vector{Float64}}            # population backing per species (:_single for one array), and :bar_*
+    dual::Vector{Vector{Differential{1}}}           # cj, ej (n × nλ), zj (n), ij (nλ)
+    column::ColumnWorkspace{Float64}
+    atmosphere::Any                                  # the wrapped one-column Atmosphere3D
+    bar::Any                                         # AtmosphereCotangent: the column tangent (JVP) or cotangent (VJP)
+    populations::Any                                 # nothing, (n, 1, 1, L) or a Dict of them
+    population_bar::Any
+    levels::Any                                      # nothing, L, or Dict species => L: the populations' layout
+    hydrogen::Bool                                   # the mesh gives neutral hydrogen and protons
+    matrices::NTuple{4,Matrix{Float64}}              # χ, η, χ̄ (or χ̇), η̄ (or η̇)
+    duals::Tuple{Matrix{Differential{1}},Matrix{Differential{1}},Vector{Differential{1}},Vector{Differential{1}}}
+    seed::Array{Float64,4}                           # (nλ, 1, 1, 1): the spectrum's cotangent
+    model::Any                                       # the synthesizer given, its population reference, and it re-bound
+    model_old::Any
+    bound::Any
+    bound_to::Any
+end
+const _RAY_COLUMN_FIELDS = (:temperature, :vx, :vy, :vz, :vturb, :pgas, :rho, :ne, :z, :h_neutral, :h_proton)
+const _RAY_BAR_FIELDS = (:temperature, :vx, :vy, :vz, :vturb, :pgas, :rho, :ne, :z, :chi500)
+function RayColumnWorkspace()
+    D = Differential{1}; e = zeros(0, 0)
+    RayColumnWorkspace(RayWorkspace(), 0, 0, Dict{Symbol,Vector{Float64}}(), Dict{Symbol,Vector{Float64}}(),
+        [D[] for _ in 1:4], ColumnWorkspace(Float64, 2, 0), nothing, nothing, nothing, nothing, nothing, false, (e, e, e, e),
+        (Matrix{D}(undef, 0, 0), Matrix{D}(undef, 0, 0), D[], D[]), zeros(0, 1, 1, 1), nothing, nothing, nothing, nothing)
+end
+
+_vector!(store, key, n) = resize!(get!(() -> Float64[], store, key), n)
+_population_levels(::Nothing) = nothing
+_population_levels(p::AbstractArray) = size(p, 4)
+_population_levels(p::AbstractDict) = Dict(k => size(v, 4) for (k, v) in p)
+
+# The column workspace's per-level vectors (the opacity kernels' EOS scratch, the pullback's z̄ and intensities).
+const _COLUMN_LEVEL_VECTORS = (:weight, :coordinate, :path, :wd, :weight_bar, :z_bar, :intensity_before, :temp, :pgas,
+    :ne, :neutral, :protons, :lower, :rho, :xna, :xne)
+function _fit_column!(w::ColumnWorkspace, partials::Vector{Float64}, n)
+    for f in _COLUMN_LEVEL_VECTORS; resize!(getfield(w, f), n); end
+    resize!(w.zj, n); w.partials = reshape(resize!(partials, 17n), 17, n); w.nz = n
+    w
+end
+
+"""Sizes and wraps the workspace for a ray of `n` samples, `nλ` wavelengths and the populations and hydrogen of the
+mesh `m`."""
+function _fit!(rw::RayColumnWorkspace, n, nλ, m)
+    levels = _population_levels(m.log_populations); hydrogen = m.log_h_neutral !== nothing
+    n == rw.n && nλ == rw.nλ && levels == rw.levels && hydrogen == rw.hydrogen && return rw
+    s = rw.store; col(key) = reshape(_vector!(s, key, n), n, 1, 1)
+    for f in (:vx, :vy); fill!(_vector!(s, f, n), 0.0); end
+    T, vx, vy, vz, vturb, pgas, rho, ne, z, hn, hp = (col(f) for f in _RAY_COLUMN_FIELDS)
+    rw.atmosphere = Atmosphere3D{Float64,Array{Float64,3},Nothing}(Grid3D(VerticalAxis(:z_m, [1.0, 0.0]), [0.0], [0.0]),
+        T, vx, vy, vz, vturb, nothing, pgas, rho, ne, z, nothing, nothing, hydrogen ? hn : nothing, hydrogen ? hp : nothing,
+        false)
+    rw.bar = AtmosphereCotangent((col(Symbol(:bar_, f)) for f in _RAY_BAR_FIELDS)..., nothing)
+    wrap(key, L) = reshape(_vector!(rw.pstore, key, n * L), n, 1, 1, L)
+    rw.populations, rw.population_bar = if levels === nothing
+        nothing, nothing
+    elseif levels isa Integer
+        wrap(:_single, levels), wrap(:bar__single, levels)
+    else
+        Dict(k => wrap(k, L) for (k, L) in levels), Dict(k => wrap(Symbol(:bar_, k), L) for (k, L) in levels)
+    end
+    matrix(key) = reshape(_vector!(s, key, n * nλ), n, nλ)
+    rw.matrices = (matrix(:chi), matrix(:eta), matrix(:chi_bar), matrix(:eta_bar))
+    D = Differential{1}; d = rw.dual
+    rw.duals = (reshape(resize!(d[1], n * nλ), n, nλ), reshape(resize!(d[2], n * nλ), n, nλ), resize!(d[3], n),
+        resize!(d[4], nλ))
+    rw.seed = reshape(_vector!(s, :seed, nλ), nλ, 1, 1, 1)
+    _fit_column!(rw.column, _vector!(s, :partials, 17n), n)
+    rw.n = n; rw.nλ = nλ; rw.levels = levels; rw.hydrogen = hydrogen; rw.bound = nothing
+    rw
+end
+
+"""The synthesizer `model`, built on the population reference `old`, re-bound to the workspace's populations."""
+function _bound_model(rw::RayColumnWorkspace, model, old)
+    (rw.bound === nothing || rw.model !== model || rw.model_old !== old || rw.bound_to !== rw.populations) || return rw.bound
+    rw.model = model; rw.model_old = old; rw.bound_to = rw.populations
+    rw.bound = old === nothing ? model : _rebind_synthesizer(model, old, rw.populations)
+end
+
+"""The mesh `m` (a `SphericalMeshAtmosphere`, or any mesh with its log and linear fields) at the workspace's samples."""
+function _sample_ray!(rw::RayColumnWorkspace, m)
+    w = rw.geometry; s = rw.store
+    sample_log!(s[:temperature], m.log_temperature, w); sample_log!(s[:pgas], m.log_pgas, w)
+    sample_log!(s[:rho], m.log_rho, w); sample_log!(s[:ne], m.log_ne, w)
+    sample_los_velocity!(s[:vz], m.vx, m.vy, m.vz, w); sample_linear!(s[:vturb], m.vturb, w)
+    copyto!(s[:z], w.samples.s)
+    if rw.hydrogen
+        sample_log!(s[:h_neutral], m.log_h_neutral, w); sample_log!(s[:h_proton], m.log_h_proton, w)
+    end
+    _sample_populations!(rw, m.log_populations)
+    rw
+end
+_sample_populations!(rw, ::Nothing) = nothing
+_sample_populations!(rw, logp::AbstractArray) = _sample_levels!(rw.pstore[:_single], logp, rw.geometry)
+function _sample_populations!(rw, logp::AbstractDict)
+    for (k, v) in logp; _sample_levels!(rw.pstore[k], v, rw.geometry); end
+end
+function _sample_levels!(out, logp, w)
+    n = length(w)
+    for l in axes(logp, 4); sample_log!(view(out, (l-1)*n+1:l*n), logp, w, l); end
+end
+
+"""Opacity, emissivity and formal solution of the sampled ray at `wavelength` into `out`."""
+function _ray_intensity!(out, rw::RayColumnWorkspace, model::MixedIntensitySynthesizer, wavelength, incident)
+    χ, η = rw.matrices; fill!(χ, 0.0); fill!(η, 0.0); a = rw.atmosphere
+    for c in model.contributors
+        _add_opacity!(χ, η, c.model, wavelength, a, 1, 1, c.populations === nothing ? rw.populations : c.populations,
+            rw.column)
+    end
+    formal_solve!(out, model.solver, χ, η, rw.store[:z]; incident)
+end
+
+"""
+    ray_trace!(rw, mesh, box, ray, z; max_step_m, radii) -> incident or :masked
+
+The samples of `ray` into the workspace and the incident intensity of its class; `:masked` for miss and off-limb.
+"""
+function ray_trace!(rw::RayColumnWorkspace, box::SphericalBox, r::SolarRay, z::AbstractVector; max_step_m::Real,
+                    radii::AbstractVector=shell_radii(z, box.rsun_m))
+    w = ray_geometry!(rw.geometry, box, r, z; max_step_m, radii)
+    length(w) == 0 && return :masked
+    _ray_incident(ray_class(r.b, radii[1], box.rsun_m, radii[end]))
+end
+
+"""
+    ray_forward!(out, rw, model, mesh, wavelength, incident; populations=nothing)
+
+Stokes I of the ray traced into `rw` (`ray_trace!`, `localize_ray!` for a work unit's mesh) into `out`, for one
+`MixedIntensitySynthesizer` on its vacuum `wavelength`. `populations` is the reference its contributors were built with.
+"""
+function ray_forward!(out, rw::RayColumnWorkspace, model::MixedIntensitySynthesizer, m, wavelength, incident;
+                      populations=nothing)
+    _fit!(rw, length(rw.geometry), length(wavelength), m)
+    _sample_ray!(rw, m)
+    _ray_intensity!(out, rw, _bound_model(rw, model, populations), wavelength, incident)
+end
+
+"""
+    ray_jvp!(out, rw, model, mesh, tangent, wavelength, incident; populations=nothing)
+
+Tangent of the traced ray's spectrum for the mesh tangent `tangent` (a `SphericalMeshDual` of δ ln f and δf): the
+samples' tangents (§6.1 table) through the column tangent of the synthesis. The geometry is fixed: no path tangent.
+"""
+function ray_jvp!(out, rw::RayColumnWorkspace, model::MixedIntensitySynthesizer, m, t::SphericalMeshDual, wavelength,
+                  incident; populations=nothing)
+    model.solver isa ScalarFormalSolver || throw(ArgumentError("spherical views need the scalar formal-solver tangent"))
+    _fit!(rw, length(rw.geometry), length(wavelength), m); _sample_ray!(rw, m)
+    w = rw.geometry; s = rw.store; d = rw.bar; _zero_cotangent!(d)
+    sample_log_jvp!(s[:bar_temperature], s[:temperature], t.log_temperature, w)
+    sample_log_jvp!(s[:bar_pgas], s[:pgas], t.log_pgas, w); sample_log_jvp!(s[:bar_rho], s[:rho], t.log_rho, w)
+    sample_log_jvp!(s[:bar_ne], s[:ne], t.log_ne, w)
+    sample_los_velocity_jvp!(s[:bar_vz], t.vx, t.vy, t.vz, w); sample_linear_jvp!(s[:bar_vturb], t.vturb, w)
+    _population_jvp!(rw, t.log_populations)
+    p = rw.populations; pd = rw.population_bar; lookup(source) = p === nothing ? nothing : _population_lookup(p, pd, source)
+    c, e, cd, ed = rw.matrices; cj, ej, zj, ij = rw.duals
+    _mixed_synthesis_column_jvp!(out, _bound_model(rw, model, populations), wavelength, rw.atmosphere, p, d, pd, lookup,
+        1, 1, c, e, cd, ed, cj, ej, zj, ij, rw.column; incident)
+end
+_population_jvp!(rw, ::Nothing) = nothing
+_population_jvp!(rw, t::AbstractArray) = _levels_jvp!(rw.pstore[:bar__single], rw.pstore[:_single], t, rw.geometry)
+function _population_jvp!(rw, t::AbstractDict)
+    for (k, v) in t; _levels_jvp!(rw.pstore[Symbol(:bar_, k)], rw.pstore[k], v, rw.geometry); end
+end
+function _levels_jvp!(out, values, t, w)
+    n = length(w)
+    for l in axes(t, 4); r = (l-1)*n+1:l*n; sample_log_jvp!(view(out, r), view(values, r), t, w, l); end
+end
+
+"""
+    ray_vjp!(bar, rw, model, mesh, seed, wavelength, incident; populations=nothing)
+
+Adds the pullback of the traced ray's spectrum, for its cotangent `seed`, to the mesh cotangent `bar` (a
+`SphericalMeshDual` of (ln f)‾ and f̄, indexed as the mesh `m`): the column's pullback, then the samples' cotangents
+scattered with the same weights, in sample order (§6.1).
+"""
+function ray_vjp!(bar::SphericalMeshDual, rw::RayColumnWorkspace, model::MixedIntensitySynthesizer, m, seed, wavelength,
+                  incident; populations=nothing)
+    model.solver isa ScalarFormalSolver || throw(ArgumentError("spherical views need the scalar formal-solver pullback"))
+    _fit!(rw, length(rw.geometry), length(wavelength), m); _sample_ray!(rw, m)
+    copyto!(rw.seed, seed)
+    ab = rw.bar; _zero_cotangent!(ab); pb = rw.population_bar; pb === nothing || _zero_populations!(pb)
+    p = rw.populations; lookup(source) = p === nothing ? nothing : _population_lookup(p, pb, source)
+    χ, η, χb, ηb = rw.matrices
+    _mixed_synthesis_column_vjp!(ab, pb, lookup, χ, η, χb, ηb, rw.column.z_bar, _bound_model(rw, model, populations),
+        rw.atmosphere, p, wavelength, rw.seed, 1, 1, rw.column; incident)
+    w = rw.geometry; s = rw.store
+    sample_log_vjp!(bar.log_temperature, s[:temperature], s[:bar_temperature], w)
+    sample_log_vjp!(bar.log_pgas, s[:pgas], s[:bar_pgas], w); sample_log_vjp!(bar.log_rho, s[:rho], s[:bar_rho], w)
+    sample_log_vjp!(bar.log_ne, s[:ne], s[:bar_ne], w)
+    sample_los_velocity_vjp!(bar.vx, bar.vy, bar.vz, s[:bar_vz], w); sample_linear_vjp!(bar.vturb, s[:bar_vturb], w)
+    _population_vjp!(bar.log_populations, rw)
+    bar
+end
+_population_vjp!(::Nothing, rw) = nothing
+_population_vjp!(b::AbstractArray, rw) = _levels_vjp!(b, rw.pstore[:_single], rw.pstore[:bar__single], rw.geometry)
+function _population_vjp!(b::AbstractDict, rw)
+    for (k, v) in b; _levels_vjp!(v, rw.pstore[k], rw.pstore[Symbol(:bar_, k)], rw.geometry); end
+end
+function _levels_vjp!(b, values, g, w)
+    n = length(w)
+    for l in axes(b, 4); r = (l-1)*n+1:l*n; sample_log_vjp!(b, view(values, r), view(g, r), w, l); end
+end
+
+"""
+    synthesize_ray!(out, model, mesh, box, ray, wavelength; max_step_m, populations=nothing, workspace=RayColumnWorkspace())
 
 Stokes I of `ray` into `out`. `model` is a `MixedIntensitySynthesizer` (then `wavelength` [m] is in vacuum) or the
 region setups of `build_synthesis_setup` (then it is the cube's grid, which each region's vacuum grid replaces, as in
@@ -57,20 +289,17 @@ mesh's), re-bound to the ray's. Masked rays give NaN.
 """
 function synthesize_ray!(out::AbstractVector, model, m::SphericalMeshAtmosphere, box::SphericalBox, r::SolarRay,
                          wavelength::AbstractVector; max_step_m::Real, populations=nothing,
-                         workspace::RayWorkspace=RayWorkspace())
+                         workspace::RayColumnWorkspace=RayColumnWorkspace())
     length(out) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
-    radii = shell_radii(m.z, box.rsun_m)
-    w = ray_geometry!(workspace, box, r, m.z; max_step_m, radii)
-    length(w) == 0 && return fill!(out, NaN)
-    incident = _ray_incident(ray_class(r.b, radii[1], box.rsun_m, radii[end]))
-    a, p = ray_atmosphere(m, w)
-    _synthesize_ray_regions!(out, model, a, p, wavelength, incident, populations)
+    incident = ray_trace!(workspace, box, r, m.z; max_step_m)
+    incident === :masked && return fill!(out, NaN)
+    _synthesize_ray_regions!(out, model, workspace, m, wavelength, incident, populations)
 end
-_synthesize_ray_regions!(out, model::MixedIntensitySynthesizer, a, p, wavelength, incident, old) =
-    _synthesize_ray_column!(out, model, a, p, wavelength, incident, old)
-function _synthesize_ray_regions!(out, setups::AbstractVector{<:RegionSynthesisSetup}, a, p, wavelength, incident, old)
+_synthesize_ray_regions!(out, model::MixedIntensitySynthesizer, rw, m, wavelength, incident, old) =
+    ray_forward!(out, rw, model, m, wavelength, incident; populations=old)
+function _synthesize_ray_regions!(out, setups::AbstractVector{<:RegionSynthesisSetup}, rw, m, wavelength, incident, old)
     for (setup, range) in zip(setups, _region_ranges(wavelength, setups))
-        _synthesize_ray_column!(@view(out[range]), setup.synthesizer, a, p, setup.wavelength_vacuum_m, incident, old)
+        ray_forward!(@view(out[range]), rw, setup.synthesizer, m, setup.wavelength_vacuum_m, incident; populations=old)
     end
     out
 end

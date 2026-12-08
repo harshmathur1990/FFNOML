@@ -437,8 +437,7 @@ function _camera_work!(model::CameraObservation,distributed,context)
     w.gathered=global4(model.input_shape);w.inputbar=global4(model.input_shape)
     w.packed=global4(model.packed_shape);w.packedbar=global4(model.packed_shape)
     w.scratch=zeros(max(model.input_shape[1],model.packed_shape[1])*tilemax)
-    datasetbytes=sum(sum(sizeof(getfield(d.work,f)) for f in fieldnames(CameraDatasetWork))+sizeof(d.camera.weights.nzval)+
-        sizeof(d.camera.weights.rowval) for d in model.datasets;init=0)
+    datasetbytes=sum(_dataset_bytes(d) for d in model.datasets;init=0)
     bytes=sizeof(w.gathered)+sizeof(w.inputbar)+sizeof(w.packed)+sizeof(w.packedbar)+sizeof(w.scratch)+datasetbytes
     _log_line(context,"CAMERA operator buffers (allocated once): $(length(model.datasets)) datasets, intrinsic $(model.input_shape), "*
         "packed $(model.packed_shape); root $(round(bytes/2^20;digits=1)) MiB")
@@ -475,10 +474,19 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     haskey(cfg,"lines")==haskey(cfg,"regions") && throw(ArgumentError("give the spectral windows as [[lines]] or as [[regions]]"))
     names=haskey(cfg,"lines") ? String[String(_required(l,"name")) for l in cfg["lines"]] : String[]
     haskey(cfg,"lines") && isempty(names) && throw(ArgumentError("at least one named line is required"))
+    # geometry per view: the top-level `geometry` is the default for [[views]] ("cartesian": inclined rays through the
+    # columns; "spherical": rays from an observer through the curved atmosphere, docs/spherical-geometry)
+    default=lowercase(String(get(cfg,"geometry","cartesian")))
+    default in ("cartesian","spherical") || throw(ArgumentError("geometry must be \"cartesian\" or \"spherical\", got \"$default\""))
     rawviews=get(cfg,"views",Dict{String,Any}[])
-    vnames=String[NORMAL_VIEW;[String(_required(v,"name")) for v in rawviews]]
-    views=ViewGeometry[ViewGeometry();[_view(merge(Dict("geometry"=>"inclined"),Dict(k=>value for (k,value) in v if k!="name")))
-        for v in rawviews]]
+    spherical_view(v)=lowercase(String(get(v,"geometry",default)))=="spherical"
+    cartesian=[v for v in rawviews if !spherical_view(v)];sphericals=[v for v in rawviews if spherical_view(v)]
+    vnames=String[NORMAL_VIEW;[String(_required(v,"name")) for v in cartesian];[String(_required(v,"name")) for v in sphericals]]
+    views=ViewGeometry[ViewGeometry();[_view(merge(Dict("geometry"=>"inclined"),Dict(k=>value for (k,value) in v if k!="name" &&
+        !(k=="geometry" && lowercase(String(value))=="cartesian")))) for v in cartesian]]
+    spherical_views=[_spherical_view(v) for v in sphericals]
+    spherical=isempty(sphericals) ? (haskey(cfg,"spherical") ? throw(ArgumentError("[spherical] is given, but no view is spherical")) : nothing) :
+        _spherical_config(get(cfg,"spherical",Dict{String,Any}()),vnames[length(views)+1:end])
     all(!is_vertical,views[2:end]) || throw(ArgumentError("[[views]] lists inclined views (mu < 1); the normal view "*
         "(mu = 1, named \"$NORMAL_VIEW\") is always computed"))
     length(unique(names))==length(names) && length(unique(vnames))==length(vnames) || throw(ArgumentError(
@@ -491,12 +499,16 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     all(n->!isempty(n) && !occursin('/',n),[names;vnames;dnames]) || throw(ArgumentError("names must be nonempty HDF5 group names without '/'"))
     for d in datasets
         d["view"] in vnames || throw(ArgumentError("unknown view $(d["view"]) (views: $(join(vnames,", ")))"))
+        if only(findall(==(d["view"]),vnames))>length(views)
+            !forward_only && throw(ArgumentError("dataset $(d["name"]): $(_SPHERICAL_DERIVATIVES)"))
+            _check_spherical_dataset(d)
+        end
         ls=get(d,"lines",[get(d,"line","")]);length(ls)==1 && only(ls) in names || throw(ArgumentError("each dataset names one line; use separate datasets for different spectral windows"))
         d["lines"]=ls
         get(d,"stokes",["I"])==["I"] || throw(ArgumentError("camera route supports Stokes I only"))
         w=Float64(get(d,"weight",1.0));isfinite(w) && w>=0 || throw(ArgumentError("dataset weight must be finite and nonnegative"))
         for section in (d,get(d,"spatial",Dict()),get(d,"spectral_response",Dict()))
-            for key in ("file","psf_file")
+            for key in ("file","psf_file","wcs_fits")
                 haskey(section,key) && (section[key]=isabspath(section[key]) ? section[key] : normpath(joinpath(base,section[key])))
             end
         end
@@ -509,7 +521,12 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     requested===nothing || requested isa Bool || throw(ArgumentError("[outputs] normal_view must be true or false"))
     used && requested===false && throw(ArgumentError("[outputs] normal_view = false, but this run computes its "*
         "spectra on the normal view, which is therefore written"))
-    MultiCameraConfig(names,vnames,views,datasets,z===nothing ? nothing : Float64.(z),base,used || requested===true)
+    for (i,v) in enumerate(spherical_views)
+        any(d->d["view"]==vnames[length(views)+i],datasets) || throw(ArgumentError("spherical view $(vnames[length(views)+i]) "*
+            "has no dataset: a spherical view is seen through its datasets' detectors"))
+    end
+    MultiCameraConfig(names,vnames,views,datasets,z===nothing ? nothing : Float64.(z),base,used || requested===true,
+        spherical_views,spherical)
 end
 function _camera_geometry(raw;shape=nothing)
     haskey(raw,"pixel_m")==haskey(raw,"pixel_arcsec") && throw(ArgumentError("specify exactly one of camera pixel_m or pixel_arcsec"))
@@ -544,11 +561,20 @@ function _read_camera_observations(config)
     end for d in config.multi_camera.datasets]
 end
 
-function _build_camera_operator(config,grid,observations=nothing)
+"""The camera operator of a run's datasets, in dataset order. A spherical view's datasets are the run's own
+(`spherical`, from `_prepare_spherical_views`): their detector images on the root, their shapes elsewhere."""
+function _build_camera_operator(config,grid,observations=nothing;spherical=nothing)
     mc=config.multi_camera;nλ=length(config.synthesis.wavelength_m);nx=length(grid.x);ny=length(grid.y)
-    starts=cumsum(vcat(0,[r.count for r in config.regions]));ds=CameraDataset[]
+    starts=cumsum(vcat(0,[r.count for r in config.regions]));ds=AbstractCameraDataset[]
     for (i,raw) in enumerate(mc.datasets)
         line=only(raw["lines"]);li=only(findall(==(line),mc.line_names));vi=only(findall(==(raw["view"]),mc.view_names))
+        if vi>length(mc.views)
+            spherical===nothing && throw(ArgumentError("dataset $(raw["name"]) is on a spherical view: its operator is built "*
+                "with the run's spherical views"))
+            push!(ds,get(spherical.datasets,i,nothing)===nothing ? SphericalDatasetShape(String(raw["name"]),vi,spherical.shapes[i]) :
+                spherical.datasets[i])
+            continue
+        end
         range=starts[li]+1:starts[li+1];wave=config.synthesis.wavelength_m[range]
         ob=observations===nothing ? nothing : observations[i]
         measured=ob===nothing ? Float64.(_required(raw,"wavelength_angstrom")).*1e-10 : ob.wavelength
@@ -584,14 +610,14 @@ function _build_camera_operator(config,grid,observations=nothing)
         scale=output_intensity_scale(config.regions,config.outputs.intensity_units)[range]
         push!(ds,CameraDataset(String(raw["name"]),vi,collect(range).+(vi-1)*nλ,R,camera,kernel,k,measured,scale,halo))
     end
-    CameraObservation(ds,(nλ*length(mc.views),1,nx,ny))
+    CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),1,nx,ny))
 end
 function _pack_camera_observations(model,observations,config)
     data=zeros(model.packed_shape);sigma=ones(model.packed_shape);weights=zeros(model.packed_shape)
     for (d,r,ob,raw) in zip(model.datasets,model.ranges,observations,config.multi_camera.datasets)
         size(ob.intensity)==_dataset_shape(d) || throw(DimensionMismatch("dataset $(d.name) shape differs"))
-        valid=_detector_coverage(d).>=1-1e-8
-        get(raw,"include_periodic_fill",false) && fill!(valid,true)
+        valid=_dataset_valid(d)
+        d isa CameraDataset && get(raw,"include_periodic_fill",false) && fill!(valid,true)   # spherical: in the rays' validity
         data[r].=vec(ob.intensity);sigma[r].=vec(ob.sigma)
         weights[r].=vec(ob.mask.*reshape(valid,1,1,size(valid)...).*sqrt(Float64(get(raw,"weight",1.0))))
     end
@@ -626,8 +652,9 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
     mc=config.multi_camera
     (has_inclined_views(mc) || has_datasets(mc)) || return model,workspace,root_inputs
     obs=config.mode===:inversion && has_datasets(mc) ? mpi_broadcast(isroot(context) ? root_inputs.observation : nothing,context) : nothing
-    operator=has_datasets(mc) ? _build_camera_operator(config,distributed.global_grid,obs) : nothing
     nλ=length(config.synthesis.wavelength_m);nx,ny=size(workspace.intrinsic.data)[3:4]
+    spherical=has_spherical_views(mc) ? _prepare_spherical_views(config,model,distributed,context,obs,nλ*length(mc.views)) : nothing
+    operator=has_datasets(mc) ? _build_camera_operator(config,distributed.global_grid,obs;spherical) : nothing
     synthesizer=model.synthesizer;nv=1;signature=""
     if has_inclined_views(mc)
         global_a=gather_atmosphere(distributed,context)
@@ -642,12 +669,18 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
             Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature;active)
         nv=length(mc.views)
     end
+    if spherical!==nothing
+        synthesizer=_spherical_synthesizer(synthesizer,nλ*nv,spherical,model.populations,distributed,context)
+    end
     if operator!==nothing && isroot(context)
         for d in operator.datasets
+            d isa CameraDataset || continue
             _log_line(context,"CAMERA dataset=$(d.name) view=$(mc.view_names[d.view_index]) shape=$(_dataset_shape(d)) masked_partial_pixels=$(count(<(1-1e-8),d.camera.coverage))")
         end
     end
-    intrinsic=SpectralCube(zeros(nλ*nv,1,nx,ny),repeat(config.synthesis.wavelength_m,nv),config.stokes)
+    P=spherical===nothing ? 0 : spherical.planes
+    # the spherical views' packed planes follow the Cartesian views' spectra; their "wavelengths" are plane numbers
+    intrinsic=SpectralCube(zeros(nλ*nv+P,1,nx,ny),[repeat(config.synthesis.wavelength_m,nv);collect(1.0:P)],config.stokes)
     observation,output=if operator!==nothing
         operator,SpectralCube(zeros(operator.packed_shape[1],1,nx,ny),collect(Float64,1:operator.packed_shape[1]),config.stokes)
     else
@@ -669,12 +702,13 @@ function _gather_views(config,model,workspace,distributed,context)
     (has_inclined_views(mc) || has_datasets(mc)) || return nothing
     intrinsic=gather_spectrum(workspace.intrinsic,distributed,context)
     m=model.synthesizer;rays=nothing
+    m isa SphericalViewsSynthesizer && (m=m.inner)
     if m isa MultiViewSynthesizer
         c=_rays_at!(m,distributed.local_atmosphere,workspace.populations)
         rays=isroot(context) ? [(fields=Dict(k=>copy(v) for (k,v) in c.ray[r]),populations=Dict(k=>copy(v) for (k,v) in c.raypop[r]),
             zaxis=copy(m.zaxis)) for r in eachindex(c.ray)] : nothing
     end
-    isroot(context) ? (intrinsic=intrinsic,rays=rays) : nothing
+    isroot(context) ? (intrinsic=intrinsic,rays=rays,observation=model.observation) : nothing
 end
 
 """Each inclined view's spectra (`views/<name>` of the synthesis file) on the grid of its ray origins."""
@@ -726,9 +760,15 @@ end
 
 function _write_camera_datasets(file,config,result)
     observations=config.mode===:inversion ? _read_camera_observations(config) : nothing
-    model=_build_camera_operator(config,result.atmosphere.grid,observations)
+    # spherical views: the run's own operator (its rays were traced once); Cartesian datasets are rebuilt as they were
+    model=has_spherical_views(config.multi_camera) ? result.views.observation :
+        _build_camera_operator(config,result.atmosphere.grid,observations)
     group=create_group(file,"datasets");active=0;metrics=NamedTuple[]
     for (i,(d,r)) in enumerate(zip(model.datasets,model.ranges))
+        if d isa SphericalCameraDataset
+            _write_spherical_dataset(create_group(group,d.name),config,d,reshape(result.synthesis.data[r],_dataset_shape(d)))
+            continue
+        end
         g=create_group(group,d.name);image=reshape(result.synthesis.data[r],_dataset_shape(d))
         g["intensity"]=_with_time_slyx(image);g["wavelength_m"]=_output_wavelength(d.measured_m,config.outputs.wavelength_frame)
         k=d.integration;g["x_m"]=[sum(d.camera.x_m[d.halo[1]+(j-1)*k+1:d.halo[1]+j*k])/k for j in 1:(d.camera.output_shape[1]-2d.halo[1])÷k]
@@ -755,8 +795,9 @@ function _camera_checkpoint_signature(model)
     io=IOBuffer();m=model.synthesizer
     # the operator's definition only: its work buffers change at every evaluation
     o=model.observation
-    datasets=[(d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.output_shape,d.kernel,d.integration,
-        d.measured_m,d.scale,d.halo) for d in o.datasets]
+    datasets=[d isa CameraDataset ? (d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.output_shape,
+        d.kernel,d.integration,d.measured_m,d.scale,d.halo) : _dataset_signature(d) for d in o.datasets]
+    m isa SphericalViewsSynthesizer && (m=m.inner)
     views=m isa MultiViewSynthesizer ? (m.views,m.zaxis,m.wavelength,m.data_signature) : ([ViewGeometry()],nothing,nothing,"")
     serialize(io,(version=2,views=views[1],z=views[2],wavelength=views[3],
         observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=views[4]))

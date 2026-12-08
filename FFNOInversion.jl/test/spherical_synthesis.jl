@@ -102,15 +102,15 @@ end
     box = SG.SphericalBox(0.0, 0.0; dx_m=1e6, dy_m=1e6, nx=8, ny=8)
     m = _mesh(box, z; T=(x, y, zz) -> 6000.0, rho=(x, y, zz) -> 1e-6, v=(x, y, zz) -> (0.0, 0.0, 2e3))
     κ = 3.0 / 1e-6 / 3e8; model = SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayTestOpacity(κ))])
-    λ = [500e-9, 501e-9]; w = SG.RayWorkspace()
+    λ = [500e-9, 501e-9]; rw = SG.RayColumnWorkspace(); w = rw.geometry
     for (b, class) in ((0.6_R, :deep), (_R - 0.75e6, :grazing))
         r = _ray_at(b)
         L = class === :deep ? sqrt(radii[end]^2 - r.b^2) - sqrt(radii[1]^2 - r.b^2) : 2sqrt(radii[end]^2 - r.b^2)
         exact = class === :deep ? 6000.0 : 6000.0 * (1 - exp(-κ * 1e-6 * L))
         # on the shell crossings alone (every Δτ > 0.01) and subdivided to the cell size (Δτ ≈ 0.008, the series weights)
-        @test all(isapprox.(SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=1e12, workspace=w), exact;
+        @test all(isapprox.(SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=1e12, workspace=rw), exact;
             rtol=1e-12))
-        out = SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=box.dx_m, workspace=w)
+        out = SG.synthesize_ray!(zeros(2), model, m, box, r, λ; max_step_m=box.dx_m, workspace=rw)
         @test all(isapprox.(out, exact; rtol=1e-12))
         a, p = SG.ray_atmosphere(m, w)
         @test p === nothing && all(a.temperature .≈ 6000.0) && vec(a.z) == w.samples.s
@@ -131,8 +131,8 @@ end
     model = SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayTestOpacity(1 / (1e-4 * 1.5e5))),
         SG.OpacityContributor(line)])
     r = SG.SolarRay(_SYNTHESIS_OBSERVER, SG.hgs_to_hpc(_SYNTHESIS_OBSERVER, SG.box_point(box, 0.0, 0.0, 0.0))[1:2]...)
-    λ = collect(range(656.2e-9, 656.36e-9; length=9)); w = SG.RayWorkspace()
-    out = SG.synthesize_ray!(zeros(9), model, m, box, r, λ; max_step_m=box.dx_m, workspace=w)
+    λ = collect(range(656.2e-9, 656.36e-9; length=9)); rw = SG.RayColumnWorkspace(); w = rw.geometry
+    out = SG.synthesize_ray!(zeros(9), model, m, box, r, λ; max_step_m=box.dx_m, workspace=rw)
     a, p = SG.ray_atmosphere(m, w)
     @test size(p) == (length(w), 1, 1, 2)
     χ = zeros(length(w), 9); η = zeros(length(w), 9)
@@ -150,7 +150,7 @@ function _exponential_intensities(q; H=1.5e5, dz=1e5, step_fraction=1.0, nx0=8, 
     m = _mesh(box, z; T=(x, y, zz) -> 5000 + 1500exp(-zz / 6e5) + 300h * sin(2pi * x / L) * cos(2pi * y / L),
         rho=(x, y, zz) -> ρ0 * exp(-zz / H) * (1 + 0.2h * cos(2pi * x / L) * sin(2pi * y / L)))
     model = SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayTestOpacity(1 / (ρ0 * H)))])
-    w = SG.RayWorkspace()
+    w = SG.RayColumnWorkspace()
     [SG.synthesize_ray!(zeros(1), model, m, box, SG.SolarRay(_SYNTHESIS_OBSERVER,
         SG.hgs_to_hpc(_SYNTHESIS_OBSERVER, SG.box_point(box, x, y, 0.0))[1:2]...), [500e-9];
         max_step_m=step_fraction * box.dx_m, workspace=w)[1] for (x, y) in ((0.0, 0.0), (1.3e6, -0.7e6))]

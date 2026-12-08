@@ -63,6 +63,23 @@ function ray_geometry!(w::RayWorkspace, box::SphericalBox, r::SolarRay, z::Abstr
     w
 end
 
+"""
+    localize_ray!(w, lookup) -> w
+
+Re-indexes the samples' columns from the box (ix, iy) to a work unit's own columns (§7): `lookup[ix, iy]` is the
+column's index in the unit's arrays (nz, ncells, 1), and every sample's row index becomes 1. The unit holds every column
+its rays' stencils touch, so a zero is an error.
+"""
+function localize_ray!(w::RayWorkspace, lookup::AbstractMatrix{<:Integer})
+    @inbounds for i in 1:length(w)
+        ix = w.ix[i]; iy = w.iy[i]
+        c = (Int(lookup[ix[1], iy[1]]), Int(lookup[ix[2], iy[2]]), Int(lookup[ix[3], iy[3]]), Int(lookup[ix[4], iy[4]]))
+        c[1] > 0 && c[2] > 0 && c[3] > 0 && c[4] > 0 || throw(ArgumentError("a ray left its work unit's columns"))
+        w.ix[i] = c; w.iy[i] = (1, 1, 1, 1)
+    end
+    w
+end
+
 """Value at sample i of a field (nz, nx, ny [, level]) with the sample's eight weights."""
 @inline function _sample(f::AbstractArray, w::RayWorkspace, i, l...)
     k = w.k[i]; a = 1 - w.wz[i]; b = w.wz[i]; ix = w.ix[i]; iy = w.iy[i]; wh = w.wh[i]; v = 0.0

@@ -28,7 +28,7 @@ struct SphericalMeshAtmosphere{H,B,P}
     h_neutral::H                  # nothing, or (nz, nx, ny)
     h_proton::H
     magnetic::B                   # nothing, or (Bx, By, Bz)
-    populations::P                # nothing, or (nz, nx, ny, levels)
+    populations::P                # nothing, (nz, nx, ny, levels), or one such array per species (a Dict)
     # log copies, made once per state, for log interpolation along rays (§6.1)
     log_temperature::Array{Float64,3}
     log_pgas::Array{Float64,3}
@@ -43,13 +43,21 @@ function SphericalMeshAtmosphere(z, T, vx, vy, vz, vturb, pgas, rho, ne; h_neutr
                                  magnetic=nothing, populations=nothing)
     issorted(z; lt=<=) || throw(ArgumentError("mesh heights must be strictly ascending"))
     for (name, f) in ((:temperature, T), (:pgas, pgas), (:rho, rho), (:ne, ne), (:h_neutral, h_neutral),
-                      (:h_proton, h_proton), (:populations, populations))
+                      (:h_proton, h_proton))
         f === nothing || all(>(0), f) || throw(ArgumentError("mesh $name must be positive for log interpolation"))
+    end
+    for (_, f) in _population_pairs(something(populations, Dict{Symbol,Array{Float64,4}}()))
+        all(>(0), f) || throw(ArgumentError("mesh populations must be positive for log interpolation"))
     end
     lg(f) = f === nothing ? nothing : log.(f)
     SphericalMeshAtmosphere(Float64.(z), T, vx, vy, vz, vturb, pgas, rho, ne, h_neutral, h_proton, magnetic, populations,
-        log.(T), log.(pgas), log.(rho), log.(ne), lg(h_neutral), lg(h_proton), lg(populations))
+        log.(T), log.(pgas), log.(rho), log.(ne), lg(h_neutral), lg(h_proton), _map_populations(lg, populations))
 end
+
+"""`f` applied to populations: nothing, one array, or each species' array of a Dict."""
+_map_populations(f, ::Nothing) = nothing
+_map_populations(f, p::AbstractArray) = f(p)
+_map_populations(f, p::AbstractDict) = Dict(k => f(v) for (k, v) in p)
 
 const _SPHERICAL_HYDROGEN_REFUSAL = "spherical views: this atmosphere gives neutral hydrogen and protons on columns with " *
     "their own heights. The population mesh extends each column above its top (corona) and below its bottom, and there " *

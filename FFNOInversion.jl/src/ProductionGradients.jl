@@ -534,7 +534,7 @@ function _wait_all_rethrow(tasks)
 end
 
 function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,z_bar,
-        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work::ColumnWorkspace)
+        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work::ColumnWorkspace;incident=nothing)
     T=eltype(chi)
     fill!(chi,zero(T)); fill!(eta,zero(T)); fill!(z_bar,zero(T))
     for contributor in model.contributors
@@ -562,7 +562,7 @@ function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,e
         chi_bar.*=weight; eta_bar.*=weight
     else
         _formal_solve_vjp!(chi_bar,eta_bar,z_bar,model.solver,chi,eta,
-            _geometric_path!(work.path,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work)
+            _geometric_path!(work.path,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work;incident)
         v=atmosphere.grid.view
         is_vertical(v) || (z_bar.*=T(path_factor(v)))       # path z/μ
         @views atmosphere_bar.z[:,x,y].+=z_bar
