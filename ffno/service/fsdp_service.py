@@ -28,27 +28,25 @@ PROTOCOL_VERSION = 2
 COMMAND_TIMEOUT = timedelta(seconds=float(os.environ.get("FFNO_FSDP_COMMAND_TIMEOUT_SECONDS", 7 * 24 * 3600)))
 
 
-def read_exact(stream, count):
-    chunks = bytearray(count)
-    view = memoryview(chunks)
+def read_array(stream, shape):
+    """A Float32 array in Fortran order, received straight into its own buffer (a full map is gigabytes: no copies)."""
+    value = np.empty(int(np.prod(shape)), dtype="<f4")
+    view = memoryview(value).cast("B")
     offset = 0
-    while offset < count:
+    while offset < view.nbytes:
         received = stream.recv_into(view[offset:])
         if received == 0:
             raise EOFError("FSDP client disconnected during array transfer")
         offset += received
-    return bytes(chunks)
-
-
-def read_array(stream, shape):
-    count = int(np.prod(shape))
-    raw = read_exact(stream, count * np.dtype(np.float32).itemsize)
-    return np.frombuffer(raw, dtype="<f4").reshape(shape, order="F").copy()
+    return value.reshape(shape, order="F")
 
 
 def write_array(stream, value):
-    payload = np.asfortranarray(value, dtype="<f4").tobytes(order="F")
-    stream.sendall(payload)
+    """Sends `value` as Float32 in Fortran order; an array already so is sent from its own memory."""
+    array = np.asarray(value, dtype="<f4")
+    if not array.flags.f_contiguous:
+        array = np.asfortranarray(array)
+    stream.sendall(memoryview(array.ravel(order="F")).cast("B"))
 
 
 def broadcast_command(command, command_group):
@@ -201,6 +199,7 @@ def serve(configuration, backends, command_group, diagnostics):
 
     command_count = 0
     peak_allocated = 0
+    held_inputs = {}       # model -> (shape, local features, local heights) of its last request with inputs
     while True:
         if rank == 0:
             line = reader.readline()
@@ -231,10 +230,14 @@ def serve(configuration, backends, command_group, diagnostics):
                 lines = "".join(" ".join(str(v) for v in entry) + "\n" for entry in gathered)
                 stream.sendall(f"OK MEMORY {world}\n{lines}".encode())
             continue
-        # VJP may carry a ninth field, FIXED_HEIGHTS: heights are constants (the population mesh), so no height
-        # cotangent is computed, gathered or sent
-        fixed_heights = operation == "VJP" and len(command) == 9 and command[8] == "FIXED_HEIGHTS"
-        if operation not in ("PREDICT", "VJP", "JVP") or len(command) != 8 + fixed_heights:
+        # Flags after the eighth field. FIXED_HEIGHTS (VJP): heights are constants (the population mesh), so no height
+        # cotangent is computed, gathered or sent. SAME_INPUTS: the features and heights are those of this model's last
+        # request, not sent again: every derivative product of an LM iteration has the same ones (0.8 GB on a full map).
+        flags = set(command[8:])
+        fixed_heights = "FIXED_HEIGHTS" in flags
+        same_inputs = "SAME_INPUTS" in flags
+        if (operation not in ("PREDICT", "VJP", "JVP") or len(flags) != len(command) - 8
+                or not flags <= {"FIXED_HEIGHTS", "SAME_INPUTS"} or (fixed_heights and operation != "VJP")):
             raise RuntimeError(f"invalid FSDP service command: {command}")
         _, name, nz_raw, nx_raw, ny_raw, levels_raw, dx_raw, dy_raw = command[:8]
         if name not in backends:
@@ -250,9 +253,13 @@ def serve(configuration, backends, command_group, diagnostics):
         dx = float(dx_raw)
         dy = float(dy_raw)
         diagnostics.record_memory("request_begin", device, reset_peak=True)
+        if same_inputs:
+            held = held_inputs.get(name)
+            if held is None or held[0] != (nz, nx, ny):
+                raise RuntimeError(f"SAME_INPUTS for model {name} without its inputs of shape {(nz, nx, ny)} held")
         if rank == 0:
-            features_global = read_array(stream, (6, nz, nx, ny))
-            z_global = read_array(stream, (nz, nx, ny))
+            features_global = None if same_inputs else read_array(stream, (6, nz, nx, ny))
+            z_global = None if same_inputs else read_array(stream, (nz, nx, ny))
             population_bar_global = (
                 read_array(stream, (nz, nx, ny, levels))
                 if operation == "VJP"
@@ -267,17 +274,22 @@ def serve(configuration, backends, command_group, diagnostics):
             population_bar_global = None
             feature_tangent_global = None
         if rank == 0:
-            diagnostics.record("inputs_received", operation=operation, model=name)
-            diagnostics.record_array("features_global", features_global)
-            diagnostics.record_array("z_global", z_global)
+            diagnostics.record("inputs_received", operation=operation, model=name, same_inputs=same_inputs)
+            if not same_inputs:
+                diagnostics.record_array("features_global", features_global)
+                diagnostics.record_array("z_global", z_global)
 
         diagnostics.record("scatter_begin")
-        features_tensor = scatter_h(
-            features_global, (6, nz, nx, ny), 2, device
-        )
-        z_tensor = scatter_h(z_global, (nz, nx, ny), 1, device)
-        features_local = features_tensor.cpu().numpy()
-        z_local = z_tensor.cpu().numpy()
+        if same_inputs:
+            _, features_local, z_local = held_inputs[name]
+        else:
+            features_tensor = scatter_h(
+                features_global, (6, nz, nx, ny), 2, device
+            )
+            z_tensor = scatter_h(z_global, (nz, nx, ny), 1, device)
+            features_local = features_tensor.cpu().numpy()
+            z_local = z_tensor.cpu().numpy()
+            held_inputs[name] = ((nz, nx, ny), features_local, z_local)
         diagnostics.record("scatter_end")
         diagnostics.record_array("features_local", features_local)
         diagnostics.record_array("z_local", z_local)

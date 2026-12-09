@@ -660,7 +660,7 @@ function _exchange_columns!(e::SphericalViewEngine, cols::LocalColumns)
             for (f, lg) in cols.fields; o = _pack_column!(buf, o, f, lg, i, j, nz, cols.up); end
         end
     end
-    for r in eachindex(x.recv); resize!(x.recvbuf[r], length(x.recv[r]) * L); end
+    for r in eachindex(x.recv); r - 1 == me || resize!(x.recvbuf[r], length(x.recv[r]) * L); end
     requests = MPI.Request[]
     for r in eachindex(x.recv)
         r - 1 == me || isempty(x.recv[r]) || push!(requests, MPI.Irecv!(x.recvbuf[r], ctx.comm; source=r - 1, tag=2131))
@@ -669,10 +669,9 @@ function _exchange_columns!(e::SphericalViewEngine, cols::LocalColumns)
         r - 1 == me || isempty(x.send[r]) || push!(requests, MPI.Isend(x.sendbuf[r], ctx.comm; dest=r - 1, tag=2131))
     end
     isempty(requests) || MPI.Waitall(requests)
-    # this rank's own columns: what it sent itself, in the same order
-    copyto!(x.recvbuf[me+1], x.sendbuf[me+1])
     for r in eachindex(x.recv)
-        list = x.recv[r]; buf = x.recvbuf[r]
+        # this rank's own columns are read from what it packed for itself, in the same order
+        list = x.recv[r]; buf = r - 1 == me ? x.sendbuf[r] : x.recvbuf[r]
         Threads.@threads for n in eachindex(list)
             k, c = list[n]; o = (n - 1) * L
             for a in _mesh_arrays(e.meshes[k]); o = _unpack_column!(a, c, buf, o); end
@@ -894,12 +893,17 @@ function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
     _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2121)
     _scatter_spectra!(e.tangent, e, seeds; tag=2122)
     lanes = _unit_lanes!(e)
+    # a piece whose rays have no cotangent is neither zeroed nor summed: it adds only zeros (a dense LM row seeds one pixel)
+    live = fill(true, length(lanes))
     _each_item(e, _lane_items(e)) do task, k, unit, rays, l
-        m = e.meshes[k]; b = lanes[l]; fill!(b, 0.0); seed = e.tangent[l]
+        seed = e.tangent[l]; live[l] = !all(iszero, seed); live[l] || return
+        m = e.meshes[k]; b = lanes[l]; fill!(b, 0.0)
         for j in rays
-            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g)
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]
             I, M = _task_buffers!(task, ds)
             copyto!(M, 1, seed, _piece_start(e, l, j), length(M)); mul!(I, transpose(ds.response), M); I .*= ds.scale
+            all(iszero, I) && continue          # a ray without cotangent adds only zeros (a dense LM row seeds one pixel)
+            incident = _unit_ray!(task, v, g)
             ray_vjp!(b, task.ray, ds.model, m, I, ds.wavelength_vacuum_m, incident; populations)
         end
     end
@@ -912,7 +916,7 @@ function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
             acc = view(e.fold, 1:length(cells)*_cell_length(_dual_arrays(lanes[1])))
             me == first(owners) ? fill!(acc, 0.0) : MPI.Recv!(acc, ctx.comm; source=me - 1, tag=2123)
             for p in intersect(d.unit_piece[u]:d.unit_piece[u+1]-1, e.pieces)
-                _add_packed!(acc, _dual_arrays(lanes[p-first(e.pieces)+1]))
+                live[p-first(e.pieces)+1] && _add_packed!(acc, _dual_arrays(lanes[p-first(e.pieces)+1]))
             end
             if me != last(owners)
                 MPI.Send(acc, ctx.comm; dest=me + 1, tag=2123)

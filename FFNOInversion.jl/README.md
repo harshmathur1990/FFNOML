@@ -1199,6 +1199,22 @@ The gradient line has the slowest rank's time for each part; the memory lines (o
 use, its Julia ranks' resident and peak memory, and each GPU's peak allocated and reserved memory since the previous
 iteration (the FFNO service's `MEMORY` command). A `Final evaluation (the outputs)` section ends an inversion.
 
+The whole run is accounted for in `RUN phase=` lines, each with the slowest rank's seconds, the time Julia spent
+compiling in it, and the bytes allocated and garbage-collection seconds of the rank that had most:
+
+```
+RUN phase=load seconds=1.9 (package load, rank 0)
+RUN phase=read seconds=3.2 compile=3.0s alloc=0.327GiB gc=0.08s
+RUN phase=distribute seconds=0.6 compile=0.6s alloc=0.048GiB gc=0.0s
+RUN phase=model seconds=98.0 compile=96.8s alloc=24.8GiB gc=2.8s
+RUN phase=views ...    RUN phase=problem ...    RUN phase=solve ...    RUN phase=gather ...    RUN phase=write ...
+```
+
+`model` is the factory: the equilibrium, the FFNO service and the synthesis setup; `solve` the iterations (forward
+runs have `forward` instead). Every job compiles anew, so the compile time of `model` and of the first iteration recurs
+per job. With `FFNO_PROFILE_DIR` set, `scripts/invert.jl` also writes a CPU profile of the whole run per rank
+(`profile_rank<R>_flat.txt`, `profile_rank<R>_tree.txt`) to that directory.
+
 ### Checkpoints
 
 Checkpoints are atomic and bound to the configuration, the baseline atmosphere

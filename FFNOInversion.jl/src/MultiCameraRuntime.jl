@@ -292,7 +292,10 @@ function _update_rays!(m::MultiViewSynthesizer,a,p)
         _check_ray_heights(c.source[:z])
         for n in keys(c.logsource)
             src=c.source[n];minimum(src)>0 || throw(ArgumentError("positive ray-interpolated field $n contains zero or negative values"))
-            c.logsource[n].=log.(src)
+            dst=c.logsource[n]
+            Threads.@threads for j in axes(src,3)
+                @inbounds for i in axes(src,2),k in axes(src,1); dst[k,i,j]=log(src[k,i,j]); end
+            end
         end
     end
     for vi in eachindex(c.rayatmos)            # ray slots

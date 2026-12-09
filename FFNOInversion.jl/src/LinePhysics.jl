@@ -282,10 +282,15 @@ function select_kurucz_lines(cache::KuruczLineCache,wavelength_m::AbstractVector
 end
 
 const _H=6.62607015e-34; const _C=299792458.0; const _KB=1.380649e-23
-@inline planck_lambda(λ,T)=(2*_H*_C^2/λ^5)/expm1(_H*_C/(λ*_KB*T))
+"""The factors of the Planck function that depend on λ alone, (2hc²/λ⁵, λ k_B): once per wavelength for a column."""
+@inline _planck_factors(λ)=(2*_H*_C^2/λ^5,λ*_KB)
+@inline _planck_lambda(f,T)=f[1]/expm1(_H*_C/(f[2]*T))
+@inline planck_lambda(λ,T)=_planck_lambda(_planck_factors(λ),T)
 """Planck function in kW m^-2 sr^-1 nm^-1 (λ in m): the unit of every model's emissivity η (kW m^-3 sr^-1 nm^-1,
 Muspel's), so lines from different models add in one region and the intensity is in kW m^-2 sr^-1 nm^-1."""
 @inline source_planck(λ,T)=planck_lambda(λ,T)*1e-12
+"""`source_planck(λ, T)` from `_planck_factors(λ)`."""
+@inline _source_planck(f,T)=_planck_lambda(f,T)*1e-12
 function _gaussian_profile(λ,λ0,T,vturb,mass)
     width=λ0/_C*sqrt(2*_KB*T/mass+vturb^2)
     exp(-((λ-λ0)/width)^2)/(sqrt(pi)*width)
@@ -440,16 +445,20 @@ function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes
         given_neutral===nothing || (nh.=given_neutral)
         λ0=line.wavelength0_m; Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
         Bji=λ0^3/(2*_H*_C)*Aji; Bij=line.upper_g/line.lower_g*Bji
-        @inbounds for i in 1:nz,l in eachindex(wavelength)
-            k=levels[i]
+        @inbounds for i in 1:nz
+            k=levels[i]          # what does not depend on the wavelength, once per level
             vb=sqrt(2*_KB*temp[i]/line.atomic_mass_kg+atmosphere.vturb[k,x,y]^2)
-            v=(wavelength[l]/λ0-1)*_C/vb+los_velocity(atmosphere,k,x,y)/vb
+            vlos=los_velocity(atmosphere,k,x,y)
             gamma=line.grad_s+line.gstark_m3_s*atmosphere.ne[k,x,y]+(line.gvdwaals_m3_s+line.vdw_coefficient*temp[i]^line.vdw_exponent)*nh[i]
-            adamp=gamma*λ0/(4pi*vb); profile=_voigt_armstrong(adamp,v)/(sqrt(pi)*vb)
+            adamp=gamma*λ0/(4pi*vb)
             nu=line.upper_g/line.lower_g*lower[i]*exp(-(_H*_C/λ0)/(_KB*temp[i]))
             factor=_H*_C/(4pi)*Bij*line.lower_g
-            χline=factor*(lower[i]/line.lower_g-nu/line.upper_g)*profile
-            χ[i,l]+=χline; η[i,l]+=χline*source_planck(wavelength[l],temp[i])
+            for l in eachindex(wavelength)
+                v=(wavelength[l]/λ0-1)*_C/vb+vlos/vb
+                profile=_voigt_armstrong(adamp,v)/(sqrt(pi)*vb)
+                χline=factor*(lower[i]/line.lower_g-nu/line.upper_g)*profile
+                χ[i,l]+=χline; η[i,l]+=χline*source_planck(wavelength[l],temp[i])
+            end
         end
     end
     nothing
@@ -494,15 +503,19 @@ function _add_wittmann_kurucz_work!(χ,η,model,wavelength,atmosphere,x,y,work)
         atmosphere.h_neutral===nothing || (@views nh.=atmosphere.h_neutral[:,x,y])
         λ0=line.wavelength0_m; Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
         Bji=λ0^3/(2*_H*_C)*Aji; Bij=line.upper_g/line.lower_g*Bji
-        @inbounds for k in 1:nz,l in eachindex(wavelength)
+        @inbounds for k in 1:nz
             vb=sqrt(2*_KB*temp[k]/line.atomic_mass_kg+atmosphere.vturb[k,x,y]^2)
-            v=(wavelength[l]/λ0-1)*_C/vb+los_velocity(atmosphere,k,x,y)/vb
+            vlos=los_velocity(atmosphere,k,x,y)
             gamma=line.grad_s+line.gstark_m3_s*atmosphere.ne[k,x,y]+(line.gvdwaals_m3_s+line.vdw_coefficient*temp[k]^line.vdw_exponent)*nh[k]
-            adamp=gamma*λ0/(4pi*vb); profile=_voigt_armstrong(adamp,v)/(sqrt(pi)*vb)
+            adamp=gamma*λ0/(4pi*vb)
             nu=line.upper_g/line.lower_g*lower[k]*exp(-(_H*_C/λ0)/(_KB*temp[k]))
             factor=_H*_C/(4pi)*Bij*line.lower_g
-            χline=factor*(lower[k]/line.lower_g-nu/line.upper_g)*profile
-            χ[k,l]+=χline; η[k,l]+=χline*source_planck(wavelength[l],temp[k])
+            for l in eachindex(wavelength)
+                v=(wavelength[l]/λ0-1)*_C/vb+vlos/vb
+                profile=_voigt_armstrong(adamp,v)/(sqrt(pi)*vb)
+                χline=factor*(lower[k]/line.lower_g-nu/line.upper_g)*profile
+                χ[k,l]+=χline; η[k,l]+=χline*source_planck(wavelength[l],temp[k])
+            end
         end
     end
     nothing

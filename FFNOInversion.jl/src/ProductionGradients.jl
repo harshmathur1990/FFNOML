@@ -503,8 +503,11 @@ function _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model::MixedIntensi
             chi=@view(work.chi[:,1:nlambda]); eta=@view(work.eta[:,1:nlambda])
             chi_bar=@view(work.chi_bar[:,1:nlambda]); eta_bar=@view(work.eta_bar[:,1:nlambda])
             while (i=Threads.atomic_add!(next,1))<=ncolumns
+                x=(i-1)%nx+1; y=(i-1)÷nx+1
+                # a column without cotangent adds only zeros (a dense LM row seeds one pixel)
+                all(iszero,@view(intrinsic_bar[:,1,x,y])) && continue
                 _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,work.z_bar,
-                    model,atmosphere,populations,wavelength,intrinsic_bar,(i-1)%nx+1,(i-1)÷nx+1,work)
+                    model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work)
             end
         end
         if threaded

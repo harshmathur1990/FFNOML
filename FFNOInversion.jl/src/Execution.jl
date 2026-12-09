@@ -379,14 +379,20 @@ function run_inversion!(config::RunConfig,root_inputs,
             observation_shape=config.mode===:forward || (config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)) ? nothing : size(root_inputs.observation.spectrum.data),
             reference_id=_atmosphere_reference_id(root_inputs.atmosphere))
     else nothing end,context)
-    distributed=distribute_atmosphere(Float64,isroot(context) ? root_inputs.atmosphere : nothing,context)
+    distributed=_run_phase(context,"distribute") do
+        distribute_atmosphere(Float64,isroot(context) ? root_inputs.atmosphere : nothing,context)
+    end
     levels=_factory_levels(factory,config)
-    workspace=HybridForwardWorkspace(Float64,distributed,config.synthesis.wavelength_m,config.stokes,levels)
-    given=prepare_given_populations(config,isroot(context) ? root_inputs.atmosphere : nothing,levels,context)
-    model=Base.ScopedValues.with(()->factory.build_model(config,distributed,workspace,context),GIVEN_POPULATIONS=>given)
+    workspace,given,model=_run_phase(context,"model") do
+        workspace=HybridForwardWorkspace(Float64,distributed,config.synthesis.wavelength_m,config.stokes,levels)
+        given=prepare_given_populations(config,isroot(context) ? root_inputs.atmosphere : nothing,levels,context)
+        workspace,given,Base.ScopedValues.with(()->factory.build_model(config,distributed,workspace,context),GIVEN_POPULATIONS=>given)
+    end
     model isa HybridForwardModel || throw(ArgumentError("model factory must return HybridForwardModel"))
     try
-        model,workspace,root_inputs=_prepare_multi_camera(config,model,workspace,distributed,root_inputs,context)
+        model,workspace,root_inputs=_run_phase(context,"views") do
+            _prepare_multi_camera(config,model,workspace,distributed,root_inputs,context)
+        end
         _require_production_population_backend(model.populations,context)
         if given!==nothing
             used=mpi_broadcast(isroot(context) ? _given_in_use(model.populations,given) : nothing,context)
@@ -395,7 +401,7 @@ function run_inversion!(config::RunConfig,root_inputs,
         end
         if config.mode===:forward
             _log_section(context,"Forward model")
-            result=forward!(workspace,model,distributed,context;reuse_prepared=true)
+            result=_run_phase(()->forward!(workspace,model,distributed,context;reuse_prepared=true),context,"forward")
             result.valid || throw(ArgumentError(result.reason===:nonfinite_features ?
                 "the FFNO input of this atmosphere holds NaN or Inf" :
                 "equilibrium reconstruction failed: $(result.equilibrium.reason); "*join(result.equilibrium.messages,"; ")))
@@ -403,54 +409,60 @@ function run_inversion!(config::RunConfig,root_inputs,
             _equilibrium_provenance!(provenance,model,result.equilibrium)
             _population_service_provenance!(provenance,model.populations)
             given===nothing || provenance===nothing || (provenance["given_populations"]=given.provenance)
-            _forward_stage(context,"gather begin")
-            gathered=InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
-                gather_atmosphere(distributed,context),_gather_populations(workspace.populations,distributed,context),
-                nothing,provenance,_gather_views(config,model,workspace,distributed,context))
-            _forward_stage(context,"gather done")
+            gathered=_run_phase(context,"gather") do
+                InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
+                    gather_atmosphere(distributed,context),_gather_populations(workspace.populations,distributed,context),
+                    nothing,provenance,_gather_views(config,model,workspace,distributed,context))
+            end
             log_memory(context,model.populations); _end_log_section()
             return gathered
         end
-        local_observation=distribute_observation(Float64,isroot(context) ? root_inputs.observation : nothing,
-            model.observation isa CameraObservation ? model.observation.packed_shape : metadata.observation_shape,
-            workspace.output.wavelength_m,config.stokes,context)
-        layout=mpi_broadcast(isroot(context) ? hold_uncovered_controls(build_control_layout(root_inputs.atmosphere,
-            config.controls),model,context) : nothing,context)
-        problem=DistributedInversionProblem(model,workspace,distributed,local_observation,
-            config.regularization,config.synthesis.dx_m,config.synthesis.dy_m,context;
-            control_layout=_node_model(config.controls)===:value ? nothing : layout,reference_id=metadata.reference_id)
-        solver=if config.solver isa LBFGSSolverOptions
-            resume=finish || restart || _resume_requested(config.solver,context)
-            lbfgs_invert!(problem,layout,gradient_backend,context;options=config.solver,restart=resume,iterate=!finish)
-        elseif config.solver isa LMSolverOptions
-            resume=finish || restart || _resume_requested(config.solver,context)
-            source=config.initial_controls_checkpoint
-            resume && source!==nothing && _log_line(context,"LM resumes its own checkpoint: initial_controls_checkpoint $source is not used")
-            initial=resume || source===nothing ? initial_parameters(layout) : _lm_initial_controls(source,layout,problem,context)
-            lm_invert!(problem,layout,context;initial,options=config.solver,restart=resume,iterate=!finish)
-        else
-            finish && throw(ArgumentError("finishing from a checkpoint needs solver.method = \"lbfgs\""))
-            restart ? prototype_invert!(problem,layout,context;options=config.solver,restart=true) :
-                prototype_invert!(problem,layout,context;options=config.solver)
+        local_observation,layout,problem=_run_phase(context,"problem") do
+            local_observation=distribute_observation(Float64,isroot(context) ? root_inputs.observation : nothing,
+                model.observation isa CameraObservation ? model.observation.packed_shape : metadata.observation_shape,
+                workspace.output.wavelength_m,config.stokes,context)
+            layout=mpi_broadcast(isroot(context) ? hold_uncovered_controls(build_control_layout(root_inputs.atmosphere,
+                config.controls),model,context) : nothing,context)
+            problem=DistributedInversionProblem(model,workspace,distributed,local_observation,
+                config.regularization,config.synthesis.dx_m,config.synthesis.dy_m,context;
+                control_layout=_node_model(config.controls)===:value ? nothing : layout,reference_id=metadata.reference_id)
+            local_observation,layout,problem
+        end
+        solver=_run_phase(context,"solve") do
+            if config.solver isa LBFGSSolverOptions
+                resume=finish || restart || _resume_requested(config.solver,context)
+                lbfgs_invert!(problem,layout,gradient_backend,context;options=config.solver,restart=resume,iterate=!finish)
+            elseif config.solver isa LMSolverOptions
+                resume=finish || restart || _resume_requested(config.solver,context)
+                source=config.initial_controls_checkpoint
+                resume && source!==nothing && _log_line(context,"LM resumes its own checkpoint: initial_controls_checkpoint $source is not used")
+                initial=resume || source===nothing ? initial_parameters(layout) : _lm_initial_controls(source,layout,problem,context)
+                lm_invert!(problem,layout,context;initial,options=config.solver,restart=resume,iterate=!finish)
+            else
+                finish && throw(ArgumentError("finishing from a checkpoint needs solver.method = \"lbfgs\""))
+                restart ? prototype_invert!(problem,layout,context;options=config.solver,restart=true) :
+                    prototype_invert!(problem,layout,context;options=config.solver)
+            end
         end
         final_parameters=solver.state.parameters
         _log_section(context,"Final evaluation (the outputs)")
         # the solver usually leaves the workspace at its final parameters: no second forward run
         held=last_evaluation(problem,final_parameters)
         held===nothing || _log_line(context,"FORWARD event=reuse_evaluation (the workspace holds the final parameters)")
-        objective=held===nothing ? evaluate_objective!(problem,layout,final_parameters,context) : held
+        objective=held===nothing ? _run_phase(()->evaluate_objective!(problem,layout,final_parameters,context),context,"final") : held
         _forward_stage(context,"final total=$(objective.components.total) data=$(objective.components.data) "*
             "regularization=$(objective.components.regularization)")
-        synthesis=gather_spectrum(workspace.output,distributed,context)
-        atmosphere=gather_atmosphere(distributed,context)
-        populations=_gather_populations(workspace.populations,distributed,context)
+        synthesis,atmosphere,populations=_run_phase(context,"gather") do
+            gather_spectrum(workspace.output,distributed,context),gather_atmosphere(distributed,context),
+                _gather_populations(workspace.populations,distributed,context)
+        end
         solver_capabilities=config.solver isa LMSolverOptions ? ["analytic_jacobian","lm"] : ["matrix_free_vjp","lbfgs"]
         provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(["intensity","non_prd",
             "fsdp_distributed_h_slab"],solver_capabilities))
         _equilibrium_provenance!(provenance,model,objective.equilibrium)
         _population_service_provenance!(provenance,model.populations)
         _end_log_section()
-        views=_gather_views(config,model,workspace,distributed,context)
+        views=_run_phase(()->_gather_views(config,model,workspace,distributed,context),context,"gather views")
         InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views)
     catch exception
         abort_on_rank_failure(exception,catch_backtrace(),context)
@@ -523,16 +535,20 @@ end
 
 function run_inversion_files!(config_path::AbstractString,factory::InversionModelFactory;
         gradient_backend::AbstractObjectiveGradient=HybridAdjointObjectiveGradient(),restart=false,finish=false)
+    Base.cumulative_compile_timing(true)         # the compile time of each RUN phase
     config=_with_job_deadline(load_config(config_path)); context=initialize_parallel(options=config.parallel)
     try
-        inputs=isroot(context) ? read_inversion_inputs(config) : nothing
+        inputs=_run_phase(()->isroot(context) ? read_inversion_inputs(config) : nothing,context,"read")
         result=run_inversion!(config,inputs,factory,context;gradient_backend=gradient_backend,restart=restart,finish=finish)
+        started=time(); compiled=Base.cumulative_compile_time_ns()[1]
         if isroot(context)
             result.provenance["configuration_hash"]=bytes2hex(open(SHA.sha256,config_path))
             result.provenance["reference_atmosphere_sha256"]=_atmosphere_reference_id(inputs.atmosphere)
             result.provenance["execution_mode"]=string(config.mode)
             result.provenance["control_mapping"]=config.mode===:forward ? "none" : "starting_atmosphere_plus_node_corrections"
             write_inversion_outputs(config,result)
+            _log_line(context,"RUN phase=write seconds=$(round(time()-started;digits=2)) "*
+                "compile=$(round((Base.cumulative_compile_time_ns()[1]-compiled)/1e9;digits=2))s (rank 0)")
         end
         result
     finally

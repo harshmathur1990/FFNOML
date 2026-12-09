@@ -37,20 +37,22 @@ end
 
 """
 The run's TOML document: `_spherical_document`'s spherical view, with the normal and inclined views and a Cartesian
-dataset on the inclined view when `mixed`, measured at `measured` from the line's grid `line` (start and step in Å,
+dataset on the inclined view when `mixed` (that one alone when `cartesian_only`), measured at `measured` from the line's grid `line` (start and step in Å,
 count); the mesh inside the columns (their tops are near 1.64 Mm), so that no corona
 extension is built, which the smooth test populations (exponential in T) would make opaque. In inversion mode the
 datasets read `file`, with temperature and vz controls and LM.
 """
-function _inversion_document(dir, fits, file; mixed=false, horizontal=0.0, mode="inversion", iterations=1, controls=(6, 5),
-                             measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5))
+function _inversion_document(dir, fits, file; mixed=false, cartesian_only=false, horizontal=0.0, mode="inversion",
+                             iterations=1, controls=(6, 5), measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5))
     doc = _spherical_document(dir, fits); doc["mode"] = mode; doc["datasets"][1]["wavelength_angstrom"] = measured
     merge!(doc["lines"][1], Dict("start_angstrom" => line[1], "step_angstrom" => line[2], "count" => line[3]))
     merge!(doc["population"]["mesh"], Dict("top_m" => 1.5e6, "uniform_top_m" => 1.2e6))
-    if mixed
+    if mixed || cartesian_only
         push!(doc["datasets"], Dict{String,Any}("name" => "slant", "view" => "incl", "lines" => ["ha"],
             "spectral_response" => Dict("type" => "none"), "spatial" => Dict("pixel_m" => 4.8e4),
             "wavelength_angstrom" => measured))
+        # Cartesian only: the inclined dataset alone, no spherical view
+        cartesian_only && (doc["datasets"] = doc["datasets"][2:2]; doc["views"] = doc["views"][1:1]; delete!(doc, "spherical"))
     else
         doc["views"] = doc["views"][2:2]
     end
@@ -106,7 +108,7 @@ root into `dir`, which every rank sees). The observations are the
 datasets' images of `truth` when given (σ = 1% of them), otherwise 1% brighter than the start. Returns (problem,
 layout, context, config).
 """
-function _spherical_inversion_problem(dir; mixed=false, horizontal=0.0, atmosphere=mesh_test_atmosphere(nx=12, ny=10),
+function _spherical_inversion_problem(dir; mixed=false, cartesian_only=false, horizontal=0.0, atmosphere=mesh_test_atmosphere(nx=12, ny=10),
                                       truth=nothing, hold=false, iterations=1, pixel=0.03, detector=(8, 6), controls=(6, 5),
                                       measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5),
                                       context=SG.serial_context(options=SG.ParallelOptions(threads_per_rank=Threads.nthreads())))
@@ -118,7 +120,7 @@ function _spherical_inversion_problem(dir; mixed=false, horizontal=0.0, atmosphe
     # the datasets' images: of the truth, or of the start (the shapes)
     # the documents (and the box atmosphere they write) are made by the root alone
     document(make, name) = (path = joinpath(dir, name); root && _write_document(dir, name, make()); SG.barrier(context); path)
-    forward = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, mode="forward", measured, line),
+    forward = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, mode="forward", measured, line),
         "forward.toml"))
     m0, ws0, dist0, _ = _prepared_run(forward, with_vturb(something(truth, atmosphere)), nothing, context)
     SG.forward!(ws0, m0, dist0, context)
@@ -130,8 +132,8 @@ function _spherical_inversion_problem(dir; mixed=false, horizontal=0.0, atmosphe
             f["$(d.name)/sigma"] = SG._with_time_slyx(0.01 .* abs.(image) .+ 1e-30); f["$(d.name)/wavelength_m"] = λ
         end
     end
-    config = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, horizontal, iterations, controls,
-        measured, line), "inversion.toml"))
+    config = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, horizontal, iterations,
+        controls, measured, line), "inversion.toml"))
     a = with_vturb(atmosphere)
     model, ws, dist, inputs = _prepared_run(config, a, root ? SG._read_camera_observations(config) : nothing, context)
     obs = SG.distribute_observation(Float64, root ? inputs.observation : nothing, model.observation.packed_shape,

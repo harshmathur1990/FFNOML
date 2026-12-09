@@ -44,10 +44,12 @@ function _column_tp(atmosphere,x,y,work)
     @views work.temp.=atmosphere.temperature[:,x,y]; @views work.pgas.=atmosphere.pgas[:,x,y]
     work.temp,work.pgas
 end
-"""Neutral H and protons from the EOS at (T, P): into the workspace, or new arrays without one."""
-function _eos_hydrogen(state,temp,pgas,work)
+"""Neutral H and protons of column (x, y) from the EOS at its (T, P): into the workspace (the values kept for the column
+when its (T, P) are unchanged, `column_neutral_hydrogen!`), or new arrays without one."""
+function _eos_hydrogen(state,atmosphere,x,y,temp,pgas,work)
     work===nothing && return FFNOInversion.eos_neutral_hydrogen!(zeros(length(temp)),state,temp,pgas),FFNOInversion.eos_protons(state,temp,pgas)
-    FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,temp,pgas;lower=work.lower),FFNOInversion.eos_protons!(work.protons,state,temp,pgas,work)
+    FFNOInversion.column_neutral_hydrogen!(work.neutral,state,atmosphere,x,y,temp,pgas;lower=work.lower),
+        FFNOInversion.column_protons!(work.protons,state,atmosphere,x,y,temp,pgas,work)
 end
 
 """Neutral H and protons of column (x, y): the atmosphere's when given, otherwise the EOS's at (T, P)."""
@@ -55,11 +57,28 @@ function _continuum_hydrogen(model,atmosphere,x,y,work=nothing)
     atmosphere.h_neutral!==nothing && return @view(atmosphere.h_neutral[:,x,y]),@view(atmosphere.h_proton[:,x,y])
     model.eos===nothing && throw(ArgumentError("the Muspel continuum needs the EOS, or an atmosphere with given hydrogen"))
     temp,pgas=_column_tp(atmosphere,x,y,work)
-    _eos_hydrogen(model.eos,temp,pgas,work)
+    _eos_hydrogen(model.eos,atmosphere,x,y,temp,pgas,work)
 end
 
 function FFNOInversion.add_opacity_emissivity!(chi,eta,model::FFNOInversion.MuspelContinuumModel,wavelength,atmosphere,x,y,populations;work=nothing)
     neutral,protons=_continuum_hydrogen(model,atmosphere,x,y,work)
+    nz=size(chi,1)
+    if work!==nothing && length(work.xna)>=nz && length(work.xne)>=nz
+        # α and T of the column into the work vectors (the EOS above is done with them), then wavelength by wavelength:
+        # chi is depth-fastest, and the Planck function's λ factors are computed once per wavelength
+        alpha=work.xna; temp=work.xne
+        @inbounds for k in 1:nz
+            t=Float64(atmosphere.temperature[k,x,y]); temp[k]=t
+            alpha[k]=Muspel.α_cont(model.continuum,t,Float64(atmosphere.ne[k,x,y]),Float64(neutral[k]),Float64(protons[k]))
+        end
+        @inbounds for l in eachindex(wavelength)
+            f=FFNOInversion._planck_factors(wavelength[l])
+            for k in 1:nz
+                chi[k,l]+=alpha[k]; eta[k,l]+=alpha[k]*FFNOInversion._source_planck(f,temp[k])
+            end
+        end
+        return
+    end
     @inbounds for k in axes(chi,1)
         temp=Float64(atmosphere.temperature[k,x,y])
         alpha=Muspel.α_cont(model.continuum,temp,Float64(atmosphere.ne[k,x,y]),Float64(neutral[k]),Float64(protons[k]))
@@ -75,10 +94,11 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
     atmosphere.h_neutral===nothing || throw(ArgumentError("a given atmosphere is forward only: its continuum has no adjoint"))
     state=model.eos
     temp,pgas=_column_tp(atmosphere,x,y,work)
-    neutral,protons=_eos_hydrogen(state,temp,pgas,work)
+    neutral,protons=_eos_hydrogen(state,atmosphere,x,y,temp,pgas,work)
+    hdiff=work===nothing ? nothing : FFNOInversion.column_hydrogen_differentials(state,atmosphere,x,y,temp,pgas)
     @inbounds for k in axes(chi_bar,1)
         t=temp[k]; ne=Float64(atmosphere.ne[k,x,y])
-        h=FFNOInversion.hydrogen_differential(state,t,pgas[k])
+        h=hdiff===nothing ? FFNOInversion.hydrogen_differential(state,t,pgas[k]) : hdiff[k]
         isapprox(h[1],neutral[k];rtol=1e-8) && isapprox(h[4],protons[k];rtol=1e-8) ||
             error("analytic hydrogen backend differs from the active EOS")
         values=(t,ne,h[1],h[4])
@@ -105,20 +125,58 @@ function FFNOInversion.given_chi500(temperature,ne,neutral,protons)
         for k in 1:nz,x in 1:nx,y in 1:ny]
 end
 
-"""Muspel's Voigt table, with the exact value Re/Im erfcx(a - iv) outside its (a, v) range.
+"""The real part of Muspel's Voigt table, Re erfcx(a - iv), with the exact value outside its (a, v) range.
 
 `Muspel.create_voigt_itp` extrapolates linearly (`Line()`), which goes negative for damping above the table
 (a > 10): van der Waals broadening in an HSE-collapsed column (n_H ~ 1e25 m^-3) then made the Ca 8542 line
 opacity about -1e3 m^-1 and the formal solution grow without bound.
+
+Inside the range it is Muspel's table and its linear interpolation bit for bit (`_voigt_table`,
+`_voigt_table_gradient`), on the real part only (all synthesis reads) and stored with v fastest (a line's wavelengths
+step through v at one damping): half the memory of the complex table and faster to read.
 """
-struct BoundedVoigt{I,T}
-    table::I
+struct BoundedVoigt{R,T}
+    a::R                  # the table's damping and v grids (ranges)
+    v::R
+    re::Matrix{T}         # Re erfcx(a - iv) at (v, a)
     a_min::T
     a_max::T
     v_max::T
 end
-@inline (f::BoundedVoigt)(a,v)=(f.a_min<=a<=f.a_max && abs(v)<=f.v_max) ? f.table(a,abs(v)) :
-    Muspel.erfcx(complex(Float64(a),-Float64(abs(v))))
+"""The table on the ranges `a` and `v`: each entry as `Muspel.create_voigt_itp` computes it."""
+function BoundedVoigt(a::AbstractRange{T},v::AbstractRange{T}) where T
+    re=Matrix{T}(undef,length(v),length(a))
+    Threads.@threads for ia in eachindex(a)
+        for iv in eachindex(v); re[iv,ia]=real(Muspel.erfcx(a[ia]-v[iv]*im)); end
+    end
+    BoundedVoigt(a,v,re,first(a),last(a),last(v))
+end
+@inline (f::BoundedVoigt)(a,v)=(f.a_min<=a<=f.a_max && abs(v)<=f.v_max) ? _voigt_table(f,a,abs(v)) :
+    real(Muspel.erfcx(complex(Float64(a),-Float64(abs(v)))))
+
+# Interpolations' linear B-spline on a range, written out in its own order of operations: the cell of x and the
+# offset in it (the index scaled from the range, clamped to the axis, the last cell closed), then the weights.
+@inline function _voigt_cell(r,x)
+    n=length(r); t=clamp((x-first(r))/step(r)+one(eltype(r)),1,n)
+    f=floor(t); f=ifelse(t==n,f-oneunit(f),f)
+    unsafe_trunc(Int,f),t-f
+end
+"""Re of `linear_interpolation((a, v), table)(a, v)` inside the table, as Interpolations evaluates it."""
+@inline function _voigt_table(f::BoundedVoigt,a,v)
+    i,da=_voigt_cell(f.a,a); j,dv=_voigt_cell(f.v,v); R=f.re
+    wa1,wa2=1-da,da; wv1,wv2=1-dv,dv
+    @inbounds wa2*(wv2*R[j+1,i+1]+wv1*R[j,i+1])+wa1*(wv2*R[j+1,i]+wv1*R[j,i])
+end
+"""Re of `Interpolations.gradient` of the same interpolation: (∂/∂a, ∂/∂v)."""
+@inline function _voigt_table_gradient(f::BoundedVoigt,a,v)
+    i,da=_voigt_cell(f.a,a); j,dv=_voigt_cell(f.v,v); R=f.re
+    wa1,wa2=1-da,da; wv1,wv2=1-dv,dv; ga1,ga2=-oneunit(da),oneunit(da); gv1,gv2=-oneunit(dv),oneunit(dv)
+    @inbounds begin
+        g1=ga2*(wv2*R[j+1,i+1]+wv1*R[j,i+1])+ga1*(wv2*R[j+1,i]+wv1*R[j,i])
+        g2=wa2*(gv2*R[j+1,i+1]+gv1*R[j,i+1])+wa1*(gv2*R[j+1,i]+gv1*R[j,i])
+    end
+    g1/step(f.a),g2/step(f.v)
+end
 
 function FFNOInversion.build_muspel_line_model(atmosphere,hydrogen_populations,atom_file::AbstractString,line_index::Integer,
                                                 lower_level::Integer,upper_level::Integer;
@@ -130,9 +188,8 @@ function FFNOInversion.build_muspel_line_model(atmosphere,hydrogen_populations,a
     names=("Al.yaml","C.yaml","Ca.yaml","Fe.yaml","H_6.yaml","He.yaml","KI.yaml","Mg.yaml","N.yaml","Na.yaml","NiI.yaml","O.yaml","S.yaml","Si.yaml")
     files=[joinpath(Muspel.AtomicData.get_atom_dir(),name) for name in names]
     continuum=Muspel.get_σ_itp(matmos,line.λ0,files)
-    table=Muspel.create_voigt_itp(LinRange(Float32(voigt.a_min),Float32(voigt.a_max),voigt.a_n),
-                                   LinRange(Float32(voigt.v_min),Float32(voigt.v_max),voigt.v_n))
-    vitp=BoundedVoigt(table,Float32(voigt.a_min),Float32(voigt.a_max),Float32(voigt.v_max))
+    vitp=BoundedVoigt(LinRange(Float32(voigt.a_min),Float32(voigt.a_max),voigt.a_n),
+                      LinRange(Float32(voigt.v_min),Float32(voigt.v_max),voigt.v_n))
     MuspelLineOpacityModel(line,continuum,vitp,hydrogen_populations,Int(lower_level),Int(upper_level),include_continuum,neutral_hydrogen,
         center_nm===nothing ? Float64(line.λ0) : Float64(center_nm),
         Float64(population_limit)*exp10(Float64(atom.abundance)-12)/FFNOInversion._GIVEN_MASS_PER_H_KG,Bool(no_inversion))
@@ -169,10 +226,11 @@ function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityM
         dwidth=hypot(Muspel.doppler_width(line.λ0,line.mass,temp),Float32(line.λ0*atmosphere.vturb[k,x,y]/299792458.0))
         nl,nu,_,_=_limited_levels(model,populations,atmosphere,k,x,y)
         gamma_energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
+        vlos=FFNOInversion.los_velocity(atmosphere,k,x,y)      # once per level, not per wavelength
         for l in eachindex(wavelength)
             lambda_nm=wavelength[l]*1e9
             a=Muspel.damping(gamma,lambda_nm,dwidth)
-            v=(lambda_nm-model.center_nm+line.λ0*FFNOInversion.los_velocity(atmosphere,k,x,y)/299792458.0)/dwidth
+            v=(lambda_nm-model.center_nm+line.λ0*vlos/299792458.0)/dwidth
             profile=real(model.voigt(a,abs(v)))/(sqrt(pi)*dwidth)
             factor=gamma_energy*profile
             alpha=factor*(nl*line.Blu-nu*line.Bul)*1e9+(model.include_continuum ? alpha_c : 0)
@@ -228,7 +286,7 @@ end
 function _line_neutral_hydrogen(state,atmosphere,x,y,work)
     temp,pgas=_column_tp(atmosphere,x,y,work)
     work===nothing ? FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(temp)),state,temp,pgas) :
-        FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,temp,pgas;lower=work.lower)
+        FFNOInversion.column_neutral_hydrogen!(work.neutral,state,atmosphere,x,y,temp,pgas;lower=work.lower)
 end
 """Cell-local automatic/analytic VJP for Muspel's cached opacity primitives.
 
@@ -244,7 +302,9 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
     state=model.neutral_hydrogen; column_T,column_P=_column_tp(atmosphere,x,y,work)
     neutral=state===nothing ? nothing : work===nothing ?
         FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(column_T)),state,column_T,column_P) :
-        FFNOInversion.eos_neutral_hydrogen!(work.neutral,state,column_T,column_P;lower=work.lower)
+        FFNOInversion.column_neutral_hydrogen!(work.neutral,state,atmosphere,x,y,column_T,column_P;lower=work.lower)
+    hdiff=state===nothing || work===nothing ? nothing :
+        FFNOInversion.column_hydrogen_differentials(state,atmosphere,x,y,column_T,column_P)
     for k in axes(chi_bar,1)
         temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
         vz=Float32(FFNOInversion.los_velocity(atmosphere,k,x,y))
@@ -263,7 +323,7 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
             @views hydrogen_bar[k,x,y,1:5].+=derivatives[4]
         else
             # n_H⁰ from the EOS at this level: its derivative in T and P joins theirs
-            h=FFNOInversion.hydrogen_differential(state,column_T[k],column_P[k])
+            h=hdiff===nothing ? FFNOInversion.hydrogen_differential(state,column_T[k],column_P[k]) : hdiff[k]
             isapprox(h[1],neutral[k];rtol=1e-8) || error("analytic hydrogen backend differs from the active EOS")
             atmosphere_bar.temperature[k,x,y]+=derivatives[4]*h[2]
             atmosphere_bar.pgas[k,x,y]+=derivatives[4]*h[3]
