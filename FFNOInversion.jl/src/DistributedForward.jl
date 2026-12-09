@@ -317,6 +317,16 @@ const _LOG_INDENT=Ref("")
 """Root-rank progress line for a forward stage (stdout, flushed so a running job shows where it is)."""
 _forward_stage(context,message)=_log_line(context,"FORWARD stage=$message")
 
+"""
+The memory churn since `start` (a `Base.gc_num()` of this process) for the run log, collective: the bytes allocated and
+the seconds spent in garbage collection, each the largest over the ranks, as `alloc=…GiB gc=…s`.
+"""
+function _churn_since(start,context)
+    d=Base.GC_Diff(Base.gc_num(),start)
+    bytes=allreduce_max(Float64(d.allocd),context); seconds=allreduce_max(d.total_time/1e9,context)
+    "alloc=$(round(bytes/2^30;sigdigits=3))GiB gc=$(round(seconds;sigdigits=3))s"
+end
+
 """A root-rank line of the run log, indented under the current section."""
 function _log_line(context,message)
     isroot(context) || return nothing
@@ -340,7 +350,7 @@ keep the prepared populations only if the equilibrium gives exactly the prepared
 function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
                   distributed::DistributedAtmosphere,context::ParallelContext;reuse_prepared::Bool=false,
                   reconstruct_prepared::Bool=false)
-    total_start=time_ns()
+    total_start=time_ns(); total_churn=Base.gc_num()
     validate_capabilities(model.capabilities,model.redistribution,workspace.output.stokes)
     prepared=reuse_prepared ? model.prepared_equilibrium[] : nothing
     model.prepared_equilibrium[]=nothing
@@ -369,7 +379,7 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
             timings=HybridForwardTimings(equilibrium_elapsed,0.0,0.0,0.0,(time_ns()-total_start)/1e9)
             return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false,reason=:equilibrium)
         end
-        stage_start=time_ns()
+        stage_start=time_ns(); churn=Base.gc_num()
         _forward_stage(context,"populations begin")
         predicted=predict_distributed_populations!(workspace.populations,model.populations,distributed,context)
         populations_elapsed=(time_ns()-stage_start)/1e9
@@ -378,7 +388,7 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
             timings=HybridForwardTimings(equilibrium_elapsed,populations_elapsed,0.0,0.0,(time_ns()-total_start)/1e9)
             return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false,reason=:nonfinite_features)
         end
-        _forward_stage(context,"populations done seconds=$(round(populations_elapsed;digits=1))")
+        _forward_stage(context,"populations done seconds=$(round(populations_elapsed;digits=1)) $(_churn_since(churn,context))")
         (equilibrium,equilibrium_elapsed,populations_elapsed)
     elseif reconstruct_prepared
         (prepared,reuse_seconds,0.0)
@@ -386,18 +396,19 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
         isroot(context) && (println(stdout,"FORWARD event=reuse_prepared_equilibrium_and_populations"); flush(stdout))
         (prepared,0.0,0.0)
     end
-    stage_start=time_ns()
+    stage_start=time_ns(); churn=Base.gc_num()
     _forward_stage(context,"synthesis begin integration=$(_axis_integration(distributed.local_atmosphere) ? vertical_coordinate(distributed.local_atmosphere.grid) : "z")")
     Base.ScopedValues.with(SYNTHESIS_PROGRESS=>isroot(context)) do
         synthesize!(workspace.intrinsic,model.synthesizer,model.redistribution,distributed.local_atmosphere,
             workspace.populations,workspace.synthesis_cache)
     end
     synthesis_seconds=(time_ns()-stage_start)/1e9
-    _forward_stage(context,"synthesis done seconds=$(round(synthesis_seconds;digits=1))")
-    stage_start=time_ns()
+    _forward_stage(context,"synthesis done seconds=$(round(synthesis_seconds;digits=1)) $(_churn_since(churn,context))")
+    stage_start=time_ns(); churn=Base.gc_num()
     _distributed_observation!(workspace.output,workspace.intrinsic,model.observation,distributed,context)
     observation_seconds=(time_ns()-stage_start)/1e9
-    _forward_stage(context,"observation done seconds=$(round(observation_seconds;digits=1))")
+    _forward_stage(context,"observation done seconds=$(round(observation_seconds;digits=1)) $(_churn_since(churn,context))")
+    _forward_stage(context,"done seconds=$(round((time_ns()-total_start)/1e9;digits=1)) $(_churn_since(total_churn,context))")
     timings=HybridForwardTimings(equilibrium_seconds,populations_seconds,synthesis_seconds,
         observation_seconds,(time_ns()-total_start)/1e9)
     (spectrum=workspace.output,equilibrium=outcome,timings=timings,valid=true,reason=:none)

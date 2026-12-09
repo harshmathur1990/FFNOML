@@ -1,0 +1,92 @@
+# Spherical views (docs/spherical-geometry/implementation.md): a forward synthesis of a MULTI3D snapshot seen as a camera
+# would see it on the Sun, its detector's central pixel at mu = 0.5, beside the same view in Cartesian geometry.
+#
+# - The box (the atmosphere's columns) is placed on the photosphere: centre in HGS (or HPC with center_view), x toward
+#   heliographic west turned by rotation_deg. Columns are radial; heights are shells r = R + z.
+# - A spherical view is an observer (HGS longitude, latitude, distance) and its datasets' pointing: a FITS header
+#   (spatial.wcs_fits) or the same keys in spatial.wcs. Every detector (sub)pixel is one ray from the observer; mu and
+#   azimuth follow from the geometry and vary across the field.
+# - Here the observer sits at HGS longitude 59.77 deg on the equator at 1 AU, west of the box, so the ray through the
+#   central pixel meets the photosphere at mu = 0.5 exactly (the box centre, 59.77 deg from the observer's direction at
+#   the Sun's centre; CRVAL1 below is its HPC Tx), and the rays lean toward +x like the Cartesian view (mu 0.5, azimuth 0).
+# - Rays that leave the box sideways read the periodic copies of the atmosphere (include_periodic_fill).
+# - The work is split over every rank and thread of [parallel]; [spherical] work_unit_cells sets the least width of
+#   the work units (strips along the rays' travel for slanted views, tiles near disc centre).
+# Run: julia --project=FFNOInversion.jl FFNOInversion.jl/scripts/invert.jl THIS.toml FACTORY.jl (or the hyades launcher).
+mode = "forward"
+
+[inputs]
+time_index = 1
+
+[outputs]
+synthesis_file = "outputs/synthesis.h5"
+atmosphere_file = "outputs/forward_atmosphere.h5"
+intensity_units = "cgs"
+wavelength_frame = "air"
+# spherical_samples = true       # also write every ray sample of the spherical datasets (both frames, the mesh fields)
+
+[atmosphere]
+atmos_model_format = "multi3d"
+atmos_directory = "inputs/en024048_hion/385"      # atm3d, mesh and nh of the snapshot
+vertical_coordinate = "z"                           # spherical views read a native height grid shared by all columns
+
+# given populations on the native grid (no FFNO in the run); with the FFNO, use the fixed [population.mesh] instead
+[population.mesh]
+enabled = false
+[population.given]
+format = "hdf5"
+orientation = "identity"
+[population.given.files]
+H = "inputs/forward_atmosphere.h5"
+
+[physics]
+redistribution = "non_prd"
+
+[observation]
+stokes = ["I"]
+
+[parallel]
+enabled = true
+threads_per_rank = 16
+
+[spherical]
+work_unit_cells = 2
+
+[spherical.box]
+center_hgs_deg = [0.0, 0.0]
+rotation_deg = 0.0
+
+[[lines]]
+name = "halpha"
+start_angstrom = 6560.96
+step_angstrom = 0.05
+count = 81
+normalization = 4.32306e-05
+sources = [{mode = "ffno"}]
+
+[[views]]
+name = "sun"
+geometry = "spherical"
+observer_hgs = {lon_deg = 59.76924504814808, lat_deg = 0.0, distance_au = 1.0}
+
+[[views]]
+name = "slant"
+mu = 0.5
+azimuth_deg = 0.0
+
+[[datasets]]
+name = "halpha_spherical"
+view = "sun"
+lines = ["halpha"]
+wavelength_angstrom = [6561.96, 6562.46, 6562.96, 6563.46, 6563.96]
+spectral_response = {type = "none"}
+include_periodic_fill = true
+spatial = {nx = 281, ny = 561, integration_subpixels = 1, psf = "none", wcs = {CTYPE1 = "HPLN-TAN", CTYPE2 = "HPLT-TAN", CUNIT1 = "arcsec", CUNIT2 = "arcsec", CRPIX1 = 141.0, CRPIX2 = 281.0, CRVAL1 = -830.7178266669049, CRVAL2 = 0.0, CDELT1 = 0.059, CDELT2 = 0.059}}
+
+[[datasets]]
+name = "halpha_cartesian"
+view = "slant"
+lines = ["halpha"]
+wavelength_angstrom = [6561.96, 6562.46, 6562.96, 6563.46, 6563.96]
+spectral_response = {type = "none"}
+spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, integration_subpixels = 1, psf = "none"}

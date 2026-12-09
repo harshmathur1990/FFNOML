@@ -265,6 +265,10 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["normal_view_written"]=Int(normal)
         _write_view_atmospheres(file,config,result)
         normal && _write_normal_atmosphere(file,config,result)
+        # spherical views: where on the Sun the columns stand, so that the output can start the next run
+        if has_spherical_views(mc)
+            write_spherical_box!(file,first(d for d in result.views.observation.datasets if d isa SphericalCameraDataset).view.box)
+        end
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
         if result.solver!==nothing
@@ -410,7 +414,8 @@ function run_inversion!(config::RunConfig,root_inputs,
         local_observation=distribute_observation(Float64,isroot(context) ? root_inputs.observation : nothing,
             model.observation isa CameraObservation ? model.observation.packed_shape : metadata.observation_shape,
             workspace.output.wavelength_m,config.stokes,context)
-        layout=mpi_broadcast(isroot(context) ? build_control_layout(root_inputs.atmosphere,config.controls) : nothing,context)
+        layout=mpi_broadcast(isroot(context) ? hold_uncovered_controls(build_control_layout(root_inputs.atmosphere,
+            config.controls),model,context) : nothing,context)
         problem=DistributedInversionProblem(model,workspace,distributed,local_observation,
             config.regularization,config.synthesis.dx_m,config.synthesis.dy_m,context;
             control_layout=_node_model(config.controls)===:value ? nothing : layout,reference_id=metadata.reference_id)

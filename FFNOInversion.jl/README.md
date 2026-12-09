@@ -69,7 +69,7 @@ One-rank development runs and multi-rank production runs use the same
 | Populations | FFNO3D through the persistent FSDP GPU service (H and Ca II, 6 levels each in the example factory; at least two GPU ranks), or on small GPUs or CPUs the [batched service](#batched-service-small-gpus); on an [adaptive height mesh](#the-adaptive-mesh) by default. |
 | Gradient | Matrix-free adjoint, including the HSEMHS equilibrium adjoint (cost independent of the number of controls). |
 | Spectral lines | FFNO: any line of the H and Ca II atoms, found from the region (Lyman, Balmer, Paschen and Brackett lines up to n = 5; Ca II H, K and the infrared triplet). Validated for H alpha and Ca II 8542 only. LTE: any Kurucz line list. |
-| Views | The normal view (μ = 1) always; inclined views (`[[views]]`, μ < 1) sampled along rays from the vertical columns, all native coordinates, forward and inversion ([Views](#views)). |
+| Views | The normal view (μ = 1) always; inclined views (`[[views]]`, μ < 1) sampled along rays from the vertical columns, all native coordinates, forward and inversion ([Views](#views)). Spherical views (`geometry = "spherical"`): the box on the curved Sun, one ray per detector subpixel from a real observer, disc centre to the limb, forward and inversion ([Spherical views](#spherical-views)). |
 | Stokes / redistribution | Stokes I, non-PRD (Release 1). The type boundaries for PRD and full Stokes exist (ADR-004) but are not implemented. |
 | Clusters | Olivia (Slurm `accel` partition, NVIDIA GPUs), or [Hyades CPU MPI with Eagle7 batched GPUs](docs/hyades-batched-lm.md) for forward synthesis and inversion; any MPI machine for CPU tests. |
 
@@ -483,6 +483,38 @@ Outputs ([Synthesis output](#synthesis-output), [Atmosphere output](#atmosphere-
 - Camera datasets are written to `datasets/<name>/` of the synthesis file.
 - Both files carry the attribute `normal_view_written` (0 or 1); the synthesis file also carries `views`, the
   comma-separated view names.
+
+### Spherical views
+
+`geometry = "spherical"` places the atmosphere on the Sun and looks at it from an observer, as a camera does. FFNO,
+HSE/MHS and the populations are unchanged (vertical columns); only the views' formal solution follows the geometry.
+Design, decisions and validation: [`docs/spherical-geometry`](docs/spherical-geometry/implementation.md). Example:
+[`configs/example_spherical_views.toml`](configs/example_spherical_views.toml) (μ = 0.5 beside its Cartesian view).
+
+- **The box** (`[spherical.box]`): its centre in HGS (`center_hgs_deg`) or HPC (`center_hpc_arcsec` with
+  `center_view`), x toward heliographic west turned by `rotation_deg`; dx and dy at z = 0, R = 695 700 km. Columns are
+  radial and a height is a shell r = R + z, up to the mesh top. An initial atmosphere file written by a spherical run
+  records its box (group `spherical_box`); snapshots need the TOML box.
+- **A spherical view** (`[[views]]`, `geometry = "spherical"`): the observer `observer_hgs` (`lon_deg`, `lat_deg`,
+  `distance_au` or `distance_m`), or `HGLN_OBS`, `HGLT_OBS`, `DSUN_OBS` in the datasets' FITS headers (Carrington
+  headers: `tools/observer.py`). μ and azimuth follow from the geometry and vary over the field.
+- **Its datasets**: the pointing is a FITS WCS (`spatial.wcs_fits`, or the same keys in `spatial.wcs`; both must
+  agree); `nx`, `ny`, `integration_subpixels`, and a PSF in angle (`psf` = `"none"`, `"gaussian"` with `fwhm_arcsec`
+  or `fwhm_x_arcsec`, `fwhm_y_arcsec`, `psf_angle_deg`, `"airy"`, or a `psf_file`). One ray
+  per subpixel; rays that leave the box sideways read periodic copies with `include_periodic_fill = true`, otherwise
+  their pixels are masked. Ray classes: deep (incident I = S at the bottom), grazing (between the bottom shell and the
+  photosphere, the whole chord, I = 0), miss and off-limb (masked; prominences are out of scope).
+- **The atmosphere** is read on one height grid shared by every column: a native z grid (MULTI3D snapshots, given
+  populations) or the fixed population mesh (log τ500 or column-mass inputs, and every inversion).
+- `[spherical]`: `work_unit_cells` (the least width of a work unit, default 32), `max_step_m` (the largest horizontal
+  step along a ray, default one column), `max_ray_memory_gib` (the ceiling per rank), `rsun_m`.
+- **Inversions** hold the controls no valid ray reaches at their start (when every dataset is spherical), and the
+  objective's JVP and VJP run through the rays.
+- **Tools**: `tools/plan_spherical_box.jl` (the smallest box for a detector, coverage, memory per rank),
+  `tools/map_to_box.jl` (an initial atmosphere in the box), `tools/observer.py`.
+- **Outputs**: `datasets/<name>/` with `intensity`, `mask`, `validity`, `tx_arcsec`, `ty_arcsec` per pixel and
+  `rays/` (class, entry and deepest μ and HGS position, wrapped) per subpixel; `[outputs] spherical_samples = true`
+  adds every ray sample.
 
 ### `[physics]`, `[observation]`
 
@@ -983,6 +1015,19 @@ the Doppler shift n·v. Thermodynamic fields are interpolated logarithmically, v
 derivatives include the moving column heights. The FFNO always sees the vertical columns. Configuration: [Views](#views);
 design and validation: [`docs/multi-view-observations`](docs/multi-view-observations/README.md). The earlier single-view
 `[view]` route (ADR-013, [`docs/viewing-angle`](docs/viewing-angle/README.md)) has been removed.
+
+### Spherical views (parallel synthesis)
+
+Each spherical view traces its rays once at setup (shell crossings, at most one column sideways between samples) and
+keeps per-ray constants only; the samples and their interpolation weights are recomputed, identically, as each ray
+is solved. The rays are grouped in
+work units, tiles near disc centre or strips along the rays' horizontal travel (the layout with more units), and each
+unit's rays in 16 fixed pieces. Ranks own contiguous pieces balanced by samples × wavelengths, sharing a unit when
+there are fewer units than ranks; every thread of a rank pulls rays (synthesis, JVP) or pieces (VJP). On a native
+height grid each rank sends its own columns straight to the ranks whose units read them. The pullback sums a unit's
+pieces in piece order along the ranks that hold them, so spectra, JVP and VJP are bit-identical for any number of
+ranks and threads. en024048 at μ = 0.5 (157 641 rays, 241 + 321 wavelengths) takes 30 s on 48 ranks × 16 threads.
+Details: [`docs/spherical-geometry`](docs/spherical-geometry/implementation.md) §7.
 
 ### Synthesis
 

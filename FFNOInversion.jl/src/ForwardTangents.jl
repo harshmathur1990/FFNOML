@@ -6,7 +6,7 @@ function controls_tangent(problem,layout,parameters,direction;result=AtmosphereC
     grid=problem.distributed.global_grid;tile=problem.distributed.tile;D=Differential{1}
     for (spec,range) in zip(layout.specs,layout.ranges)
         field=parameter_nodefield(layout,parameters,spec.variable)
-        dv=reshape(direction[range].*spec.scale,size(spec.initial))
+        dv=reshape(_free_controls(layout,direction,range).*spec.scale,size(spec.initial))
         if spec.interpolation===:linear
             expanded=expand_nodes(NodeField(dv,spec.nodes,spec.kind,:linear),grid,tile)
         else
@@ -145,9 +145,40 @@ end
 
 Base.ceil(::Type{Int},x::Differential)=ceil(Int,x.value)
 
+"""Tangent of column (x, y)'s spectrum into `out`, through the opacities `c`, `e`, their tangents `cd`, `ed` and the
+duals `cj`, `ej`, `zj`, `ij` (nz × nλ, nz or nλ); `incident` as in `formal_solve!`."""
+function _mixed_synthesis_column_jvp!(out,model,wavelength,a,p,d,pd,lookup,x,y,c,e,cd,ed,cj,ej,zj,ij,work;incident=nothing)
+    nz=size(c,1);nl=length(wavelength);D=Differential{1}
+    fill!(c,0);fill!(e,0);fill!(cd,0);fill!(ed,0)
+    for contributor in model.contributors
+        source=contributor.populations===nothing ? p : contributor.populations
+        source_dot=contributor.populations===nothing && p isa AbstractDict ? nothing : lookup(source)
+        _add_opacity!(c,e,contributor.model,wavelength,a,x,y,source,work)
+        _add_opacity_jvp!(cd,ed,contributor.model,wavelength,a,source,d,source_dot,x,y,lookup,work)
+    end
+    if _axis_integration(a)
+        weight=_axis_weight!(work.weight,a,x,y);coordinate=_axis_coordinate!(work.coordinate,a,x,y)
+        wd=_mass_integration(a) ? (work.wd.=-weight.*@view(d.rho[:,x,y])./@view(a.rho[:,x,y])) :
+            (work.wd.=-weight.*@view(d.chi500[:,x,y])./@view(a.chi500[:,x,y]))
+        for k in 1:nz,l in 1:nl
+            cj[k,l]=D(c[k,l]*weight[k],(cd[k,l]*weight[k]+c[k,l]*wd[k],))
+            ej[k,l]=D(e[k,l]*weight[k],(ed[k,l]*weight[k]+e[k,l]*wd[k],))
+        end
+        for k in 1:nz;zj[k]=D(coordinate[k],(0.0,));end
+    else
+        coordinate=_geometric_path!(work.path,a,x,y);factor=path_factor(a.grid.view)
+        for k in 1:nz,l in 1:nl
+            cj[k,l]=D(c[k,l],(cd[k,l],));ej[k,l]=D(e[k,l],(ed[k,l],))
+        end
+        for k in 1:nz;zj[k]=D(coordinate[k],(d.z[k,x,y]*factor,));end
+    end
+    formal_solve!(ij,model.solver,cj,ej,zj;incident)
+    for l in 1:nl;out[l]=ij[l].partials[1];end
+    out
+end
 function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd)
     model.solver isa ScalarFormalSolver || throw(ArgumentError("matrix-free LM requires the scalar formal-solver tangent"))
-    nz,nx,ny=size(a.temperature);nl=length(wavelength);D=Differential{1};ncolumns=nx*ny
+    nz,nx,ny=size(a.temperature);nl=length(wavelength);ncolumns=nx*ny
     # columns, not x rows, on the threads: an x slab (16 x columns on an Olivia rank) still fills every thread. One task
     # per thread with its own pooled workspace takes the next column from a shared counter.
     next=Threads.Atomic{Int}(1)
@@ -157,31 +188,8 @@ function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,
         cj=@view(work.cj[:,1:nl]);ej=@view(work.ej[:,1:nl]);zj=work.zj;ij=@view(work.ij[1:nl])
         while (i=Threads.atomic_add!(next,1))<=ncolumns
             x=(i-1)%nx+1;y=(i-1)÷nx+1
-            fill!(c,0);fill!(e,0);fill!(cd,0);fill!(ed,0)
-            for contributor in model.contributors
-                source=contributor.populations===nothing ? p : contributor.populations
-                source_dot=contributor.populations===nothing && p isa AbstractDict ? nothing : lookup(source)
-                _add_opacity!(c,e,contributor.model,wavelength,a,x,y,source,work)
-                _add_opacity_jvp!(cd,ed,contributor.model,wavelength,a,source,d,source_dot,x,y,lookup,work)
-            end
-            if _axis_integration(a)
-                weight=_axis_weight!(work.weight,a,x,y);coordinate=_axis_coordinate!(work.coordinate,a,x,y)
-                wd=_mass_integration(a) ? (work.wd.=-weight.*@view(d.rho[:,x,y])./@view(a.rho[:,x,y])) :
-                    (work.wd.=-weight.*@view(d.chi500[:,x,y])./@view(a.chi500[:,x,y]))
-                for k in 1:nz,l in 1:nl
-                    cj[k,l]=D(c[k,l]*weight[k],(cd[k,l]*weight[k]+c[k,l]*wd[k],))
-                    ej[k,l]=D(e[k,l]*weight[k],(ed[k,l]*weight[k]+e[k,l]*wd[k],))
-                end
-                for k in 1:nz;zj[k]=D(coordinate[k],(0.0,));end
-            else
-                coordinate=_geometric_path!(work.path,a,x,y);factor=path_factor(a.grid.view)
-                for k in 1:nz,l in 1:nl
-                    cj[k,l]=D(c[k,l],(cd[k,l],));ej[k,l]=D(e[k,l],(ed[k,l],))
-                end
-                for k in 1:nz;zj[k]=D(coordinate[k],(d.z[k,x,y]*factor,));end
-            end
-            formal_solve!(ij,model.solver,cj,ej,zj)
-            for l in 1:nl;output[l,1,x,y]=ij[l].partials[1];end
+            _mixed_synthesis_column_jvp!(@view(output[:,1,x,y]),model,wavelength,a,p,d,pd,lookup,x,y,c,e,cd,ed,cj,ej,zj,ij,
+                work)
         end
     end
     works=_acquire_workspaces(Float64,nz,nl,max(1,min(Threads.nthreads(),ncolumns)))

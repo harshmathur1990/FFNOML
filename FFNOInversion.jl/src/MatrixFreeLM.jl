@@ -242,7 +242,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
             state.termination=reason!==:none ? reason : :maximum_forward_evaluations;break
         end
-        _log_section(context,"Matrix-free LM iteration $iteration");started=time()
+        _log_section(context,"Matrix-free LM iteration $iteration");started=time();churn=Base.gc_num()
         linear=coupled_residual_linearization(problem,layout,state.parameters,context)
         state.forward_evaluations+=1;state.jacobian_evaluations+=1;current=linear.evaluation
         x=scaled_parameters(layout,state.parameters)
@@ -365,6 +365,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             small && state.objective_streak>=options.objective_patience && (state.termination=:objective_tolerance)
         end
         log_memory(context,problem.model.populations)
+        _log_line(context,"LM iteration=$iteration seconds=$(round(time()-started;digits=1)) $(_churn_since(churn,context))")
         iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
         state.termination===:running || break
     end

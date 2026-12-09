@@ -5,8 +5,8 @@
 #   part     what                                                                          where
 #   julia    FFNOInversion.jl: Pkg.test(), the full Julia suite                            CPU host
 #   mpi      FFNOInversion.jl/test/mpi_*_worker.jl on 1-4 ranks, compared across rank      CPU host
-#            counts (camera views, HSEMHS columns, rank meshes, coordinates, threads,
-#            analytic LM, GPU-control timeout)
+#            counts (camera views, HSEMHS columns, rank meshes, coordinates, spherical
+#            views on 1-3 ranks and 1-8 threads, spherical inversions, analytic LM, GPU-control timeout)
 #   python   the ffno package's tests (tests/, unittest): FSDP service, batched backend,   NVIDIA GPU host
 #            derivatives, losses, EOS, bf16 on a GPU without native bf16
 #   bf16     tests/test_bf16_model.py and tests/test_batched_backend.py on GPUs with       bf16 GPU host
@@ -67,6 +67,12 @@ part_mpi() {
         for r in 1 2 3; do \$mpiexec -n \$r ${m} test/mpi_rank_mesh_worker.jl ${o}/rank_mesh; done
         ${m} test/mpi_rank_mesh_compare.jl ${o}/rank_mesh
         for r in 1 2 3; do \$mpiexec -n \$r ${m} test/mpi_coordinates_worker.jl; done
+        for r in 1 2 3; do \$mpiexec -n \$r ${m} test/mpi_spherical_worker.jl ${o}/spherical; done
+        for t in 1 8; do \$mpiexec -n 1 ${julia} --project=. --startup-file=no --threads=\$t test/mpi_spherical_worker.jl ${o}/spherical; done
+        ${m} test/mpi_spherical_compare.jl ${o}/spherical
+        for r in 1 2 3; do \$mpiexec -n \$r ${m} test/mpi_spherical_inversion_worker.jl ${o}/spherical_inversion; done
+        \$mpiexec -n 1 ${julia} --project=. --startup-file=no --threads=8 test/mpi_spherical_inversion_worker.jl ${o}/spherical_inversion
+        ${m} test/mpi_spherical_inversion_compare.jl ${o}/spherical_inversion
         \$mpiexec -n 4 ${m} test/mpi_hybrid_worker.jl
         ${m} scripts/validate_analytic_lm_mpi.jl
         LM_VALIDATION_LINEAR_SOLVER=krylov ${m} scripts/validate_analytic_lm_mpi.jl

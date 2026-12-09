@@ -244,20 +244,20 @@ end
         w1=zero(dt); w2=inv(dt); w3=one(dt)-w2
         return w1,w2,w3,zero(dt),-inv(dt^2),inv(dt^2)
     elseif dt>0.01
-        w1=exp(-dt); u0=(one(dt)-w1)/dt; w2=u0-w1; w3=one(dt)-u0
-        dw1=-w1; du0=((dt+one(dt))*w1-one(dt))/dt^2
+        w1=exp(-dt); e=-expm1(-dt); u0=e/dt; w2=u0-w1; w3=one(dt)-u0
+        dw1=-w1; du0=(dt*w1-e)/dt^2
         return w1,w2,w3,dw1,du0-dw1,-du0
     end
-    w1=one(dt)-dt+dt^2/2
-    w2=(one(dt)/2-dt/3)*dt
-    w3=(one(dt)/2-dt/6)*dt
-    w1,w2,w3,-one(dt)+dt,one(dt)/2-2dt/3,one(dt)/2-dt/3
+    w1=evalpoly(dt,_W1_SERIES)
+    w1,evalpoly(dt,_W2_SERIES),evalpoly(dt,_W3_SERIES),-w1,evalpoly(dt,_DW2_SERIES),evalpoly(dt,_DW3_SERIES)
 end
 
-_formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar)=
-    _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver,chi,eta,z,output_bar,ColumnWorkspace(eltype(chi),size(chi,1),0))
-"""The pullback of `formal_solve!`; its sub-step arrays and the intensity entering each step are the workspace's."""
-function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar,work::ColumnWorkspace)
+_formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver::ScalarFormalSolver,chi,eta,z,output_bar;incident=nothing)=
+    _formal_solve_vjp!(chi_bar,eta_bar,z_bar,solver,chi,eta,z,output_bar,ColumnWorkspace(eltype(chi),size(chi,1),0);incident)
+"""The pullback of `formal_solve!`; its sub-step arrays and the intensity entering each step are the workspace's. A given
+`incident` intensity is a constant: nothing flows back from it."""
+function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z,output_bar,work::ColumnWorkspace;
+        incident=nothing)
     nz,nlambda=size(chi); length(output_bar)==nlambda || throw(DimensionMismatch(
         "formal-solver cotangent wavelength count differs"))
     fill!(chi_bar,zero(eltype(chi_bar))); fill!(eta_bar,zero(eltype(eta_bar)))
@@ -267,7 +267,7 @@ function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z
     for l in 1:nlambda
         # forward: the intensity entering each step (sub-steps follow formal_solve!)
         fill!(intensity_before,zero(T))
-        intensity=eta[nz,l]/chi[nz,l]
+        intensity=incident===nothing ? eta[nz,l]/chi[nz,l] : T(incident)
         for k in nz-1:-1:1
             intensity_before[k]=intensity
             m=_substeps(chi[k+1,l],chi[k,l],eta[k+1,l],eta[k,l]); h=abs(z[k+1]-z[k])/m
@@ -318,8 +318,10 @@ function _formal_solve_vjp!(chi_bar,eta_bar,z_bar,::ScalarFormalSolver,chi,eta,z
                 end
             end
         end
-        eta_bar[nz,l]+=intensity_bar/chi[nz,l]
-        chi_bar[nz,l]-=intensity_bar*eta[nz,l]/chi[nz,l]^2
+        if incident===nothing
+            eta_bar[nz,l]+=intensity_bar/chi[nz,l]
+            chi_bar[nz,l]-=intensity_bar*eta[nz,l]/chi[nz,l]^2
+        end
     end
     chi_bar,eta_bar,z_bar
 end
@@ -532,7 +534,7 @@ function _wait_all_rethrow(tasks)
 end
 
 function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,z_bar,
-        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work::ColumnWorkspace)
+        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work::ColumnWorkspace;incident=nothing)
     T=eltype(chi)
     fill!(chi,zero(T)); fill!(eta,zero(T)); fill!(z_bar,zero(T))
     for contributor in model.contributors
@@ -560,7 +562,7 @@ function _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,e
         chi_bar.*=weight; eta_bar.*=weight
     else
         _formal_solve_vjp!(chi_bar,eta_bar,z_bar,model.solver,chi,eta,
-            _geometric_path!(work.path,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work)
+            _geometric_path!(work.path,atmosphere,x,y),@view(intrinsic_bar[:,1,x,y]),work;incident)
         v=atmosphere.grid.view
         is_vertical(v) || (z_bar.*=T(path_factor(v)))       # path z/μ
         @views atmosphere_bar.z[:,x,y].+=z_bar

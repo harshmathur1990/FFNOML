@@ -122,6 +122,7 @@ function accumulate_control_vjp!(scaled_gradient::AbstractVector{T},
     node_cotangent=node_expansion_vjp(atmosphere_cotangent,spec,distributed.global_grid,
         distributed.tile,context;values)
     @views scaled_gradient[layout.ranges[index]].+=vec(node_cotangent).*spec.scale
+    for i in layout.ranges[index]; i<=length(layout.held) && layout.held[i] && (scaled_gradient[i]=zero(T)); end
     scaled_gradient
 end
 

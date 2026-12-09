@@ -57,42 +57,50 @@ function spectrum_pullback(problem,layout,parameters,output_bar,context)
     _controls_pullback(problem,layout,parameters,_spectrum_fields_pullback(problem,output_bar,context),context)
 end
 
-function _difference_transpose(values,shape,dimension,spacing)
-    out=zeros(eltype(values),shape)
+_difference_transpose(values,shape,dimension,spacing)=_difference_transpose!(zeros(eltype(values),shape),values,dimension,spacing)
+"""The transpose of the difference along `dimension` (divided by `spacing`) of `values`, into `out` (overwritten)."""
+function _difference_transpose!(out,values,dimension,spacing)
+    shape=size(out); fill!(out,zero(eltype(out)))
     a=ntuple(d->d==dimension ? (1:shape[d]-1) : Colon(),3)
     b=ntuple(d->d==dimension ? (2:shape[d]) : Colon(),3)
-    out[a...].-=values./spacing; out[b...].+=values./spacing
+    @views out[a...].-=values./spacing; @views out[b...].+=values./spacing     # fused: no temporaries, the same values
     out
 end
 
-"""Individual regularization residual blocks and their exact field pullbacks."""
+"""
+Individual regularization residual blocks and their exact field pullbacks. A block's `pullback(seed)` writes the field
+cotangent into the block's own buffer and returns it (valid until its next call): `transpose!(out, g)` applies the
+operator's transpose to the scaled seed g into `out`, the variable's shape.
+"""
 function regularization_residual_blocks(a,spec,dx,dy)
     blocks=NamedTuple[]; axis=_vertical_spacing_axis(a.grid,spec)
-    function add(variable,value,weight,pullback)
+    function add(variable,value,weight,field_shape,transpose!)
         (weight==0 || isempty(value)) && return
         scale=get(spec.scales,variable,1.0); factor=sqrt(weight/length(value))
+        g=similar(value,Float64); out=zeros(field_shape)
         push!(blocks,(variable=variable,residual=factor.*vec(value),shape=size(value),
-            pullback=seed->pullback(reshape(seed,size(value)).*factor)./scale))
+            pullback=seed->(g.=reshape(seed,size(value)).*factor; transpose!(out,g); out./=scale; out)))
     end
+    copy_into!(out,g)=copyto!(out,g)
     for (i,variable) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; weight=spec.vertical.regularize*spec.vertical.weights[i]
         (typ==0 || weight==0) && continue
         v=_atmospheric_variable(a,variable)./get(spec.scales,variable,1.0); shape=size(v)
         if variable===:pgas_boundary && typ==1
-            add(variable,v.-1,weight,identity)
+            add(variable,v.-1,weight,shape,copy_into!)
         elseif typ==2
-            add(variable,v.-sum(v,dims=1)./shape[1],weight,g->g.-sum(g,dims=1)./shape[1])
+            add(variable,v.-sum(v,dims=1)./shape[1],weight,shape,(out,g)->(out.=g.-sum(g,dims=1)./shape[1]))
         elseif typ==3
-            add(variable,v,weight,identity)
+            add(variable,v,weight,shape,copy_into!)
         elseif shape[1]>=2
             axis===nothing && error("derivative regularization needs a coordinate scale")
             spacing=reshape(diff(axis),:,1,1); slopes=diff(v,dims=1)./spacing
             if typ==1
-                add(variable,slopes,weight,g->_difference_transpose(g,shape,1,spacing))
+                add(variable,slopes,weight,shape,(out,g)->_difference_transpose!(out,g,1,spacing))
             elseif shape[1]>=3
-                centers=reshape(diff((axis[1:end-1].+axis[2:end])./2),:,1,1)
-                add(variable,diff(slopes,dims=1)./centers,weight,
-                    g->_difference_transpose(_difference_transpose(g,size(slopes),1,centers),shape,1,spacing))
+                centers=reshape(diff((axis[1:end-1].+axis[2:end])./2),:,1,1); middle=zeros(size(slopes))
+                add(variable,diff(slopes,dims=1)./centers,weight,shape,
+                    (out,g)->_difference_transpose!(out,_difference_transpose!(middle,g,1,centers),1,spacing))
             end
         end
     end
@@ -101,31 +109,37 @@ function regularization_residual_blocks(a,spec,dx,dy)
         for (dim,spacing) in ((2,dx),(3,dy))
             first=diff(v,dims=dim)./spacing
             if spec.horizontal_order==1
-                add(variable,first,spec.horizontal[variable],g->_difference_transpose(g,shape,dim,spacing))
+                add(variable,first,spec.horizontal[variable],shape,(out,g)->_difference_transpose!(out,g,dim,spacing))
             else
-                add(variable,diff(first,dims=dim)./spacing,spec.horizontal[variable],
-                    g->_difference_transpose(_difference_transpose(g,size(first),dim,spacing),shape,dim,spacing))
+                middle=zeros(size(first))
+                add(variable,diff(first,dims=dim)./spacing,spec.horizontal[variable],shape,
+                    (out,g)->_difference_transpose!(out,_difference_transpose!(middle,g,dim,spacing),dim,spacing))
             end
         end
     end
     blocks
 end
 
-function _regularization_seed(problem,atmosphere,block,coordinate)
-    seed=zeros(length(block.residual)); seed[coordinate]=1
-    global_bar=AtmosphereCotangent(atmosphere)
+"""The cotangent of regularization residual `coordinate` of `block` on this rank's tile, in `buffers` (a global and a
+local `AtmosphereCotangent`, reused across rows: `_regularization_buffers`), with the block's `seed` vector reused too."""
+function _regularization_seed(problem,atmosphere,block,coordinate,
+                              buffers=_regularization_buffers(problem,atmosphere),seed=zeros(length(block.residual)))
+    global_bar,bar=buffers; _zero_cotangent!(global_bar)
+    fill!(seed,0); seed[coordinate]=1
     _add_variable_cotangent!(global_bar,atmosphere,block.variable,block.pullback(seed))
-    bar=AtmosphereCotangent(problem.distributed.local_atmosphere); tile=problem.distributed.tile
+    tile=problem.distributed.tile
     for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500)
-        getfield(bar,name).=getfield(global_bar,name)[:,tile.xrange,tile.yrange]
+        getfield(bar,name).=@view getfield(global_bar,name)[:,tile.xrange,tile.yrange]
     end
     if bar.magnetic_field!==nothing
         for name in (:Bx,:By,:Bz)
-            getfield(bar.magnetic_field,name).=getfield(global_bar.magnetic_field,name)[:,tile.xrange,tile.yrange]
+            getfield(bar.magnetic_field,name).=@view getfield(global_bar.magnetic_field,name)[:,tile.xrange,tile.yrange]
         end
     end
     bar
 end
+_regularization_buffers(problem,atmosphere)=
+    (AtmosphereCotangent(atmosphere),AtmosphereCotangent(problem.distributed.local_atmosphere))
 
 function _gather_spectral_array(problem,value,context)
     tile=problem.distributed.tile; grid=problem.distributed.global_grid
@@ -181,10 +195,15 @@ function analytic_residual_jacobian(problem,layout,parameters,context;maximum_pa
         row+=1; isroot(context) && (J[row,:].=gradient)
         (row==1 || row%100==0) && _log_line(context,"JACOBIAN rows=$row/$(length(residual)) method=analytic_adjoint")
     end
-    for block in blocks, coordinate in eachindex(block.residual)
-        interrupted=stopped(); interrupted===nothing || return interrupted
-        gradient=_controls_pullback(problem,layout,parameters,_regularization_seed(problem,atmosphere,block,coordinate),context)
-        row+=1; isroot(context) && (J[row,:].=gradient)
+    seed_buffers=_regularization_buffers(problem,atmosphere)
+    for block in blocks
+        seed=zeros(length(block.residual))
+        for coordinate in eachindex(block.residual)
+            interrupted=stopped(); interrupted===nothing || return interrupted
+            gradient=_controls_pullback(problem,layout,parameters,
+                _regularization_seed(problem,atmosphere,block,coordinate,seed_buffers,seed),context)
+            row+=1; isroot(context) && (J[row,:].=gradient)
+        end
     end
     (residual=residual,jacobian=J,evaluation=evaluation,rows=row,reason=:complete)
 end

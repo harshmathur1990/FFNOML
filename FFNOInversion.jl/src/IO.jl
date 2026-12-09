@@ -510,6 +510,9 @@ function load_config(path::AbstractString)
     isfinite(temperature_floor_k) && temperature_floor_k>=0 || throw(ArgumentError("atmosphere.temperature_floor_k must be finite and not negative"))
     # IRIS cubes (T, velocities, rho, P) and MULTI3D files (nₑ, T, velocities, rho, perhaps hydrogen) are on heights, so they are a given atmosphere on a native z grid
     atmosphere_source=snapshot ? String(_required(atmos,"atmos_directory")) : String(_required(inputs,"initial_atmosphere_file"))
+    # spherical views: where on the Sun the atmosphere's columns stand, from its file and/or [spherical.box]
+    has_spherical_views(multi_camera) && (multi_camera=_with_spherical(multi_camera,
+        _spherical_file_box(multi_camera.spherical,model_format,atmosphere_source)))
     datasets = iris ? copy(IRIS_DATASETS) : multi3d ? _multi3d_datasets(atmosphere_source) : _required(atmos,"datasets")
     iris && (grid=_iris_grid(atmosphere_source,grid))
     multi3d && (grid=_multi3d_grid(atmosphere_source,grid))
@@ -635,7 +638,7 @@ function load_config(path::AbstractString)
     RunConfig(atmosphere,mode,observed,weights,outputs,SynthesisGridConfig(wavelength_m,dx_m,dy_m),regions,
         observation_model,stokes,redistribution,regularization,parallel,controls,solver,time_index,equilibrium,
         _population_mesh(get(cfg,"population",Dict{String,Any}()),vertical_coordinate,!isempty(equilibrium.eos_table_file);
-            inversion=!forward_only),vz_positive,_continuum_populations(physics),_line_center(physics),
+            inversion=!forward_only,spherical=has_spherical_views(multi_camera)),vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
         multi_camera,initial_controls_checkpoint)
@@ -661,8 +664,9 @@ within the columns' own heights); `"fixed"` is the generated mesh, or `heights_m
 `interpolation = "cubic"` maps column <-> mesh with natural cubic splines in z (default `"linear"`).
 An inversion runs FFNO only on a mesh that stays fixed (`refinement = "fixed"`, its default there): the FFNO VJP then
 needs no height cotangent, whose per-column quadrature triples the GPU memory, and an adaptive mesh rebuilt for every
-trial makes the objective jump. `enabled = false` and `"adaptive"` are for forward syntheses only."""
-function _population_mesh(raw,vertical_coordinate,has_table=true;inversion::Bool=false)
+trial makes the objective jump. `enabled = false` and `"adaptive"` are for forward syntheses only. Spherical views sample
+the mesh along their rays, so with them the mesh is fixed too (docs/spherical-geometry)."""
+function _population_mesh(raw,vertical_coordinate,has_table=true;inversion::Bool=false,spherical::Bool=false)
     unknown=setdiff(collect(keys(raw)),["mesh","given"])
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [population]: $(join(sort(unknown),", "))"))
     mesh=get(raw,"mesh",Dict{String,Any}())
@@ -675,8 +679,11 @@ function _population_mesh(raw,vertical_coordinate,has_table=true;inversion::Bool
         return nothing
     end
     has_table || throw(ArgumentError("[population.mesh] extends the columns through the EOS table: set [equilibrium] eos_table_file, or [population.mesh] enabled = false"))
-    refinement=String(get(mesh,"refinement",inversion || haskey(mesh,"heights_m") ? "fixed" : "adaptive"))
+    refinement=String(get(mesh,"refinement",inversion || spherical || haskey(mesh,"heights_m") ? "fixed" : "adaptive"))
     refinement in ("fixed","adaptive") || throw(ArgumentError("[population.mesh] refinement must be \"fixed\" or \"adaptive\", got \"$refinement\""))
+    spherical && refinement=="adaptive" && throw(ArgumentError("[population.mesh] refinement = \"adaptive\": spherical views "*
+        "sample the population mesh along their rays and need it fixed (refinement = \"fixed\"); an adaptive mesh "*
+        "changes with the state"))
     inversion && refinement=="adaptive" && throw(ArgumentError("[population.mesh] refinement = \"adaptive\" is for forward "*
         "syntheses only: an inversion runs FFNO on a mesh that stays fixed (refinement = \"fixed\")"))
     interpolation=String(get(mesh,"interpolation","linear"))

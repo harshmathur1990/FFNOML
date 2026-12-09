@@ -102,6 +102,13 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     corona_transition::Float64
     adaptive::Union{Nothing,PopulationMeshConfig}   # set: the mesh follows each atmosphere (adaptive_population_mesh)
     interpolation::Symbol     # column <-> mesh: :linear or :cubic (PopulationMeshConfig)
+    # spherical views (SphericalRuntime.jl) read the mesh populations themselves: with `keep_mesh_tangent` the JVP keeps
+    # its mesh-population tangent (`mesh_tangent`, counted by `mesh_tangent_count`), and `mesh_population_bar` (the
+    # features it belongs to, and a cotangent of the mesh populations) is added to the next VJP's before the FFNO's
+    keep_mesh_tangent::Bool
+    mesh_tangent::Any
+    mesh_tangent_count::Int
+    mesh_population_bar::Any
 end
 function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false,
         log::Bool=true)
@@ -109,7 +116,7 @@ function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMe
     log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
-        config.interpolation)
+        config.interpolation,false,nothing,0,nothing)
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
@@ -173,8 +180,10 @@ function _mesh_corona!(out,eos,g,zt,lnTt,lnrhot,Tc,transition,zs)
 end
 
 """Interpolation variables of one log-tau column: (ln T, vx, vy, vz, log10 ne, log10 rho) by point."""
-function _mesh_column_variables(atmosphere,x,y)
-    nz=size(atmosphere.temperature,1); a=Matrix{Float64}(undef,6,nz)
+_mesh_column_variables(atmosphere,x,y)=_mesh_column_variables!(Matrix{Float64}(undef,6,size(atmosphere.temperature,1)),
+    atmosphere,x,y)
+function _mesh_column_variables!(a,atmosphere,x,y)
+    nz=size(atmosphere.temperature,1)
     for k in 1:nz
         a[1,k]=log(atmosphere.temperature[k,x,y]); a[2,k]=atmosphere.vx[k,x,y]; a[3,k]=atmosphere.vy[k,x,y]
         a[4,k]=atmosphere.vz[k,x,y]; a[5,k]=log10(atmosphere.ne[k,x,y]); a[6,k]=log10(atmosphere.rho[k,x,y])
@@ -197,9 +206,11 @@ end
 # d_i = (Y[c,i+1] - Y[c,i])/h_i, M_1 = M_n = 0. Linear in Y, C2 in zeta, and smooth in x also when a knot crosses zeta.
 
 """Solve the (symmetric, tridiagonal) spline system for `M[:,2:n-1]` from the right-hand sides `R[:,2:n-1]`; M_1 = M_n = 0."""
-function _spline_solve!(M,x,R)
+_spline_solve!(M,x,R)=_spline_solve!(M,x,R,zeros(length(x)),zeros(size(R,1),length(x)))
+"""`_spline_solve!` with its work arrays `cp` (n) and `dp` (C, n) given (overwritten)."""
+function _spline_solve!(M,x,R,cp,dp)
     n=length(x); C=size(R,1); fill!(M,zero(eltype(M))); n<=2 && return M
-    cp=zeros(n); dp=zeros(C,n)
+    fill!(cp,0.0); fill!(dp,0.0)
     for i in 2:n-1
         lo=x[i]-x[i-1]; hi=x[i+1]-x[i]; den=2(lo+hi)-(i>2 ? lo*cp[i-1] : 0.0)
         for c in 1:C; dp[c,i]=(R[c,i]-(i>2 ? lo*dp[c,i-1] : 0.0))/den; end
@@ -211,12 +222,14 @@ function _spline_solve!(M,x,R)
 end
 
 """Second derivatives M (C, n) of the natural cubic splines through Y (C, n) at the knots x."""
-function _spline_second(x,Y)
-    n=length(x); C=size(Y,1); R=zeros(C,n)
+_spline_second(x,Y)=(C=size(Y,1); n=length(x); _spline_second!(zeros(C,n),zeros(C,n),zeros(n),zeros(C,n),x,Y))
+"""`_spline_second` into `M` (C, n), with work arrays `R` (C, n), `cp` (n), `dp` (C, n)."""
+function _spline_second!(M,R,cp,dp,x,Y)
+    n=length(x); C=size(Y,1); fill!(R,0.0)
     for i in 2:n-1, c in 1:C
         R[c,i]=6*((Y[c,i+1]-Y[c,i])/(x[i+1]-x[i])-(Y[c,i]-Y[c,i-1])/(x[i]-x[i-1]))
     end
-    _spline_solve!(zeros(C,n),x,R)
+    _spline_solve!(M,x,R,cp,dp)
 end
 
 """Spline c on [x_k, x_{k+1}] at weight B."""
@@ -233,8 +246,11 @@ end
 
 """Transpose of spline evaluations: for the cotangents G[c] of s_c at the points (k, B, G) of `points`, adds the
 derivatives in Y to `Ybar` (C, n) and, unless `xbar` is nothing, those in the knots x to `xbar` (n)."""
-function _spline_vjp!(Ybar,xbar,x,Y,M,points)
-    n=length(x); C=size(Y,1); Mbar=zeros(C,n)
+_spline_vjp!(Ybar,xbar,x,Y,M,points)=(C=size(Y,1); n=length(x);
+    _spline_vjp!(Ybar,xbar,x,Y,M,points,zeros(C,n),zeros(C,n),zeros(n),zeros(C,n)))
+"""`_spline_vjp!` with its work arrays `Mbar`, `lambda`, `dp` (C, n) and `cp` (n) given (overwritten)."""
+function _spline_vjp!(Ybar,xbar,x,Y,M,points,Mbar,lambda,cp,dp)
+    n=length(x); C=size(Y,1); fill!(Mbar,0.0)
     for (k,B,G) in points
         A=1-B; h=x[k+1]-x[k]
         for c in 1:C
@@ -249,7 +265,7 @@ function _spline_vjp!(Ybar,xbar,x,Y,M,points)
         end
     end
     n<=2 && return Ybar
-    lambda=_spline_solve!(zeros(C,n),x,Mbar)           # M = T^-1 R: Rbar = T^-1 Mbar, Tbar = -lambda M'
+    lambda=_spline_solve!(lambda,x,Mbar,cp,dp)          # M = T^-1 R: Rbar = T^-1 Mbar, Tbar = -lambda M'
     for i in 1:n-1
         h=x[i+1]-x[i]; hbar=0.0
         for c in 1:C
@@ -449,6 +465,16 @@ function _mesh_log_spline(mesh,pm,x,y)
     L=[log(Float64(pm[j,x,y,l])) for l in axes(pm,4), j in eachindex(mesh)]
     L,_spline_second(mesh,L)
 end
+"""`_mesh_log_spline` into the work arrays of `s` (`_population_spline_scratch`)."""
+function _mesh_log_spline!(s,mesh,pm,x,y)
+    L=s.L
+    for l in axes(pm,4), j in eachindex(mesh); L[l,j]=log(Float64(pm[j,x,y,l])); end
+    L,_spline_second!(s.M,s.R,s.cp,s.dp,mesh,L)
+end
+"""The work arrays of the cubic population back-map's VJP for one task (levels, nmesh), (levels, nz)."""
+_population_spline_scratch(levels,nm,nz)=(L=zeros(levels,nm),M=zeros(levels,nm),R=zeros(levels,nm),cp=zeros(nm),
+    dp=zeros(levels,nm),Mbar=zeros(levels,nm),lambda=zeros(levels,nm),Lbar=zeros(levels,nm),G=zeros(levels,nz),
+    points=Tuple{Int,Float64,SubArray{Float64,1,Matrix{Float64},Tuple{Base.Slice{Base.OneTo{Int}},Int},true}}[])
 
 function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,3},model::MeshPopulationModel,
         atmosphere::Atmosphere3D,population_bar::AbstractArray{T,4}) where T
@@ -460,21 +486,23 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     fill!(feature_bar,zero(T)); fill!(z_bar,zero(T))
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
     pm_bar=zeros(T,nm,nx,ny,levels)
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
+    # one scratch per task, reused across its columns
+    _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
+        x=mod1(i,nx); y=cld(i,nx)
         if model.interpolation===:cubic          # ln p(z_k) = s_l(z_k), the spline through ln pm over the mesh
-            L,M=_mesh_log_spline(mesh,pm,x,y); points=Tuple{Int,Float64,Vector{Float64}}[]
+            L,M=_mesh_log_spline!(s,mesh,pm,x,y); points=empty!(s.points)
             for k in 1:nz
                 j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])
                 if j0==j1
                     for l in 1:levels; pm_bar[j0,x,y,l]+=population_bar[k,x,y,l]; end
                     continue
                 end
-                G=[population_bar[k,x,y,l]*exp(_spline_value(mesh,L,M,l,j0,u)) for l in 1:levels]
+                G=view(s.G,:,k)
+                for l in 1:levels; G[l]=population_bar[k,x,y,l]*exp(_spline_value(mesh,L,M,l,j0,u)); end
                 z_bar[k,x,y]+=sum(G[l]*_spline_slope(mesh,L,M,l,j0,u) for l in 1:levels)
                 push!(points,(j0,u,G))
             end
-            Lbar=_spline_vjp!(zeros(levels,nm),nothing,mesh,L,M,points)
+            Lbar=_spline_vjp!(fill!(s.Lbar,0.0),nothing,mesh,L,M,points,s.Mbar,s.lambda,s.cp,s.dp)
             for l in 1:levels, j in 1:nm; pm_bar[j,x,y,l]+=Lbar[l,j]/pm[j,x,y,l]; end
         else
             for k in 1:nz
@@ -487,12 +515,18 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
             end
         end
     end
+    if model.mesh_population_bar!==nothing         # the spherical views' cotangent of the same mesh populations
+        features,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
+        features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
+        pm_bar.+=extra
+    end
     fm_bar=zeros(T,6,nm,nx,ny); zm_bar=zeros(T,nm,nx,ny)
     population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
+    # one scratch per task, reused across its columns
+    _each_index(nx*ny,()->ColumnVJPScratch(model,nz);chunk=1) do s,i
+        x=mod1(i,nx); y=cld(i,nx)
         _mesh_column_vjp!(@view(feature_bar[:,:,x,y]),@view(z_bar[:,x,y]),model,atmosphere,x,y,
-            @view(f[:,:,x,y]),@view(fm_bar[:,:,x,y]))
+            @view(f[:,:,x,y]),@view(fm_bar[:,:,x,y]),s)
     end
     feature_bar,z_bar
 end
@@ -517,6 +551,7 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     end
     pm_dot=zeros(T,nm,nx,ny,levels)
     population_jvp!(pm_dot,model.inner,_mesh_atmosphere(model,atmosphere,f),fm_dot)
+    model.keep_mesh_tangent && (model.mesh_tangent=pm_dot; model.mesh_tangent_count+=1)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
     Threads.@threads for I in CartesianIndices((nx,ny))
@@ -547,12 +582,35 @@ function _mesh_column_jvp!(out,model,atmosphere,x,y,f,fd)
     _mesh_column_geometry_jvp!(out,model,atmosphere,x,y,f,fd,zeros(size(atmosphere.temperature,1)))
 end
 
+"""
+The scratch of `_mesh_column_vjp!` for one task, reused column after column: the column's variables and their
+cotangents (6, nz), the mesh points below and above the column, the spline points, and the extension's heights and
+derivatives (3, nmesh).
+"""
+struct ColumnVJPScratch{T,E}
+    a::Matrix{Float64}
+    a_bar::Matrix{Float64}
+    deep::Vector{Int}
+    top::Vector{Int}
+    inside::Vector{Tuple{Int,Float64,NTuple{6,Float64}}}
+    heights::Vector{T}
+    extension::Matrix{E}
+    spline::Tuple{Matrix{Float64},Matrix{Float64},Matrix{Float64},Matrix{Float64},Matrix{Float64},Vector{Float64}}
+                                                 # the cubic path's M, R, Mbar, lambda, dp (6, nz), and cp (nz)
+end
+ColumnVJPScratch(model,nz)=ColumnVJPScratch(zeros(6,nz),zeros(6,nz),Int[],Int[],Tuple{Int,Float64,NTuple{6,Float64}}[],
+    similar(model.mesh,0),Matrix{Differential{3}}(undef,3,length(model.mesh)),
+    (zeros(6,nz),zeros(6,nz),zeros(6,nz),zeros(6,nz),zeros(6,nz),zeros(nz)))
+"""`heights[i] = mesh[points[i]]` (resized)."""
+_take!(heights,mesh,points)=(resize!(heights,length(points)); for (i,m) in enumerate(points); heights[i]=mesh[m]; end; heights)
+
 """Transpose of `_mesh_column!` for column (x, y): mesh-feature cotangents `fb` (6, nmesh) to the column's
-feature cotangents (6, nz) and height cotangents."""
-function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
-    a=_mesh_column_variables(atmosphere,x,y); zc=@view atmosphere.z[:,x,y]; mesh=model.mesh; nz=length(zc)
-    a_bar=zeros(6,nz); k=1; deep=Int[]; top=Int[]
-    cubic=model.interpolation===:cubic; inside=Tuple{Int,Float64,NTuple{6,Float64}}[]
+feature cotangents (6, nz) and height cotangents. `s`: a `ColumnVJPScratch`, reused across a task's columns."""
+function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb,
+                           s=ColumnVJPScratch(model,size(atmosphere.temperature,1)))
+    a=_mesh_column_variables!(s.a,atmosphere,x,y); zc=@view atmosphere.z[:,x,y]; mesh=model.mesh; nz=length(zc)
+    a_bar=fill!(s.a_bar,0.0); k=1; deep=empty!(s.deep); top=empty!(s.top)
+    cubic=model.interpolation===:cubic; inside=empty!(s.inside)
     for m in eachindex(mesh)
         kind,k,w=_mesh_locate(zc,mesh[m],k)
         kind===:deep && (push!(deep,m); continue)
@@ -570,23 +628,24 @@ function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb)
             d=zc[k]-zc[k+1]; z_bar[k]+=w_bar*(1-w)/d; z_bar[k+1]+=w_bar*w/d
         end
     end
-    isempty(inside) || _spline_vjp!(a_bar,z_bar,zc,a,_spline_second(zc,a),inside)
+    if !isempty(inside)
+        M,R,Mbar,lambda,dp,cp=s.spline
+        _spline_vjp!(a_bar,z_bar,zc,a,_spline_second!(M,R,cp,dp,zc,a),inside,Mbar,lambda,cp,dp)
+    end
     if !isempty(deep)
-        zs=mesh[deep]; zb=zc[nz]; lnT=a[1,nz]; lnrho=a[6,nz]*_LN10
-        extension=_extension_differential(_mesh_deep!,model.eos,model.gravity,(model.nabla,),zb,lnT,lnrho,zs)
-        pairing=sum(fb[1,m]*exp(extension[1,i])+fb[5,m]*extension[2,i]+fb[6,m]*extension[3,i]
-            for (i,m) in enumerate(deep))
+        zs=_take!(s.heights,mesh,deep); zb=zc[nz]; lnT=a[1,nz]; lnrho=a[6,nz]*_LN10
+        extension=_extension_differential!(view(s.extension,:,1:length(deep)),_mesh_deep!,model.eos,model.gravity,
+            (model.nabla,),zb,lnT,lnrho,zs)
+        pairing=_extension_pairing(fb,extension,deep)
         dz,dT,dr=pairing.partials
         a_bar[1,nz]+=dT; a_bar[6,nz]+=dr*_LN10; z_bar[nz]+=dz
         for m in deep, c in 2:4; a_bar[c,nz]+=fb[c,m]; end
     end
     if !isempty(top)
-        top_z=mesh[top]; top_zt=zc[1]; top_lnT=a[1,1]; top_lnrho=a[6,1]*_LN10
-        extension=(out,eos,g,z,t,r,heights)->_mesh_corona!(out,eos,g,z,t,r,
-            model.corona_temperature,model.corona_transition,heights)
-        differential=_extension_differential(extension,model.eos,model.gravity,(),top_zt,top_lnT,top_lnrho,top_z)
-        pairing=sum(fb[1,m]*exp(differential[1,i])+fb[5,m]*differential[2,i]+fb[6,m]*differential[3,i]
-            for (i,m) in enumerate(top))
+        top_z=_take!(s.heights,mesh,top); top_zt=zc[1]; top_lnT=a[1,1]; top_lnrho=a[6,1]*_LN10
+        differential=_extension_differential!(view(s.extension,:,1:length(top)),_mesh_corona!,model.eos,model.gravity,
+            (),top_zt,top_lnT,top_lnrho,(model.corona_temperature,model.corona_transition),top_z)
+        pairing=_extension_pairing(fb,differential,top)
         dz,dT,dr=pairing.partials
         a_bar[1,1]+=dT; a_bar[6,1]+=dr*_LN10; z_bar[1]+=dz
         for m in top, c in 2:4; a_bar[c,1]+=fb[c,m]; end

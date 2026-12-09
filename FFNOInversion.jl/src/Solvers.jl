@@ -39,7 +39,11 @@ struct ControlMapLayout{T<:AbstractFloat}
     specs::Vector{ControlMapSpec{T}}
     ranges::Vector{UnitRange{Int}}
     parameter_count::Int
+    # packed controls held at their start, which no data reaches (spherical views: `hold_uncovered_controls`); empty:
+    # none. Their tangent and cotangent are zero, so no solver moves them.
+    held::Vector{Bool}
 end
+ControlMapLayout{T}(specs,ranges,count) where T<:AbstractFloat=ControlMapLayout{T}(specs,ranges,count,Bool[])
 
 function ControlMapLayout(specs::AbstractVector{ControlMapSpec{T}}) where T<:AbstractFloat
     isempty(specs) && throw(ArgumentError("at least one control map is required"))
@@ -53,6 +57,14 @@ function ControlMapLayout(specs::AbstractVector{ControlMapSpec{T}}) where T<:Abs
     ControlMapLayout{T}(collect(specs),ranges,first_index-1)
 end
 ControlMapLayout(specs::ControlMapSpec{T}...) where T<:AbstractFloat=ControlMapLayout(collect(specs))
+
+"""`layout` with the packed controls `held` (length `parameter_count`) held at their start."""
+function hold_controls(layout::ControlMapLayout{T},held::AbstractVector{Bool}) where T
+    length(held)==layout.parameter_count || throw(DimensionMismatch("held controls differ in length from the layout"))
+    ControlMapLayout{T}(layout.specs,layout.ranges,layout.parameter_count,any(held) ? collect(Bool,held) : Bool[])
+end
+"""The packed vector `v` at `range` with the held controls set to zero (`v[range]` itself when none are held)."""
+_free_controls(layout::ControlMapLayout,v,range)=isempty(layout.held) ? v[range] : v[range].*.!view(layout.held,range)
 
 """Pack the configured initial physical controls in layout order."""
 function initial_parameters(layout::ControlMapLayout{T}) where T

@@ -237,6 +237,7 @@ examples/**/.DS_Store
 # Run outputs kept out of git (data, logs, core dumps, rendered figures; the scripts that make them are tracked)
 core
 *.h5
+!FFNOInversion.jl/test/data/solar_geometry_fixtures.h5
 *.hdf5
 /outputs/
 /figures_without_hion/
