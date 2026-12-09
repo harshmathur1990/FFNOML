@@ -102,6 +102,13 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     corona_transition::Float64
     adaptive::Union{Nothing,PopulationMeshConfig}   # set: the mesh follows each atmosphere (adaptive_population_mesh)
     interpolation::Symbol     # column <-> mesh: :linear or :cubic (PopulationMeshConfig)
+    # spherical views (SphericalRuntime.jl) read the mesh populations themselves: with `keep_mesh_tangent` the JVP keeps
+    # its mesh-population tangent (`mesh_tangent`, counted by `mesh_tangent_count`), and `mesh_population_bar` (the
+    # features it belongs to, and a cotangent of the mesh populations) is added to the next VJP's before the FFNO's
+    keep_mesh_tangent::Bool
+    mesh_tangent::Any
+    mesh_tangent_count::Int
+    mesh_population_bar::Any
 end
 function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false,
         log::Bool=true)
@@ -109,7 +116,7 @@ function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMe
     log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
-        config.interpolation)
+        config.interpolation,false,nothing,0,nothing)
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
@@ -487,6 +494,11 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
             end
         end
     end
+    if model.mesh_population_bar!==nothing         # the spherical views' cotangent of the same mesh populations
+        features,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
+        features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
+        pm_bar.+=extra
+    end
     fm_bar=zeros(T,6,nm,nx,ny); zm_bar=zeros(T,nm,nx,ny)
     population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
     Threads.@threads for I in CartesianIndices((nx,ny))
@@ -517,6 +529,7 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     end
     pm_dot=zeros(T,nm,nx,ny,levels)
     population_jvp!(pm_dot,model.inner,_mesh_atmosphere(model,atmosphere,f),fm_dot)
+    model.keep_mesh_tangent && (model.mesh_tangent=pm_dot; model.mesh_tangent_count+=1)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
     Threads.@threads for I in CartesianIndices((nx,ny))

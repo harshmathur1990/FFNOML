@@ -61,8 +61,8 @@ end
     seed = [randn(rng, size(x)) .* reshape(valid, 1, :) for x in jvp]
     bar = SG.SphericalMeshDual(t.m); SG.spherical_vjp!(bar, e, t.m, seed, t.f.populations)
     @test isapprox(sum(sum(a .* b) for (a, b) in zip(seed, jvp)), _dot(bar, tangent); rtol=1e-11)
-    # one task gives the same bits as all threads (a task per thread, at most one per unit)
-    @test length(e.tasks) == min(Threads.nthreads(), length(e.units)) > 1
+    # one task gives the same bits as all threads (a task per thread, pulling rays and lanes of any unit)
+    @test length(e.tasks) == Threads.nthreads() > 1
     one = _test_view().e; resize!(one.tasks, 1)
     @test SG.spherical_forward!(_measured_arrays(t), one, t.m, t.f.populations) == out
     @test SG.spherical_jvp!(_measured_arrays(t), one, t.m, tangent, t.f.populations) == jvp
@@ -76,6 +76,7 @@ end
 end
 
 @testset "spherical views: decomposition (tiles at disc centre, strips at μ = 0.3)" begin
+    # the candidate with more units, then fewer bytes: at μ = 0.3 the tiles of twice the rays' reach are few
     for (lon, expected) in ((0.0, :tiles), (72.5, :strips))
         t = _test_view(; lon_deg=lon, derivatives=false); table = SG.trace_rays(t.v); lines = String[]
         d = SG.decompose_rays(t.v, table; nranks=4, threads=2, measured=[3], levels=2, hydrogen=false,
@@ -87,11 +88,23 @@ end
             @test d.models[:strips] === nothing && d.direction === nothing && any(occursin("undefined", l) for l in lines)
         else
             @test d.models[:strips] !== nothing && d.direction !== nothing
-            @test SG.unit_bytes(d.models[:strips]) < SG.unit_bytes(d.models[:tiles])
+            # more units than the tiles (a unit runs on one thread), as logged
+            units(k) = parse(Int, match(Regex("decomposition $k: (\\d+) units"), only(filter(l -> occursin("decomposition $k:", l), lines)))[1])
+            @test units("strips") == length(d.units) && units("strips") > units("tiles")
         end
         # every solved ray is in exactly one unit; the ranks own contiguous groups
         @test sort!(reduce(vcat, [u.rays for u in d.units])) == findall(table.valid)
-        @test issorted(d.first_unit) && d.first_unit[1] == 1 && d.first_unit[end] == length(d.units) + 1
+        @test issorted(d.first_piece) && d.first_piece[1] == 1 && d.first_piece[end] == length(d.pieces) + 1
+        # the pieces: each unit's rays once, in order, in at most 16 parts
+        @test all(reduce(vcat, [collect(j) for (v, j) in d.pieces if v == u]) == 1:length(U.rays) for (u, U) in enumerate(d.units))
+        @test d.unit_piece[end] == length(d.pieces) + 1 && all(d.pieces[p][1] == u for (u, U) in enumerate(d.units)
+            for p in d.unit_piece[u]:d.unit_piece[u+1]-1)
+        # more ranks than units: they share units through their pieces, and every rank works
+        many = SG.decompose_rays(t.v, table; nranks=2length(d.units), threads=2, measured=[3], levels=2, hydrogen=false,
+            derivatives=true, nλ=5, size_cells=4, log=l -> nothing)
+        @test many.kind === d.kind && many.pieces == d.pieces
+        @test length(many.pieces) < 2length(d.units) || all(!isempty(SG.rank_pieces(many, r)) for r in 0:2length(d.units)-1)
+        @test all(r in SG.unit_ranks(many, many.pieces[p][1]) for r in 0:2length(d.units)-1 for p in SG.rank_pieces(many, r))
     end
 end
 
@@ -126,20 +139,6 @@ end
 
 isdefined(Main, :SmoothMeshTestPopulations) || include(joinpath(@__DIR__, "population_mesh.jl"))
 isdefined(Main, :fake_fsdp_population_backend) || include(joinpath(@__DIR__, "fake_fsdp_backend.jl"))
-
-"""A detector header of `nx` × `ny` pixels of `pixel` arcsec at HPC `center` [arcsec], with the observer."""
-_detector_header(center, nx, ny; pixel=0.03, rotation=0.0, observer=(0.0, 0.0, SG.ASTRONOMICAL_UNIT_M)) =
-    Dict{String,Any}("CTYPE1" => "HPLN-TAN", "CTYPE2" => "HPLT-TAN", "CUNIT1" => "arcsec", "CUNIT2" => "arcsec",
-        "CRPIX1" => (nx + 1) / 2, "CRPIX2" => (ny + 1) / 2, "CRVAL1" => center[1], "CRVAL2" => center[2],
-        "CDELT1" => pixel, "CDELT2" => pixel, "CROTA2" => rotation, "HGLN_OBS" => observer[1],
-        "HGLT_OBS" => observer[2], "DSUN_OBS" => observer[3])
-"""Writes a FITS image HDU of `nx` × `ny` with the header `h` (keys absent from h are not written)."""
-function _write_fits(path, h, nx, ny)
-    keys = collect(Base.keys(h)); SG.FITSIO.FITS(path, "w") do f
-        write(f, zeros(Float32, nx, ny); header=SG.FITSIO.FITSHeader(keys, [h[k] for k in keys], fill("", length(keys))))
-    end
-    path
-end
 
 @testset "spherical views: FITS pointing, the observer, and the PSF of the Cartesian path" begin
     mktempdir() do dir
@@ -185,35 +184,6 @@ end
     end
 end
 
-"""An initial atmosphere file that records only its box (what `load_config` reads; the tests pass the atmosphere)."""
-_box_file(path, box) = (SG.HDF5.h5open(f -> SG.write_spherical_box!(f, box), path, "w"); path)
-const _DOCUMENT_BOX = SG.SphericalBox(deg2rad(20), deg2rad(5); rotation=deg2rad(10), dx_m=4.8e4, dy_m=4.8e4, nx=12, ny=10)
-
-"""A spherical run's TOML document (forward, normal + an inclined Cartesian view + a spherical view), as a Dict; its
-initial atmosphere file records the box of [spherical.box], with 12 × 10 columns."""
-function _spherical_document(dir, fits)
-    doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml"))
-    foreach(k -> delete!(doc, k), ("regions", "view"))
-    doc["inputs"]["initial_atmosphere_file"] = _box_file(joinpath(dir, "box_atmosphere.h5"), _DOCUMENT_BOX)
-    doc["mode"] = "forward"; doc["observation"] = Dict("stokes" => ["I"]); doc["grid"] = Dict("dx_m" => 4.8e4, "dy_m" => 4.8e4)
-    doc["equilibrium"]["eos_table_file"] = MESH_EOS_TABLE
-    doc["lines"] = [Dict("name" => "ha", "start_angstrom" => 6562.6, "step_angstrom" => 0.05, "count" => 5,
-        "normalization" => 1.0, "sources" => [Dict("mode" => "ffno")])]
-    doc["views"] = [Dict{String,Any}("name" => "incl", "mu" => 0.8, "azimuth_deg" => 30.0),
-        Dict{String,Any}("name" => "sun", "geometry" => "spherical")]
-    doc["spherical"] = Dict("box" => Dict("center_hgs_deg" => [20.0, 5.0], "rotation_deg" => 10.0))
-    doc["datasets"] = [Dict{String,Any}("name" => "disk", "view" => "sun", "lines" => ["ha"], "include_periodic_fill" => true,
-        "wavelength_angstrom" => [6562.65, 6562.7, 6562.75], "spatial" => Dict{String,Any}("wcs_fits" => fits,
-        "integration_subpixels" => 2, "psf" => "gaussian", "fwhm_arcsec" => 0.05))]
-    doc["population"] = Dict{String,Any}("mesh" => Dict{String,Any}("bottom_m" => -1e6, "top_m" => 3e6, "spacing_m" => 2e4, "uniform_top_m" => 2e6,
-        "stretch" => 1.05, "max_spacing_m" => 5e4))
-    doc["parallel"] = Dict("enabled" => false, "threads_per_rank" => Threads.nthreads())
-    doc["outputs"] = Dict{String,Any}("synthesis_file" => joinpath(dir, "out", "synthesis.h5"),
-        "atmosphere_file" => joinpath(dir, "out", "atmosphere.h5"), "normal_view" => true)
-    doc
-end
-_write_document(dir, name, doc) = (path = joinpath(dir, name); open(io -> SG.TOML.print(io, doc), path, "w"); path)
-
 @testset "spherical views: mixed per-view geometries, and what is refused" begin
     mktempdir() do dir
         box = SG.SphericalBox(deg2rad(20), deg2rad(5); dx_m=4.8e4, dy_m=4.8e4, nx=1, ny=1)
@@ -250,7 +220,6 @@ _write_document(dir, name, doc) = (path = joinpath(dir, name); open(io -> SG.TOM
             b["outputs"]["spherical_samples"] = true))                                             # without spherical views
         refused(b -> (b["views"] = b["views"][1:1]))                                             # [spherical] without the view
         refused(b -> (push!(b["views"], Dict("name" => "far", "geometry" => "spherical"))))      # a view without dataset
-        refused(b -> (b["mode"] = "inversion"))                                                  # derivatives: Phase 7
         refused(b -> (b["views"][2]["mu"] = 0.5))                                                # μ comes from the geometry
     end
 end

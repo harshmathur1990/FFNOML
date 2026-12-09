@@ -582,3 +582,40 @@ function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, ma
     end
     out
 end
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The inversion's controls (Phase 7): those no valid sample reaches are held
+# ---------------------------------------------------------------------------------------------------------------------
+
+"""
+    hold_uncovered_controls(layout, model, context) -> layout
+
+The control layout of a run whose datasets are all spherical, with the controls that no valid sample reaches held at
+their start (§10): a control node is held when no column a valid pixel's rays touch lies within one control spacing of
+it (`control_columns`), at every vertical node of every variable. Computed on the root (the others return `layout`);
+a run with a Cartesian dataset is returned unchanged (a Cartesian camera sees every column). Logs what it holds.
+"""
+function hold_uncovered_controls(layout::ControlMapLayout, model, context)
+    o = model.observation
+    isroot(context) && o isa CameraObservation && !isempty(o.datasets) &&
+        all(d -> d isa SphericalCameraDataset, o.datasets) || return layout
+    covered = nothing
+    for v in unique(objectid, [d.view for d in o.datasets])
+        ds = [d for d in o.datasets if d.view === v]
+        kernels = [only(d.op.kernel for d in ds if d.detector == k) for k in eachindex(v.detectors)]
+        c = spherical_coverage(v, pixel_rays(v, first(ds).table, kernels); weak_rays=1).covered
+        covered = covered === nothing ? c : covered .| c
+    end
+    held = fill(false, layout.parameter_count)
+    for (spec, range) in zip(layout.specs, layout.ranges)
+        n, cnx, cny = size(spec.initial)
+        reached = control_columns(SphericalCoverage(zeros(Int32, 0, 0, 0), zeros(Int32, 0, 0), zeros(0, 0), covered,
+            fill(false, size(covered)), 1, 0.0), cnx, cny)
+        for b in 1:cny, a in 1:cnx, node in 1:n
+            held[range[node+(a-1)*n+(b-1)*n*cnx]] = !reached[a, b]
+        end
+    end
+    _log_line(context, "SPHERICAL controls held at their start (no valid sample reaches them): $(count(held)) of " *
+        "$(length(held)); columns reached $(count(covered)) of $(length(covered))")
+    hold_controls(layout, held)
+end

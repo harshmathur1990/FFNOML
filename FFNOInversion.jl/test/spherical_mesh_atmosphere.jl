@@ -121,6 +121,10 @@ end
     @test m.z == reverse(z) && m.temperature == reverse(T; dims=1) && m.vz == reverse(native.vz; dims=1)
     @test m.h_neutral == reverse(native.h_neutral; dims=1) && m.log_h_proton == log.(reverse(native.h_proton; dims=1))
     @test m.populations == reverse(pops; dims=1) && m.log_populations == log.(m.populations)
+    # one array per species, as a run with several atoms gathers them
+    species = SG.spherical_mesh_atmosphere(native, Dict{Symbol,Any}(:H => pops, :CA => 2 .* pops))
+    @test species.populations[:H] == m.populations && species.populations[:CA] == 2 .* m.populations
+    @test species.log_populations[:CA] == log.(species.populations[:CA])
     perheight = Atmosphere3D(grid, T, native.vx, native.vy, native.vz, native.vturb; pgas=native.pgas, rho=native.rho,
         ne=native.ne, z=native.z, column_heights=true)
     @test_throws ArgumentError SG.spherical_mesh_atmosphere(perheight)

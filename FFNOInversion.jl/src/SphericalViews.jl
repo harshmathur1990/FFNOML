@@ -161,19 +161,30 @@ peak_bytes(m::RayMemoryModel) = maximum(rank_bytes(m))
 unit_bytes(m::RayMemoryModel) = sum(m.owned) + sum(m.halo) + sum(m.rays)
 
 """
-The rays of a view in work units: `kind` (:tiles or :strips), the units in index order, the units of rank r
-(`first_unit[r+1]:first_unit[r+2]-1`), the strip direction (box axes) when strips, the unit size in cells, and the
-memory model of both candidates (`nothing` for strips when the rays' horizontal travel vanishes).
+The rays of a view in work units: `kind` (:tiles or :strips), the units in index order, their pieces (each unit's
+cotangent lanes: (unit, range of its rays), in unit and lane order; the pieces of unit u are
+`unit_piece[u]:unit_piece[u+1]-1`), the pieces of rank r (`first_piece[r+1]:first_piece[r+2]-1`), the strip direction
+(box axes) when strips, the unit size in cells, and the memory model of both candidates (`nothing` for strips when the
+rays' horizontal travel vanishes). Ranks share a unit when their pieces do, so every rank works whatever the units.
 """
 struct RayDecomposition
     kind::Symbol
     units::Vector{WorkUnit}
-    first_unit::Vector{Int}
+    pieces::Vector{Tuple{Int,UnitRange{Int}}}
+    unit_piece::Vector{Int}
+    first_piece::Vector{Int}
     direction::Union{Nothing,NTuple{2,Float64}}
     size_cells::Int
     models::Dict{Symbol,Union{Nothing,RayMemoryModel}}
 end
-rank_units(d::RayDecomposition, rank::Integer) = d.first_unit[rank+1]:d.first_unit[rank+2]-1
+rank_pieces(d::RayDecomposition, rank::Integer) = d.first_piece[rank+1]:d.first_piece[rank+2]-1
+"""The units rank `rank` holds pieces of (contiguous; empty without pieces)."""
+function rank_units(d::RayDecomposition, rank::Integer)
+    p = rank_pieces(d, rank); isempty(p) ? (1:0) : (d.pieces[first(p)][1]:d.pieces[last(p)][1])
+end
+"""The ranks holding pieces of unit u (contiguous)."""
+unit_ranks(d::RayDecomposition, u::Integer) =
+    (searchsortedlast(d.first_piece, d.unit_piece[u]) - 1):(searchsortedlast(d.first_piece, d.unit_piece[u+1] - 1) - 1)
 
 """Per-level field counts of the buffers: the forward mesh columns, and the cotangent."""
 function _mesh_field_counts(levels::Integer, hydrogen::Bool)
@@ -226,10 +237,28 @@ function _candidate_units(v::SphericalView, t::RayTable, kind::Symbol, S::Intege
     units
 end
 
-"""Contiguous groups of units for `nranks` ranks, balanced by their sample counts: each cut at the unit boundary nearest
-to an equal share, and every rank given at least one unit when there are enough."""
-function _rank_groups(units::Vector{WorkUnit}, nranks::Integer)
-    U = length(units); cost = cumsum([u.samples for u in units]); total = U == 0 ? 0 : cost[end]
+# Pieces (cotangent lanes) per unit: a fixed partition of the unit's rays. Ranks own contiguous pieces, so they share a
+# unit when there are fewer units than ranks; threads pull pieces' rays (synthesis, JVP) or whole pieces (VJP). Each
+# piece adds its rays in order into its own cotangent, and a unit's pieces are summed in piece order along the ranks
+# that hold them. None of this depends on the number of threads or ranks, so neither does any sum.
+const _VJP_LANES = 16
+_lane_count(u::WorkUnit) = clamp(length(u.rays), 1, _VJP_LANES)
+"""The ray index ranges of `n` rays in `parts` contiguous parts of equal size (± 1)."""
+_parts(n, parts) = [(div((i - 1) * n, parts) + 1):div(i * n, parts) for i in 1:parts]
+"""The pieces of `units` in unit and lane order, and where each unit's pieces start."""
+function _unit_pieces(units::Vector{WorkUnit})
+    pieces = Tuple{Int,UnitRange{Int}}[]; start = Int[]
+    for (u, U) in enumerate(units)
+        push!(start, length(pieces) + 1)
+        for j in _parts(length(U.rays), _lane_count(U)); push!(pieces, (u, j)); end
+    end
+    pieces, push!(start, length(pieces) + 1)
+end
+
+"""Contiguous groups of items of `costs` for `nranks` ranks, balanced by cost: each cut at the item boundary nearest
+to an equal share, and every rank given at least one item when there are enough."""
+function _rank_groups(costs::Vector{Int}, nranks::Integer)
+    U = length(costs); cost = cumsum(costs); total = U == 0 ? 0 : cost[end]
     first = ones(Int, nranks + 1); first[end] = U + 1
     for r in 1:nranks-1
         target = total * r / nranks; i = searchsortedfirst(cost, target)            # cost[i] >= target
@@ -247,40 +276,58 @@ _ray_workspace_bytes(n, nλ, levels) = 8n * (length(_RAY_COLUMN_FIELDS) + length
     length(_COLUMN_LEVEL_VECTORS) + 4nλ + 2levels) + 8nλ + 16 * (2n * nλ + 2n + nλ) + 160n + 6 * 8 * (_MAX_SUBSTEPS + 1) +
     64 * 80
 
-"""The memory model of a candidate decomposition for `nranks` ranks and `threads` tasks per rank (§7)."""
-function _memory_model(v::SphericalView, t::RayTable, units, first, measured::Vector{Int}; levels::Integer,
-                       hydrogen::Bool, derivatives::Bool, threads::Integer, nλ::Integer)
-    nz = length(v.z); nf, nb = _mesh_field_counts(levels, hydrogen); per = 8nz * (nf + (derivatives ? nb : 0))
-    nr = length(first) - 1; owned = zeros(Int, nr); halo = zeros(Int, nr); rays = zeros(Int, nr)
-    for r in 1:nr, u in first[r]:first[r+1]-1
-        U = units[u]; owned[r] += per * U.owned; halo[r] += per * (length(U.cells) - U.owned)
-        rays[r] += sum(8 * (derivatives ? 2 : 1) * measured[ray_detector(v, g)] for g in U.rays; init=0)
+"""The memory model of a candidate decomposition (its units and pieces) for `nranks` ranks and `threads` tasks per rank
+(§7)."""
+function _memory_model(v::SphericalView, t::RayTable, units, pieces, nranks::Integer, measured::Vector{Int};
+                       levels::Integer, hydrogen::Bool, derivatives::Bool, threads::Integer, nλ::Integer,
+                       weights::Vector{Int})
+    nz = length(v.z); nf, nb = _mesh_field_counts(levels, hydrogen)
+    # the ranks' shares of the work: samples times the intrinsic wavelengths of each ray's detector
+    first = _rank_groups([sum(Int(t.nsamples[g]) * weights[ray_detector(v, g)] for g in units[u].rays[j]; init=0)
+        for (u, j) in pieces], nranks)
+    nr = nranks; owned = zeros(Int, nr); halo = zeros(Int, nr); rays = zeros(Int, nr)
+    for r in 1:nr
+        p = first[r]:first[r+1]-1; isempty(p) && continue
+        # each unit of the rank: its mesh columns, and with derivatives its tangent
+        for u in pieces[Base.first(p)][1]:pieces[last(p)][1]
+            U = units[u]; per = 8nz * (nf + (derivatives ? nb : 0))
+            owned[r] += per * U.owned; halo[r] += per * (length(U.cells) - U.owned)
+        end
+        # each piece: its cotangent (a unit's columns) with derivatives, and its rays' measured spectra
+        for (u, j) in pieces[p]
+            U = units[u]; derivatives && (owned[r] += 8nz * nb * U.owned; halo[r] += 8nz * nb * (length(U.cells) - U.owned))
+            rays[r] += sum(8 * (derivatives ? 2 : 1) * measured[ray_detector(v, g)] for g in U.rays[j]; init=0)
+        end
     end
-    # the tasks that run: one per thread, at most one per unit of the rank; each sized for the longest ray
+    # the tasks that run: one per thread, each sized for the longest ray
     nmax = maximum(t.nsamples; init=Int32(2))
-    tasks = [min(threads, first[r+1] - first[r]) * (_ray_workspace_bytes(nmax, nλ, levels) + 4v.box.nx * v.box.ny)
-        for r in 1:nr]
+    tasks = [threads * (_ray_workspace_bytes(nmax, nλ, levels) + 4v.box.nx * v.box.ny) for r in 1:nr]
     cells = v.box.nx * v.box.ny
     # the global mesh (values and the logs of the positive fields) and its cotangent, and the gathered spectra
+    # and, with several ranks, every unit's columns packed for sending at once
     root = 8nz * cells * (12 + 2levels + (hydrogen ? 4 : 0) + (derivatives ? nb : 0)) +
-        sum(8 * (derivatives ? 2 : 1) * measured[d] * prod(fine_shape(v.detectors[d])) for d in eachindex(v.detectors))
-    RayMemoryModel(owned, halo, rays, tasks, root)
+        sum(8 * (derivatives ? 2 : 1) * measured[d] * prod(fine_shape(v.detectors[d])) for d in eachindex(v.detectors)) +
+        (nranks > 1 ? sum(8nz * max(nf, nb) * length(U.cells) for U in units; init=0) : 0)
+    RayMemoryModel(owned, halo, rays, tasks, root), first
 end
 
 """
     decompose_rays(view, table; nranks, threads, measured, levels, hydrogen, derivatives, nλ, size_cells=32,
-                   log=println) -> RayDecomposition
+                   weights=ones, log=println) -> RayDecomposition
 
 Tiles and strips (§7): units of `size_cells` (at least twice the rays' horizontal reach, so that halos stay at most the
-unit's own size), the rays assigned by their entry point, and the candidate whose units hold fewer bytes together chosen.
-That total, unlike the peak per rank, does not depend on the number of ranks, so neither does the decomposition, nor
-the order of any sum (the peak per rank for `nranks` is logged and checked against the limit).
+unit's own size), the rays assigned by their entry point, and the candidate with more units chosen (fewer, larger units
+copy fewer columns between ranks but share more; a unit that spans the box, as tiles do when the rays' reach exceeds
+half the box, leaves only its pieces to share), between equal counts the one whose units hold fewer bytes together on
+one rank. Neither depends on the number of ranks, so neither does the decomposition, nor the order of any sum. The
+ranks own contiguous pieces balanced by samples times wavelengths (`weights`, per detector); the peak per rank for `nranks` is logged and checked against the
+limit.
 Strips run along the mean horizontal travel of the rays (weighted by its length); when that travel is under one cell,
 as near disc centre, no direction is derived and tiles are used. Both estimates are logged.
 """
 function decompose_rays(v::SphericalView, t::RayTable; nranks::Integer, threads::Integer, measured::Vector{Int},
                         levels::Integer, hydrogen::Bool, derivatives::Bool, nλ::Integer, size_cells::Integer=32,
-                        log=println)
+                        weights::Vector{Int}=ones(Int, length(v.detectors)), log=println)
     size_cells >= 1 || throw(ArgumentError("work-unit size must be at least one cell"))
     box = v.box; h = min(box.dx_m, box.dy_m); valid = findall(t.valid)
     isempty(valid) && throw(ArgumentError("no ray of the spherical view is solved (all masked)"))
@@ -294,13 +341,19 @@ function decompose_rays(v::SphericalView, t::RayTable; nranks::Integer, threads:
         candidates[:strips] = (max(size_cells, ceil(Int, 2lateral)), u)
     end
     models = Dict{Symbol,Union{Nothing,RayMemoryModel}}(:strips => nothing); built = Dict{Symbol,Any}()
+    single = Dict{Symbol,RayMemoryModel}()
     for (kind, (S, direction)) in candidates
-        units = _candidate_units(v, t, kind, S, direction); first = _rank_groups(units, nranks)
-        models[kind] = _memory_model(v, t, units, first, measured; levels, hydrogen, derivatives, threads, nλ)
-        built[kind] = (units, first, S, direction)
+        units = _candidate_units(v, t, kind, S, direction); pieces, unit_piece = _unit_pieces(units)
+        kw = (; levels, hydrogen, derivatives, threads, nλ, weights)
+        models[kind], first = _memory_model(v, t, units, pieces, nranks, measured; kw...)
+        single[kind] = _memory_model(v, t, units, pieces, 1, measured; kw...)[1]
+        built[kind] = (units, pieces, unit_piece, first, S, direction)
     end
-    kind = models[:strips] !== nothing && unit_bytes(models[:strips]) < unit_bytes(models[:tiles]) ? :strips : :tiles
-    units, first, S, direction = built[kind]
+    nunits(k) = length(built[k][1])
+    kind = models[:strips] === nothing ? :tiles : nunits(:strips) != nunits(:tiles) ?
+        (nunits(:strips) > nunits(:tiles) ? :strips : :tiles) :
+        unit_bytes(single[:strips]) < unit_bytes(single[:tiles]) ? :strips : :tiles
+    units, pieces, unit_piece, first, S, direction = built[kind]
     gib(b) = round(b / 2^30; sigdigits=4)
     for k in (:tiles, :strips)
         m = models[k]
@@ -308,8 +361,9 @@ function decompose_rays(v::SphericalView, t::RayTable; nranks::Integer, threads:
             log("SPHERICAL decomposition strips: undefined (mean horizontal travel $(round(mean / h; sigdigits=3)) cells < 1)")
         else
             r = argmax(rank_bytes(m))
-            log("SPHERICAL decomposition $k: $(length(built[k][1])) units of $(built[k][3]) cells, all units " *
-                "$(gib(unit_bytes(m))) GiB; for $nranks ranks peak rank $(r - 1) " *
+            log("SPHERICAL decomposition $k: $(length(built[k][1])) units of $(built[k][5]) cells in " *
+                "$(length(built[k][2])) pieces, all units $(gib(unit_bytes(single[k]))) GiB on one rank; for $nranks " *
+                "ranks peak rank $(r - 1) " *
                 "$(gib(peak_bytes(m))) GiB (owned $(gib(m.owned[r])), halo $(gib(m.halo[r])), rays $(gib(m.rays[r])), " *
                 "tasks $(gib(m.tasks[r]))), root extra $(gib(m.root)) GiB" * (k === kind ? "  <- chosen" : ""))
         end
@@ -317,7 +371,7 @@ function decompose_rays(v::SphericalView, t::RayTable; nranks::Integer, threads:
     m = models[kind]; r = argmax(rank_bytes(m))
     m.halo[r] > m.owned[r] && log("SPHERICAL warning: the halo exceeds the owned columns on rank $(r - 1); more ranks " *
         "help little (the memory per rank approaches the largest unit)")
-    RayDecomposition(kind, units, first, direction, S, models)
+    RayDecomposition(kind, units, pieces, unit_piece, first, direction, S, models)
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -387,15 +441,6 @@ function _pack_unit!(buffer, src)
     end
     buffer
 end
-"""Adds a unit's cotangent arrays (nz, ncells, 1[, levels]) into the box arrays `dst` at its `cells`: the fold of §7, in
-the order of `_fold_cells!`."""
-function _fold_unit!(dst, src, cells, nx)
-    @inbounds for (a, b) in zip(dst, src), l in 1:_levels_of(a), (c, q) in enumerate(cells)
-        i = mod1(q, nx); j = cld(q, nx)
-        for k in axes(a, 1); a[k, i, j, l] += b[k, c, 1, l]; end
-    end
-    dst
-end
 """Adds a unit's packed cotangent `buffer` into the box arrays `dst` at its `cells`: the fold of §7."""
 function _fold_cells!(dst, buffer, cells, nx)
     o = 0
@@ -443,21 +488,27 @@ mutable struct SphericalViewEngine
     decomposition::RayDecomposition
     datasets::Vector{SphericalRayDataset}
     context::ParallelContext
-    units::UnitRange{Int}                       # this rank's units
+    units::UnitRange{Int}                       # the units of this rank's pieces
+    pieces::UnitRange{Int}                      # this rank's pieces
     meshes::Vector{RayMesh}                     # per local unit
     duals::Vector{SphericalMeshDual}            # per local unit; allocated with the first derivative, as `tangent`
-    measured::Vector{Vector{Float64}}           # per local unit: its rays' measured spectra, concatenated
-    tangent::Vector{Vector{Float64}}            # per local unit: their tangent (JVP) or cotangent seed (VJP)
-    ray_start::Vector{Vector{Int}}              # per local unit: where ray j's spectrum starts
+    lanes::Vector{SphericalMeshDual}            # per local piece: its cotangent (VJP), allocated with the first VJP
+    measured::Vector{Vector{Float64}}           # per local piece: its rays' measured spectra, concatenated
+    tangent::Vector{Vector{Float64}}            # per local piece: their tangent (JVP) or cotangent seed (VJP)
+    ray_start::Vector{Vector{Int}}              # per local piece: where its ray j's spectrum starts
     tasks::Vector{_RayTask}
     buffer::Vector{Float64}                     # one MPI unit buffer
+    fold::Vector{Float64}                       # a unit's cotangent summed over its pieces (VJP), allocated with it
+    send::Vector{Vector{Float64}}               # root: every unit's columns packed for sending, allocated on first use
+    exchange::Any                               # a native grid's column exchange between ranks (`_column_exchange`)
+    timing::Dict{Symbol,Float64}                # seconds of the last call's stages on this rank (send, rays, gather)
     levels::Any
     hydrogen::Bool
 end
 
-function _unit_ray_starts(v::SphericalView, datasets, unit::WorkUnit)
-    starts = Vector{Int}(undef, length(unit.rays) + 1); starts[1] = 1
-    for (j, g) in enumerate(unit.rays); starts[j+1] = starts[j] + measured_length(datasets[ray_detector(v, g)]); end
+function _ray_starts(v::SphericalView, datasets, rays)
+    starts = Vector{Int}(undef, length(rays) + 1); starts[1] = 1
+    for (j, g) in enumerate(rays); starts[j+1] = starts[j] + measured_length(datasets[ray_detector(v, g)]); end
     starts
 end
 
@@ -477,28 +528,32 @@ function SphericalViewEngine(v::SphericalView, datasets::AbstractVector{Spherica
     if root
         table = table === nothing ? trace_rays(v) : table
         decomposition = decompose_rays(v, table; nranks=ctx.size, threads=Threads.nthreads(), measured, levels=L, hydrogen,
-            derivatives, nλ, size_cells, log=message -> _log_line(ctx, message))
+            derivatives, nλ, size_cells, weights=[length(d.wavelength_vacuum_m) for d in datasets],
+            log=message -> _log_line(ctx, message))
     else
         decomposition = nothing; table = nothing
     end
     decomposition = mpi_broadcast(decomposition, ctx)
-    units = rank_units(decomposition, ctx.rank); nz = length(v.z)
+    units = rank_units(decomposition, ctx.rank); pieces = rank_pieces(decomposition, ctx.rank); nz = length(v.z)
     meshes = RayMesh[RayMesh(nz, length(decomposition.units[u].cells), levels, hydrogen) for u in units]
-    starts = [_unit_ray_starts(v, datasets, decomposition.units[u]) for u in units]
+    starts = [_ray_starts(v, datasets, decomposition.units[u].rays[j]) for (u, j) in decomposition.pieces[pieces]]
     measuredbuf = [zeros(s[end] - 1) for s in starts]
-    tasks = [_RayTask(v.box.nx, v.box.ny) for _ in 1:min(Threads.nthreads(), length(units))]
+    tasks = [_RayTask(v.box.nx, v.box.ny) for _ in 1:Threads.nthreads()]
     nf, nb = _mesh_field_counts(L, hydrogen)
     cells = maximum((length(u.cells) for u in decomposition.units); init=0)
-    spectra = maximum((sum(measured[ray_detector(v, g)] for g in u.rays; init=0) for u in decomposition.units); init=0)
+    spectra = maximum((sum(measured[ray_detector(v, g)] for g in decomposition.units[u].rays[j]; init=0)
+        for (u, j) in decomposition.pieces); init=0)
     buffer = zeros(ctx.enabled ? max(cells * nz * max(nf, nb), spectra) : 0)
-    SphericalViewEngine(v, table, decomposition, collect(datasets), ctx, units, meshes, SphericalMeshDual[], measuredbuf,
-        Vector{Float64}[], starts, tasks, buffer, levels, hydrogen)
+    SphericalViewEngine(v, table, decomposition, collect(datasets), ctx, units, pieces, meshes, SphericalMeshDual[],
+        SphericalMeshDual[], measuredbuf, Vector{Float64}[], starts, tasks, buffer, Float64[], Vector{Float64}[],
+        nothing, Dict{Symbol,Float64}(), levels, hydrogen)
 end
 
 """Bytes this rank holds for the view (the buffers the memory model counts)."""
 function engine_bytes(e::SphericalViewEngine)
     arrays(x) = sum(sizeof, _mesh_arrays(x); init=0)
-    (columns=sum(arrays, e.meshes; init=0) + sum(d -> sum(sizeof, _dual_arrays(d); init=0), e.duals; init=0),
+    duals(d) = sum(sizeof, _dual_arrays(d); init=0)
+    (columns=sum(arrays, e.meshes; init=0) + sum(duals, e.duals; init=0) + sum(duals, e.lanes; init=0),
      rays=sum(sizeof, e.measured; init=0) + sum(sizeof, e.tangent; init=0),
      tasks=sum(_task_bytes, e.tasks; init=0))
 end
@@ -513,23 +568,134 @@ function _task_bytes(t::_RayTask)
         held(t.lookup) + held(t.intensity) + held(t.measured)
 end
 
-# Each unit's columns, from the root to the unit's rank (in unit order; the root keeps its own).
+# Each unit's columns, from the root to every rank holding pieces of it (the root keeps its own). The root packs every
+# unit on all threads, then sends them all at once; each rank receives its units in unit order.
 function _send_units!(e::SphericalViewEngine, global_arrays, local_arrays::Function; tag::Int)
     ctx = e.context; d = e.decomposition; nx = e.view.box.nx; root = isroot(ctx); first_local = first(e.units)
-    for u in eachindex(d.units)
-        owner = searchsortedlast(d.first_unit, u) - 1; cells = d.units[u].cells
-        if root && owner == ctx.rank
-            _copy_cells!(local_arrays(u - first_local + 1), global_arrays, cells, nx)
-        elseif root
-            buffer = view(e.buffer, 1:length(cells)*_cell_length(global_arrays))
-            MPI.Send(_pack_cells!(buffer, global_arrays, cells, nx), ctx.comm; dest=owner, tag)
-        elseif owner == ctx.rank
-            dst = local_arrays(u - first_local + 1); n = length(cells) * _cell_length(dst)
+    if root
+        sent = [u for u in eachindex(d.units) if any(!=(ctx.rank), unit_ranks(d, u))]
+        length(e.send) < length(d.units) && resize!(e.send, length(d.units))
+        for u in sent
+            n = length(d.units[u].cells) * _cell_length(global_arrays)
+            isassigned(e.send, u) && length(e.send[u]) >= n || (e.send[u] = Vector{Float64}(undef, n))
+        end
+        _each_index(length(d.units), () -> nothing; chunk=1) do _, u
+            cells = d.units[u].cells
+            ctx.rank in unit_ranks(d, u) && _copy_cells!(local_arrays(u - first_local + 1), global_arrays, cells, nx)
+            u in sent && _pack_cells!(view(e.send[u], 1:length(cells)*_cell_length(global_arrays)), global_arrays, cells, nx)
+        end
+        requests = MPI.Request[]
+        for u in sent, owner in unit_ranks(d, u)
+            owner == ctx.rank && continue
+            push!(requests, MPI.Isend(view(e.send[u], 1:length(d.units[u].cells)*_cell_length(global_arrays)), ctx.comm;
+                dest=owner, tag))
+        end
+        isempty(requests) || MPI.Waitall(requests)
+    else
+        for u in e.units
+            dst = local_arrays(u - first_local + 1); n = length(d.units[u].cells) * _cell_length(dst)
             buffer = view(e.buffer, 1:n); MPI.Recv!(buffer, ctx.comm; source=ctx.root, tag); _unpack_cells!(dst, buffer)
         end
     end
     nothing
 end
+"""
+This rank's columns of an atmosphere on a native height grid shared by every column, as rays read them: per array of
+`_mesh_arrays` (the positive fields and the populations as logs, `log`), the local field (nz, lx, ly[, levels]) on
+the rank's `tile`, its heights ascending unless `up` is false (then read top first, reversed). Its columns go straight
+to the ranks whose units read them (`_exchange_columns!`), with the values the root's mesh atmosphere would hold.
+"""
+struct LocalColumns
+    fields::Vector{Tuple{Array{Float64},Bool}}
+    up::Bool
+    nz::Int
+    tile::Tile2D
+end
+function LocalColumns(a::Atmosphere3D, populations, tile::Tile2D)
+    vertical_coordinate(a.grid) === :z_m && !a.column_heights || throw(ArgumentError(
+        "local columns need a native height grid shared by every column"))
+    z = native_depth(a.grid); up = issorted(z)
+    hydrogen = a.h_neutral === nothing ? () : ((a.h_neutral, true), (a.h_proton, true))
+    fields = Tuple{Array{Float64},Bool}[(a.temperature, true), (a.vx, false), (a.vy, false), (a.vz, false),
+        (a.vturb, false), (a.pgas, true), (a.rho, true), (a.ne, true), hydrogen...,
+        ((p, true) for p in _population_arrays(populations))...]
+    LocalColumns(fields, up, length(z), tile)
+end
+"""Values per column of `cols` (levels × layers)."""
+_column_length(cols::LocalColumns) = sum(cols.nz * size(f, 4) for (f, _) in cols.fields)
+
+"""
+The exchange plan of a native grid's columns (§7): from each rank r, the (local unit, unit column) pairs this rank
+receives (`recv[r+1]`), and the tile columns (i, j) it sends (`send[r+1]`), both in unit and column order, so that each
+message is read in the order it was written.
+"""
+function _column_exchange(e, tile::Tile2D)
+    ctx = e.context; d = e.decomposition; nx, ny = e.view.box.nx, e.view.box.ny; me = ctx.rank
+    (tile.global_nx, tile.global_ny) == (nx, ny) || throw(DimensionMismatch(
+        "the spherical box has $nx × $ny columns, the atmosphere $(tile.global_nx) × $(tile.global_ny)"))
+    owner = zeros(Int, nx, ny)
+    for r in 0:ctx.size-1
+        t = tile_for_rank(nx, ny, r, ctx.size; grid=tile.process_grid); owner[t.xrange, t.yrange] .= r
+    end
+    recv = [Tuple{Int,Int}[] for _ in 1:ctx.size]; send = [Tuple{Int,Int}[] for _ in 1:ctx.size]
+    for (k, u) in enumerate(e.units), (c, q) in enumerate(d.units[u].cells)
+        push!(recv[owner[mod1(q, nx), cld(q, nx)]+1], (k, c))
+    end
+    x0 = first(tile.xrange) - 1; y0 = first(tile.yrange) - 1
+    for r in 0:ctx.size-1, u in rank_units(d, r), q in d.units[u].cells
+        i = mod1(q, nx); j = cld(q, nx); owner[i, j] == me && push!(send[r+1], (i - x0, j - y0))
+    end
+    (; recv, send, sendbuf=[Float64[] for _ in 1:ctx.size], recvbuf=[Float64[] for _ in 1:ctx.size])
+end
+
+"""Every unit's columns from the ranks that hold them (collective): each rank packs its columns for each rank whose
+units read them, on all threads; the messages go at once; each rank unpacks what it received on all threads."""
+function _exchange_columns!(e::SphericalViewEngine, cols::LocalColumns)
+    ctx = e.context; me = ctx.rank; e.exchange === nothing && (e.exchange = _column_exchange(e, cols.tile)); x = e.exchange
+    L = _column_length(cols); nz = cols.nz
+    for r in eachindex(x.send)
+        buf = resize!(x.sendbuf[r], length(x.send[r]) * L); list = x.send[r]
+        Threads.@threads for n in eachindex(list)
+            i, j = list[n]; o = (n - 1) * L
+            for (f, lg) in cols.fields; o = _pack_column!(buf, o, f, lg, i, j, nz, cols.up); end
+        end
+    end
+    for r in eachindex(x.recv); resize!(x.recvbuf[r], length(x.recv[r]) * L); end
+    requests = MPI.Request[]
+    for r in eachindex(x.recv)
+        r - 1 == me || isempty(x.recv[r]) || push!(requests, MPI.Irecv!(x.recvbuf[r], ctx.comm; source=r - 1, tag=2131))
+    end
+    for r in eachindex(x.send)
+        r - 1 == me || isempty(x.send[r]) || push!(requests, MPI.Isend(x.sendbuf[r], ctx.comm; dest=r - 1, tag=2131))
+    end
+    isempty(requests) || MPI.Waitall(requests)
+    # this rank's own columns: what it sent itself, in the same order
+    copyto!(x.recvbuf[me+1], x.sendbuf[me+1])
+    for r in eachindex(x.recv)
+        list = x.recv[r]; buf = x.recvbuf[r]
+        Threads.@threads for n in eachindex(list)
+            k, c = list[n]; o = (n - 1) * L
+            for a in _mesh_arrays(e.meshes[k]); o = _unpack_column!(a, c, buf, o); end
+        end
+    end
+    nothing
+end
+
+"""Packs column (i, j) of `f` (nz, lx, ly[, levels]) at `buffer[o+1:...]`, heights ascending, as logs when `lg`."""
+function _pack_column!(buffer, o, f::AbstractArray, lg::Bool, i, j, nz, up::Bool)
+    @inbounds for l in 1:size(f, 4), k in 1:nz
+        v = f[up ? k : nz + 1 - k, i, j, l]; o += 1; buffer[o] = lg ? log(v) : v
+    end
+    o
+end
+"""Unpacks one column of a unit's array `a` (nz, ncells, 1[, levels]) at its column c from `buffer[o+1:...]`."""
+function _unpack_column!(a::AbstractArray, c, buffer, o)
+    @inbounds for l in 1:_levels_of(a), q in axes(a, 1)
+        o += 1; a[q, c, 1, l] = buffer[o]
+    end
+    o
+end
+
 """Copies the columns `cells` of box arrays into a unit's arrays (the root's own units: no buffer)."""
 function _copy_cells!(dst, src, cells, nx)
     @inbounds for (a, b) in zip(dst, src), l in 1:_levels_of(a), (c, q) in enumerate(cells)
@@ -539,68 +705,87 @@ function _copy_cells!(dst, src, cells, nx)
     dst
 end
 
-"""Gathers every unit's measured spectra (or tangents) on the root, into per-detector arrays (measured, rays)."""
+"""Gathers every piece's measured spectra (or tangents) on the root, into per-detector arrays (measured, rays)."""
 function _gather_spectra!(out, e::SphericalViewEngine, local_spectra; tag::Int)
-    ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.units)
-    for u in eachindex(d.units)
-        owner = searchsortedlast(d.first_unit, u) - 1; unit = d.units[u]
-        n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in unit.rays; init=0)
+    ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.pieces)
+    for p in eachindex(d.pieces)
+        owner = searchsortedlast(d.first_piece, p) - 1; u, j = d.pieces[p]; rays = view(d.units[u].rays, j)
+        n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in rays; init=0)
         if root
             src = if owner == ctx.rank
-                local_spectra[u-first_local+1]
+                local_spectra[p-first_local+1]
             else
                 b = view(e.buffer, 1:n); MPI.Recv!(b, ctx.comm; source=owner, tag); b
             end
             o = 0
-            for g in unit.rays
+            for g in rays
                 dd = ray_detector(v, g); m = measured_length(e.datasets[dd]); i = g - v.offsets[dd]
                 for q in 1:m; out[dd][q, i] = src[o+q]; end; o += m
             end
         elseif owner == ctx.rank
-            MPI.Send(local_spectra[u-first_local+1], ctx.comm; dest=ctx.root, tag)
+            MPI.Send(local_spectra[p-first_local+1], ctx.comm; dest=ctx.root, tag)
         end
     end
     out
 end
 
-"""Sends each unit's rays' cotangent seeds from the root's per-detector arrays (measured, rays) to the unit's rank."""
+"""Sends each piece's rays' cotangent seeds from the root's per-detector arrays (measured, rays) to the piece's rank."""
 function _scatter_spectra!(local_spectra, e::SphericalViewEngine, seeds; tag::Int)
-    ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.units)
-    for u in eachindex(d.units)
-        owner = searchsortedlast(d.first_unit, u) - 1; unit = d.units[u]
+    ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.pieces)
+    for p in eachindex(d.pieces)
+        owner = searchsortedlast(d.first_piece, p) - 1; u, j = d.pieces[p]; rays = view(d.units[u].rays, j)
         if root
-            n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in unit.rays; init=0)
-            dst = owner == ctx.rank ? local_spectra[u-first_local+1] : view(e.buffer, 1:n); o = 0
-            for g in unit.rays
+            n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in rays; init=0)
+            dst = owner == ctx.rank ? local_spectra[p-first_local+1] : view(e.buffer, 1:n); o = 0
+            for g in rays
                 dd = ray_detector(v, g); m = measured_length(e.datasets[dd]); i = g - v.offsets[dd]
                 for q in 1:m; dst[o+q] = seeds[dd][q, i]; end; o += m
             end
             owner == ctx.rank || MPI.Send(dst, ctx.comm; dest=owner, tag)
         elseif owner == ctx.rank
-            MPI.Recv!(local_spectra[u-first_local+1], ctx.comm; source=ctx.root, tag)
+            MPI.Recv!(local_spectra[p-first_local+1], ctx.comm; source=ctx.root, tag)
         end
     end
     local_spectra
 end
 
-"""Runs `f(task, local unit index, unit)` over this rank's units, one task per thread pulling the next unit; each
-unit's columns are mapped into the task's lookup for the duration of its call."""
-function _each_unit(f, e::SphericalViewEngine)
-    d = e.decomposition; nunits = length(e.units); next = Threads.Atomic{Int}(1)
+# Rays per work item of the synthesis and the JVP: every thread of the rank pulls items of any of its pieces, so a unit
+# never runs on one thread alone. Each ray's spectrum is its own, so the split does not change any result.
+const _RAYS_PER_ITEM = 4
+
+"""
+Runs `f(task, local unit index, unit, j, l)` for every item (local unit, local piece l, ray range j of the unit) of
+`items` on one task per thread, each pulling the next item; the item's unit columns are mapped into the task's lookup
+(kept while consecutive items share the unit).
+"""
+function _each_item(f, e::SphericalViewEngine, items::Vector{Tuple{Int,Int,UnitRange{Int}}})
+    d = e.decomposition; next = Threads.Atomic{Int}(1)
     run(task) = begin
-        while (k = Threads.atomic_add!(next, 1)) <= nunits
-            unit = d.units[e.units[k]]
-            for (c, q) in enumerate(unit.cells); task.lookup[q] = c; end
-            try
-                f(task, k, unit)
-            finally
-                for q in unit.cells; task.lookup[q] = 0; end
+        current = 0
+        try
+            while (i = Threads.atomic_add!(next, 1)) <= length(items)
+                k, l, j = items[i]; unit = d.units[e.units[k]]
+                if k != current
+                    current == 0 || for q in d.units[e.units[current]].cells; task.lookup[q] = 0; end
+                    for (c, q) in enumerate(unit.cells); task.lookup[q] = c; end
+                    current = k
+                end
+                f(task, k, unit, j, l)
             end
+        finally
+            current == 0 || for q in d.units[e.units[current]].cells; task.lookup[q] = 0; end
         end
     end
     _wait_all_rethrow([Threads.@spawn(run(task)) for task in e.tasks])
     nothing
 end
+"""The work items of this rank's pieces: ray ranges of about `_RAYS_PER_ITEM` rays."""
+_ray_items(e::SphericalViewEngine) = [(u - first(e.units) + 1, l, first(j) - 1 .+ r)
+    for (l, (u, j)) in enumerate(e.decomposition.pieces[e.pieces]) for r in _parts(length(j), cld(length(j), _RAYS_PER_ITEM))]
+"""The work items of the VJP: this rank's pieces whole."""
+_lane_items(e::SphericalViewEngine) = [(u - first(e.units) + 1, l, j) for (l, (u, j)) in enumerate(e.decomposition.pieces[e.pieces])]
+"""Where ray j of the unit of local piece l starts in the piece's spectra."""
+_piece_start(e::SphericalViewEngine, l, j) = e.ray_start[l][j-first(e.decomposition.pieces[first(e.pieces)+l-1][2])+1]
 
 """Traces ray g into the task and maps it onto the unit's columns; the incident intensity of its class."""
 function _unit_ray!(task::_RayTask, v::SphericalView, g)
@@ -617,26 +802,54 @@ end
 """
     spherical_forward!(out, e, mesh, populations) -> out
 
-Every ray's measured spectra (§6): `mesh` is the global `SphericalMeshAtmosphere` on the root (ignored elsewhere),
+Every ray's measured spectra (§6): `mesh` is the global `SphericalMeshAtmosphere` on the root (ignored elsewhere), or
+every rank's own `LocalColumns` of a native height grid (sent straight to the ranks that read them),
 `populations` the reference the datasets' synthesizers were built with. On the root, `out[d]` (measured, rays of
 detector d) receives detector d's spectra; masked rays are 0 (the detector operator masks their pixels).
 """
 function spherical_forward!(out, e::SphericalViewEngine, mesh, populations)
     v = e.view; root = isroot(e.context)
-    _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2101)
-    _each_unit(e) do task, k, unit
-        m = e.meshes[k]; spectra = e.measured[k]; starts = e.ray_start[k]
-        for (j, g) in enumerate(unit.rays)
-            ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
+    e.timing[:send] = @elapsed if mesh isa LocalColumns
+        _exchange_columns!(e, mesh)
+    else
+        _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2101)
+    end
+    e.timing[:rays] = @elapsed _each_item(e, _ray_items(e)) do task, k, unit, rays, l
+        m = e.meshes[k]; spectra = e.measured[l]
+        for j in rays
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
             ray_forward!(I, task.ray, ds.model, m, ds.wavelength_vacuum_m, incident; populations)
-            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, starts[j], M, 1, length(M))
+            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
-    _gather_spectra!(out, e, e.measured; tag=2102)
+    e.timing[:gather] = @elapsed _gather_spectra!(out, e, e.measured; tag=2102)
+    out
 end
 
-"""The derivative buffers (each unit's mesh tangent or cotangent, and its rays' spectra tangents), made on first use."""
+"""Each local piece's cotangent (VJP), shaped as its unit's columns, made on first use; and the fold buffer."""
+function _unit_lanes!(e::SphericalViewEngine)
+    if isempty(e.lanes) && !isempty(e.pieces)
+        append!(e.lanes, [SphericalMeshDual(e.meshes[u-first(e.units)+1]) for (u, _) in e.decomposition.pieces[e.pieces]])
+        resize!(e.fold, maximum(length(e.decomposition.units[u].cells) for u in e.units) * _cell_length(_dual_arrays(e.lanes[1])))
+    end
+    e.lanes
+end
+"""Adds a piece's cotangent arrays (nz, ncells, 1[, levels]) into the packed `acc` (the order of `_pack_unit!`), element
+by element on all threads (each element's sum keeps its order)."""
+function _add_packed!(acc, src)
+    o = 0
+    for a in src
+        n = length(a)
+        Threads.@threads for i in 1:n
+            @inbounds acc[o+i] += a[i]
+        end
+        o += n
+    end
+    acc
+end
+
+"""The derivative buffers (each unit's mesh tangent, and each piece's rays' spectra tangents), made on first use."""
 function _unit_duals!(e::SphericalViewEngine)
     if isempty(e.duals) && !isempty(e.meshes)
         append!(e.duals, [SphericalMeshDual(m) for m in e.meshes]); append!(e.tangent, [zero(m) for m in e.measured])
@@ -654,12 +867,12 @@ function spherical_jvp!(out, e::SphericalViewEngine, mesh, tangent, populations)
     v = e.view; root = isroot(e.context); duals = _unit_duals!(e)
     _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2111)
     _send_units!(e, root ? _dual_arrays(tangent) : (), k -> _dual_arrays(duals[k]); tag=2112)
-    _each_unit(e) do task, k, unit
-        m = e.meshes[k]; t = duals[k]; spectra = e.tangent[k]; starts = e.ray_start[k]
-        for (j, g) in enumerate(unit.rays)
-            ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
+    _each_item(e, _ray_items(e)) do task, k, unit, rays, l
+        m = e.meshes[k]; t = duals[k]; spectra = e.tangent[l]
+        for j in rays
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
             ray_jvp!(I, task.ray, ds.model, m, t, ds.wavelength_vacuum_m, incident; populations)
-            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, starts[j], M, 1, length(M))
+            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
@@ -670,35 +883,47 @@ end
     spherical_vjp!(bar, e, mesh, seeds, populations) -> bar
 
 The pullback of every ray's measured spectra for their cotangents `seeds` (per detector, (measured, rays), on the root):
-each unit's rays in order into the unit's own cotangent, then folded into `bar` (a zeroed `SphericalMeshDual` of the
-global mesh on the root, of (ln f)‾ and f̄) in unit order (§7).
+each piece's rays in order into the piece's own cotangent; each unit's pieces summed in piece order along the ranks
+that hold them (the first starts from zero, each adds its pieces and passes the sum on); the sums folded into `bar` (a
+zeroed `SphericalMeshDual` of the global mesh on the root, of (ln f)‾ and f̄) in unit order (§7).
 """
 function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
-    v = e.view; ctx = e.context; root = isroot(ctx); duals = _unit_duals!(e); d = e.decomposition
+    v = e.view; ctx = e.context; root = isroot(ctx); _unit_duals!(e); d = e.decomposition; me = ctx.rank
     _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2121)
     _scatter_spectra!(e.tangent, e, seeds; tag=2122)
-    _each_unit(e) do task, k, unit
-        m = e.meshes[k]; b = duals[k]; fill!(b, 0.0); seed = e.tangent[k]; starts = e.ray_start[k]
-        for (j, g) in enumerate(unit.rays)
-            ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
-            copyto!(M, 1, seed, starts[j], length(M)); mul!(I, transpose(ds.response), M); I .*= ds.scale
+    lanes = _unit_lanes!(e)
+    _each_item(e, _lane_items(e)) do task, k, unit, rays, l
+        m = e.meshes[k]; b = lanes[l]; fill!(b, 0.0); seed = e.tangent[l]
+        for j in rays
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g)
+            I, M = _task_buffers!(task, ds)
+            copyto!(M, 1, seed, _piece_start(e, l, j), length(M)); mul!(I, transpose(ds.response), M); I .*= ds.scale
             ray_vjp!(b, task.ray, ds.model, m, I, ds.wavelength_vacuum_m, incident; populations)
         end
     end
-    # the fold: every unit's cotangent into the global one, in unit order (the root's own units are read in place, in the
-    # order a received buffer is)
-    nx = v.box.nx; first_local = first(e.units); root && fill!(bar, 0.0)
+    # each unit's cotangent, its pieces summed in piece order along the ranks holding them, then folded into the global
+    # one in unit order (packed as the root reads a received buffer, so its own units fold alike)
+    nx = v.box.nx; root && fill!(bar, 0.0)
     for u in eachindex(d.units)
-        owner = searchsortedlast(d.first_unit, u) - 1; cells = d.units[u].cells
-        if root && owner == ctx.rank
-            _fold_unit!(_dual_arrays(bar), _dual_arrays(duals[u-first_local+1]), cells, nx)
-        elseif root
+        owners = unit_ranks(d, u); cells = d.units[u].cells
+        if me in owners
+            acc = view(e.fold, 1:length(cells)*_cell_length(_dual_arrays(lanes[1])))
+            me == first(owners) ? fill!(acc, 0.0) : MPI.Recv!(acc, ctx.comm; source=me - 1, tag=2123)
+            for p in intersect(d.unit_piece[u]:d.unit_piece[u+1]-1, e.pieces)
+                _add_packed!(acc, _dual_arrays(lanes[p-first(e.pieces)+1]))
+            end
+            if me != last(owners)
+                MPI.Send(acc, ctx.comm; dest=me + 1, tag=2123)
+            elseif root
+                _fold_cells!(_dual_arrays(bar), acc, cells, nx)
+            else
+                MPI.Send(acc, ctx.comm; dest=ctx.root, tag=2124)
+            end
+        end
+        if root && last(owners) != me
             buffer = view(e.buffer, 1:length(cells)*_cell_length(_dual_arrays(bar)))
-            MPI.Recv!(buffer, ctx.comm; source=owner, tag=2123)
+            MPI.Recv!(buffer, ctx.comm; source=last(owners), tag=2124)
             _fold_cells!(_dual_arrays(bar), buffer, cells, nx)
-        elseif owner == ctx.rank
-            b = _dual_arrays(duals[u-first_local+1]); n = length(cells) * _cell_length(b); buffer = view(e.buffer, 1:n)
-            MPI.Send(_pack_unit!(buffer, b), ctx.comm; dest=ctx.root, tag=2123)
         end
     end
     bar

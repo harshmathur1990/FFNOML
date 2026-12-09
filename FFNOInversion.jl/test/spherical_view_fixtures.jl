@@ -1,5 +1,5 @@
-# Fixtures of the spherical-view tests (test/spherical_views.jl, test/mpi_spherical_worker.jl): a gray opacity with its
-# tangent and pullback, mesh fields with horizontal structure, detectors pointed at the box, and a test view.
+# Fixtures of the spherical-view tests (spherical_views.jl, spherical_inversion.jl, the MPI workers): a gray opacity with its
+# tangent and pullback, mesh fields with horizontal structure, detectors pointed at the box, a test view, and runs from TOML.
 using Random
 import FFNOInversion as SG
 
@@ -93,3 +93,52 @@ function _test_view(; lon_deg=72.5, n=24, detector=12, size_cells=4, periodic=tr
 end
 
 _measured_arrays(t) = [zeros(SG.measured_length(t.ds), prod(SG.fine_shape(d))) for d in t.v.detectors]
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Runs from TOML (spherical_views.jl, spherical_inversion.jl, the MPI workers)
+# ---------------------------------------------------------------------------------------------------------------------
+
+isdefined(Main, :SmoothMeshTestPopulations) || include(joinpath(@__DIR__, "population_mesh_fixtures.jl"))
+
+"""A detector header of `nx` × `ny` pixels of `pixel` arcsec at HPC `center` [arcsec], with the observer."""
+_detector_header(center, nx, ny; pixel=0.03, rotation=0.0, observer=(0.0, 0.0, SG.ASTRONOMICAL_UNIT_M)) =
+    Dict{String,Any}("CTYPE1" => "HPLN-TAN", "CTYPE2" => "HPLT-TAN", "CUNIT1" => "arcsec", "CUNIT2" => "arcsec",
+        "CRPIX1" => (nx + 1) / 2, "CRPIX2" => (ny + 1) / 2, "CRVAL1" => center[1], "CRVAL2" => center[2],
+        "CDELT1" => pixel, "CDELT2" => pixel, "CROTA2" => rotation, "HGLN_OBS" => observer[1],
+        "HGLT_OBS" => observer[2], "DSUN_OBS" => observer[3])
+"""Writes a FITS image HDU of `nx` × `ny` with the header `h` (keys absent from h are not written)."""
+function _write_fits(path, h, nx, ny)
+    keys = collect(Base.keys(h)); SG.FITSIO.FITS(path, "w") do f
+        write(f, zeros(Float32, nx, ny); header=SG.FITSIO.FITSHeader(keys, [h[k] for k in keys], fill("", length(keys))))
+    end
+    path
+end
+
+"""An initial atmosphere file that records only its box (what `load_config` reads; the tests pass the atmosphere)."""
+_box_file(path, box) = (SG.HDF5.h5open(f -> SG.write_spherical_box!(f, box), path, "w"); path)
+const _DOCUMENT_BOX = SG.SphericalBox(deg2rad(20), deg2rad(5); rotation=deg2rad(10), dx_m=4.8e4, dy_m=4.8e4, nx=12, ny=10)
+
+"""A spherical run's TOML document (forward, normal + an inclined Cartesian view + a spherical view), as a Dict; its
+initial atmosphere file records the box of [spherical.box], with 12 × 10 columns."""
+function _spherical_document(dir, fits)
+    doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml"))
+    foreach(k -> delete!(doc, k), ("regions", "view"))
+    doc["inputs"]["initial_atmosphere_file"] = _box_file(joinpath(dir, "box_atmosphere.h5"), _DOCUMENT_BOX)
+    doc["mode"] = "forward"; doc["observation"] = Dict("stokes" => ["I"]); doc["grid"] = Dict("dx_m" => 4.8e4, "dy_m" => 4.8e4)
+    doc["equilibrium"]["eos_table_file"] = MESH_EOS_TABLE
+    doc["lines"] = [Dict("name" => "ha", "start_angstrom" => 6562.6, "step_angstrom" => 0.05, "count" => 5,
+        "normalization" => 1.0, "sources" => [Dict("mode" => "ffno")])]
+    doc["views"] = [Dict{String,Any}("name" => "incl", "mu" => 0.8, "azimuth_deg" => 30.0),
+        Dict{String,Any}("name" => "sun", "geometry" => "spherical")]
+    doc["spherical"] = Dict("box" => Dict("center_hgs_deg" => [20.0, 5.0], "rotation_deg" => 10.0))
+    doc["datasets"] = [Dict{String,Any}("name" => "disk", "view" => "sun", "lines" => ["ha"], "include_periodic_fill" => true,
+        "wavelength_angstrom" => [6562.65, 6562.7, 6562.75], "spatial" => Dict{String,Any}("wcs_fits" => fits,
+        "integration_subpixels" => 2, "psf" => "gaussian", "fwhm_arcsec" => 0.05))]
+    doc["population"] = Dict{String,Any}("mesh" => Dict{String,Any}("bottom_m" => -1e6, "top_m" => 3e6, "spacing_m" => 2e4, "uniform_top_m" => 2e6,
+        "stretch" => 1.05, "max_spacing_m" => 5e4))
+    doc["parallel"] = Dict("enabled" => false, "threads_per_rank" => Threads.nthreads())
+    doc["outputs"] = Dict{String,Any}("synthesis_file" => joinpath(dir, "out", "synthesis.h5"),
+        "atmosphere_file" => joinpath(dir, "out", "atmosphere.h5"), "normal_view" => true)
+    doc
+end
+_write_document(dir, name, doc) = (path = joinpath(dir, name); open(io -> SG.TOML.print(io, doc), path, "w"); path)

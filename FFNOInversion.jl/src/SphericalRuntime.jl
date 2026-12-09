@@ -251,6 +251,18 @@ end
 # The mesh atmosphere of a state (§5)
 # ---------------------------------------------------------------------------------------------------------------------
 
+"""This rank's columns of a native height grid (`LocalColumns`), checked positive where rays read logs on every rank
+alike (collective)."""
+function _local_columns(m, a, p)
+    a.pgas === nothing || a.rho === nothing || a.ne === nothing ? throw(ArgumentError(
+        "spherical views need the atmosphere's pgas, rho and ne")) : nothing
+    cols = LocalColumns(a, p, m.distributed.tile)
+    bad = any(lg && !all(>(0), f) for (f, lg) in cols.fields)
+    allreduce_max(bad ? 1 : 0, m.context) == 0 || throw(ArgumentError(
+        "spherical views: temperature, pgas, rho, ne, hydrogen and populations must be positive for log interpolation"))
+    cols
+end
+
 """The (species, distributed model) pairs of a population backend, in species order."""
 _population_backends(b::CompositeDistributedPopulationModel) = [(k, b.models[k]) for k in sort!(collect(keys(b.models)); by=string)]
 _population_backends(b) = [(nothing, b)]
@@ -338,8 +350,13 @@ mutable struct SphericalViewsSynthesizer{S} <: AbstractSynthesizer
     scratch::Vector{Float64}
     inner_cube::Any
     mesh::Any                                    # root: the mesh atmosphere of the last synthesis
+    fingerprint::Float64                         # of the state `mesh` belongs to (`_ray_fingerprint`)
+    duals::Any                                   # root: two `SphericalMeshDual`s of the box (made on first use)
+    spectra_dot::Any                             # root: the rays' spectra tangents or cotangents, shaped as `measured`
+    tangent_count::Dict{Any,Int}                 # root: per species, the population JVP whose mesh tangent was used
 end
-supports_analytic_derivatives(m::SphericalViewsSynthesizer) = false
+supports_analytic_derivatives(m::SphericalViewsSynthesizer) = m.mesh_model !== nothing &&
+    supports_analytic_derivatives(m.inner) && all(supports_analytic_derivatives(ds.model) for e in m.engines for ds in e.datasets)
 
 """Plane, x and y of value q (1-based) of packed planes (P, 1, nx, ny), column-major."""
 @inline function _packed_index(q, P, nx)
@@ -350,27 +367,200 @@ function synthesize!(cube::SpectralCube, m::SphericalViewsSynthesizer, redistrib
     if m.inner_cube === nothing || parent(m.inner_cube.data) !== cube.data
         m.inner_cube = SpectralCube(view(cube.data, 1:m.planes, :, :, :), cube.wavelength_m[1:m.planes], cube.stokes)
     end
-    synthesize!(m.inner_cube, m.inner, redistribution, a, p, cache)
-    root = isroot(m.context)
-    m.mesh = _spherical_state_mesh!(m, a, p)
-    for (k, e) in enumerate(m.engines); spherical_forward!(m.measured[k], e, m.mesh, p); end
-    if root
-        P = size(m.packed, 1); nx = size(m.packed, 3); fill!(m.packed, 0.0)
-        for (k, spectra) in enumerate(m.measured), (d, x) in enumerate(spectra)
-            o = m.offsets[k][d]
-            for (j, v) in enumerate(x); l, i, jj = _packed_index(o + j, P, nx); m.packed[l, 1, i, jj] = v; end
-        end
-    end
-    distribute_field!(m.local_packed, root ? m.packed : nothing, m.distributed.tile, m.context, m.scratch; tag=2202)
-    @views cube.data[m.planes+1:end, :, :, :] .= m.local_packed
+    t_inner = @elapsed synthesize!(m.inner_cube, m.inner, redistribution, a, p, cache)
+    # on a native height grid each rank's own columns go straight to the ranks whose units read them; the root's mesh
+    # atmosphere is built only when something asks for it (`_state_mesh!`, the per-sample outputs)
+    t_mesh = @elapsed (source = if m.mesh_model === nothing
+        m.mesh = nothing; m.fingerprint = NaN; _local_columns(m, a, p)
+    else
+        m.mesh = _spherical_state_mesh!(m, a, p); m.fingerprint = _ray_fingerprint(m, a, p); m.mesh
+    end)
+    for (k, e) in enumerate(m.engines); spherical_forward!(m.measured[k], e, source, p); end
+    t_write = @elapsed _write_packed!(view(cube.data, m.planes+1:size(cube.data, 1), :, :, :), m, m.measured; tag=2202)
+    # the stages' seconds: on the root, and the rays' slowest and mean rank (their spread is the load balance)
+    rays = [e.timing[:rays] for e in m.engines]; ctx = m.context
+    slowest = [allreduce_max(r, ctx) for r in rays]; mean = [allreduce_sum(r, ctx) / ctx.size for r in rays]
+    _log_line(ctx, "SPHERICAL timing seconds: normal view $(round(t_inner; digits=2)), mesh $(round(t_mesh; digits=2)), " *
+        join(("view $k send $(round(e.timing[:send]; digits=2)) rays (root $(round(rays[k]; digits=2)), slowest " *
+              "$(round(slowest[k]; digits=2)), mean $(round(mean[k]; digits=2))) gather $(round(e.timing[:gather]; digits=2))"
+              for (k, e) in enumerate(m.engines)), ", ") * ", packed $(round(t_write; digits=2))")
     cube
 end
 
-const _SPHERICAL_DERIVATIVES = "spherical views are forward-only in this version: inversions with spherical datasets " *
-    "come with Phase 7 of docs/spherical-geometry/implementation.md"
-synthesis_jvp!(output, m::SphericalViewsSynthesizer, a, p, d, pd, wavelength) = throw(ArgumentError(_SPHERICAL_DERIVATIVES))
-synthesis_vjp!(bar::AtmosphereCotangent, m::SphericalViewsSynthesizer, redistribution, a, p, intrinsic, seed,
-    cache=nothing; population_bar=nothing) = throw(ArgumentError(_SPHERICAL_DERIVATIVES))
+"""Every engine's spectra (root: per engine, per detector) packed into the planes, and this rank's tile of them into
+`out` (collective)."""
+function _write_packed!(out, m::SphericalViewsSynthesizer, spectra; tag::Int)
+    root = isroot(m.context)
+    if root
+        P = size(m.packed, 1); nx = size(m.packed, 3); fill!(m.packed, 0.0)
+        for (k, s) in enumerate(spectra), (d, x) in enumerate(s)
+            o = m.offsets[k][d]
+            Threads.@threads for j in eachindex(x)
+                l, i, jj = _packed_index(o + j, P, nx); @inbounds m.packed[l, 1, i, jj] = x[j]
+            end
+        end
+    end
+    distribute_field!(m.local_packed, root ? m.packed : nothing, m.distributed.tile, m.context, m.scratch; tag)
+    out .= m.local_packed
+end
+
+"""The transpose of `_write_packed!`: this rank's tile `seed` of the planes gathered, and unpacked on the root into
+`spectra` (per engine, per detector) (collective)."""
+function _read_packed!(spectra, m::SphericalViewsSynthesizer, seed; tag::Int)
+    root = isroot(m.context); m.local_packed .= seed
+    gather_field!(root ? m.packed : m.local_packed, m.local_packed, m.distributed.tile, m.context, m.scratch; tag)
+    root || return spectra
+    P = size(m.packed, 1); nx = size(m.packed, 3)
+    for (k, s) in enumerate(spectra), (d, x) in enumerate(s)
+        o = m.offsets[k][d]
+        for j in eachindex(x); l, i, jj = _packed_index(o + j, P, nx); x[j] = m.packed[l, 1, i, jj]; end
+    end
+    spectra
+end
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Derivatives (Phase 7): the column tangent onto the mesh atmosphere, through the rays, and back
+# ---------------------------------------------------------------------------------------------------------------------
+
+const _SPHERICAL_NATIVE_DERIVATIVES = "inversions with spherical views need the population mesh: the derivatives of a " *
+    "native height grid's mesh atmosphere are not implemented (inversions run FFNO on the fixed population mesh)"
+
+"""The mesh atmosphere of the state (a, p): the last synthesis's, or built again when the state has changed since."""
+function _state_mesh!(m::SphericalViewsSynthesizer, a, p)
+    f = _ray_fingerprint(m, a, p)
+    f == m.fingerprint || (m.mesh = _spherical_state_mesh!(m, a, p); m.fingerprint = f)
+    m.mesh
+end
+
+"""The root's derivative buffers: two duals of the box's mesh and the rays' spectra tangents (made on first use)."""
+function _derivative_buffers!(m::SphericalViewsSynthesizer)
+    if m.duals === nothing
+        m.duals = (SphericalMeshDual(m.mesh), SphericalMeshDual(m.mesh))
+        m.spectra_dot = [[zero(x) for x in s] for s in m.measured]
+    end
+    m.duals
+end
+
+"""The columns of this rank: (x, y) for every column of the local tile, one task each."""
+_local_columns(a) = CartesianIndices((size(a.temperature, 2), size(a.temperature, 3)))
+
+const _DUAL_ROWS = (:log_temperature, :vx, :vy, :vz, :log_ne, :log_rho, :vturb, :log_pgas)
+
+"""
+The tangent of the state's mesh atmosphere for the column tangent `d` (collective; on the root a `SphericalMeshDual` of
+δ ln f and δf, `nothing` elsewhere). Every rank carries its columns' tangents onto the mesh as the forward builds the
+mesh: the FFNO features with the heights' tangent, vturb held, δ ln P = ∂ln P/∂ln T δ ln T + ∂ln P/∂ln ρ δ ln ρ from
+the EOS. The root gathers them and takes the mesh populations' tangent that the population JVP of this direction kept
+(`MeshPopulationModel.mesh_tangent`), so that the FFNO's JVP runs once for every view.
+"""
+function _spherical_mesh_tangent!(m::SphericalViewsSynthesizer, a, d)
+    model = m.mesh_model; ctx = m.context; root = isroot(ctx)
+    model === nothing && throw(ArgumentError(_SPHERICAL_NATIVE_DERIVATIVES))
+    f = _mesh_features(model, a); fd = _feature_tangent(a, d); nm = length(model.mesh); out = m.local_fields
+    Threads.@threads for I in _local_columns(a)
+        x, y = Tuple(I); zd = Float64.(@view d.z[:, x, y]); fm = zeros(6, nm)
+        _mesh_column_geometry_jvp!(fm, model, a, x, y, @view(f[:, :, x, y]), @view(fd[:, :, x, y]), zd)
+        v = _held_column_variables(a, x, y); vd = zeros(size(v)); vd[1, :] .= @view d.vturb[:, x, y]
+        held = zeros(size(v, 1), nm); _mesh_column_held_jvp!(held, model, Float64.(@view a.z[:, x, y]), v, vd, zd)
+        for k in 1:nm
+            _, pT, pr = _mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)
+            lnT = fm[1, k] / f[1, k, x, y]; lnrho = _LN10 * fm[6, k]
+            out[1, k, x, y] = lnT; out[2, k, x, y] = fm[2, k]; out[3, k, x, y] = fm[3, k]; out[4, k, x, y] = fm[4, k]
+            out[5, k, x, y] = _LN10 * fm[5, k]; out[6, k, x, y] = lnrho; out[7, k, x, y] = held[1, k]
+            out[8, k, x, y] = pT * lnT + pr * lnrho
+        end
+    end
+    gather_field!(m.global_fields, out, m.distributed.tile, ctx, m.scratch; tag=2203)
+    root || return nothing
+    t = first(_derivative_buffers!(m)); g = m.global_fields
+    for (c, name) in enumerate(_DUAL_ROWS); getfield(t, name) .= reverse(view(g, c, :, :, :); dims=1); end
+    for (species, b) in _population_backends(m.populations)
+        rm = b.root_model
+        rm.mesh_tangent_count > get(m.tangent_count, species, 0) || throw(ArgumentError("spherical views: the mesh " *
+            "populations have no tangent for this direction (the population JVP must run before the synthesis JVP)"))
+        m.tangent_count[species] = rm.mesh_tangent_count
+        dst = t.log_populations isa AbstractDict ? t.log_populations[species] : t.log_populations
+        dst .= _ascending(rm.mesh_tangent ./ rm.last_populations)
+    end
+    t
+end
+
+"""
+The pullback of `_spherical_mesh_tangent!` (collective): the cotangent `bar` of the mesh atmosphere (root, (ln f)‾ and
+f̄) onto the columns, added to the column cotangent `cb`. The mesh populations' share goes to the population model
+(`MeshPopulationModel.mesh_population_bar`), whose VJP adds it to its own before the FFNO's, so that the FFNO's VJP runs
+once for every view; the fields' share is distributed and carried down every rank's columns.
+"""
+function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSynthesizer, a, bar)
+    model = m.mesh_model; ctx = m.context; root = isroot(ctx)
+    model === nothing && throw(ArgumentError(_SPHERICAL_NATIVE_DERIVATIVES))
+    if root
+        for (species, b) in _population_backends(m.populations)
+            rm = b.root_model; lp = bar.log_populations isa AbstractDict ? bar.log_populations[species] : bar.log_populations
+            rm.mesh_population_bar = (copy(rm.last_features), _ascending(lp) ./ rm.last_populations)
+        end
+        g = m.global_fields
+        for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end
+    end
+    distribute_field!(m.local_fields, root ? m.global_fields : nothing, m.distributed.tile, ctx, m.scratch; tag=2205)
+    r = m.local_fields; f = _mesh_features(model, a); nm = length(model.mesh)
+    feature_bar = zeros(6, size(a.temperature)...); z_bar = zeros(size(a.temperature)); vturb_bar = zero(z_bar)
+    Threads.@threads for I in _local_columns(a)
+        x, y = Tuple(I); fb = zeros(6, nm)
+        for k in 1:nm
+            _, pT, pr = _mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)
+            lnT = r[1, k, x, y] + pT * r[8, k, x, y]; lnrho = r[6, k, x, y] + pr * r[8, k, x, y]
+            fb[1, k] = lnT / f[1, k, x, y]; fb[2, k] = r[2, k, x, y]; fb[3, k] = r[3, k, x, y]; fb[4, k] = r[4, k, x, y]
+            fb[5, k] = _LN10 * r[5, k, x, y]; fb[6, k] = _LN10 * lnrho
+        end
+        _mesh_column_vjp!(@view(feature_bar[:, :, x, y]), @view(z_bar[:, x, y]), model, a, x, y, @view(f[:, :, x, y]), fb)
+        v = _held_column_variables(a, x, y); hb = zeros(size(v, 1), nm); hb[1, :] .= @view r[7, :, x, y]
+        vb = zeros(size(v)); _mesh_column_held_vjp!(vb, @view(z_bar[:, x, y]), model, Float64.(@view a.z[:, x, y]), v, hb)
+        vturb_bar[:, x, y] .= @view vb[1, :]
+    end
+    _features_to_atmosphere_vjp!(cb, feature_bar, z_bar, a); cb.vturb .+= vturb_bar
+    cb
+end
+
+function synthesis_jvp!(output, m::SphericalViewsSynthesizer, a, p, d, pd, wavelength)
+    P = m.planes
+    synthesis_jvp!(view(output, 1:P, :, :, :), m.inner, a, p, d, pd, wavelength[1:P])
+    mesh = _state_mesh!(m, a, p); t = _spherical_mesh_tangent!(m, a, d)
+    spectra = isroot(m.context) ? m.spectra_dot : [Matrix{Float64}[] for _ in m.engines]
+    for (k, e) in enumerate(m.engines); spherical_jvp!(spectra[k], e, mesh, t, p); end
+    _write_packed!(view(output, P+1:size(output, 1), :, :, :), m, spectra; tag=2206)
+    output
+end
+
+function synthesis_vjp!(bar::AtmosphereCotangent, m::SphericalViewsSynthesizer, redistribution, a, p, intrinsic, seed,
+                        cache=nothing; population_bar=_population_bar(p))
+    P = m.planes; root = isroot(m.context)
+    inner = SpectralCube(view(intrinsic.data, 1:P, :, :, :), intrinsic.wavelength_m[1:P], intrinsic.stokes)
+    population_bar = synthesis_vjp!(bar, m.inner, redistribution, a, p, inner, view(seed, 1:P, :, :, :), cache;
+        population_bar)
+    mesh = _state_mesh!(m, a, p)
+    total, scratch = root ? _derivative_buffers!(m) : (nothing, nothing)
+    spectra = root ? m.spectra_dot : [Matrix{Float64}[] for _ in m.engines]
+    _read_packed!(spectra, m, view(seed, P+1:size(seed, 1), :, :, :); tag=2207)
+    root && fill!(total, 0.0)
+    for (k, e) in enumerate(m.engines)
+        spherical_vjp!(scratch, e, mesh, spectra[k], p)
+        root && _add_dual!(total, scratch)
+    end
+    _spherical_mesh_pullback!(bar, m, a, total)
+    population_bar
+end
+
+"""`a .+= b` for two `SphericalMeshDual`s of one mesh."""
+function _add_dual!(a::SphericalMeshDual, b::SphericalMeshDual)
+    for f in _DUAL_ROWS; getfield(a, f) .+= getfield(b, f); end
+    if a.log_populations isa AbstractDict
+        for (k, v) in a.log_populations; v .+= b.log_populations[k]; end
+    elseif a.log_populations !== nothing
+        a.log_populations .+= b.log_populations
+    end
+    a
+end
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Datasets: detector images from the packed planes (§8)
@@ -566,7 +756,12 @@ function _spherical_synthesizer(inner, planes, spherical, populations, distribut
     m = SphericalViewsSynthesizer(inner, planes, spherical.engines, spherical.offsets, spherical.total, populations,
         spherical.mesh_model, distributed, context, measured, root ? zeros(P, 1, nx, ny) : zeros(0, 0, 0, 0),
         zeros(P, 1, lx, ly), zeros(8, nm, lx, ly), root ? zeros(8, nm, nx, ny) : zeros(0, 0, 0, 0),
-        zeros(max(8nm, P) * tilemax), nothing, nothing)
+        zeros(max(8nm, P) * tilemax), nothing, nothing, NaN, nothing, nothing, Dict{Any,Int}())
+    if root           # the population JVP keeps its mesh-population tangent for the views (`_spherical_mesh_tangent!`)
+        for (_, b) in _population_backends(populations)
+            b isa RootDistributedPopulationModel && b.root_model isa MeshPopulationModel && (b.root_model.keep_mesh_tangent = true)
+        end
+    end
     bytes = sizeof(m.packed) + sizeof(m.local_packed) + sizeof(m.local_fields) + sizeof(m.global_fields) +
         sum(sizeof, Iterators.flatten(measured); init=0)
     _log_line(context, "SPHERICAL buffers (allocated once): $(length(spherical.engines)) views, $(spherical.total) packed " *

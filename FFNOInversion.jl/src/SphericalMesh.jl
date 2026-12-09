@@ -49,9 +49,18 @@ function SphericalMeshAtmosphere(z, T, vx, vy, vz, vturb, pgas, rho, ne; h_neutr
     for (_, f) in _population_pairs(something(populations, Dict{Symbol,Array{Float64,4}}()))
         all(>(0), f) || throw(ArgumentError("mesh populations must be positive for log interpolation"))
     end
-    lg(f) = f === nothing ? nothing : log.(f)
+    lg(f) = f === nothing ? nothing : _threaded_map(log, f)
     SphericalMeshAtmosphere(Float64.(z), T, vx, vy, vz, vturb, pgas, rho, ne, h_neutral, h_proton, magnetic, populations,
-        log.(T), log.(pgas), log.(rho), log.(ne), lg(h_neutral), lg(h_proton), _map_populations(lg, populations))
+        lg(T), lg(pgas), lg(rho), lg(ne), lg(h_neutral), lg(h_proton), _map_populations(lg, populations))
+end
+
+"""`f.(a)` as a Float64 array, element by element on all threads (the same values as the broadcast)."""
+function _threaded_map(f, a::AbstractArray)
+    out = Array{Float64}(undef, size(a))
+    Threads.@threads for i in eachindex(out, a)
+        @inbounds out[i] = f(a[i])
+    end
+    out
 end
 
 """`f` applied to populations: nothing, one array, or each species' array of a Dict."""
@@ -64,6 +73,15 @@ const _SPHERICAL_HYDROGEN_REFUSAL = "spherical views: this atmosphere gives neut
     "is no rule for given hydrogen there. Give the atmosphere on a native height grid shared by every column, or " *
     "without hydrogen populations"
 
+"""`f` as Float64 with its first axis ascending in height (reversed unless `up`), on all threads over the columns."""
+function _threaded_ascending(f::AbstractArray, up::Bool)
+    out = Array{Float64}(undef, size(f)); nz = size(f, 1); rest = CartesianIndices(axes(f)[2:end])
+    Threads.@threads for I in rest
+        @inbounds for k in 1:nz; out[k, I] = f[up ? k : nz + 1 - k, I]; end
+    end
+    out
+end
+
 # descending mesh order (MeshPopulationModel: top first) ↔ ascending heights
 _ascending(a::AbstractArray) = reverse(a; dims=1)
 _ascending(::Nothing) = nothing
@@ -72,7 +90,7 @@ _ascending(::Nothing) = nothing
     spherical_mesh_atmosphere(atmosphere, populations=nothing) -> SphericalMeshAtmosphere
 
 From an atmosphere on a native height grid shared by every column (`z_m`, no per-column heights). It needs P, ρ and
-nₑ, as the synthesis does.
+nₑ, as the synthesis does. `populations`: nothing, (nz, nx, ny, levels), or one such array per species (a Dict).
 """
 function spherical_mesh_atmosphere(a::Atmosphere3D, populations=nothing)
     vertical_coordinate(a.grid) === :z_m && !a.column_heights || throw(ArgumentError(
@@ -82,10 +100,11 @@ function spherical_mesh_atmosphere(a::Atmosphere3D, populations=nothing)
         "spherical views need the atmosphere's pgas, rho and ne")) : nothing
     z = Float64.(native_depth(a.grid)); up = issorted(z)
     up || issorted(z; rev=true) || throw(ArgumentError("the height axis must be monotone"))
-    o(f) = f === nothing ? nothing : up ? Float64.(f) : _ascending(Float64.(f))
+    o(f) = f === nothing ? nothing : _threaded_ascending(f, up)
     B = a.magnetic_field === nothing ? nothing : (o(a.magnetic_field.Bx), o(a.magnetic_field.By), o(a.magnetic_field.Bz))
     SphericalMeshAtmosphere(up ? z : reverse(z), o(a.temperature), o(a.vx), o(a.vy), o(a.vz), o(a.vturb), o(a.pgas),
-        o(a.rho), o(a.ne); h_neutral=o(a.h_neutral), h_proton=o(a.h_proton), magnetic=B, populations=o(populations))
+        o(a.rho), o(a.ne); h_neutral=o(a.h_neutral), h_proton=o(a.h_proton), magnetic=B,
+        populations=_map_populations(o, populations))
 end
 
 """Interpolation rows held above and below a column (vturb, then Bx, By, Bz when present): (C, nz)."""

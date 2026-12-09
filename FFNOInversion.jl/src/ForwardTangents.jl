@@ -6,7 +6,7 @@ function controls_tangent(problem,layout,parameters,direction;result=AtmosphereC
     grid=problem.distributed.global_grid;tile=problem.distributed.tile;D=Differential{1}
     for (spec,range) in zip(layout.specs,layout.ranges)
         field=parameter_nodefield(layout,parameters,spec.variable)
-        dv=reshape(direction[range].*spec.scale,size(spec.initial))
+        dv=reshape(_free_controls(layout,direction,range).*spec.scale,size(spec.initial))
         if spec.interpolation===:linear
             expanded=expand_nodes(NodeField(dv,spec.nodes,spec.kind,:linear),grid,tile)
         else

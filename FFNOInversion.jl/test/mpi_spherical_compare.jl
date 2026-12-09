@@ -5,7 +5,7 @@ length(files) >= 2 || error("need at least two runs of mpi_spherical_worker.jl i
 reference = deserialize(joinpath(ARGS[1], files[1]))
 for f in files[2:end]
     r = deserialize(joinpath(ARGS[1], f))
-    for kind in (:tiles, :strips), part in (:units, :forward, :jvp, :vjp)
+    for kind in (:tiles, :strips), part in (:units, :forward, :direct, :jvp, :vjp)
         getfield(r[kind], part) == getfield(reference[kind], part) ||
             error("spherical view $kind $part of $f differs from $(files[1])")
     end

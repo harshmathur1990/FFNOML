@@ -503,7 +503,6 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     for d in datasets
         d["view"] in vnames || throw(ArgumentError("unknown view $(d["view"]) (views: $(join(vnames,", ")))"))
         if only(findall(==(d["view"]),vnames))>length(views)
-            !forward_only && throw(ArgumentError("dataset $(d["name"]): $(_SPHERICAL_DERIVATIVES)"))
             _check_spherical_dataset(d)
         end
         ls=get(d,"lines",[get(d,"line","")]);length(ls)==1 && only(ls) in names || throw(ArgumentError("each dataset names one line; use separate datasets for different spectral windows"))
@@ -706,7 +705,9 @@ function _gather_views(config,model,workspace,distributed,context)
     intrinsic=gather_spectrum(workspace.intrinsic,distributed,context)
     m=model.synthesizer;rays=nothing
     # the spherical views' mesh atmosphere of the last synthesis (the root's), for their per-sample outputs
-    mesh=m isa SphericalViewsSynthesizer ? m.mesh : nothing
+    # (a native grid's forward builds none: it is built here when the per-sample outputs ask for it, collectively)
+    mesh=m isa SphericalViewsSynthesizer ? (m.mesh===nothing && mc.spherical.samples ?
+        _state_mesh!(m,distributed.local_atmosphere,workspace.populations) : m.mesh) : nothing
     m isa SphericalViewsSynthesizer && (m=m.inner)
     if m isa MultiViewSynthesizer
         c=_rays_at!(m,distributed.local_atmosphere,workspace.populations)

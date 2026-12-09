@@ -6,7 +6,7 @@ and the figures in [figures/](figures/).
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
 Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs), Phase 5 (planner, initialisation) and Phase 6
-(comparing the geometries) implemented (8 Dec 2026); the design was
+(comparing the geometries) implemented (8 Dec 2026), Phase 7 (inversions) implemented (9 Dec 2026); the design was
 revised after two reviews.
 
 **Approved, and unchanged by this revision:**
@@ -289,14 +289,21 @@ actual rays:
   - **Strips:** strips along the mean horizontal direction of the rays, weighted by footprint length, with the
     lateral halo measured from the rays (the stencil, the azimuth spread across the field of view, and the
     curvature).
-  The candidate with the smaller peak memory per rank is used. The choice and both estimates are logged.
+  The candidate with more work units is used: a unit runs on one thread, so a candidate of one unit serialises the
+  view. That happens to tiles when the rays' reach exceeds half the box (en024048 at μ = 0.5: rays travel about 255 of
+  its 252 columns through 14 Mm, and tiles gave one unit). Between equal counts, the one whose units hold fewer bytes
+  together is used. The choice and both estimates are logged.
 - At or near disc centre, with footprints under a few cells, tiles win automatically. A direction is never derived
   from a vanishing vector.
 
 **In either case:**
 - Rays belong to the work unit (tile or strip) that contains their entry point.
-- Once per state, the mesh atmosphere is redistributed from the equilibrium tiles into the view's work units. This is
-  one all-to-all exchange, with its transpose for the cotangents.
+- Once per state, the mesh atmosphere is redistributed into the view's work units.
+  - On a native height grid this is one all-to-all exchange from the equilibrium tiles: each rank packs its own
+    columns, as rays read them (logs, heights ascending), for every rank whose units read them, on all threads, and
+    all messages go at once. No global mesh is built unless the per-sample outputs ask for it.
+  - On the population mesh the populations are the root's (the FFNO runs there), so the root packs every unit on all
+    threads and sends them at once; the cotangents come back the same way.
 
 **Halos set a floor on the memory per rank.** Each rank holds its owned area plus a halo. The owned part falls as
 1/n_ranks, but the halo does not: for strips, the halo is a fixed lateral width times the strip length. The memory per
@@ -307,13 +314,23 @@ rank therefore approaches a floor, and the redistribution volume grows with the 
 
 **Fixed, deterministic order.** The decomposition is fixed by the geometry and does not depend on the number of
 ranks or threads.
-- Ranks own contiguous groups of work units.
-- Each work unit holds its own copy of the mesh columns its rays read and, for the pullback, its own cotangent; one
-  task runs a unit's rays in index order. The root folds the units' cotangents into the mesh cotangent in unit order.
-  (Threads writing in colours into one shared buffer per rank would group each cell's sum differently for different
-  rank counts, so it would not be bit-identical across ranks.) Work units are at least twice the rays' reach wide.
-- The choice between tiles and strips uses the bytes of all units together, which do not depend on the number of
-  ranks; the peak per rank for the requested ranks is logged and checked against `max_ray_memory_gib`.
+- **Every core works, whatever the units.** Each unit's rays are split into a fixed number of contiguous pieces (16,
+  or fewer when the unit has fewer rays). Ranks own contiguous groups of pieces, balanced by their samples, so ranks
+  share a unit when there are fewer units than ranks (en024048 at μ = 0.5: 32 strips, 512 pieces, 48 ranks).
+- A rank holds its own copy of the mesh columns of every unit it has pieces of; the root sends a unit's columns to
+  each of them.
+- The synthesis and the JVP split each piece's rays into items of a few rays, and every thread of the rank pulls the
+  next item. Each ray's spectrum is its own, so the split changes nothing.
+- The pullback: each piece adds its rays, in index order, into its own cotangent, and threads pull pieces. A unit's
+  pieces are then summed in piece order along the ranks holding them: the first starts from zero and adds its pieces,
+  passes the sum to the next, and the last sends it to the root. The root folds the units' sums into the mesh cotangent
+  in unit order. The pieces depend only on the unit, so every sum has the same order on any number of ranks and
+  threads; the traffic is about one unit's cotangent per unit and per rank that shares it. The memory model counts
+  each piece's cotangent. (Threads writing in colours into one shared buffer per rank would group each cell's sum
+  differently for different rank counts, so it would not be bit-identical across ranks.)
+- Work units are at least twice the rays' reach wide (`work_unit_cells` sets their least width).
+- The choice between tiles and strips uses the number of units and the bytes of all units together, neither of which
+  depends on the number of ranks; the peak per rank for the requested ranks is logged and checked against `max_ray_memory_gib`.
 - Every floating-point sum therefore has the same order for any number of ranks and threads. Gate: spherical-view
   spectra, JVP and VJP are bit-identical for 1, 2 and 3 ranks and for 1 and 8 threads. The whole inversion stays
   within the existing 1e-10 tolerance across rank counts.
@@ -392,8 +409,18 @@ max_sample_output_gib = 1.0
 - `integration_subpixels`, and the PSF in angle (§8): `psf`, `fwhm_arcsec`, `fwhm_x_arcsec`, `fwhm_y_arcsec`,
   `psf_angle_deg`, `aperture_m`, `wavelength_m`, `airy_radius_lambdad`, `psf_file`, `storage_order`.
 
-**Inversions are refused** with spherical datasets until Phase 7: the forward run, its outputs and the derivative
-operators (tested on their own) are in place, but the objective's JVP and VJP do not yet route through them.
+**Inversions** (Phase 7). The objective's JVP and VJP route through the spherical views:
+- **JVP:** every rank carries its columns' tangent onto the mesh, as the forward builds the mesh: the FFNO features with
+  the heights' tangent, vturb held, and δ ln P = ∂ln P/∂ln T δ ln T + ∂ln P/∂ln ρ δ ln ρ from the EOS. The root gathers
+  them, the rays carry them (§6.1), and the detector images follow.
+- **The populations.** The mesh populations' tangent is the one the population JVP of the same direction computed on
+  the mesh (`MeshPopulationModel` keeps it for the spherical views). Their cotangent is handed to the population model,
+  which adds it to its own before the FFNO's VJP. So the FFNO's JVP and VJP run once per product for every view, as
+  in a Cartesian run.
+- **VJP:** the rays' cotangents are folded on the root (§7), the populations' share goes to the population model, and
+  the fields' share is distributed and carried down every rank's columns.
+- Spherical inversions need the population mesh, as every inversion does. A native height grid's mesh atmosphere has no
+  derivatives.
 
 **Mixed runs.** Geometry is set per view. The top-level `geometry` is the default, and `[[views]] geometry =
 "spherical" | "inclined"` overrides it.
@@ -471,8 +498,11 @@ for each column and height, the number of valid-pixel ray samples that touch it.
     only above z = 0. Both thresholds are options.
   - A control node on a coarser control grid is a control when a covered column lies within one control spacing of it
     (its hat function).
-  - The planner's control count leaves out the untouched nodes. The inversion's control layout applies the same mask
-    in Phase 7, when spherical inversions are enabled.
+  - The planner's control count leaves out the untouched nodes.
+  - The inversion holds them at their start (`hold_uncovered_controls`). The layout marks them, and their tangent and
+    gradient are zero, so neither LM nor L-BFGS moves them, even with horizontal regularisation. This applies when every
+    dataset is spherical: a Cartesian camera sees every column, so a run with one holds nothing. The run logs how many
+    controls are held.
 - **No new kind of regularisation.** Phase 7 measures, on the synthetic recovery, whether the margins are recovered or
   only regularised, and reports both.
 
@@ -524,22 +554,24 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | `src/SolarGeometry.jl` (new) | Frames; STG (forward, inverse, basis, distortion); observer; FITS TAN WCS; ray constants and classes; sample generator |
 | `src/SphericalRays.jl` (new) | Streamed per-ray sampling and projections with their JVP and VJP (Phase 2); re-indexing to a work unit's columns (Phase 4); the planar reference rays on the same weights (Phase 6) |
 | `src/SphericalViews.jl` (new) | Detectors and subpixel rays, the ray table, work units (tiles or strips), the memory model, the engine with its streamed forward, JVP and VJP, detector images with PSF and masks (Phase 4) |
-| `src/SphericalRuntime.jl` (new) | `[spherical]` configuration, FITS pointing and its agreement with the TOML, the PSF in angle, the mesh atmosphere of each state, the spherical synthesizer and datasets, outputs (Phase 4) |
+| `src/SphericalRuntime.jl` (new) | `[spherical]` configuration, FITS pointing and its agreement with the TOML, the PSF in angle, the mesh atmosphere of each state, the spherical synthesizer and datasets, outputs (Phase 4); the synthesizer's JVP and VJP through the mesh atmosphere (Phase 7) |
 | `src/ForwardTangents.jl` | The per-column mixed JVP factored out, with the incident intensity, so a ray reuses it |
 | `src/SphericalSynthesis.jl` (new) | A ray as an equivalent one-column vertical atmosphere (z = path s, vz = n̂·v), contributors re-bound to the ray's populations, the solve with the class's incident intensity; masked rays NaN (Phase 3); the planar reference synthesis and `geometry_difference` (Phase 6) |
 | `src/Synthesis.jl`, `src/ProductionGradients.jl` | Incident-intensity option of `formal_solve!` and its VJP (`incident = nothing`, the default, is today's I = S); the Dual JVP takes it unchanged |
 | `src/SphericalMesh.jl` (new) | The mesh atmosphere with every synthesis field, its tangents and cotangents; populations kept on the mesh (`PopulationMesh.jl` and `MeshTangents.jl` unchanged) |
 | `src/Types.jl` | View geometry `:spherical`; `SolarObserver`, `SphericalBox` |
-| `src/MultiCameraRuntime.jl` | Top-level and per-view geometry, spherical views and datasets, their planes in the intrinsic cube, the inversion refusal (until Phase 7), outputs, checkpoint signature; the mesh of the written state for the per-sample outputs (Phase 5) |
-| `src/SphericalPlanning.jl` (new) | The planner (pixel footprints, the box, the summary and report with the memory model), the coverage of the columns and the control mask, carrying maps and velocities into the box, `map_to_box` (Phase 5) |
-| `src/Execution.jl` | The atmosphere output of a spherical run records its box (Phase 5) |
+| `src/MultiCameraRuntime.jl` | Top-level and per-view geometry, spherical views and datasets, their planes in the intrinsic cube, outputs, checkpoint signature; the mesh of the written state for the per-sample outputs (Phase 5) |
+| `src/SphericalPlanning.jl` (new) | The planner (pixel footprints, the box, the summary and report with the memory model), the coverage of the columns and the control mask, carrying maps and velocities into the box, `map_to_box` (Phase 5); the controls no valid sample reaches held (Phase 7) |
+| `src/Execution.jl` | The atmosphere output of a spherical run records its box (Phase 5); the held controls in the run's layout (Phase 7) |
+| `src/PopulationMesh.jl` | The mesh-population tangent kept for spherical views, and their population cotangent added before the FFNO's VJP (Phase 7; off by default) |
+| `src/Solvers.jl`, `src/ForwardTangents.jl`, `src/Gradients.jl` | Held controls in the layout: zero tangent and gradient (Phase 7; none by default) |
 | `src/CameraDatasets.jl` | `AbstractCameraDataset`, so an observation holds both kinds; `SphericalConfig`, `SphericalViewConfig` |
 | `src/IO.jl` | Spherical views default to the fixed population mesh and refuse an adaptive one; the box of the initial atmosphere file (Phase 5) |
 | `Project.toml` | FITSIO.jl (headers only) |
 | `tools/observer.py` (new) | Observer keys from Carrington or a place (SunPy) |
 | `tools/plan_spherical_box.jl`, `tools/map_to_box.jl` (new, Phase 5) | The planner and the initial atmosphere in the box, from a run configuration |
 | `scripts/spherical_memory_check.jl` (new) | The memory gate: the model against measured buffers on a CRISP-sized field |
-| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/spherical_geometry_comparison.jl`, `test/spherical_comparison_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl` (new) | Gates below; the MPI pair runs in `run_regression.sh` on 1, 2 and 3 ranks with 1 and 8 threads |
+| `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/spherical_geometry_comparison.jl`, `test/spherical_comparison_fixtures.jl`, `test/spherical_inversion.jl`, `test/spherical_inversion_fixtures.jl`, `test/population_mesh_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl`, `test/mpi_spherical_inversion_worker.jl`, `test/mpi_spherical_inversion_compare.jl` (new) | Gates below; the MPI pairs run in `run_regression.sh` on 1, 2 and 3 ranks with 1, 2 and 8 threads |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
 | `test/scripts/geometry_difference_table.jl` (new, Phase 6) | The table of the spherical-planar difference against L, H and μ |
 
@@ -707,7 +739,7 @@ Results (8 Dec 2026, `test/spherical_planning.jl`):
   - the same total samples, masked pixels and residuals, and the same decomposition and peak memory per rank.
 
   The control counts of an inversion are checked against an independent count over the coverage; the run's own
-  control layout comes with Phase 7.
+  control layout holds the same nodes (Phase 7).
 - **Coverage.** The coverage equals an independent ray-by-ray count over every stencil: samples per node, rays per
   column, and the lowest height. A ray that is not solved masks exactly the pixels whose support holds it, and the
   rays of the other pixels are those counted.
@@ -839,6 +871,44 @@ Results (8 Dec 2026, `test/spherical_geometry_comparison.jl`):
 - A mixed spherical and Cartesian run.
 - Rank independence within 1e-10.
 - The full regression passes.
+
+Results (`test/spherical_inversion.jl`, `test/mpi_spherical_inversion_worker.jl`; the test model: an analytic
+equilibrium, smooth mesh populations, a gray continuum and one line):
+- **Derivatives.** The JVP and VJP of the full residual agree to 1e-10 (dot product), with a spherical dataset alone and
+  mixed with a Cartesian dataset on an inclined view. The JVP agrees with central differences of the residuals to
+  2.2 × 10⁻¹⁰ and 2.9 × 10⁻¹⁰, and 2 Jᵀr with the objective's difference to 10⁻⁶.
+- **Held controls.** On a 12 × 10 control grid that a 6 × 4 pixel detector partly sees, the held nodes are those of the
+  unreached columns, for every variable and vertical node. Their tangent and cotangent are zero with horizontal
+  regularisation coupling them to the others. An LM step moves the free nodes by up to 156 K and the held ones by
+  4.5 × 10⁻¹³ (round-off of the scaling).
+- **Rank independence.** The objective, its gradient and the Gauss-Newton product Jᵀ J v, spherical and mixed, agree to
+  3.1 × 10⁻¹⁶ over 1, 2 and 3 ranks and 2 and 8 threads.
+- **Synthetic recovery.** The truth is the start moved by node corrections: T ± 150 K at the three nodes (log τ500 = −5,
+  −2.5, 0), vz ± 600 m/s at the top node. It is observed only through an 8 × 6 pixel detector of 0.03″ at 7 wavelengths.
+  - What the data determine. The toy line is opaque over ±0.2 Å, so an image within it sees only the top node
+    (the deeper nodes' effect is exactly zero, also by finite differences); out to ±3 Å the wings see every temperature
+    node. The deeper vz nodes have no Doppler signal anywhere, so they are not perturbed.
+  - The detector sees about 170 km of the 576 km box. The inclined rays still touch 109 of the 120 columns high up,
+    so a touched column is not a determined one. The data Jacobian has 15 singular values above 1% of the largest, for
+    48 perturbed controls.
+  - The gate is therefore the error in the determined combinations (the right singular vectors above 1%), and it falls
+    from 0.693 to 4.7 × 10⁻⁴ (horizontal weight 0) and to 8.0 × 10⁻⁴ (10⁷), in six LM iterations. The start is the
+    test atmosphere through the value nodes, with no truth in it.
+  - The rms errors per coverage class (start → final), horizontal weight 0 and then 10⁷:
+
+    | columns | number | T [K], 0 | vz [m/s], 0 | T [K], 10⁷ | vz [m/s], 10⁷ |
+    | --- | --- | --- | --- | --- | --- |
+    | well covered | 96 | 37.8 → 32.8 | 75.6 → 34.1 | 37.8 → 33.6 | 75.6 → 70.9 |
+    | weak (margin) | 13 | 75.5 → 57.1 | 136 → 72.8 | 75.5 → 54.7 | 136 → 95.0 |
+    | unreached | 11 | 72.5 → 52.9 | 162 → 37.1 | 72.5 → 55.8 | 162 → 76.9 |
+
+  - The margins are reached through the control nodes they share with seen columns (4 × 3 control nodes on 12 × 10
+    columns), so nothing is held here and they move with those nodes. The horizontal regularisation smooths the
+    structured truth and costs vz most.
+  - With a detector of 0.06″ that sees the whole box, every control column sees all three temperature nodes and the
+    top vz node. The determined error falls from 0.765 to 4.5 × 10⁻⁴, vz from 94.8 to 18.9 m/s and T from 47.3 to
+    30.3 K: three temperature nodes that respond alike stay partly undetermined. There the objective falls from 5.1 to
+    3 × 10⁻⁴ in four iterations.
 
 **Phase 8: demonstration and documentation**
 - en024048 Hα at μ = 1, 0.3, 0.2 and 0.1, including grazing rays near the limb, in both geometries, with a report.
