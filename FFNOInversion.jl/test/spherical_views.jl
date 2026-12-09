@@ -184,6 +184,23 @@ isdefined(Main, :fake_fsdp_population_backend) || include(joinpath(@__DIR__, "fa
     end
 end
 
+@testset "spherical views: the example configuration (configs/example_spherical_views.toml)" begin
+    doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_spherical_views.toml"))
+    views = [v for v in doc["views"] if get(v, "geometry", "") == "spherical"]; v = only(views)
+    @test SG._spherical_view(v).observer[1] == v["observer_hgs"]["lon_deg"]
+    s = SG._spherical_config(doc["spherical"], [v["name"]], doc["outputs"])
+    @test s.center == (0.0, 0.0) && s.rotation_deg == 0.0
+    d = only(x for x in doc["datasets"] if x["view"] == v["name"]); @test SG._check_spherical_dataset(d) === nothing
+    # the central pixel looks at the box centre, and its ray meets the photosphere there at mu = 0.5
+    w = d["spatial"]["wcs"]; @test (w["CRPIX1"], w["CRPIX2"]) == ((d["spatial"]["nx"] + 1) / 2, (d["spatial"]["ny"] + 1) / 2)
+    o = SG.SolarObserver(lon_deg=v["observer_hgs"]["lon_deg"], lat_deg=v["observer_hgs"]["lat_deg"])
+    box = SG.SphericalBox(0.0, 0.0; dx_m=1e5, dy_m=1e5, nx=4, ny=4)
+    @test all(isapprox.(SG.hgs_to_hpc(o, SG.box_point(box, 0.0, 0.0, 0.0))[1:2] ./ SG.ARCSEC, (w["CRVAL1"], w["CRVAL2"]);
+        atol=1e-6))
+    r = SG.SolarRay(o, w["CRVAL1"] * SG.ARCSEC, w["CRVAL2"] * SG.ARCSEC)
+    @test SG.chord_half_length(SG.SOLAR_RADIUS_M, r.b) / SG.SOLAR_RADIUS_M ≈ 0.5 atol = 1e-9
+end
+
 @testset "spherical views: mixed per-view geometries, and what is refused" begin
     mktempdir() do dir
         box = SG.SphericalBox(deg2rad(20), deg2rad(5); dx_m=4.8e4, dy_m=4.8e4, nx=1, ny=1)

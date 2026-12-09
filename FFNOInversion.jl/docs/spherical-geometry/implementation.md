@@ -6,7 +6,8 @@ and the figures in [figures/](figures/).
 - Before any commit, push or pull request, the complete regression (`./run_regression.sh OUTPUT_DIR`) must also pass.
 
 Status: Phases 1–3 implemented, Phase 4 (runtime, forward runs), Phase 5 (planner, initialisation) and Phase 6
-(comparing the geometries) implemented (8 Dec 2026), Phase 7 (inversions) implemented (9 Dec 2026); the design was
+(comparing the geometries) implemented (8 Dec 2026), Phases 7 (inversions) and 8 (demonstration) implemented (9 Dec
+2026); the design was
 revised after two reviews.
 
 **Approved, and unchanged by this revision:**
@@ -574,6 +575,9 @@ for each column and height, the number of valid-pixel ray samples that touch it.
 | `test/solar_geometry.jl`, `test/spherical_sampling.jl`, `test/spherical_mesh_atmosphere.jl`, `test/spherical_synthesis.jl`, `test/spherical_views.jl`, `test/spherical_view_fixtures.jl`, `test/spherical_planning.jl`, `test/spherical_geometry_comparison.jl`, `test/spherical_comparison_fixtures.jl`, `test/spherical_inversion.jl`, `test/spherical_inversion_fixtures.jl`, `test/population_mesh_fixtures.jl`, `test/mpi_spherical_worker.jl`, `test/mpi_spherical_compare.jl`, `test/mpi_spherical_inversion_worker.jl`, `test/mpi_spherical_inversion_compare.jl` (new) | Gates below; the MPI pairs run in `run_regression.sh` on 1, 2 and 3 ranks with 1, 2 and 8 threads |
 | `test/scripts/make_geometry_fixtures.py`, `test/data/*.h5` (new) | SunPy and `astropy.wcs` fixtures |
 | `test/scripts/geometry_difference_table.jl` (new, Phase 6) | The table of the spherical-planar difference against L, H and μ |
+| `configs/example_spherical_views.toml` (new, Phase 8), `README.md` | A spherical view at μ = 0.5 beside its Cartesian view; the README's spherical-view sections |
+| `test/scripts/profile_allocations.jl` (new, Phase 8) | Allocations and GC of every stage, and the lines that allocate most |
+| `src/DistributedForward.jl`, `src/MatrixFreeLM.jl`, `src/LevenbergMarquardt.jl`, `src/AnalyticJacobian.jl` | Allocations and GC seconds per forward stage and per LM iteration in the run log; the dense LM's regularization rows reuse their buffers (Phase 8) |
 
 ## 12. Validation gates
 
@@ -913,6 +917,56 @@ equilibrium, smooth mesh populations, a gray continuum and one line):
 **Phase 8: demonstration and documentation**
 - en024048 Hα at μ = 1, 0.3, 0.2 and 0.1, including grazing rays near the limb, in both geometries, with a report.
 - A README section and an example configuration.
+
+Results (9 Dec 2026). The README has a section on spherical views; `configs/example_spherical_views.toml` is a
+μ = 0.5 run beside its Cartesian view, and a test checks its sections and that its central pixel's ray meets the box
+centre at μ = 0.5.
+
+- **The run.** en024048 385 (252 × 252 × 467 on z from −1.02 to 14.37 Mm), the saved FFNO H and Ca populations, Hα
+  (241 wavelengths), 0.059″ pixels, no PSF, one run with every view: Cartesian at μ = 1 (the normal view), 0.3, 0.2,
+  0.1 (azimuth 0), and spherical at μ = 1, 0.3, 0.2, 0.1 and 0.03. One box at HGS (0°, 0°); each spherical view's
+  observer sits at 1 AU on the equator west of it, at the longitude that puts the box centre at that μ exactly
+  (0°, 72.29°, 78.20°, 84.00°, 88.01°), and its detector's central pixel looks there (the computed μ agrees to
+  round-off). Detectors: 561 pixels tall, 561, 169, 113, 57 and 41 wide (the box's projection). 48 ranks × 16 threads
+  on three nodes; 7.4 min with startup; the synthesis stage 110 s, of which the Cartesian views take 62 s and the five
+  spherical views 3–10 s each.
+- **Ray classes.** Every ray is deep down to μ = 0.1. At μ = 0.03: 13 392 grazing (between the bottom shell and the
+  photosphere: a grazing ray needs μ ≲ 0.054 with this atmosphere's bottom), 1 800 deep, and 7 809 off the limb
+  (masked: the detector's limb side looks past it). The curvature is seen along each ray: at μ = 0.1 the rays meet
+  the mesh top at μ = 0.21–0.23.
+- **The geometries.** The mean profiles of the valid pixels agree in the continuum to 0.1–0.5% at every μ; the
+  largest difference sits in the line core's flanks and grows as μ falls: 0.72% (μ = 1), 1.2% (0.3), 2.4% (0.2), 5.5%
+  (0.1). The core's rms contrast: 0.160 and 0.160 (μ = 1), 0.132 and 0.137 (0.3), 0.113 and 0.118 (0.2), 0.088 and
+  0.084 (0.1), Cartesian and spherical.
+
+  ![Mean profiles](figures/phase8_mean_profiles.png)
+
+  ![Core and wing maps](figures/phase8_maps.png)
+
+- **μ = 1 decomposed.** With pixels of one column (spherical dx/(D − R), Cartesian dx/D) centred on the columns, the
+  Cartesian camera bins one column per pixel and every spherical ray crosses a column centre at z = 0: sampling no
+  longer differs. What remains grows from the box centre to its edge, as the rays' tilt from the radial columns does
+  (about 1° at the edge, 240 km over 14 Mm): the pixels' median relative difference is 1.4 × 10⁻⁵ within 5 columns
+  of the centre, 1.2 × 10⁻⁴ at 20–60, 2.8 × 10⁻⁴ at 100–130 and 3.4 × 10⁻⁴ at the corners; the mean profiles differ by
+  at most 0.36%. Half the 0.72% at 0.059″ is this geometry, half the sampling (rays interpolate between columns, the
+  camera bins whole columns).
+
+  ![mu = 0.03](figures/phase8_mu003.png)
+
+- **Allocations and garbage collection.** Every forward stage and every LM iteration now logs the bytes allocated and
+  the GC seconds, the largest over the ranks; `test/scripts/profile_allocations.jl` measures each stage after
+  compilation and ranks the package's lines by the bytes they allocate. A boxed loop offset in the pullback's piece
+  sum (captured by a threaded loop while it changed) allocated at every element; a function barrier removed it. The
+  dense LM's regularization rows reuse their cotangent buffers and seeds, and each block's pullback writes into its
+  own buffers; the spherical tangent and pullback reuse the state's mesh features; the population mesh's column VJP
+  (linear and cubic, the spherical pullback's too) runs on one scratch per task, the splines on their work arrays.
+  Every product is bit-identical to before (the population VJP, linear and cubic, with and without the corona; the
+  residual VJP and JVP; the dense Jacobian). On the profile's mixed problem: the residual VJP from 0.23 s, 488 MiB and
+  46% GC to 0.04 s, 7.7 MiB and none; the spherical engine's VJP from 1.4 s, 2.7 GiB and 53% to 0.13 s, 9.5 MiB and
+  none; a dense LM iteration from 101 s, 208 GB (7.1 × 10⁹ allocations) and 49% to 25 s, 3.2 GB (1.8 × 10⁷) and 6%.
+  What remains are buffers of each product (one array of the box per VJP), not per column, row or sample. The forward, the JVPs and the spherical forward and
+  JVP allocated little before and are unchanged. At full scale (en024048 at μ = 1, 48 ranks) a forward allocates
+  2.1 GiB per rank at most, with 0.6 s of GC in 14 s.
 
 ## 13. Later
 

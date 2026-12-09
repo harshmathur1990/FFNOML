@@ -265,7 +265,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
         if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
             state.termination=reason!==:none ? reason : :maximum_forward_evaluations; break
         end
-        _log_section(context,"LM iteration $iteration"); started=time(); x=scaled_parameters(layout,state.parameters)
+        _log_section(context,"LM iteration $iteration"); started=time(); churn=Base.gc_num(); x=scaled_parameters(layout,state.parameters)
         linear=analytic_residual_jacobian(problem,layout,state.parameters,context;
             maximum_parameters=options.maximum_parameters,maximum_bytes=options.maximum_jacobian_bytes,
             stop=()->_soft_stop(common,max(longest,time()-started),context))
@@ -349,6 +349,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             state.objective_streak=streak
             streak>=options.objective_patience && small && (state.termination=:objective_tolerance)
         end
+        _log_line(context,"LM iteration=$iteration seconds=$(round(time()-started;digits=1)) $(_churn_since(churn,context))")
         iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
         state.termination===:running || break
     end

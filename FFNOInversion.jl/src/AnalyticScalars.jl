@@ -67,3 +67,20 @@ function _extension_differential(extension,eos,g,extra,z,t,r,heights)
     D=Differential{3}; out=Matrix{D}(undef,3,length(heights))
     extension(out,eos,g,extra...,_seed(z,3,1),_seed(t,3,2),_seed(r,3,3),heights)
 end
+"""`_extension_differential` into `out` (3, length(heights)); `after` are the extension's arguments that follow the
+base state (the corona's temperature and transition)."""
+function _extension_differential!(out,extension,eos,g,extra,z,t,r,after,heights)
+    extension(out,eos,g,extra...,_seed(z,3,1),_seed(t,3,2),_seed(r,3,3),after...,heights)
+end
+_extension_differential!(out,extension,eos,g,extra,z,t,r,heights)=
+    _extension_differential!(out,extension,eos,g,extra,z,t,r,(),heights)
+"""The cotangents `fb` (6, nmesh) of the mesh points `points` paired with an extension's derivatives (their sum, in
+point order, as the generator sum it replaces)."""
+function _extension_pairing(fb,extension,points)
+    total=zero(eltype(extension))
+    for (i,m) in enumerate(points)
+        term=fb[1,m]*exp(extension[1,i])+fb[5,m]*extension[2,i]+fb[6,m]*extension[3,i]
+        total=i==1 ? term : total+term
+    end
+    total
+end

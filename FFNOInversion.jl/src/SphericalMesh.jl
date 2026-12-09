@@ -108,8 +108,10 @@ function spherical_mesh_atmosphere(a::Atmosphere3D, populations=nothing)
 end
 
 """Interpolation rows held above and below a column (vturb, then Bx, By, Bz when present): (C, nz)."""
-function _held_column_variables(a::Atmosphere3D, x, y)
-    B = a.magnetic_field; nz = size(a.temperature, 1); C = B === nothing ? 1 : 4; v = Matrix{Float64}(undef, C, nz)
+_held_column_variables(a::Atmosphere3D, x, y) =
+    _held_column_variables!(Matrix{Float64}(undef, a.magnetic_field === nothing ? 1 : 4, size(a.temperature, 1)), a, x, y)
+function _held_column_variables!(v, a::Atmosphere3D, x, y)
+    B = a.magnetic_field; nz = size(a.temperature, 1)
     for k in 1:nz
         v[1, k] = a.vturb[k, x, y]
         B === nothing || (v[2, k] = B.Bx[k, x, y]; v[3, k] = B.By[k, x, y]; v[4, k] = B.Bz[k, x, y])
@@ -285,12 +287,14 @@ function spherical_mesh_vjp(model::MeshPopulationModel, a::Atmosphere3D, bar; le
     if C == 4
         for i in 1:3; held_bar[i+1, :, :, :] .= d(bar.magnetic[i]); end
     end
-    Threads.@threads for I in CartesianIndices((nx, ny))
-        x, y = Tuple(I); zc = Float64.(@view a.z[:, x, y])
+    # one scratch per task, reused across its columns
+    _each_index(nx * ny, () -> (col=ColumnVJPScratch(model, nz), zc=zeros(nz), vb=zeros(C, nz), zb=zeros(nz),
+                                v=zeros(C, nz)); chunk=1) do s, i
+        x = mod1(i, nx); y = cld(i, nx); zc = s.zc; zc .= @view a.z[:, x, y]
         _mesh_column_vjp!(@view(feature_bar[:, :, x, y]), @view(z_bar[:, x, y]), model, a, x, y,
-            @view(f[:, :, x, y]), @view(fm_bar[:, :, x, y]))
-        vb = zeros(C, nz); zb = zeros(nz)
-        _mesh_column_held_vjp!(vb, zb, model, zc, _held_column_variables(a, x, y), @view(held_bar[:, :, x, y]))
+            @view(f[:, :, x, y]), @view(fm_bar[:, :, x, y]), s.col)
+        vb = fill!(s.vb, 0.0); zb = fill!(s.zb, 0.0)
+        _mesh_column_held_vjp!(vb, zb, model, zc, _held_column_variables!(s.v, a, x, y), @view(held_bar[:, :, x, y]))
         for k in 1:nz
             z_bar[k, x, y] += zb[k]; vturb_bar[k, x, y] = vb[1, k]
             if C == 4

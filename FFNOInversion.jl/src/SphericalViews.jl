@@ -839,12 +839,14 @@ end
 by element on all threads (each element's sum keeps its order)."""
 function _add_packed!(acc, src)
     o = 0
-    for a in src
-        n = length(a)
-        Threads.@threads for i in 1:n
-            @inbounds acc[o+i] += a[i]
-        end
-        o += n
+    for a in src; _add_at!(acc, o, a); o += length(a); end
+    acc
+end
+# (the offset is an argument: captured by the threaded loop while it changes outside, it would be boxed, and every
+# element access would allocate)
+function _add_at!(acc, o, a::AbstractArray)
+    Threads.@threads for i in 1:length(a)
+        @inbounds acc[o+i] += a[i]
     end
     acc
 end

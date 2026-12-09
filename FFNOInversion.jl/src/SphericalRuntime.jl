@@ -294,7 +294,7 @@ function _spherical_state_mesh!(s, a, p)
         return root ? spherical_mesh_atmosphere(ga, gp) : nothing
     end
     a.h_neutral === nothing && a.h_proton === nothing || throw(ArgumentError(_SPHERICAL_HYDROGEN_REFUSAL))
-    f = _mesh_features(model, a); held = _mesh_held(model, a); nm = length(model.mesh); _, lx, ly = size(a.temperature)
+    f = s.features = _mesh_features(model, a); held = _mesh_held(model, a); nm = length(model.mesh); _, lx, ly = size(a.temperature)
     local_fields = s.local_fields
     Threads.@threads for I in CartesianIndices((lx, ly))
         x, y = Tuple(I)
@@ -351,6 +351,8 @@ mutable struct SphericalViewsSynthesizer{S} <: AbstractSynthesizer
     inner_cube::Any
     mesh::Any                                    # root: the mesh atmosphere of the last synthesis
     fingerprint::Float64                         # of the state `mesh` belongs to (`_ray_fingerprint`)
+    features::Any                                # this rank's mesh features of that state (population mesh), reused by
+                                                 # its tangent and pullback
     duals::Any                                   # root: two `SphericalMeshDual`s of the box (made on first use)
     spectra_dot::Any                             # root: the rays' spectra tangents or cotangents, shaped as `measured`
     tangent_count::Dict{Any,Int}                 # root: per species, the population JVP whose mesh tangent was used
@@ -456,7 +458,7 @@ the EOS. The root gathers them and takes the mesh populations' tangent that the 
 function _spherical_mesh_tangent!(m::SphericalViewsSynthesizer, a, d)
     model = m.mesh_model; ctx = m.context; root = isroot(ctx)
     model === nothing && throw(ArgumentError(_SPHERICAL_NATIVE_DERIVATIVES))
-    f = _mesh_features(model, a); fd = _feature_tangent(a, d); nm = length(model.mesh); out = m.local_fields
+    f = m.features; fd = _feature_tangent(a, d); nm = length(model.mesh); out = m.local_fields   # (`_state_mesh!` first)
     Threads.@threads for I in _local_columns(a)
         x, y = Tuple(I); zd = Float64.(@view d.z[:, x, y]); fm = zeros(6, nm)
         _mesh_column_geometry_jvp!(fm, model, a, x, y, @view(f[:, :, x, y]), @view(fd[:, :, x, y]), zd)
@@ -497,25 +499,31 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
     if root
         for (species, b) in _population_backends(m.populations)
             rm = b.root_model; lp = bar.log_populations isa AbstractDict ? bar.log_populations[species] : bar.log_populations
-            rm.mesh_population_bar = (copy(rm.last_features), _ascending(lp) ./ rm.last_populations)
+            # the features of the state (compared, not copied: the population VJP of this same product takes them)
+            rm.mesh_population_bar = (rm.last_features, _ascending(lp) ./ rm.last_populations)
         end
         g = m.global_fields
         for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end
     end
     distribute_field!(m.local_fields, root ? m.global_fields : nothing, m.distributed.tile, ctx, m.scratch; tag=2205)
-    r = m.local_fields; f = _mesh_features(model, a); nm = length(model.mesh)
+    r = m.local_fields; f = m.features; nm = length(model.mesh)                                   # (`_state_mesh!` first)
     feature_bar = zeros(6, size(a.temperature)...); z_bar = zeros(size(a.temperature)); vturb_bar = zero(z_bar)
-    Threads.@threads for I in _local_columns(a)
-        x, y = Tuple(I); fb = zeros(6, nm)
+    nz, lx, ly = size(a.temperature); C = a.magnetic_field === nothing ? 1 : 4     # held: vturb (and B)
+    # one scratch per task, reused across its columns (the held cotangent's rows other than vturb stay zero)
+    _each_index(lx * ly, () -> (col=ColumnVJPScratch(model, nz), fb=zeros(6, nm), v=zeros(C, nz), hb=zeros(C, nm),
+                                vb=zeros(C, nz), zc=zeros(nz)); chunk=1) do s, i
+        x = mod1(i, lx); y = cld(i, lx); fb = s.fb
         for k in 1:nm
             _, pT, pr = _mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)
             lnT = r[1, k, x, y] + pT * r[8, k, x, y]; lnrho = r[6, k, x, y] + pr * r[8, k, x, y]
             fb[1, k] = lnT / f[1, k, x, y]; fb[2, k] = r[2, k, x, y]; fb[3, k] = r[3, k, x, y]; fb[4, k] = r[4, k, x, y]
             fb[5, k] = _LN10 * r[5, k, x, y]; fb[6, k] = _LN10 * lnrho
         end
-        _mesh_column_vjp!(@view(feature_bar[:, :, x, y]), @view(z_bar[:, x, y]), model, a, x, y, @view(f[:, :, x, y]), fb)
-        v = _held_column_variables(a, x, y); hb = zeros(size(v, 1), nm); hb[1, :] .= @view r[7, :, x, y]
-        vb = zeros(size(v)); _mesh_column_held_vjp!(vb, @view(z_bar[:, x, y]), model, Float64.(@view a.z[:, x, y]), v, hb)
+        _mesh_column_vjp!(@view(feature_bar[:, :, x, y]), @view(z_bar[:, x, y]), model, a, x, y, @view(f[:, :, x, y]), fb,
+            s.col)
+        v = _held_column_variables!(s.v, a, x, y); hb = s.hb; hb[1, :] .= @view r[7, :, x, y]
+        vb = fill!(s.vb, 0.0); zc = s.zc; zc .= @view a.z[:, x, y]
+        _mesh_column_held_vjp!(vb, @view(z_bar[:, x, y]), model, zc, v, hb)
         vturb_bar[:, x, y] .= @view vb[1, :]
     end
     _features_to_atmosphere_vjp!(cb, feature_bar, z_bar, a); cb.vturb .+= vturb_bar
@@ -756,7 +764,7 @@ function _spherical_synthesizer(inner, planes, spherical, populations, distribut
     m = SphericalViewsSynthesizer(inner, planes, spherical.engines, spherical.offsets, spherical.total, populations,
         spherical.mesh_model, distributed, context, measured, root ? zeros(P, 1, nx, ny) : zeros(0, 0, 0, 0),
         zeros(P, 1, lx, ly), zeros(8, nm, lx, ly), root ? zeros(8, nm, nx, ny) : zeros(0, 0, 0, 0),
-        zeros(max(8nm, P) * tilemax), nothing, nothing, NaN, nothing, nothing, Dict{Any,Int}())
+        zeros(max(8nm, P) * tilemax), nothing, nothing, NaN, nothing, nothing, nothing, Dict{Any,Int}())
     if root           # the population JVP keeps its mesh-population tangent for the views (`_spherical_mesh_tangent!`)
         for (_, b) in _population_backends(populations)
             b isa RootDistributedPopulationModel && b.root_model isa MeshPopulationModel && (b.root_model.keep_mesh_tangent = true)
