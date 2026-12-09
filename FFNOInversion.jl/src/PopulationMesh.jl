@@ -109,6 +109,13 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     mesh_tangent::Any
     mesh_tangent_count::Int
     mesh_population_bar::Any
+    # the derivative products of one linearization all read one atmosphere: its mesh features, their mesh atmosphere
+    # (`_cached_mesh_features`, `_cached_mesh_atmosphere`) and the products' full-map work arrays (`_mesh_buffer`) are
+    # kept instead of being rebuilt, gigabytes each on a full map, at every JVP and VJP
+    feature_key::Any
+    features::Any
+    mesh_atmosphere::Any
+    buffers::Dict{Symbol,Any}
 end
 function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false,
         log::Bool=true)
@@ -116,7 +123,7 @@ function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMe
     log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
-        config.interpolation,false,nothing,0,nothing)
+        config.interpolation,false,nothing,0,nothing,nothing,nothing,nothing,Dict{Symbol,Any}())
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
@@ -309,6 +316,33 @@ function _mesh_column!(f,model,atmosphere,x,y,mesh=model.mesh)
     f
 end
 
+"""The fields of `atmosphere` (those present) that its mesh features are a function of, with the model's constants."""
+_feature_inputs(a)=Tuple(x for x in (a.temperature,a.vx,a.vy,a.vz,a.vturb,a.pgas,a.rho,a.ne,a.z,a.logtau500,a.chi500,
+    a.h_neutral,a.h_proton) if x!==nothing)
+"""`_mesh_features` of `atmosphere`: the last ones while the mesh and every field are unchanged (`isequal`: the same
+bits, -0.0 and NaN told apart)."""
+function _cached_mesh_features(model,atmosphere)
+    key=model.feature_key; inputs=_feature_inputs(atmosphere)
+    key!==nothing && isequal(key[1],model.mesh) && length(key[2])==length(inputs) &&
+        all(isequal(a,b) for (a,b) in zip(key[2],inputs)) && return model.features
+    f=_mesh_features(model,atmosphere)
+    model.feature_key=(copy(model.mesh),map(copy,inputs)); model.features=f; model.mesh_atmosphere=nothing
+    f
+end
+"""`_mesh_atmosphere` of the cached features `f` (the same array) on the grid of `atmosphere`."""
+function _cached_mesh_atmosphere(model,atmosphere,f)
+    c=model.mesh_atmosphere
+    c!==nothing && c[1]===f && c[2]===atmosphere.grid && return c[3]
+    m=_mesh_atmosphere(model,atmosphere,f); model.mesh_atmosphere=(f,atmosphere.grid,m)
+    m
+end
+"""A kept work array of the model (`zeros` when new): its contents are the caller's to overwrite."""
+function _mesh_buffer(model,key,::Type{T},dims...) where T
+    b=get(model.buffers,key,nothing)
+    b isa Array{T} && size(b)==dims && return b
+    model.buffers[key]=zeros(T,dims...)
+end
+
 function _mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); f=Array{Float64}(undef,6,length(model.mesh),nx,ny)
     Threads.@threads for I in CartesianIndices((nx,ny))
@@ -418,7 +452,8 @@ _grid(grid::Grid3D)=grid
 """Predict the mesh populations of the features `f` and cache them; `atmosphere` may be the global grid alone."""
 function _mesh_predict!(model,atmosphere,f,::Type{T},levels) where T
     grid=_grid(atmosphere); nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
-    pm=zeros(T,nm,nx,ny,levels); predict_populations!(pm,model.inner,_mesh_atmosphere(model,atmosphere,f))
+    pm=zeros(T,nm,nx,ny,levels); set_population_inputs_key!(model.inner,f)
+    predict_populations!(pm,model.inner,_mesh_atmosphere(model,atmosphere,f))
     model.last_features=f; model.last_populations=pm
 end
 
@@ -446,9 +481,10 @@ end
 linear or a natural cubic spline in height."""
 function _mesh_to_columns!(out,mesh,pm,z,cubic)
     nz,nx,ny=size(z); levels=size(out,4)
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
-        L,M=cubic ? _mesh_log_spline(mesh,pm,x,y) : (nothing,nothing)
+    # one spline scratch per task, reused across its columns (a new one per column was ~5 GB per call on a full map)
+    _each_index(nx*ny,()->_population_spline_scratch(levels,length(mesh),nz);chunk=1) do s,i
+        x=mod1(i,nx); y=cld(i,nx)
+        L,M=cubic ? _mesh_log_spline!(s,mesh,pm,x,y) : (nothing,nothing)
         for k in 1:nz
             j0,j1,u=_mesh_bracket(mesh,z[k,x,y])
             for l in 1:levels
@@ -460,20 +496,17 @@ function _mesh_to_columns!(out,mesh,pm,z,cubic)
     out
 end
 
-"""ln of the mesh populations of column (x, y), (levels, nmesh), and their spline second derivatives."""
-function _mesh_log_spline(mesh,pm,x,y)
-    L=[log(Float64(pm[j,x,y,l])) for l in axes(pm,4), j in eachindex(mesh)]
-    L,_spline_second(mesh,L)
-end
-"""`_mesh_log_spline` into the work arrays of `s` (`_population_spline_scratch`)."""
+"""ln of the mesh populations of column (x, y), (levels, nmesh), and their spline second derivatives, into the work
+arrays of `s` (`_population_spline_scratch`)."""
 function _mesh_log_spline!(s,mesh,pm,x,y)
     L=s.L
     for l in axes(pm,4), j in eachindex(mesh); L[l,j]=log(Float64(pm[j,x,y,l])); end
     L,_spline_second!(s.M,s.R,s.cp,s.dp,mesh,L)
 end
-"""The work arrays of the cubic population back-map's VJP for one task (levels, nmesh), (levels, nz)."""
+"""The work arrays of the cubic population back-map (forward, JVP, VJP) for one task (levels, nmesh), (levels, nz)."""
 _population_spline_scratch(levels,nm,nz)=(L=zeros(levels,nm),M=zeros(levels,nm),R=zeros(levels,nm),cp=zeros(nm),
     dp=zeros(levels,nm),Mbar=zeros(levels,nm),lambda=zeros(levels,nm),Lbar=zeros(levels,nm),G=zeros(levels,nz),
+    Ld=zeros(levels,nm),Md=zeros(levels,nm),                     # the forward back-map's tangent (JVP)
     points=Tuple{Int,Float64,SubArray{Float64,1,Matrix{Float64},Tuple{Base.Slice{Base.OneTo{Int}},Int},true}}[])
 
 function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,3},model::MeshPopulationModel,
@@ -481,11 +514,11 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     _mesh_active(model,atmosphere) || return population_vjp!(feature_bar,z_bar,model.inner,atmosphere,population_bar)
     _mesh_for!(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_bar,4); mesh=model.mesh; nm=length(mesh)
-    f=_mesh_features(model,atmosphere)
+    f=_cached_mesh_features(model,atmosphere)
     pm=_mesh_populations(model,atmosphere,f,T,levels)
     fill!(feature_bar,zero(T)); fill!(z_bar,zero(T))
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
-    pm_bar=zeros(T,nm,nx,ny,levels)
+    pm_bar=fill!(_mesh_buffer(model,:pm_bar,T,nm,nx,ny,levels),zero(T))
     # one scratch per task, reused across its columns
     _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
@@ -520,8 +553,9 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
         features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
         pm_bar.+=extra
     end
-    fm_bar=zeros(T,6,nm,nx,ny); zm_bar=zeros(T,nm,nx,ny)
-    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
+    fm_bar=fill!(_mesh_buffer(model,:fm_bar,T,6,nm,nx,ny),zero(T)); zm_bar=fill!(_mesh_buffer(model,:zm_bar,T,nm,nx,ny),zero(T))
+    set_population_inputs_key!(model.inner,f)       # f: the kept features, the same array while they are unchanged
+    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
     # one scratch per task, reused across its columns
     _each_index(nx*ny,()->ColumnVJPScratch(model,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
@@ -543,22 +577,27 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     _mesh_active(model,atmosphere) || return population_jvp_geometry!(population_dot,model.inner,atmosphere,feature_dot,z_direction)
     _mesh_for!(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
-    f=_mesh_features(model,atmosphere); pm=_mesh_populations(model,atmosphere,f,T,levels)
-    fm_dot=zeros(Float32,6,nm,nx,ny)
+    f=_cached_mesh_features(model,atmosphere); pm=_mesh_populations(model,atmosphere,f,T,levels)
+    fm_dot=fill!(_mesh_buffer(model,:fm_dot,Float32,6,nm,nx,ny),0f0)
     Threads.@threads for I in CartesianIndices((nx,ny))
         x,y=Tuple(I)
         _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
     end
-    pm_dot=zeros(T,nm,nx,ny,levels)
-    population_jvp!(pm_dot,model.inner,_mesh_atmosphere(model,atmosphere,f),fm_dot)
+    # the spherical views keep the mesh tangent (`mesh_tangent`): then it is a new array
+    pm_dot=model.keep_mesh_tangent ? zeros(T,nm,nx,ny,levels) : fill!(_mesh_buffer(model,:pm_dot,T,nm,nx,ny,levels),zero(T))
+    set_population_inputs_key!(model.inner,f)
+    population_jvp!(pm_dot,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),fm_dot)
     model.keep_mesh_tangent && (model.mesh_tangent=pm_dot; model.mesh_tangent_count+=1)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
+    _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
+        x=mod1(i,nx); y=cld(i,nx)
         if cubic
-            L,M=_mesh_log_spline(mesh,pm,x,y)
-            Ld=[Float64(pm_dot[j,x,y,l]/pm[j,x,y,l]) for l in 1:levels, j in 1:nm]; Md=_spline_second(mesh,Ld)
+            L,M=_mesh_log_spline!(s,mesh,pm,x,y)
+            Ld=s.Ld; for l in 1:levels, j in 1:nm; Ld[l,j]=Float64(pm_dot[j,x,y,l]/pm[j,x,y,l]); end
+            Md=_spline_second!(s.Md,s.R,s.cp,s.dp,mesh,Ld)
+        else
+            L=M=Ld=Md=nothing
         end
         for k in 1:nz
             j0,j1,u=_mesh_bracket(mesh,atmosphere.z[k,x,y])

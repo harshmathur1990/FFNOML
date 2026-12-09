@@ -32,6 +32,20 @@ using Sockets
         println(peer,"OK VJP $nz $nx $ny $levels")
         FFNOInversion._write_float32_array(peer,fill(6f0,6,nz,nx,ny)); flush(peer)   # no height cotangent
 
+        # inputs named by a key: sent with the first request, SAME_INPUTS (and not sent) while the key is the same
+        fields=split(readline(peer)); @test fields[1:2]==["JVP","H"] && length(fields)==8
+        nz,nx,ny,levels=parse.(Int,fields[3:6])
+        FFNOInversion._read_float32_array(peer,(6,nz,nx,ny)); FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+        @test all(FFNOInversion._read_float32_array(peer,(6,nz,nx,ny)).==1)
+        println(peer,"OK JVP $nz $nx $ny $levels"); FFNOInversion._write_float32_array(peer,fill(7f0,nz,nx,ny,levels)); flush(peer)
+        fields=split(readline(peer)); @test fields[1:2]==["VJP","H"] && fields[9:end]==["FIXED_HEIGHTS","SAME_INPUTS"]
+        @test all(FFNOInversion._read_float32_array(peer,(nz,nx,ny,levels)).==3)       # the cotangent only
+        println(peer,"OK VJP $nz $nx $ny $levels"); FFNOInversion._write_float32_array(peer,fill(8f0,6,nz,nx,ny)); flush(peer)
+        fields=split(readline(peer)); @test fields[1:2]==["JVP","H"] && length(fields)==8   # a new key: sent again
+        FFNOInversion._read_float32_array(peer,(6,nz,nx,ny)); FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+        FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
+        println(peer,"OK JVP $nz $nx $ny $levels"); FFNOInversion._write_float32_array(peer,fill(9f0,nz,nx,ny,levels)); flush(peer)
+
         strip(readline(peer))=="SHUTDOWN" || error("missing service shutdown")
         println(peer,"BYE"); flush(peer); close(peer); close(listener)
     end
@@ -57,6 +71,13 @@ using Sockets
     FFNOInversion.population_vjp_fixed_heights!(feature_bar,z_bar,model,atmosphere,fill(3.0,shape...,1))
     @test all(feature_bar.==6) && all(z_bar.==0)
     @test model.calls==3
+    key=zeros(1); tangent=zeros(shape...,1)
+    FFNOInversion.set_population_inputs_key!(model,key)
+    population_jvp!(tangent,model,atmosphere,ones(6,shape...)); @test all(tangent.==7)
+    FFNOInversion.set_population_inputs_key!(model,key)
+    FFNOInversion.population_vjp_fixed_heights!(feature_bar,z_bar,model,atmosphere,fill(3.0,shape...,1)); @test all(feature_bar.==8)
+    FFNOInversion.set_population_inputs_key!(model,zeros(1))
+    population_jvp!(tangent,model,atmosphere,ones(6,shape...)); @test all(tangent.==9) && model.calls==6
     # Exercise the probe's composite cleanup path, including models sharing
     # one persistent service. The server expects exactly one SHUTDOWN.
     composite=CompositeDistributedPopulationModel(Dict(

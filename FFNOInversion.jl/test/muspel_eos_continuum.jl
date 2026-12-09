@@ -94,5 +94,27 @@ isdefined(Main,:Phase6TwoLevelPopulation) || include(joinpath(@__DIR__,"phase6_p
         forward(m); adjoint(m); forward(wc); adjoint(wc)
         println("CONTINUUM_COST per column: Muspel forward ",minimum(forward(m) for _ in 1:5)," adjoint ",minimum(adjoint(m) for _ in 1:5),
             "; Wittmann forward ",minimum(forward(wc) for _ in 1:5)," adjoint ",minimum(adjoint(wc) for _ in 1:5))
+
+        # the column cache (NativeEOSDerivatives.jl): a grid column's EOS hydrogen and differentials are the library's
+        # own values, kept while its (T, P) are unchanged and recomputed when they change; every backend of one EOS
+        # shares it, and a ray atmosphere (nz x 1 x 1) is not kept
+        b=column(nz); r(v)=repeat(v,1,2,2)
+        g=F.Atmosphere3D(Grid3D(VerticalAxis(:z_m,b.z[:,1,1]),[0.0,1.0],[0.0,1.0]),r(b.temperature),r(b.vx),r(b.vy),r(b.vz),
+            r(b.vturb);pgas=r(b.pgas),rho=r(b.rho),ne=r(b.ne),z=r(b.z))
+        other=WittmannKuruczState(eos); work=F.ColumnWorkspace(Float64,nz,1)
+        direct(T,P)=F.eos_neutral_hydrogen!(zeros(nz),state,T,P)
+        Tc=g.temperature[:,2,1]; Pc=g.pgas[:,2,1]
+        kept=F.column_neutral_hydrogen!(zeros(nz),state,g,2,1,Tc,Pc)
+        @test kept==direct(Tc,Pc)
+        cache=F._hydrogen_cache(state,g); @test cache.known[1,2,1] && !cache.known[1,1,1]
+        @test F._hydrogen_cache(other,g)===cache && F.column_neutral_hydrogen!(zeros(nz),other,g,2,1,Tc,Pc)==kept
+        @test F.column_protons!(zeros(nz),state,g,2,1,Tc,Pc,work)==F.eos_protons(state,Tc,Pc)
+        @test F.column_protons!(zeros(nz),state,g,2,1,Tc,Pc,work)==F.eos_protons(state,Tc,Pc)   # kept
+        hd=F.column_hydrogen_differentials(state,g,2,1,Tc,Pc)
+        @test all(hd[k]===F.hydrogen_differential(state,Tc[k],Pc[k]) for k in 1:nz)
+        g.temperature[3,2,1]*=1.01; Tn=g.temperature[:,2,1]
+        changed=F.column_neutral_hydrogen!(zeros(nz),state,g,2,1,Tn,Pc)
+        @test changed==direct(Tn,Pc) && changed!=kept && !cache.known[2,2,1] && !cache.known[3,2,1]
+        @test F._hydrogen_cache(state,a)===nothing
     end
 end

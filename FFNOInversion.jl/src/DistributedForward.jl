@@ -127,10 +127,16 @@ function predict_distributed_populations!(out,backend::LocalDistributedPopulatio
     allreduce_max(infeasible ? 1 : 0,context)==1 ? nothing : out
 end
 
-function predict_distributed_populations!(out,backend::RootDistributedPopulationModel,distributed,context)
+predict_distributed_populations!(out,backend::RootDistributedPopulationModel,distributed,context)=
+    _predict_root!(out,backend,distributed,context,Ref{Union{Nothing,Some}}(nothing))
+
+# `shared` holds the gathered atmosphere once a species has gathered it (Some(nothing) off the root), so the species of
+# one forward gather it once: the gather is collective, and every rank sees the same species in the same order.
+function _predict_root!(out,backend::RootDistributedPopulationModel,distributed,context,shared)
     _rank_mesh_features(backend,distributed) && return _predict_from_rank_meshes!(out,backend,distributed,context)
     started=time()
-    global_atmosphere=gather_atmosphere(distributed,context)
+    shared[]===nothing && (shared[]=Some(gather_atmosphere(distributed,context)))
+    global_atmosphere=something(shared[])
     gathered=time()
     shape=(nlevels(distributed.global_grid),length(distributed.global_grid.x),length(distributed.global_grid.y))
     coordinator=RootGPUCoordinator(() -> begin
@@ -147,12 +153,23 @@ function predict_distributed_populations!(out,backend::RootDistributedPopulation
     global_populations=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
     predicted=time()
-    packed=isroot(context) ? permutedims(global_populations,(1,4,2,3)) : nothing
-    field=distribute_field(eltype(out),packed,(shape[1],backend.levels,shape[2],shape[3]),context;tag=350)
-    out.=permutedims(field.values,(1,3,4,2))
+    _distribute_levels!(out,global_populations,distributed.tile,context;tag=350)
     r(t)=round(t;digits=1)
     _forward_stage(context,"populations root seconds gather=$(r(gathered-started)) predict=$(r(predicted-gathered)) "*
         "scatter=$(r(time()-predicted))")
+    out
+end
+
+"""Each rank's tile of the root's populations (n, nx, ny, levels) into `out` (n, lx, ly, levels), level by level: no
+permuted copies, one tile buffer."""
+function _distribute_levels!(out,root_populations,tile,context;tag)
+    root=isroot(context)
+    largest=maximum(prod(length.((t.xrange,t.yrange))) for t in
+        (tile_for_rank(tile.global_nx,tile.global_ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    scratch=Vector{eltype(out)}(undef,root ? size(out,1)*largest : 0)
+    for l in axes(out,4)
+        distribute_field!(@view(out[:,:,:,l]),root ? @view(root_populations[:,:,:,l]) : nothing,tile,context,scratch;tag=tag)
+    end
     out
 end
 
@@ -185,8 +202,8 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     pm=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
     predicted=time()
-    packed=isroot(context) ? permutedims(pm,(1,4,2,3)) : nothing
-    local_pm=permutedims(distribute_field(eltype(out),packed,(nm,levels,nx,ny),context;tag=352).values,(1,3,4,2))
+    local_pm=Array{eltype(out)}(undef,nm,size(a.temperature,2),size(a.temperature,3),levels)
+    _distribute_levels!(local_pm,pm,distributed.tile,context;tag=352)
     scattered=time()
     _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic)
     columns=allreduce_max(time()-scattered,context)
@@ -223,9 +240,12 @@ function predict_distributed_populations!(out::AbstractDict,backend::CompositeDi
         distributed,context)
     Set(keys(out))==Set(keys(backend.models)) || throw(ArgumentError(
         "population workspace species differ from composite model"))
+    shared=Ref{Union{Nothing,Some}}(nothing)    # the atmosphere, gathered once for all root-predicted species
     for species in _population_model_order(backend.models)
-        predict_distributed_populations!(out[species],backend.models[species],distributed,context)===nothing &&
-            return nothing
+        m=backend.models[species]
+        result=m isa RootDistributedPopulationModel ? _predict_root!(out[species],m,distributed,context,shared) :
+            predict_distributed_populations!(out[species],m,distributed,context)
+        result===nothing && return nothing
     end
     out
 end
@@ -325,6 +345,21 @@ function _churn_since(start,context)
     d=Base.GC_Diff(Base.gc_num(),start)
     bytes=allreduce_max(Float64(d.allocd),context); seconds=allreduce_max(d.total_time/1e9,context)
     "alloc=$(round(bytes/2^30;sigdigits=3))GiB gc=$(round(seconds;sigdigits=3))s"
+end
+
+"""
+Runs `f()` as one phase of a run (collective) and logs `RUN phase=NAME seconds=… compile=…s alloc=…GiB gc=…s`, each the
+largest over the ranks: the end-to-end account of a run, setup and output included, with the time Julia spent
+compiling (counted once `Base.cumulative_compile_timing(true)` is on, as `run_inversion_files!` sets it).
+"""
+function _run_phase(f,context,name)
+    started=time(); churn=Base.gc_num(); compiled=Base.cumulative_compile_time_ns()[1]
+    result=f()
+    seconds=allreduce_max(time()-started,context)
+    compile=allreduce_max((Base.cumulative_compile_time_ns()[1]-compiled)/1e9,context)
+    _log_line(context,"RUN phase=$name seconds=$(round(seconds;digits=2)) compile=$(round(compile;digits=2))s "*
+        _churn_since(churn,context))
+    result
 end
 
 """A root-rank line of the run log, indented under the current section."""

@@ -3,6 +3,7 @@ function synthesize! end
 
 const _MAX_LOG_JUMP=1.0      # largest change of ln χ or ln η within one (sub-)step
 const _MAX_SUBSTEPS=256
+const _JUMP_HIGH=exp(_MAX_LOG_JUMP)*(1-1e-4); const _JUMP_LOW=exp(-_MAX_LOG_JUMP)*(1+1e-4)
 
 """When true (forward! sets it on the root rank), synthesis prints progress lines to stdout."""
 const SYNTHESIS_PROGRESS=Base.ScopedValues.ScopedValue(false)
@@ -208,7 +209,10 @@ emergent intensity is set by the corona. Sub-stepping with χ and η log-linear 
 the opacity where the gas is cool."""
 @inline function _substeps(χa,χb,ηa,ηb)
     (χa>0 && χb>0 && ηa>0 && ηb>0) || return 1
-    jump=max(abs(log(χb/χa)),abs(log(ηb/ηa)))
+    rχ=χb/χa; rη=ηb/ηa
+    # ratios inside e^(±_MAX_LOG_JUMP) by a margin far above log's error (Float32 too): one step, without the logs
+    (_JUMP_LOW<rχ<_JUMP_HIGH && _JUMP_LOW<rη<_JUMP_HIGH) && return 1
+    jump=max(abs(log(rχ)),abs(log(rη)))
     jump>_MAX_LOG_JUMP || return 1
     min(ceil(Int,jump/_MAX_LOG_JUMP),_MAX_SUBSTEPS)
 end

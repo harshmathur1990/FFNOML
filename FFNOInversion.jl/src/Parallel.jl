@@ -283,6 +283,17 @@ function gather_field(field::DistributedField,context::ParallelContext;tag::Int=
     result
 end
 
+"""`dst .= src` on all threads, split over the last dimension: the root's copies of whole fields into and out of the
+MPI buffers (a serial copy is a large share of a forward on one rank)."""
+function _threaded_copy!(dst::AbstractArray,src::AbstractArray)
+    size(dst)==size(src) || throw(DimensionMismatch("copy of $(size(src)) into $(size(dst))"))
+    n=ndims(dst)
+    Threads.@threads for j in 1:size(dst,n)
+        selectdim(dst,n,j).=selectdim(src,n,j)
+    end
+    dst
+end
+
 """In-place `gather_field`: the root fills `destination` (the global shape), receiving each rank's tile through
 `scratch`, a vector of at least one tile's length. Serial runs copy. No array is allocated."""
 function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Tile2D,context::ParallelContext,
@@ -299,11 +310,11 @@ function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Ti
         t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
         inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
         if rank==context.root
-            @views destination[inds...].=values
+            _threaded_copy!(view(destination,inds...),values)
         else
             shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
             buffer=view(scratch,1:prod(shape)); MPI.Recv!(buffer,context.comm;source=rank,tag=tag)
-            @views destination[inds...].=reshape(buffer,shape)
+            _threaded_copy!(view(destination,inds...),reshape(buffer,shape))
         end
     end
     destination
@@ -325,10 +336,10 @@ function distribute_field!(destination::AbstractArray,root_values,tile::Tile2D,c
         t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
         inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
         if rank==context.root
-            @views destination.=root_values[inds...]
+            _threaded_copy!(destination,view(root_values,inds...))
         else
             shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
-            buffer=view(scratch,1:prod(shape)); copyto!(reshape(buffer,shape),view(root_values,inds...))
+            buffer=view(scratch,1:prod(shape)); _threaded_copy!(reshape(buffer,shape),view(root_values,inds...))
             MPI.Send(buffer,context.comm;dest=rank,tag=tag)
         end
     end

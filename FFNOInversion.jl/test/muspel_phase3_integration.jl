@@ -1,4 +1,4 @@
-using Test
+using Test, Random
 using FFNOInversion
 import Muspel
 
@@ -26,7 +26,8 @@ import Muspel
     ma=Muspel.Atmosphere3D(1,1,nz,T[0],T[0],vec(z),temp,zeros(T,shape),zeros(T,shape),zeros(T,shape),ne,hi,Array(@view(hp[:,:,:,6])))
     col=ma[:,1,1]; buf=Muspel.RTBuffer(nz,length(wave),T)
     Muspel.calc_line_prep!(model.line,buf,col,model.continuum)
-    Muspel.calc_line_1D!(model.line,buf,model.line.λ,col,vec(hp[:,:,:,3]),vec(hp[:,:,:,2]),model.voigt.table)
+    itp=Muspel.create_voigt_itp(LinRange(cfg.a_min,cfg.a_max,cfg.a_n),LinRange(cfg.v_min,cfg.v_max,cfg.v_n))
+    Muspel.calc_line_1D!(model.line,buf,model.line.λ,col,vec(hp[:,:,:,3]),vec(hp[:,:,:,2]),itp)
     @test isapprox(cube.data[:,1,1,1],buf.intensity;rtol=5e-4,atol=2e-6)
 
     # Outside the table the Voigt function is exact (Faddeeva) instead of the linear extrapolation, which went
@@ -37,5 +38,16 @@ import Muspel
         @test real(model.voigt(a,v))≈exact(a,v) rtol=1e-12
         @test real(model.voigt(a,v))>0
     end
-    @test real(model.voigt.table(40f0,1f0))<0   # the extrapolation this replaces (exact: +0.0141)
+    @test real(itp(40f0,1f0))<0   # the extrapolation this replaces (exact: +0.0141)
+
+    # Inside the table: Muspel's interpolation, value and gradient, bit for bit (real part, v-fastest copy)
+    ext=Base.get_extension(FFNOInversion,:FFNOInversionMuspelExt); f=model.voigt; rng=MersenneTwister(3)
+    nodes=[(f.a[i],f.v[j]) for i in (1,2,150,cfg.a_n-1,cfg.a_n) for j in (1,2,250,cfg.v_n-1,cfg.v_n)]
+    inside=[(cfg.a_min+rand(rng)*(cfg.a_max-cfg.a_min),rand(rng)*cfg.v_max) for _ in 1:20000]
+    same=true
+    for (a,v) in [nodes;inside], conv in (Float32,Float64)
+        x,y=conv(a),conv(v); g=Muspel.Interpolations.gradient(itp,x,y)
+        same&=f(x,y)===real(itp(x,y)) && ext._voigt_table_gradient(f,x,y)===(real(g[1]),real(g[2]))
+    end
+    @test same
 end

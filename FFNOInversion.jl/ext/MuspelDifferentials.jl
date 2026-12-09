@@ -20,9 +20,9 @@ end
 function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
     u=abs(v); f=model.voigt
     if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
-        value=real(f.table(a.value,u.value))
-        gradient=Muspel.Interpolations.gradient(f.table,a.value,u.value)
-        return DScalar{N}(value,ntuple(i->real(gradient[1])*a.partials[i]+real(gradient[2])*u.partials[i],N))
+        value=_voigt_table(f,a.value,u.value)
+        gradient=_voigt_table_gradient(f,a.value,u.value)
+        return DScalar{N}(value,ntuple(i->gradient[1]*a.partials[i]+gradient[2]*u.partials[i],N))
     end
     z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
     DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],N))
@@ -75,9 +75,10 @@ end
 
 function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumModel,wavelength,a,p,d,pd,x,y,lookup;work=nothing)
     a.h_neutral===nothing || throw(ArgumentError("analytic continuum tangent requires EOS hydrogen"))
+    hdiff=work===nothing ? nothing : FFNOInversion.column_hydrogen_differentials(model.eos,a,x,y,_column_tp(a,x,y,work)...)
     for k in axes(cd,1)
         t=Float64(a.temperature[k,x,y]);pressure=Float64(a.pgas[k,x,y]);ne=Float64(a.ne[k,x,y])
-        hydrogen=FFNOInversion.hydrogen_differential(model.eos,t,pressure)
+        hydrogen=hdiff===nothing ? FFNOInversion.hydrogen_differential(model.eos,t,pressure) : hdiff[k]
         dt=d.temperature[k,x,y];dp=d.pgas[k,x,y]
         td=DScalar{1}(t,(dt,));nd=DScalar{1}(ne,(d.ne[k,x,y],))
         hi=DScalar{1}(hydrogen[1],(hydrogen[2]*dt+hydrogen[3]*dp,))
@@ -95,10 +96,12 @@ function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacit
     hp=model.hydrogen_populations;hpd=lookup(hp)
     state=model.neutral_hydrogen
     neutral=state===nothing ? nothing : _line_neutral_hydrogen(state,a,x,y,work)
-    _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral)
+    # _line_neutral_hydrogen left the column's (T, P) in the workspace
+    hds=state===nothing || work===nothing ? nothing : FFNOInversion.column_hydrogen_differentials(state,a,x,y,work.temp,work.pgas)
+    _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral,hds)
 end
 # a function barrier: `lookup` is generic, so `hpd` is only known here; inside, every level is concrete (no boxing)
-function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral)
+function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral,hds)
     for k in axes(cd,1)
         t=Float32(a.temperature[k,x,y]);ne=Float32(a.ne[k,x,y]);v=Float32(FFNOInversion.los_velocity(a,k,x,y))
         n=FFNOInversion.view_direction(a.grid.view)
@@ -106,7 +109,8 @@ function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,
         if state===nothing
             hi=Float32(sum(@view hp[k,x,y,1:5]));hid=sum(@view hpd[k,x,y,1:5])
         else
-            hi=Float32(neutral[k]);hd=FFNOInversion.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y])
+            hi=Float32(neutral[k])
+            hd=hds===nothing ? FFNOInversion.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y]) : hds[k]
             hid=hd[2]*d.temperature[k,x,y]+hd[3]*d.pgas[k,x,y]
         end
         proton=Float32(hp[k,x,y,6]);protond=hpd[k,x,y,6]
