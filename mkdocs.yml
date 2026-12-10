@@ -1,0 +1,79 @@
+site_name: FFNOML
+site_description: Fourier neural operators for 3D NLTE populations, spectral synthesis and inversion of chromospheric lines
+repo_url: https://github.com/harshmathur1990/FFNOML
+edit_uri: blob/main/docs/
+
+docs_dir: docs
+exclude_docs: |
+  *.sh
+  *.py
+  *.tex
+  *.mmd
+  *.json
+  requirements.txt
+  ffno_model_flowchart.md
+  __pycache__/
+
+hooks:
+  - docs/hooks.py
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.footer
+    - toc.follow
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Light mode
+
+nav:
+  - Introduction: index.md
+  - Getting started:
+      - Installation: installation.md
+      - "Quick start: train and predict": quickstart-python.md
+      - "Quick start: synthesis and inversion": quickstart-julia.md
+  - Learning populations (Python):
+      - The model: model.md
+      - Configuration: python-config.md
+      - Data formats: python-data.md
+      - Forward.jl: forward-jl.md
+  - Synthesis and inversion (Julia):
+      - Olivia starter guide: olivia.md
+      - The GPU service: service.md
+      - FFNOInversion reference: inversion-reference.md
+  - Known limitations: limitations.md
+  - Physics and technical documents: documents.md
+
+plugins:
+  - search
+  - include-markdown
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - toc:
+      permalink: true
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+validation:
+  links:
+    anchors: warn
