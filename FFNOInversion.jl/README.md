@@ -843,8 +843,8 @@ Production runs need a GPU service. Use FSDP on Olivia, or the batched service o
 Keep the code in a permanent checkout and each run in its own directory:
 
 ```bash
-repo=/cluster/projects/nn2834k/harshm/FFNOML
-run=/cluster/work/projects/nn2834k/harshm/ffnoml_forward_001
+repo=/cluster/projects/nn2834k/<username>/FFNOML
+run=/cluster/work/projects/nn2834k/<username>/ffnoml_forward_001
 mkdir -p "$run"
 cp -R "$repo/examples/inversion_run/." "$run/"
 # link inputs, atoms, partition functions, EOS table and checkpoints (see START_HERE.md)
