@@ -13,12 +13,12 @@ directory lives elsewhere.
 Use a new run folder for each experiment; output files with the same names are overwritten.
 
 The code (the FFNOML checkout, with the atoms and line lists in `inputs/`) and the Julia depots live under `/cluster/projects`. Every data file (atmospheres, models,
-the EOS table) and every run folder lives under `/cluster/work/projects/nn2834k/harshm`: inputs in `input/`, runs
+the EOS table) and every run folder lives under `/cluster/work/projects/nn2834k/<username>`: inputs in `input/`, runs
 in `outputs/`.
 
 ```bash
-repo=/cluster/projects/nn2834k/harshm/FFNOML           # code
-data=/cluster/work/projects/nn2834k/harshm             # data
+repo=/cluster/projects/nn2834k/<username>/FFNOML           # code
+data=/cluster/work/projects/nn2834k/<username>             # data
 run=$data/outputs/ffnoml_forward_001
 mkdir -p "$run"
 cp -R "$repo/examples/inversion_run/." "$run/"
@@ -62,8 +62,8 @@ The model is **zaug** (H and Ca II), with the LTE EOS. Its files must be in `$da
 there yet, copy them once from the institute's disk, from a machine that can reach Olivia:
 
 ```bash
-src=/mn/stornext/d9/data/harshm/data
-dst=harshm@olivia.sigma2.no:/cluster/work/projects/nn2834k/harshm/input
+src=/mn/stornext/d9/data/<username>/data
+dst=<username>@olivia.sigma2.no:/cluster/work/projects/nn2834k/<username>/input
 rsync -av $src/ffnoml/models/zaug/H/3D_sim_train_H.pt $src/ffnoml/models/zaug/CA/3D_sim_train_CA.pt $dst/models/zaug/
 rsync -av $src/hsemhs/cache/eos_table_fullz.h5 $dst/
 ```
@@ -178,8 +178,8 @@ outputs, and SLURM resources. It validates the configuration, required HDF5
 datasets and shapes, model-factory assets, and MPI topology; it calls `sbatch`
 only after printing `Sanity check OK`. This preflight resets inherited Julia
 settings, loads Olivia's `NRIS/Login` stack, and instantiates dependencies in
-the separate login-only depot `/cluster/projects/nn2834k/harshm/julia-depot-login` (`FFNO_PREFLIGHT_JULIA_DEPOT` overrides it); it never
-loads the accelerator runtime environment or depot. Accelerator jobs use `/cluster/projects/nn2834k/harshm/julia-depot-prod`
+the separate login-only depot `/cluster/projects/nn2834k/<username>/julia-depot-login` (`FFNO_PREFLIGHT_JULIA_DEPOT` overrides it); it never
+loads the accelerator runtime environment or depot. Accelerator jobs use `/cluster/projects/nn2834k/<username>/julia-depot-prod`
 (`OLIVIA_JULIA_DEPOT`). Both are under the project because the home directory has no storage.
 
 After the allocation starts, the same production job first recreates its
