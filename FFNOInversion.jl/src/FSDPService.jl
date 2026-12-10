@@ -60,6 +60,16 @@ holds them; a key is used by one request.
 """
 set_population_inputs_key!(model,key)=nothing
 set_population_inputs_key!(model::FSDPFFNOModel,key)=(model.inputs_key=key; nothing)
+"""
+One run-log line per FFNO call (rank 0), in seconds: building the features, sending the request (the service reads it as
+it arrives), waiting for the reply (the service's scatter, compute and gather), and receiving the result; `inputs=held`
+when SAME_INPUTS spared the features and heights.
+"""
+function _log_ffno_call(operation,model,features,send,service,receive,same)
+    r(t)=round(t;digits=2)
+    println(stdout,_LOG_INDENT[],"FFNO call=$operation model=$(model.name) features=$(r(features)) send=$(r(send)) ",
+        "service=$(r(service)) receive=$(r(receive)) inputs=$(same ? "held" : "sent")"); flush(stdout)
+end
 """Takes the request's key: whether the service holds its inputs, and the key to record once they are sent."""
 function _take_inputs_key!(model::FSDPFFNOModel)
     key=model.inputs_key; model.inputs_key=nothing
@@ -113,18 +123,20 @@ function predict_populations!(out::AbstractArray{T,4},model::FSDPFFNOModel,
     size(out)[1:3]==size(atmosphere.temperature) || throw(DimensionMismatch(
         "population shape differs from atmosphere"))
     same,key=_take_inputs_key!(model)
-    features=same ? nothing : population_features(atmosphere); z=atmosphere.z
+    t0=time(); features=same ? nothing : population_features(atmosphere); z=atmosphere.z; t1=time()
     dx=_spacing(atmosphere.grid.x,:x); dy=_spacing(atmosphere.grid.y,:y)
     nz,nx,ny=size(z); levels=size(out,4)
-    lock(service.lock) do
+    t2,t3,t4=lock(service.lock) do
         println(service.socket,"PREDICT $(model.name) $nz $nx $ny $levels $dx $dy"*(same ? " SAME_INPUTS" : ""))
         same || (_write_float32_array(service.socket,features); _write_float32_array(service.socket,z))
-        flush(service.socket)
-        _service_response(service.socket,"PREDICT",(nz,nx,ny,levels))
-        _read_float32_array!(service.socket,out)
+        flush(service.socket); t2=time()
+        _service_response(service.socket,"PREDICT",(nz,nx,ny,levels)); t3=time()
+        _read_float32_array!(service.socket,out); t4=time()
         all(isfinite,out)&&all(>(0),out) || error(
             "FSDP FFNO returned non-positive or non-finite populations")
+        t2,t3,t4
     end
+    _log_ffno_call("PREDICT",model,t1-t0,t2-t1,t3-t2,t4-t3,same)
     model.sent_key=key; model.calls+=1; out
 end
 
@@ -141,20 +153,22 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     size(population_bar,4)==length(model.metadata.level_names) || throw(DimensionMismatch(
         "FFNO population cotangent level count differs from FSDP metadata"))
     same,key=_take_inputs_key!(model)
-    features=same ? nothing : population_features(atmosphere); z=atmosphere.z
+    t0=time(); features=same ? nothing : population_features(atmosphere); z=atmosphere.z; t1=time()
     dx=_spacing(atmosphere.grid.x,:x); dy=_spacing(atmosphere.grid.y,:y)
     nz,nx,ny=size(z); levels=size(population_bar,4)
-    lock(service.lock) do
+    t2,t3,t4=lock(service.lock) do
         println(service.socket,"VJP $(model.name) $nz $nx $ny $levels $dx $dy"*(fixed_heights ? " FIXED_HEIGHTS" : "")*
             (same ? " SAME_INPUTS" : ""))
         same || (_write_float32_array(service.socket,features); _write_float32_array(service.socket,z))
         _write_float32_array(service.socket,population_bar)
-        flush(service.socket)
-        _service_response(service.socket,"VJP",(nz,nx,ny,levels))
+        flush(service.socket); t2=time()
+        _service_response(service.socket,"VJP",(nz,nx,ny,levels)); t3=time()
         _read_float32_array!(service.socket,feature_bar)
         # FIXED_HEIGHTS: the heights are constants, the service sends no height cotangent
         fixed_heights ? fill!(z_bar,zero(T)) : _read_float32_array!(service.socket,z_bar)
+        t2,t3,time()
     end
+    _log_ffno_call("VJP",model,t1-t0,t2-t1,t3-t2,t4-t3,same)
     model.sent_key=key
     all(isfinite,feature_bar)&&all(isfinite,z_bar) || error(
         "FSDP FFNO VJP returned NaN or Inf")
@@ -177,17 +191,19 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::FSDPFFNOModel
     size(population_dot,4)==length(model.metadata.level_names) || throw(DimensionMismatch(
         "FFNO population tangent level count differs from FSDP metadata"))
     same,key=_take_inputs_key!(model)
-    features=same ? nothing : population_features(atmosphere); z=atmosphere.z
+    t0=time(); features=same ? nothing : population_features(atmosphere); z=atmosphere.z; t1=time()
     dx=_spacing(atmosphere.grid.x,:x); dy=_spacing(atmosphere.grid.y,:y)
     nz,nx,ny=size(z); levels=size(population_dot,4)
-    lock(service.lock) do
+    t2,t3,t4=lock(service.lock) do
         println(service.socket,"JVP $(model.name) $nz $nx $ny $levels $dx $dy"*(same ? " SAME_INPUTS" : ""))
         same || (_write_float32_array(service.socket,features); _write_float32_array(service.socket,z))
         _write_float32_array(service.socket,feature_dot)
-        flush(service.socket)
-        _service_response(service.socket,"JVP",(nz,nx,ny,levels))
+        flush(service.socket); t2=time()
+        _service_response(service.socket,"JVP",(nz,nx,ny,levels)); t3=time()
         _read_float32_array!(service.socket,population_dot)
+        t2,t3,time()
     end
+    _log_ffno_call("JVP",model,t1-t0,t2-t1,t3-t2,t4-t3,same)
     model.sent_key=key
     all(isfinite,population_dot) || error("FSDP FFNO JVP returned NaN or Inf")
     model.calls+=1; population_dot
