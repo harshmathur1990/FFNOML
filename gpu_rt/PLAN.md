@@ -72,6 +72,12 @@ Julia time into synthesis, equilibrium, EOS and transfers. The earlier 58 % Juli
 
 Gate 0a: if synthesis is a small share of the iteration (under about 20 %), skip the rest of Phase 0 and go to Phase 1.
 
+Result (11 December 2026, `data/ffnoml/analysis/gate0a_profile_20261211/report.md`): not met. At 252² with the
+stand-in FFNO on hyades3 (main d1d2fe8), a steady LM iteration with 2 CG steps takes 188 s; synthesis is 42 % of its
+Julia time, about 19 s per CG step. Against the FFNO's 60 s per CG step on Olivia (two species, JVP + VJP),
+synthesis is about 5 % of a production iteration (18 % even if Julia ran only as fast as 128 hyades cores), and far
+less with the FFNO on eagle's T4s. Phase 0 is skipped; the next step is Phase 1.
+
 0.2. Interface design: the FFNO service returns spectra and their tangents instead of populations. Julia sends the
 atmosphere, receives spectra; synthesis VJP and FFNO VJP chain on the GPU. Spectra are smaller than populations, so
 transfers shrink.
