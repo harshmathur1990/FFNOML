@@ -22,6 +22,7 @@ Excluded:
 | ALI or MALI solver | MULTI3D is the external reference and its converged populations are the truth |
 | New inversion code | FFNOInversion.jl exists |
 | FFNO trained on the analytical homogeneous inverse as a milestone | The exact inverse is known; it is a unit test at most |
+| Charge conservation, nₑ iteration | nₑ comes from the LTE Wittmann equation of state (WittBifrostEOS) at (T, ρ) |
 | PRD, polarisation | After H and Ca II work; see "Later". `atom.h6_tiago2` gives Lyα and Lyβ Doppler profiles, the MULTI3D approximation the truth was computed with |
 | Multi-GPU before Phase 5 | Phases 1–4 fit on one 32 GB GPU |
 | GPU HSEMHS as a prerequisite | Independent track |
@@ -159,18 +160,18 @@ first day.
 
 4.1. Matched references first. The en024048 truth was computed at 504²; the 252² cube is a stride-2 subsample and a
 crop is not periodic, so neither is a like-for-like reference. Run MULTI3D on hyades on a degraded, periodic en024048
-cube (63², then 126²), for H and for Ca II, with the atom, background opacity and nₑ recorded, and record its
-core-hours.
+cube (63², then 126²), for H and for Ca II, with nₑ from the LTE Wittmann EOS given to MULTI3D so that both solvers
+see the same nₑ. Record the atom, background opacity and nₑ, and MULTI3D's core-hours.
 
 4.2. Residual G_i(n) = Σ_{j≠i} (n_j P_ji − n_i P_ij) with one logarithmic variable per level less one, conserving the
-element's total. Bound-bound and bound-free transitions, collisions, complete redistribution, nₑ prescribed as in the
-reference, fixed grid. Matrix-free Jacobian from the Phase 1 tangent transport, checked with E(h). Hydrogen-specific:
+element's total. Bound-bound and bound-free transitions, collisions, complete redistribution, nₑ from the LTE
+Wittmann EOS (fixed, no charge conservation), fixed grid. Matrix-free Jacobian from the Phase 1 tangent transport, checked with E(h). Hydrogen-specific:
 
 - The active H atom replaces the background tables of its own opacities (H I bound-free, and the H I populations
   entering H⁻ and Rayleigh scattering), so nothing is counted twice and the background responds to the populations.
 - Lyman lines and the Lyman continuum are the most optically thick transitions and set the hardest preconditioning
   case; Lyα and Lyβ use the atom file's Doppler profiles.
-- Collisional rates of H depend strongly on nₑ, which is fixed in this step.
+- Collisional rates of H depend strongly on nₑ, which stays fixed at the LTE EOS value.
 
 4.3. Stopping rule from the solver's own equations: the dimensionless residual
 𝓔_i = |Σ_{j≠i}(n_j P_ji − n_i P_ij)| / (Σ_{j≠i}(n_j P_ji + n_i P_ij) + f), the population change and the conservation
@@ -194,23 +195,9 @@ time, peak memory.
 Gate 4: H and Ca II populations converged by the solver's own criterion that agree with MULTI3D, at a clearly lower
 cost on documented hardware.
 
-## Phase 4b: hydrogen charge conservation
-
-4b.1. nₑ becomes an unknown at every point, with one more equation: nₑ = n_p + electrons from the other elements
-(from the EOS at fixed T and ρ). It joins the Newton vector, and the Jacobian gains the nₑ dependence of the collisional
-rates, of the background opacities and of the Ca II ionisation.
-
-4b.2. Validation: charge balance and the statistical-equilibrium residual to the same tolerance as Phase 4; with nₑ
-fixed to the reference values the Phase 4 solution is recovered exactly. Comparison with the FFNO-H
-charge-conservation branches on the same cubes. MULTI3D with prescribed nₑ is no longer a like-for-like reference here,
-so differences are reported, not gated on.
-
-Gate 4b: converged, charge-conserving H populations with a documented change from the fixed-nₑ solution, at a
-cost comparable to Phase 4.
-
 ## Phase 5: scaling and integration
 
-Only after Gate 4 (Gate 4b may run alongside).
+Only after Gate 4.
 
 5.1. 126² and 252² on one or two GPUs (eagle8, eagle9). Full 504² × 496 only with domain decomposition over the six
 T4s of eagle7: one Krylov vector is about 2.5 GB there, so memory limits the restart length.
@@ -229,4 +216,4 @@ ionisation needs the MHD history and is outside a post-processing solver.
 1. Item 0.1: re-profile on the current code.
 2. Check torch with CUDA on eagle7/8 and ROCm on eagle9 in FP64, and the cost of a plane-sweep loop at 252² × 496.
 3. Inventory for item 4.1: which MULTI3D en024048 H and Ca II runs exist (grid, atom, nₑ, how H was read) and
-   whether MULTI3D builds on hyades for a degraded cube.
+   whether MULTI3D builds on hyades for a degraded cube and accepts nₑ from the LTE Wittmann EOS as input.
