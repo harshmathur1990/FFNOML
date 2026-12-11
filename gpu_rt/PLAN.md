@@ -4,9 +4,10 @@ Status: plan, nothing implemented. Started 11 December 2026.
 
 ## Objective
 
-A GPU-native, globally coupled, multilevel 3D NLTE solver (Newton–Krylov), accelerated by physical (Fourier) and learned
-(FFNO) approximate inverse operators. The first payoff on the way is GPU spectral synthesis for the existing FFNOML
-inversions.
+A GPU-native, globally coupled, multilevel 3D NLTE solver (Newton–Krylov) for hydrogen and Ca II, accelerated by
+physical (Fourier) and learned (FFNO) approximate inverse operators. Hydrogen is a target from the start, not an
+extension: every design choice must hold for the H atom (Lyman lines, Lyman continuum, hydrogen as the main electron
+donor). The first payoff on the way is GPU spectral synthesis for the existing FFNOML inversions.
 
 Every phase ends at a gate: the next phase starts only when the gate is met, and the decision is written down with its
 numbers.
@@ -21,7 +22,7 @@ Excluded:
 | ALI or MALI solver | MULTI3D is the external reference and its converged populations are the truth |
 | New inversion code | FFNOInversion.jl exists |
 | FFNO trained on the analytical homogeneous inverse as a milestone | The exact inverse is known; it is a unit test at most |
-| Hydrogen, PRD, polarisation | After Ca II works; see "Later" |
+| PRD, polarisation | After H and Ca II work; see "Later". `atom.h6_tiago2` gives Lyα and Lyβ Doppler profiles, the MULTI3D approximation the truth was computed with |
 | Multi-GPU before Phase 5 | Phases 1–4 fit on one 32 GB GPU |
 | GPU HSEMHS as a prerequisite | Independent track |
 
@@ -127,7 +128,7 @@ A S = b with A = I − (1 − ε)Λ, solved matrix-free with GMRES (orthogonalis
 | Parameter | Values |
 | --- | --- |
 | Grid | 16³, 32³, 64³ |
-| ε | 1e-2, 1e-4, 1e-6 |
+| ε | 1e-2, 1e-4, 1e-6, 1e-8 (Lyman-like scattering) |
 | Opacity | Homogeneous, stratified, inhomogeneous |
 | Velocity | Static, smooth flow, strong gradients |
 
@@ -136,7 +137,7 @@ how iterations grow with grid size and with 1/ε.
 
 Gate 2: a reproducible advantage of the Fourier preconditioner over the local one in wall time, or in its scaling with
 grid size or ε, or in memory. No fixed speed-up threshold. The two-level atom is a laboratory; a moderate result here
-does not by itself rule the method out for Ca II.
+does not by itself rule the method out for H or Ca II.
 
 ## Phase 3: FFNO preconditioner
 
@@ -150,15 +151,26 @@ p − M_F⁻¹r if the Fourier preconditioner survived Phase 2. Data in `data/ff
 Gate 3: lower wall time than the best classical preconditioner, or a clear scaling or memory advantage. Otherwise
 parked.
 
-## Phase 4: multilevel Ca II with Newton–Krylov
+## Phase 4: multilevel H and Ca II with Newton–Krylov
 
-4.1. Matched reference first. The en024048 truth was computed at 504²; the 252² cube is a stride-2 subsample and a
+One code for both atoms, the repository's `inputs/atoms/atom.h6_tiago2.yaml` (5 H I levels + H II) and
+`atom.ca2.yaml` (Ca II levels + Ca III). Hydrogen is the primary target; Ca II runs through the same code from the
+first day.
+
+4.1. Matched references first. The en024048 truth was computed at 504²; the 252² cube is a stride-2 subsample and a
 crop is not periodic, so neither is a like-for-like reference. Run MULTI3D on hyades on a degraded, periodic en024048
-cube (63², then 126²) with the atom, background opacity and nₑ recorded, and record its core-hours.
+cube (63², then 126²), for H and for Ca II, with the atom, background opacity and nₑ recorded, and record its
+core-hours.
 
-4.2. Residual G_i(n) = Σ_{j≠i} (n_j P_ji − n_i P_ij) with five logarithmic variables per point that conserve total Ca.
-Bound-bound and bound-free transitions, collisions, complete redistribution, nₑ prescribed, fixed grid. Matrix-free
-Jacobian from the Phase 1 tangent transport, checked with E(h).
+4.2. Residual G_i(n) = Σ_{j≠i} (n_j P_ji − n_i P_ij) with one logarithmic variable per level less one, conserving the
+element's total. Bound-bound and bound-free transitions, collisions, complete redistribution, nₑ prescribed as in the
+reference, fixed grid. Matrix-free Jacobian from the Phase 1 tangent transport, checked with E(h). Hydrogen-specific:
+
+- The active H atom replaces the background tables of its own opacities (H I bound-free, and the H I populations
+  entering H⁻ and Rayleigh scattering), so nothing is counted twice and the background responds to the populations.
+- Lyman lines and the Lyman continuum are the most optically thick transitions and set the hardest preconditioning
+  case; Lyα and Lyβ use the atom file's Doppler profiles.
+- Collisional rates of H depend strongly on nₑ, which is fixed in this step.
 
 4.3. Stopping rule from the solver's own equations: the dimensionless residual
 𝓔_i = |Σ_{j≠i}(n_j P_ji − n_i P_ij)| / (Σ_{j≠i}(n_j P_ji + n_i P_ij) + f), the population change and the conservation
@@ -179,12 +191,26 @@ error. MULTI3D populations are for validation only.
 number of transport evaluations (the cost measure, more than Newton steps), GPU-hours against MULTI3D core-hours, wall
 time, peak memory.
 
-Gate 4: populations converged by the solver's own criterion that agree with MULTI3D, at a clearly lower cost on
-documented hardware.
+Gate 4: H and Ca II populations converged by the solver's own criterion that agree with MULTI3D, at a clearly lower
+cost on documented hardware.
+
+## Phase 4b: hydrogen charge conservation
+
+4b.1. nₑ becomes an unknown at every point, with one more equation: nₑ = n_p + electrons from the other elements
+(from the EOS at fixed T and ρ). It joins the Newton vector, and the Jacobian gains the nₑ dependence of the collisional
+rates, of the background opacities and of the Ca II ionisation.
+
+4b.2. Validation: charge balance and the statistical-equilibrium residual to the same tolerance as Phase 4; with nₑ
+fixed to the reference values the Phase 4 solution is recovered exactly. Comparison with the FFNO-H
+charge-conservation branches on the same cubes. MULTI3D with prescribed nₑ is no longer a like-for-like reference here,
+so differences are reported, not gated on.
+
+Gate 4b: converged, charge-conserving H populations with a documented change from the fixed-nₑ solution, at a
+cost comparable to Phase 4.
 
 ## Phase 5: scaling and integration
 
-Only after Gate 4.
+Only after Gate 4 (Gate 4b may run alongside).
 
 5.1. 126² and 252² on one or two GPUs (eagle8, eagle9). Full 504² × 496 only with domain decomposition over the six
 T4s of eagle7: one Krylov vector is about 2.5 GB there, so memory limits the restart length.
@@ -195,12 +221,12 @@ T4s of eagle7: one Krylov vector is about 2.5 GB there, so memory limits the res
 
 ## Later
 
-Hydrogen in separate steps: stationary statistical equilibrium with nₑ prescribed; then nₑ as an unknown with charge
-conservation; then PRD. Time-dependent ionisation needs the MHD history and is outside a post-processing solver.
+PRD for the Lyman lines (instead of the Doppler-profile approximation) and polarisation. Time-dependent hydrogen
+ionisation needs the MHD history and is outside a post-processing solver.
 
 ## First actions
 
 1. Item 0.1: re-profile on the current code.
 2. Check torch with CUDA on eagle7/8 and ROCm on eagle9 in FP64, and the cost of a plane-sweep loop at 252² × 496.
-3. Inventory for item 4.1: which MULTI3D en024048 Ca II run exists (grid, atom, nₑ) and whether MULTI3D builds on
-   hyades for a degraded cube.
+3. Inventory for item 4.1: which MULTI3D en024048 H and Ca II runs exist (grid, atom, nₑ, how H was read) and
+   whether MULTI3D builds on hyades for a degraded cube.
