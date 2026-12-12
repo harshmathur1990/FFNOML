@@ -28,6 +28,24 @@ try
     gathered=gather_field(field,context)
     isroot(context) && gathered != global_values && error("typed scatter/gather parity failed")
 
+    # Fields (n, x, y, levels) in one message per rank equal the level-by-level exchange.
+    let F=FFNOInversion, n=5, levels=3, t=field.tile, lx=length(t.xrange), ly=length(t.yrange)
+        root=isroot(context)
+        pops=root ? reshape(collect(Float64,1:n*shape[2]*shape[3]*levels),n,shape[2],shape[3],levels) : nothing
+        scratch=zeros(root ? n*shape[2]*shape[3] : 0); packed=zeros(root ? n*shape[2]*shape[3]*levels : 0)
+        by_level=zeros(n,lx,ly,levels); at_once=zeros(n,lx,ly,levels)
+        for l in 1:levels
+            F.distribute_field!(@view(by_level[:,:,:,l]),root ? @view(pops[:,:,:,l]) : nothing,t,context,scratch;tag=40)
+        end
+        F.distribute_levels!(at_once,pops,t,context,packed;tag=41)
+        at_once==by_level || error("distribute_levels! differs from distribute_field! by level on rank $(context.rank)")
+        back=root ? zeros(n,shape[2],shape[3],levels) : nothing
+        F.gather_levels!(back,at_once.+0.5,t,context,packed;tag=42)
+        root && back != pops.+0.5 && error("gather_levels! differs from the scattered field")
+        big=reshape(collect(Float64,1:3*2^19),3,2^19); copied=similar(big)
+        F._threaded_copy!(copied,big)==big || error("_threaded_copy! over several tasks differs")
+    end
+
     # Execute the package forward model on rank-owned tiles and reassemble the
     # spectral cube. This checks that scientific code is independent of the
     # chosen MPI decomposition.

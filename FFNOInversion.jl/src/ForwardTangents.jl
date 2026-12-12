@@ -88,9 +88,7 @@ function predict_distributed_populations_jvp!(out,backend::RootDistributedPopula
         nothing
     end;launcher_rank=context.root)
     launch_gpu!(coordinator,context)
-    for l in axes(out,4)
-        distribute_field!(@view(out[:,:,:,l]),root ? @view(value[:,:,:,l]) : nothing,tile,context,e.scratch;tag=873)
-    end
+    distribute_levels!(out,value,tile,context,_packed_tiles(e,value,context);tag=873)
     out
 end
 function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context;
