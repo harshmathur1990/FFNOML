@@ -108,6 +108,12 @@ if get(ENV,"FFNO_ANALYTIC_FIXTURES_ONLY","0")!="1"
         stop_file=joinpath(directory,"STOP"); touch(stop_file)
         stop=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;stop_file))
         @test stop.state.termination===:stop_requested && stop.state.jacobian_evaluations==0
+        # a restart file stops after the iteration's checkpoint; the next run starts afresh from its controls
+        rm(stop_file); restart_file=joinpath(directory,"RESTART"); touch(restart_file)
+        @test_throws ArgumentError F._validate(F._with_options(options;restart_file))
+        restarted=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;restart_file,checkpoint_path=path))
+        @test restarted.state.termination===:restart_requested && restarted.state.iteration==1
+        @test F._lm_initial_controls(path,f.layout,f.problem,f.context)==restarted.state.parameters
     end
 end
 if isdefined(Main,:fake_fsdp_population_backend)

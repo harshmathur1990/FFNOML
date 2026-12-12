@@ -292,6 +292,11 @@ end
     @test occursin("invert_arguments+=(--finish)",batch)
     @test occursin("\"\${invert_arguments[@]}\" \"\${config_file}\" \"\${factory_file}\"",batch)
     @test first(findfirst("export FFNO_JOB_END_EPOCH",batch))<first(findfirst("srun --kill-on-bad-exit",batch))
+    # a restart file starts a fresh run from a copy of the checkpoint in the same allocation, after preparing the code again
+    @test occursin("export FFNO_RESTART_FILE=\${FFNO_RESTART_FILE:-\${FFNOML_RUN_DIR}/outputs/RESTART}",batch)
+    loop=batch[first(findfirst("while true; do",batch)):end]
+    @test occursin("srun --kill-on-bad-exit",loop) && occursin("[[ -f \"\${FFNO_RESTART_FILE}\" ]] || break",loop)
+    @test occursin("export FFNO_INITIAL_CONTROLS_CHECKPOINT=",loop) && occursin("\"\${initializer}\"",loop)
     invert=read(joinpath(@__DIR__,"..","scripts","invert.jl"),String)
     @test occursin("finish=\"--finish\" in ARGS",invert)
     @test occursin("run_inversion_files!(arguments[1],factory;finish=finish)",invert)

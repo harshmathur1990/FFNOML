@@ -367,6 +367,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         log_memory(context,problem.model.populations)
         _log_line(context,"LM iteration=$iteration seconds=$(round(time()-started;digits=1)) $(_churn_since(churn,context))")
         iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
+        state.termination===:running && _restart_requested(options,context) && (state.termination=:restart_requested)
         state.termination===:running || break
     end
     state.termination===:running && (state.termination=:maximum_iterations)
