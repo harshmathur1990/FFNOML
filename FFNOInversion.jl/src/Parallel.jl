@@ -283,15 +283,89 @@ function gather_field(field::DistributedField,context::ParallelContext;tag::Int=
     result
 end
 
-"""`dst .= src` on all threads, split over the last dimension: the root's copies of whole fields into and out of the
-MPI buffers (a serial copy is a large share of a forward on one rank)."""
+const _COPY_VALUES_PER_TASK=1<<20
+
+"""`dst .= src` on several threads, split over the last dimension: the root's copies of whole fields into and out of the
+MPI buffers (a serial copy is a large share of a forward on one rank). One task per `_COPY_VALUES_PER_TASK` values at
+most: a `@threads` loop on 128 threads costs tens of milliseconds, more than copying one rank's tile."""
 function _threaded_copy!(dst::AbstractArray,src::AbstractArray)
     size(dst)==size(src) || throw(DimensionMismatch("copy of $(size(src)) into $(size(dst))"))
-    n=ndims(dst)
-    Threads.@threads for j in 1:size(dst,n)
-        selectdim(dst,n,j).=selectdim(src,n,j)
+    n=ndims(dst); m=size(dst,n)
+    tasks=min(Threads.nthreads(),m,cld(length(dst),_COPY_VALUES_PER_TASK))
+    tasks<=1 && return (dst.=src)
+    @sync for part in Iterators.partition(1:m,cld(m,tasks))
+        Threads.@spawn selectdim(dst,n,part).=selectdim(src,n,part)
     end
     dst
+end
+
+"""The tiles of fields laid out (n, x, y, levels), each rank's (n, lx, ly, levels) contiguous in rank order: the tiles,
+the values and offset of each in a packed buffer, and the cumulative count of their runs of n·lx contiguous values."""
+function _level_layout(tile::Tile2D,context::ParallelContext,n::Int,levels::Int)
+    tiles=[tile_for_rank(tile.global_nx,tile.global_ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1]
+    counts=[n*length(t.xrange)*length(t.yrange)*levels for t in tiles]
+    (tiles=tiles,counts=counts,offsets=cumsum([0;counts[1:end-1]]),runs=cumsum([0;[length(t.yrange)*levels for t in tiles]]))
+end
+
+"""Copies between a field (n, nx, ny, levels) and `buffer`, every rank's tile packed in rank order (`unpack`: buffer to
+field). One threaded loop over all runs of n·lx contiguous values."""
+function _pack_levels!(buffer::DenseVector,field::DenseArray,layout,n::Int;unpack::Bool=false)
+    nx,ny=size(field,2),size(field,3)
+    Threads.@threads for b in 1:layout.runs[end]
+        r=searchsortedlast(layout.runs,b-1); t=layout.tiles[r]; k=b-1-layout.runs[r]
+        ly=length(t.yrange); l=k÷ly+1; y=t.yrange[k%ly+1]; m=n*length(t.xrange)
+        f=1+n*((first(t.xrange)-1)+nx*((y-1)+ny*(l-1))); p=layout.offsets[r]+k*m+1
+        unpack ? copyto!(field,f,buffer,p,m) : copyto!(buffer,p,field,f,m)
+    end
+    buffer
+end
+
+"""Every rank's tile (n, lx, ly, levels) of the root's `root_values` (n, nx, ny, levels) in one message per rank: the
+root packs all tiles into `buffer` (at least n·nx·ny·levels values on the root, unused elsewhere) and sends each rank
+its contiguous part. Serial runs copy. Equal to `distribute_field!` level by level, without a message and a tile copy
+per level and rank."""
+function distribute_levels!(destination::DenseArray{T,4},root_values,tile::Tile2D,context::ParallelContext,
+                            buffer::DenseVector{T};tag::Int=110) where T
+    _assert_mpi_thread(context)
+    if !context.enabled
+        copyto!(destination,root_values); return destination
+    end
+    if !isroot(context)
+        MPI.Recv!(destination,context.comm;source=context.root,tag=tag); return destination
+    end
+    n=size(destination,1); layout=_level_layout(tile,context,n,size(destination,4))
+    length(buffer)>=sum(layout.counts) || throw(DimensionMismatch("packed buffer of $(length(buffer)) for $(sum(layout.counts)) values"))
+    _pack_levels!(buffer,root_values,layout,n)
+    requests=MPI.Request[]
+    for rank in 0:context.size-1
+        part=view(buffer,layout.offsets[rank+1]+1:layout.offsets[rank+1]+layout.counts[rank+1])
+        rank==context.root ? copyto!(destination,part) : push!(requests,MPI.Isend(part,context.comm;dest=rank,tag=tag))
+    end
+    MPI.Waitall(requests)
+    destination
+end
+
+"""The reverse of `distribute_levels!`: the root's `destination` (n, nx, ny, levels) receives every rank's tile `values`
+(n, lx, ly, levels) in one message per rank, through `buffer`. Serial runs copy."""
+function gather_levels!(destination,values::DenseArray{T,4},tile::Tile2D,context::ParallelContext,
+                        buffer::DenseVector{T};tag::Int=111) where T
+    _assert_mpi_thread(context)
+    if !context.enabled
+        copyto!(destination,values); return destination
+    end
+    if !isroot(context)
+        MPI.Send(values,context.comm;dest=context.root,tag=tag); return destination
+    end
+    n=size(values,1); layout=_level_layout(tile,context,n,size(values,4))
+    length(buffer)>=sum(layout.counts) || throw(DimensionMismatch("packed buffer of $(length(buffer)) for $(sum(layout.counts)) values"))
+    requests=MPI.Request[]
+    for rank in 0:context.size-1
+        part=view(buffer,layout.offsets[rank+1]+1:layout.offsets[rank+1]+layout.counts[rank+1])
+        rank==context.root ? copyto!(part,values) : push!(requests,MPI.Irecv!(part,context.comm;source=rank,tag=tag))
+    end
+    MPI.Waitall(requests)
+    _pack_levels!(buffer,destination,layout,n;unpack=true)
+    destination
 end
 
 """In-place `gather_field`: the root fills `destination` (the global shape), receiving each rank's tile through

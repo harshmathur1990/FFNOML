@@ -62,6 +62,7 @@ mutable struct PopulationExchange{T}
     global_z::Array{T,3}                # rank 0: nz×nx×ny
     populations::Dict{Int,Array{T,4}}   # rank 0: nz×nx×ny×levels population tangent or cotangent, by level count
     scratch::Vector{T}                  # one tile of the features
+    packed::Vector{T}                   # rank 0: every rank's population tile, packed (distribute_levels!, gather_levels!)
 end
 function PopulationExchange(::Type{T},distributed,context) where T
     grid=distributed.global_grid; tile=distributed.tile; root=isroot(context)
@@ -70,10 +71,19 @@ function PopulationExchange(::Type{T},distributed,context) where T
         (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
     PopulationExchange{T}(nothing,false,zeros(T,6,nz,lx,ly),zeros(T,nz,lx,ly),
         root ? zeros(T,6,nz,nx,ny) : zeros(T,0,0,0,0),root ? zeros(T,nz,nx,ny) : zeros(T,0,0,0),
-        Dict{Int,Array{T,4}}(),zeros(T,6nz*tilemax))
+        Dict{Int,Array{T,4}}(),zeros(T,6nz*tilemax),T[])
 end
 _exchange_bytes(e::PopulationExchange)=sizeof(e.features)+sizeof(e.z)+sizeof(e.global_features)+sizeof(e.global_z)+
-    sum(sizeof,values(e.populations);init=0)+sizeof(e.scratch)
+    sum(sizeof,values(e.populations);init=0)+sizeof(e.scratch)+sizeof(e.packed)
+"""Rank 0's buffer of packed population tiles, grown to the length of `value` at its first use; empty elsewhere and in
+serial runs."""
+function _packed_tiles(e::PopulationExchange,value,context)
+    context.enabled && isroot(context) && length(e.packed)<length(value) || return e.packed
+    resize!(e.packed,length(value))
+    _log_line(context,"DERIVATIVE buffers (allocated once): packed population tiles; rank 0 "*
+        "$(round(sizeof(e.packed)/2^20;digits=1)) MiB")
+    e.packed
+end
 """Rank 0's population tangent or cotangent on the global grid for `levels` levels, allocated at its first use."""
 function _exchange_populations(e::PopulationExchange{T},grid,levels,context) where T
     isroot(context) || return nothing
@@ -612,10 +622,7 @@ function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
         exchange=PopulationExchange(eltype(population_bar),distributed,context))
     tile=distributed.tile; root=isroot(context); e=exchange
     global_bar=_exchange_populations(e,distributed.global_grid,backend.levels,context)
-    for l in axes(population_bar,4)
-        level=@view(population_bar[:,:,:,l])
-        gather_field!(root ? @view(global_bar[:,:,:,l]) : level,level,tile,context,e.scratch;tag=720)
-    end
+    gather_levels!(global_bar,population_bar,tile,context,_packed_tiles(e,global_bar,context);tag=720)
     global_atmosphere=_gathered_atmosphere!(e,distributed,context)
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")

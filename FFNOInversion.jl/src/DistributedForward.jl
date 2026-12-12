@@ -104,8 +104,11 @@ both for the gathered atmosphere."""
 struct RootDistributedPopulationModel{M} <: AbstractDistributedPopulationModel
     root_model::M; levels::Int
     mesh::Any
+    packed::Dict{DataType,Vector}       # rank 0: the scattered populations' packed tiles, by element type
+    RootDistributedPopulationModel{M}(root_model,levels,mesh) where M=new{M}(root_model,levels,mesh,Dict{DataType,Vector}())
 end
-RootDistributedPopulationModel(root_model,levels::Integer)=RootDistributedPopulationModel(root_model,Int(levels),nothing)
+RootDistributedPopulationModel(root_model::M,levels::Integer,mesh) where M=RootDistributedPopulationModel{M}(root_model,Int(levels),mesh)
+RootDistributedPopulationModel(root_model,levels::Integer)=RootDistributedPopulationModel(root_model,levels,nothing)
 struct CompositeDistributedPopulationModel{M<:AbstractDict} <: AbstractDistributedPopulationModel
     models::M
     function CompositeDistributedPopulationModel(models::M) where {M<:AbstractDict}
@@ -153,25 +156,21 @@ function _predict_root!(out,backend::RootDistributedPopulationModel,distributed,
     global_populations=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
     predicted=time()
-    _distribute_levels!(out,global_populations,distributed.tile,context;tag=350)
+    _distribute_levels!(out,global_populations,backend,distributed.tile,context;tag=350)
     r(t)=round(t;digits=1)
     _forward_stage(context,"populations root seconds gather=$(r(gathered-started)) predict=$(r(predicted-gathered)) "*
         "scatter=$(r(time()-predicted))")
     out
 end
 
-"""Each rank's tile of the root's populations (n, nx, ny, levels) into `out` (n, lx, ly, levels), level by level: no
-permuted copies, one tile buffer."""
-function _distribute_levels!(out,root_populations,tile,context;tag)
-    root=isroot(context)
-    largest=maximum(prod(length.((t.xrange,t.yrange))) for t in
-        (tile_for_rank(tile.global_nx,tile.global_ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
-    scratch=Vector{eltype(out)}(undef,root ? size(out,1)*largest : 0)
-    for l in axes(out,4)
-        distribute_field!(@view(out[:,:,:,l]),root ? @view(root_populations[:,:,:,l]) : nothing,tile,context,scratch;tag=tag)
-    end
-    out
+"""Each rank's tile of the root's populations (n, nx, ny, levels) into `out` (n, lx, ly, levels), one message per rank
+(`distribute_levels!`) through the model's packed buffer on the root, kept between forwards: no permuted copies."""
+function _distribute_levels!(out,root_populations,backend,tile,context;tag)
+    T=eltype(out)
+    buffer=context.enabled && isroot(context) ? _packed_buffer!(backend.packed,T,length(root_populations)) : T[]
+    distribute_levels!(out,root_populations,tile,context,buffer;tag=tag)
 end
+_packed_buffer!(buffers,::Type{T},n) where T=(b=get!(()->T[],buffers,T)::Vector{T}; length(b)<n && resize!(b,n); b)
 
 _rank_mesh_features(backend,distributed)=backend.mesh!==nothing && distributed.local_atmosphere.z!==nothing &&
     _mesh_active(backend.mesh,distributed.local_atmosphere)
@@ -203,7 +202,7 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
     predicted=time()
     local_pm=Array{eltype(out)}(undef,nm,size(a.temperature,2),size(a.temperature,3),levels)
-    _distribute_levels!(local_pm,pm,distributed.tile,context;tag=352)
+    _distribute_levels!(local_pm,pm,backend,distributed.tile,context;tag=352)
     scattered=time()
     _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic)
     columns=allreduce_max(time()-scattered,context)
