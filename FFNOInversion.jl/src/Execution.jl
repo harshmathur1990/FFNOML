@@ -533,10 +533,26 @@ function _with_job_deadline(config::RunConfig,environment=ENV)
         for name in fieldnames(RunConfig))...)
 end
 
+"""A run the batch script restarted in its allocation (`FFNO_INITIAL_CONTROLS_CHECKPOINT`): a fresh LM run from that
+checkpoint's controls, as `[inputs] initial_controls_checkpoint` gives, never a resume. `FFNO_RESTART_FILE` (the file
+the batch script watches) replaces the LM `solver.restart_file`."""
+function _with_restart_segment(config::RunConfig,environment=ENV)
+    solver=config.solver; file=strip(get(environment,"FFNO_RESTART_FILE",""))
+    source=strip(get(environment,"FFNO_INITIAL_CONTROLS_CHECKPOINT",""))
+    solver isa LMSolverOptions && !isempty(file) && (solver=_with_options(solver;restart_file=String(file)))
+    if !isempty(source)
+        solver isa LMSolverOptions || throw(ArgumentError("FFNO_INITIAL_CONTROLS_CHECKPOINT needs an LM inversion (solver.method = \"lm\")"))
+        solver=_with_options(solver;resume=:never)
+    end
+    solver isa LMSolverOptions && _validate(solver)
+    RunConfig((name===:solver ? solver : name===:initial_controls_checkpoint && !isempty(source) ? String(source) :
+        getfield(config,name) for name in fieldnames(RunConfig))...)
+end
+
 function run_inversion_files!(config_path::AbstractString,factory::InversionModelFactory;
         gradient_backend::AbstractObjectiveGradient=HybridAdjointObjectiveGradient(),restart=false,finish=false)
     Base.cumulative_compile_timing(true)         # the compile time of each RUN phase
-    config=_with_job_deadline(load_config(config_path)); context=initialize_parallel(options=config.parallel)
+    config=_with_restart_segment(_with_job_deadline(load_config(config_path))); context=initialize_parallel(options=config.parallel)
     try
         inputs=_run_phase(()->isroot(context) ? read_inversion_inputs(config) : nothing,context,"read")
         result=run_inversion!(config,inputs,factory,context;gradient_backend=gradient_backend,restart=restart,finish=finish)

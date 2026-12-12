@@ -745,6 +745,7 @@ manufactured CPU check at the full control count, not a test of solar accuracy o
 | Key | Meaning |
 |---|---|
 | `stop_file` | path (relative to the run directory); when it exists the run stops before the next iteration |
+| `restart_file` | LM only (needs `checkpoint_path`): when it exists after an iteration's checkpoint the run ends with `termination = restart_requested`; on Olivia the batch script sets it (`FFNO_RESTART_FILE`, default `<run>/outputs/RESTART`, replacing this key) |
 | `deadline` | unix time by which the outputs must be written; on Olivia the batch script sets it from the job's end (`FFNO_JOB_END_EPOCH`) unless this key is given |
 | `walltime_margin` | stop when less than this × the longest iteration so far (default 1.5) ... |
 | `walltime_reserve_seconds` | ... plus this reserve for the final outputs (default 600) is left before `deadline` |
@@ -755,7 +756,13 @@ boundary like a converged run: the checkpoint is saved and the atmosphere and
 synthesis outputs are written. To continue, resubmit with `resume = "if_present"`
 (remove the stop file first). `scripts/invert.jl --finish` (`FFNO_INVERSION_FINISH=1`
 for the Olivia batch script) does not iterate: it writes the outputs of the
-checkpoint's parameters, for a run killed before it wrote them. Rank 0 prints one
+checkpoint's parameters, for a run killed before it wrote them. To use committed code
+without a new job, update the submitted checkout and `touch <run>/outputs/RESTART`: after the
+current iteration's checkpoint, `run_olivia_inversion.sbatch` copies it to
+`restart/inversion_<job>_segment<n>.checkpoint`, prepares the Julia project again and
+starts a fresh run from that copy (`FFNO_INITIAL_CONTROLS_CHECKPOINT`, as
+`[inputs] initial_controls_checkpoint`: damping, step radius and iteration count start
+afresh) in the same allocation. Rank 0 prints one
 `LBFGS iteration=...` line per iteration (objective, data and regularization terms,
 projected gradient, step, seconds).
 

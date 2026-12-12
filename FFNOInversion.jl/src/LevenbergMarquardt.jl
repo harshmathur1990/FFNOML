@@ -30,6 +30,7 @@ Base.@kwdef struct LMSolverOptions
     checkpoint_every::Int=1
     checkpoint_path::String=""
     stop_file::String=""
+    restart_file::String=""
     deadline::Float64=Inf
     walltime_margin::Float64=1.5
     walltime_reserve_seconds::Float64=600.0
@@ -44,6 +45,11 @@ _lm_common(o::LMSolverOptions)=LBFGSSolverOptions(max_iterations=o.max_iteration
     walltime_margin=o.walltime_margin,walltime_reserve_seconds=o.walltime_reserve_seconds,resume=o.resume)
 _with_options(o::LMSolverOptions;changes...)=LMSolverOptions(;(n=>getfield(o,n) for n in fieldnames(LMSolverOptions))...,changes...)
 _resume_requested(o::LMSolverOptions,context)=_resume_requested(_lm_common(o),context)
+"""Whether `restart_file` exists after an iteration (rank 0's verdict; collective). The run then ends with termination
+`:restart_requested` after its checkpoint, and run_olivia_inversion.sbatch, finding the file, starts a fresh run from that
+checkpoint in the same allocation, with the code now checked out."""
+_restart_requested(o::LMSolverOptions,context)=!isempty(o.restart_file) &&
+    mpi_broadcast(isroot(context) ? isfile(o.restart_file) : nothing,context)
 function _lm_block_shape(raw)
     (raw isa Tuple || raw isa AbstractVector) && length(raw)==3 &&
         all(v->v isa Integer && !(v isa Bool),raw) || throw(ArgumentError(
@@ -55,6 +61,7 @@ function _lm_block_shape(raw)
 end
 function _validate(o::LMSolverOptions)
     _validate(_lm_common(o))
+    isempty(o.restart_file) || !isempty(o.checkpoint_path) || throw(ArgumentError("LM restart_file needs a checkpoint_path"))
     o.linear_solver in (:auto,:dense,:krylov) || throw(ArgumentError("LM linear_solver must be auto, dense or krylov"))
     o.preconditioner in (:diagonal,:block_diagonal) || throw(ArgumentError("LM preconditioner must be diagonal or block_diagonal"))
     o.preconditioner_block_size>0 || throw(ArgumentError("LM preconditioner_block_size must be positive"))
@@ -351,6 +358,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
         end
         _log_line(context,"LM iteration=$iteration seconds=$(round(time()-started;digits=1)) $(_churn_since(churn,context))")
         iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
+        state.termination===:running && _restart_requested(options,context) && (state.termination=:restart_requested)
         state.termination===:running || break
     end
     state.termination===:running && (state.termination=:maximum_iterations)

@@ -165,6 +165,11 @@ end
         _logged_lm(f,F._with_options(base;checkpoint_path=checkpoint,max_iterations=2))
         switched,text=_logged_lm(f,F._with_options(options;max_iterations=2);restart=true)
         @test occursin("from the options (checkpoint policy fixed)",text) && switched.step_radius==0.05
+        # a restart file stops after the iteration's checkpoint; the next run starts afresh from its controls
+        restart_file=joinpath(directory,"RESTART");touch(restart_file)
+        restarted,_=_logged_lm(f,F._with_options(base;checkpoint_path=checkpoint,restart_file))
+        @test restarted.state.termination===:restart_requested && restarted.state.iteration==1
+        @test F._lm_initial_controls(checkpoint,f.layout,f.problem,f.context)==restarted.state.parameters
     end
 end
 

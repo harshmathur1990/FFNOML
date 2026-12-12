@@ -89,6 +89,15 @@ if [[ -n "${FFNO_JOB_END_EPOCH:-}" ]]; then
 else
   echo "Job end unknown: no walltime stop" >&2
 fi
+# Touch FFNO_RESTART_FILE (default <run>/outputs/RESTART) to restart in this allocation with the code now checked out in the
+# submitted repository: the solver stops after the current iteration's checkpoint (LM solver.restart_file), and the loop
+# at the end starts a fresh run from a copy of that checkpoint (FFNO_INITIAL_CONTROLS_CHECKPOINT; damping, step radius
+# and iteration count start afresh).
+export FFNO_RESTART_FILE=${FFNO_RESTART_FILE:-${FFNOML_RUN_DIR}/outputs/RESTART}
+if [[ -f "${FFNO_RESTART_FILE}" ]]; then
+  echo "Removing a restart file older than this job: ${FFNO_RESTART_FILE}"
+  rm -f -- "${FFNO_RESTART_FILE}"
+fi
 # FFNO_INVERSION_FINISH=1: no iterations, only the outputs of the L-BFGS checkpoint's parameters
 invert_arguments=()
 if [[ "${FFNO_INVERSION_FINISH:-0}" == 1 ]]; then
@@ -152,11 +161,29 @@ export FFNO_FSDP_GPUS_PER_NODE=${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}
   exit 2
 }
 echo "Layout: nodes=${SLURM_NNODES} Julia ranks/node=${tasks_per_node} threads/rank=${SLURM_CPUS_PER_TASK} GPUs/node=${FFNO_FSDP_GPUS_PER_NODE}"
-srun --kill-on-bad-exit=1 --mpi=pmix --gres=none \
-  --nodes="${SLURM_NNODES}" --ntasks="${SLURM_NTASKS}" \
-  --ntasks-per-node="${tasks_per_node}" \
-  --cpu-bind=cores --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
-  env CUDA_VISIBLE_DEVICES=-1 FFNO_THREADS_PER_RANK="${SLURM_CPUS_PER_TASK}" \
-  "${OLIVIA_JULIA}" --project="${JULIA_PROJECT}" --startup-file=no \
-    --threads="${SLURM_CPUS_PER_TASK}" \
-    "${OLIVIA_REPO_DIR}/scripts/invert.jl" "${invert_arguments[@]}" "${config_file}" "${factory_file}"
+segment=0
+while true; do
+  echo "Segment ${segment}: code $(git -C "${OLIVIA_REPO_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
+  srun --kill-on-bad-exit=1 --mpi=pmix --gres=none \
+    --nodes="${SLURM_NNODES}" --ntasks="${SLURM_NTASKS}" \
+    --ntasks-per-node="${tasks_per_node}" \
+    --cpu-bind=cores --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
+    env CUDA_VISIBLE_DEVICES=-1 FFNO_THREADS_PER_RANK="${SLURM_CPUS_PER_TASK}" \
+    "${OLIVIA_JULIA}" --project="${JULIA_PROJECT}" --startup-file=no \
+      --threads="${SLURM_CPUS_PER_TASK}" \
+      "${OLIVIA_REPO_DIR}/scripts/invert.jl" "${invert_arguments[@]}" "${config_file}" "${factory_file}"
+  [[ -f "${FFNO_RESTART_FILE}" ]] || break
+  rm -f -- "${FFNO_RESTART_FILE}"
+  segment=$((segment + 1))
+  checkpoint=$("${OLIVIA_JULIA}" --startup-file=no -e 'import TOML
+  print(get(get(TOML.parsefile(ARGS[1]),"solver",Dict()),"checkpoint_path",""))' "${config_file}")
+  [[ -r "${checkpoint}" ]] || { echo "Restart requested but the solver checkpoint is missing: '${checkpoint}'" >&2; exit 2; }
+  mkdir -p "${FFNOML_RUN_DIR}/restart"
+  export FFNO_INITIAL_CONTROLS_CHECKPOINT=${FFNOML_RUN_DIR}/restart/inversion_${SLURM_JOB_ID}_segment${segment}.checkpoint
+  cp -p -- "${checkpoint}" "${FFNO_INITIAL_CONTROLS_CHECKPOINT}"
+  echo "Restart requested: segment ${segment} starts from ${FFNO_INITIAL_CONTROLS_CHECKPOINT}"
+  export FFNO_GPU_DIAGNOSTICS_DIR=${FFNO_GPU_DIAGNOSTICS_DIR%/segment*}/segment${segment}
+  mkdir -p "${FFNO_GPU_DIAGNOSTICS_DIR}"
+  # the checked-out code may change the project and its Manifest: prepare and precompile it again before the ranks start
+  "${initializer}"
+done

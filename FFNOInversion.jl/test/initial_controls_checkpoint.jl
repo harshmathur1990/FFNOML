@@ -49,6 +49,30 @@ end
     end
 end
 
+@testset "A run restarted in its allocation starts afresh from the copied checkpoint" begin
+    F=FFNOInversion
+    mktempdir() do directory
+        document=_start_controls_document(directory;solver=Dict{String,Any}("resume"=>"if_present"))
+        config=load_config(_write_document(document,joinpath(directory,"run.toml")))
+        @test F._with_restart_segment(config,Dict{String,String}())===config
+        segment=F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"/run/restart/s1.checkpoint",
+            "FFNO_RESTART_FILE"=>"/run/outputs/RESTART"))
+        @test segment.initial_controls_checkpoint=="/run/restart/s1.checkpoint"
+        @test segment.solver.resume===:never && segment.solver.restart_file=="/run/outputs/RESTART"
+        @test segment.solver.checkpoint_path==config.solver.checkpoint_path
+        # the batch script's file replaces the configured one; without a checkpoint_path it is refused
+        document["solver"]["restart_file"]="RESTART"
+        configured=load_config(_write_document(document,joinpath(directory,"restart.toml")))
+        @test configured.solver.restart_file=="RESTART"
+        @test F._with_restart_segment(configured,Dict("FFNO_RESTART_FILE"=>"/run/outputs/RESTART")).solver.restart_file=="/run/outputs/RESTART"
+        delete!(document["solver"],"checkpoint_path")
+        @test_throws ArgumentError load_config(_write_document(document,joinpath(directory,"nocheckpoint.toml")))
+        lbfgs=deepcopy(document);lbfgs["solver"]=Dict("method"=>"lbfgs","max_iterations"=>1)
+        config=load_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
+        @test_throws ArgumentError F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"x"))
+    end
+end
+
 @testset "LM start controls from another run's checkpoint" begin
     F=FFNOInversion;f=analytic_lm_fixture()
     options=LMSolverOptions(max_iterations=2,objective_tolerance=0.0,gradient_tolerance=1e-12,step_limit_policy=:adaptive,
