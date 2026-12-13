@@ -198,8 +198,10 @@ function _mesh_column_variables!(a,atmosphere,x,y)
     a
 end
 
-"""Mesh point m of a column: (:top,), (:inside,k,w) between points k and k+1 at weight w, or (:deep,)."""
-function _mesh_locate(zc,zeta,k)
+"""Mesh point m of a column: (:top,), (:inside,k,w) between points k and k+1 at weight w, or (:deep,). Inlined, as is
+_spline_value: called with a view of the feature array (the production path) the compiler stopped inlining them in
+_mesh_column!, and every mesh point boxed their arguments and results (219 kB per column instead of 35 kB)."""
+@inline function _mesh_locate(zc,zeta,k)
     zeta>=zc[1] && return :top,1,0.0
     zeta<zc[end] && return :deep,length(zc),0.0
     while zc[k+1]>zeta; k+=1; end
@@ -240,7 +242,7 @@ function _spline_second!(M,R,cp,dp,x,Y)
 end
 
 """Spline c on [x_k, x_{k+1}] at weight B."""
-function _spline_value(x,Y,M,c,k,B)
+@inline function _spline_value(x,Y,M,c,k,B)
     A=1-B; h=x[k+1]-x[k]
     A*Y[c,k]+B*Y[c,k+1]+((A^3-A)*M[c,k]+(B^3-B)*M[c,k+1])*h^2/6
 end
