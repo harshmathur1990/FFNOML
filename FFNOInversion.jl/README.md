@@ -684,7 +684,9 @@ independently.
 A portable run-directory example is [inversion_lm.toml](../examples/inversion_run/inversion_lm.toml):
 H/Ca only, explicit LTE EOS, fixed cubic mesh, and five ten-node 8 × 8 control maps (3,200 controls).
 It defaults to one Julia process; enable MPI for the [Hyades/Eagle7 batched route](docs/hyades-batched-lm.md).
-The mixed Kurucz examples intentionally retain L-BFGS; replacing their solver method alone is insufficient.
+The mixed Kurucz examples retain L-BFGS as their configured solver. Production Kurucz LTE opacities now supply
+analytic derivatives through native forward AD of the pinned Wittmann implementation and Julia AD of continuum,
+broadening and line preparation. An LM configuration must still satisfy the equilibrium and fixed-mesh requirements.
 
 The full-map case [configs/bifrost_252_matrix_free_lm.toml](configs/bifrost_252_matrix_free_lm.toml) has 252 × 252
 independent control columns and ten nodes each in temperature, vx, vy, vz and vturb: **3,175,200 controls**.
@@ -698,8 +700,9 @@ and vertical/horizontal regularization have matching tangents and pullbacks. The
 Native-z HSE tangents remain unsupported by Krylov; dense LM and L-BFGS retain their existing supported paths.
 
 Both LM backends reject derivative backends without analytic support rather than falling back to numerical
-perturbations. Opaque Wittmann Kurucz opacities are excluded; simple analytic fixture lines and the production
-Muspel H/Ca path are supported. NLTE hydrogen analytic derivatives currently require states inside its EOS table.
+perturbations. Production Kurucz LTE opacities with supported Wittmann EOS states, simple analytic fixture lines and
+the production Muspel H/Ca path are supported. The Kurucz native AD code requires the corrected pinned Wittmann
+sources and a C++ compiler (`CXX`, default `g++`). NLTE hydrogen analytic derivatives currently require states inside its EOS table.
 AD follows active branches: at flat Hermite nodes, quantile ties or other nonsmooth switches it is a branch
 linearization, not a classical derivative valid in every direction. Default node interpolation is unchanged.
 

@@ -50,6 +50,7 @@ nav:
   - Synthesis and inversion (Julia):
       - Olivia starter guide: olivia.md
       - The GPU service: service.md
+      - Solvers, checkpoints and run logs: solvers.md
       - FFNOInversion reference: inversion-reference.md
   - Known limitations: limitations.md
   - Physics and technical documents: documents.md

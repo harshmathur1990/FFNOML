@@ -100,6 +100,10 @@ Two solvers:
 | `"lbfgs"` | bounded L-BFGS with matrix-free adjoint gradients, including the adjoint of the HSEMHS equilibrium | `inversion.toml` |
 | `"lm"` | globally coupled Levenberg–Marquardt with an analytic Jacobian, matrix-free Krylov for full maps | `inversion_lm.toml` |
 
+See [Solvers, checkpoints and run logs](solvers.md) for the LM options and defaults, spatial block preconditioning,
+fixed/adaptive/line-search steps, and starting from an existing inversion with new spectral weights. The same guide
+explains how to distinguish a normal checkpoint resume from a fresh segment inside an Olivia allocation.
+
 What worked on FALC: the fixed population mesh with cubic interpolation, ten nodes per variable from log τ = −8 to 1.5,
 Hα and Ca II 8542 together, a relative `objective_tolerance` of 10⁻⁵. Runs stop cleanly before the time limit, write their
 outputs, and resume from their checkpoint on a different layout. Every key: [Configuration reference](inversion-reference.md#configuration-reference).
