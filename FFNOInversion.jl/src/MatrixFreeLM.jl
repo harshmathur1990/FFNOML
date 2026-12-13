@@ -236,7 +236,9 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     options.curvature_probes==0 && _log_line(context,"LM curvature_probes=0: using identity curvature and scalar preconditioning")
     _log_line(context,"LM damping_policy=$(options.damping_policy) damping=$(state.damping)$(restart ? " (from the checkpoint)" : "") bounds=[$(options.minimum_damping), $(options.maximum_damping)]")
     _log_line(context,"LM step_limit_policy=$(options.step_limit_policy) radius=$radius"*(options.step_limit_policy===:adaptive ?
-        " bounds=[$(options.minimum_step_radius), $(options.maximum_step_radius)] contractions=$(options.step_contractions)" : ""))
+        " bounds=[$(options.minimum_step_radius), $(options.maximum_step_radius)] contractions=$(options.step_contractions)" :
+        options.step_limit_policy===:line_search ? " line_search steps=[$(options.line_search_min_step), "*
+        "$(options.line_search_max_step)] x radius min_gain=$(options.line_search_min_gain)" : ""))
     for iteration in (state.converged ? (1:0) : state.iteration+1:options.max_iterations)
         reason=_soft_stop(common,longest,context)
         if reason!==:none || state.forward_evaluations>=options.maximum_forward_evaluations
@@ -341,17 +343,41 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
                 T(predicted),T(actual),T(ratio),T(step),accepted))
             limit=_step_limit(alpha,step,radius)
             next_radius,radius_update=accepted ? _accepted_radius(options,radius,ratio,limit) : _rejected_radius(options,radius)
-            # adaptive: a rejected direction is retried shorter, at the same damping, while that shortens it
-            retry=!accepted && options.step_limit_policy===:adaptive && contractions<options.step_contractions && next_radius<limited
+            # adaptive: a rejected direction is retried shorter, at the same damping, while that shortens it; line_search:
+            # halved down to line_search_min_step, then the damping rises and the next solve starts at maximum_scaled_step
+            shortest=T(options.line_search_min_step*options.maximum_scaled_step)*(1-sqrt(eps(T)))
+            retry=!accepted && next_radius<limited && (options.step_limit_policy===:adaptive && contractions<options.step_contractions ||
+                options.step_limit_policy===:line_search && next_radius>=shortest)
+            options.step_limit_policy===:line_search && !accepted && !retry && (next_radius=T(options.maximum_scaled_step))
             next,update=accepted ? _accepted_damping(options,state.damping,ratio,solved) :
                 retry ? (state.damping,:contraction) : (min(T(options.maximum_damping),4state.damping),:rejected)
             _log_line(context,"LM backend=krylov trial=$trial total=$total data=$data regularization=$reg ratio=$ratio accepted=$accepted")
             _log_line(context,"LM step raw=$rawnorm limited=$limited projected=$step clipped_controls=$clipped predicted=$predicted actual=$actual damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share")
             _log_line(context,"LM step_limit policy=$(options.step_limit_policy) radius=$radius alpha=$alpha limit=$limit projection_change=$projection next_radius=$next_radius radius_update=$radius_update contraction=$contractions jvp=$(reused ? "rescaled" : "new") restored_base=$restored")
+            # line_search: the raw direction of a step accepted at the full radius (before it is reset below)
+            expand=accepted && options.step_limit_policy===:line_search && contractions==0 ? raw : nothing
             state.damping=next;radius=next_radius
             retry ? (contractions+=1) : (raw=nothing;contractions=0)
             if accepted
                 state.parameters=parameters;current=evaluated;state.objective=total;state.data_term=data;state.regularization_term=reg
+                # line_search: a step accepted at the full radius is doubled along the raw direction (never past the raw step
+                # or line_search_max_step radii) while each doubling adds line_search_min_gain of the gain so far
+                if expand!==nothing
+                    s=T(options.maximum_scaled_step);longest_step=min(T(options.line_search_max_step)*s,rawnorm)
+                    while 2s<=longest_step*(1+sqrt(eps(T))) && stop()===:none &&
+                            state.forward_evaluations<options.maximum_forward_evaluations
+                        s*=2;longer,_=mpi_broadcast(isroot(context) ? _radius_step(expand,s) : nothing,context)
+                        trial_parameters=_physical_from_scaled(layout,clamp.(x.+longer,lower,upper))
+                        trial=evaluate_objective!(problem,layout,trial_parameters,context);state.forward_evaluations+=1
+                        trial_total=T(trial.components.total)
+                        better=mpi_broadcast(isroot(context) ? isfinite(trial_total) &&
+                            state.objective-trial_total>=options.line_search_min_gain*(previous-state.objective) : nothing,context)
+                        _log_line(context,"LM line_search step=$s total=$trial_total gain=$(previous-trial_total) kept=$better")
+                        better || break
+                        state.parameters=trial_parameters;current=trial;state.objective=trial_total
+                        state.data_term=T(trial.components.data);state.regularization_term=T(trial.components.regularization)
+                    end
+                end
                 break
             end
         end

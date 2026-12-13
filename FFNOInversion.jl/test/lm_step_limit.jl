@@ -260,3 +260,55 @@ end
         @test continued.step_radius==grown.step_radius
     end
 end
+
+@testset "Matrix-free LM line search" begin
+    F=FFNOInversion;f=analytic_lm_fixture()
+    # a radius far below the distance to the solution: the full-radius step is accepted and doubling it gains more
+    base=LMSolverOptions(linear_solver=:krylov,max_iterations=6,curvature_probes=2,cg_relative_tolerance=1e-10,
+        cg_max_iterations=20,objective_tolerance=0.,gradient_tolerance=1e-14,maximum_scaled_step=0.05)
+    fixed,_=_logged_lm(f,base)
+    search=F._with_options(base;step_limit_policy=:line_search)
+    longer,text=_logged_lm(f,search)
+    @test occursin("line_search steps=[0.015625, 8.0] x radius",text)
+    @test occursin(r"LM line_search step=0\.1 [^\n]*kept=true",text)
+    @test longer.state.objective<fixed.state.objective
+    # never past line_search_max_step radii, and every iteration starts again from maximum_scaled_step
+    steps=parse.(Float64,getindex.(collect(eachmatch(r"LM line_search step=(\S+)",text)),1))
+    @test maximum(steps)<=8*0.05+1e-12
+    @test all(m->parse(Float64,m[1])==0.05,eachmatch(r"LM step_limit policy=line_search radius=(\S+)",text))
+    @test longer.step_radius==0.05
+    # every forward run is the start, a linearization, a restoration, a trial, or a longer line-search step
+    trials=count(r->r.predicted_decrease>0,longer.state.history)
+    @test longer.state.forward_evaluations==1+_count(text,r"LM backend=krylov objective=")+
+        _count(text,r"LM restore_base_point")+trials+length(steps)
+    # no longer step allowed (line_search_max_step = 1) and no rejection: the fixed trajectory exactly
+    @test all(r->r.accepted,fixed.state.history)
+    pinned,pinned_text=_logged_lm(f,F._with_options(search;line_search_max_step=1.0))
+    @test !occursin("LM line_search step=",pinned_text)
+    @test pinned.state.parameters==fixed.state.parameters && pinned.state.forward_evaluations==fixed.state.forward_evaluations
+    # a rejected full-radius step is halved at the same damping down to line_search_min_step, then the damping rises
+    options=LMSolverOptions(linear_solver=:krylov,max_iterations=3,curvature_probes=2,cg_relative_tolerance=1e-10,
+        cg_max_iterations=20,objective_tolerance=0.,gradient_tolerance=1e-14,maximum_scaled_step=1.0,
+        acceptance_ratio=0.999,step_limit_policy=:line_search,line_search_min_step=1/8)
+    result,short=_logged_lm(exponential_lm_fixture(),options)
+    @test _count(short,r"damping_update=contraction")>0
+    for m in eachmatch(r"damping=(\S+) next_damping=(\S+) damping_update=contraction",short)
+        @test m[1]==m[2]
+    end
+    radii=parse.(Float64,getindex.(collect(eachmatch(r"LM step_limit policy=line_search radius=(\S+)",short)),1))
+    @test minimum(radii)>=1/8-1e-12
+    @test all(r->!r.accepted || r.actual_decrease>0,result.state.history)
+    # options and TOML
+    @test F._validate(search)===search
+    for bad in ((line_search_max_step=0.5,),(line_search_max_step=Inf,),(line_search_min_step=0.0,),
+                (line_search_min_step=2.0,),(line_search_min_gain=1.0,),(line_search_min_gain=-0.1,))
+        @test_throws ArgumentError F._validate(F._with_options(search;bad...))
+    end
+    parsed=F._solver(Dict("method"=>"lm","linear_solver"=>"krylov","step_limit_policy"=>"line_search",
+        "line_search_max_step"=>4.0,"line_search_min_step"=>0.25,"line_search_min_gain"=>0.05))
+    @test parsed.step_limit_policy===:line_search && parsed.line_search_max_step==4.0 &&
+        parsed.line_search_min_step==0.25 && parsed.line_search_min_gain==0.05
+    # the dense solver has no line search
+    @test_throws ArgumentError lm_invert!(f.problem,f.layout,f.context;
+        options=F._with_options(search;linear_solver=:dense,maximum_parameters=10^6))
+end
