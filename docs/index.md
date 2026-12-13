@@ -38,6 +38,7 @@ log τ / log m / z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO 
 | know what the HDF5 files contain | [Python data formats](python-data.md) |
 | synthesize Hα and Ca II 8542 from an atmosphere | [Quick start: synthesis and inversion](quickstart-julia.md) |
 | invert observations | [Quick start: synthesis and inversion](quickstart-julia.md#inversion), then the [reference](inversion-reference.md) |
+| choose an LM solver, change its step policy or restart from a checkpoint | [Solvers, checkpoints and run logs](solvers.md) |
 | look up a TOML key of a synthesis or inversion run | [FFNOInversion reference](inversion-reference.md#configuration-reference) |
 
 ## The trained model

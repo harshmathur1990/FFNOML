@@ -23,3 +23,30 @@ the allocation), or on another host's GPUs with `ffno_fsdp_service_ssh.sh`. The 
 | `FFNO_POPULATION_MODEL_ORDER` | e.g. `H,CA`: order of the models |
 
 In float32 the service is bit for bit the float32 code. Training is float32 only.
+
+## Timings and population exchange
+
+Rank 0 prints one timing line per population-service request:
+
+```text
+FFNO call=JVP model=CA features=0.0 send=0.08 service=2.64 receive=0.16 inputs=held
+```
+
+All times are seconds. `features` measures feature preparation; `send` measures sending the request while the service
+reads it; `service` measures waiting for the reply, including service-side scatter, compute and gather; `receive`
+measures receiving the result. The service field is not a GPU kernel-only timing. `PREDICT`, `JVP` and `VJP` distinguish
+forward population predictions from derivative products, and `model` identifies the species.
+
+The FSDP H-slab service can retain unchanged feature/height inputs between derivative requests (`inputs=held`), avoiding
+their repeated transfer within one linearisation. Directions and cotangents still have to be sent. `inputs=sent` means
+the feature/height inputs travelled with that request. This cache does not eliminate the cost of repeated products.
+
+Julia also prints `populations rank-mesh seconds features=... gather=... predict=... scatter=... columns=...`:
+column mesh preparation and back-mapping run on the owning MPI ranks, while root communicates with the GPU service.
+Population distribution packs all levels into one message per rank using a reusable root buffer; increasing MPI ranks
+does not remove root/service transfers. This exchange optimisation preserves the operator and its spatial coupling.
+
+For LM, one CG operator application needs a JVP and a VJP through the complete residual model. Curvature probes add
+VJPs; trial evaluation and line-search expansion add forward predictions. A model with H and Ca has separate species
+requests, so count both. The [solver guide](solvers.md#read-an-lm-log) separates CG progress, trial acceptance and
+allocation churn from resident CPU/GPU memory. Do not add a parent stage time to the nested call times it includes.
