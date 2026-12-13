@@ -104,7 +104,10 @@ bounds clipped, predicted and actual decrease, the next damping with the reason,
 lambda s'Ds / (2 ||Js||^2)`, the damping relative to the Gauss–Newton curvature along the trial step (no extra
 products: J s is the JVP already used for the predicted decrease). `step_limit_policy = "adaptive"` adapts the
 radius of the step cap between trials, grows it only when the radius set an accepted high-ratio step, retries a
-rejected direction shorter before a new solve, and saves the radius in the checkpoint (see the README). A trial forward
+rejected direction shorter before a new solve, and saves the radius in the checkpoint (see the README).
+`step_limit_policy = "line_search"` starts every direction at `maximum_scaled_step`, doubles an accepted step while
+the doubling still adds `line_search_min_gain` of the gain (up to `line_search_max_step` radii, never past the raw
+step) and halves a rejected one at the same damping down to `line_search_min_step` radii. A trial forward
 overwrites the workspace the linearization reads, so after one the base point is linearized again before any new
 product. A shorter retry with no clipping is the exception: its J s is the last trial's product rescaled. If a trial forward changed
 mutable workspaces, rebuild the accepted-state linearization before further products. Never accept columns independently. Treat an infeasible atmosphere

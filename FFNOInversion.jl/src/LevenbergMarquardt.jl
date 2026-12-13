@@ -13,10 +13,14 @@ Base.@kwdef struct LMSolverOptions
     acceptance_ratio::Float64=1e-3
     maximum_damping_trials::Int=12
     maximum_scaled_step::Float64=1.0
-    step_limit_policy::Symbol=:fixed  # fixed: maximum_scaled_step every trial; adaptive: it is the starting radius
+    step_limit_policy::Symbol=:fixed  # fixed: maximum_scaled_step every trial; adaptive: it is the starting radius;
+                                      # line_search: maximum_scaled_step first, then doubled or halved along the direction
     maximum_step_radius::Float64=4.0
     minimum_step_radius::Float64=1e-2
     step_contractions::Int=2          # adaptive: shorter retries of a rejected direction before a new solve
+    line_search_max_step::Float64=8.0     # line_search: longest step, in units of maximum_scaled_step (never past the raw step)
+    line_search_min_step::Float64=1/64    # line_search: shortest step before the damping rises, same unit
+    line_search_min_gain::Float64=0.01    # line_search: a doubling is kept when it adds this share of the gain so far
     maximum_parameters::Int=256
     maximum_jacobian_bytes::Int=1_000_000_000
     cg_max_iterations::Int=20
@@ -76,10 +80,12 @@ function _validate(o::LMSolverOptions)
     o.maximum_damping_trials>0 && o.maximum_parameters>0 && o.maximum_jacobian_bytes>0 ||
         throw(ArgumentError("LM trial, control and memory limits must be positive"))
     isfinite(o.maximum_scaled_step) && o.maximum_scaled_step>0 || throw(ArgumentError("LM maximum_scaled_step must be finite and positive"))
-    o.step_limit_policy in (:fixed,:adaptive) || throw(ArgumentError("LM step_limit_policy must be fixed or adaptive"))
-    o.step_limit_policy===:fixed || o.step_tolerance<o.minimum_step_radius<=o.maximum_scaled_step<=o.maximum_step_radius<Inf ||
+    o.step_limit_policy in (:fixed,:adaptive,:line_search) || throw(ArgumentError("LM step_limit_policy must be fixed, adaptive or line_search"))
+    o.step_limit_policy!==:adaptive || o.step_tolerance<o.minimum_step_radius<=o.maximum_scaled_step<=o.maximum_step_radius<Inf ||
         throw(ArgumentError("adaptive LM step limit needs step_tolerance < minimum_step_radius <= maximum_scaled_step <= maximum_step_radius < Inf"))
     o.step_contractions>=0 || throw(ArgumentError("LM step_contractions must be non-negative"))
+    1<=o.line_search_max_step<Inf && 0<o.line_search_min_step<=1 && 0<=o.line_search_min_gain<1 || throw(ArgumentError(
+        "LM line search needs 1 <= line_search_max_step < Inf, 0 < line_search_min_step <= 1 and 0 <= line_search_min_gain < 1"))
     o
 end
 
@@ -111,11 +117,13 @@ function _step_limit(alpha,step,radius)
     alpha<1 || return :none
     step>=radius*(1-sqrt(eps(float(radius)))) ? :radius : :bounds
 end
-"""Radius after an accepted trial. `fixed` never changes it. `adaptive` grows it by 1.5 (up to `maximum_step_radius`)
+"""Radius after an accepted trial. `fixed` never changes it, `line_search` starts every iteration from
+`maximum_scaled_step`. `adaptive` grows it by 1.5 (up to `maximum_step_radius`)
 after a gain ratio above 0.75 only when the radius itself set the step length, holds it after a shorter step, a step
 the bounds shortened, or a ratio from 0.25 to 0.75, and halves it below 0.25."""
 function _accepted_radius(options::LMSolverOptions,radius::T,ratio,limit::Symbol) where T
     options.step_limit_policy===:fixed && return radius,:fixed
+    options.step_limit_policy===:line_search && return T(options.maximum_scaled_step),:line_search
     ratio>0.75 || return ratio>=0.25 ? (radius,:hold) : (max(T(options.minimum_step_radius),radius/2),:shrink)
     limit===:radius ? (min(T(options.maximum_step_radius),T(1.5)*radius),:grow) : (radius,limit===:bounds ? :hold_bounds : :hold_short)
 end
@@ -236,6 +244,8 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
     _validate(options); common=_lm_common(options); lower,upper=_scaled_bounds(layout)
     backend=options.linear_solver===:auto ? (layout.parameter_count>options.maximum_parameters ? :krylov : :dense) : options.linear_solver
     backend===:krylov && return matrix_free_lm_invert!(problem,layout,context;initial,options,restart,iterate,manifest)
+    options.step_limit_policy===:line_search && throw(ArgumentError(
+        "LM step_limit_policy = \"line_search\" needs the matrix-free solver (linear_solver = \"krylov\")"))
     iterate || restart || throw(ArgumentError("LM finish requires a checkpoint"))
     layout.parameter_count<=options.maximum_parameters || throw(ArgumentError("LM control count exceeds maximum_parameters"))
     require_analytic_jacobian(problem)

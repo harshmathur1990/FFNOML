@@ -728,7 +728,14 @@ raw CG solve. Only after that does damping rise by 4 and a new CG solve start. A
 the trial before reuses that trial's product J s, rescaled; otherwise the base point is linearized again before a new
 product. This is a step-length rule along the CG direction, not a trust-region subproblem solve. The radius and policy
 are saved in the checkpoint (schema 1.1.0). A checkpoint without them, or one written under the fixed policy,
-resumes an adaptive run from `maximum_scaled_step`, and the log says so. Each trial logs the largest raw control
+resumes an adaptive run from `maximum_scaled_step`, and the log says so. `"line_search"` (matrix-free solver only)
+searches the step length along each CG direction. Every new direction starts at `maximum_scaled_step`. An accepted
+trial there is doubled, one forward run each, while a doubling adds at least `line_search_min_gain` (default 0.01) of
+the gain made so far, up to `line_search_max_step` radii (default 8) and never past the raw CG step. A rejected trial
+is halved at the same damping down to `line_search_min_step` radii (default 1/64); only then does the damping rise by 4
+for a new solve. On the 21 x 21 centre crop of the en024048 joint inversion the gain kept growing up to 3-4 radii, and
+six iterations gained 54% more than the fixed radius for 21 instead of 12 forward runs. Each longer step logs
+`LM line_search step=... total=... gain=... kept=...`. Each trial logs the largest raw control
 change (variable, node, control x/y, scaled and physical), the per-variable median/p90/p99/max of the raw step, and
 the radius, scale factor, projection change and radius update.
 
