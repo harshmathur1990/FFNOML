@@ -17,7 +17,11 @@ function _continuum_differential(itp::Muspel.ExtinctionItpNLTE,t,ne,hi,hp)
     rayleigh=Muspel.ustrip(Muspel.σ_rayleigh_h(itp.λ*Muspel.u"nm"))
     atoms*(hi+hp)+hm*ne*hi+ff*ne*hp+h2*hp*hi+rayleigh*hi+Muspel.σ_THOMSON*ne
 end
-function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
+# inlined: the closure in _prepare_cell_differential lives on the stack, and passing the model it holds (an immutable
+# struct with arrays inside) to a call that is not inlined boxes the model and the closure at every wavelength. The
+# compiler inlined this for H-alpha but not for Ca II 8542: 840 bytes per wavelength and cell, 8 GiB and a third of the
+# time in GC per residual JVP on a 21 x 21 crop.
+@inline function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
     u=abs(v); f=model.voigt
     if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
         value=_voigt_table(f,a.value,u.value)
@@ -42,7 +46,10 @@ function _prepare_cell_differential(model,values)
     end
     width=line.λ0/299792458.0*sqrt(2*FFNOInversion._KB*t/line.mass+b^2)
     energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
-    function opacity(wavelength)
+    # inlined into each caller's wavelength loop: called through a view-indexed loop (the production JVP writes into
+    # views of the workspace) the compiler stopped inlining it, and every call boxed its argument, result and this
+    # closure (about 1.2 kB per wavelength and cell; matrices: none)
+    @inline function opacity(wavelength)
         lambda=wavelength*1e9
         a=gamma*lambda^2/(4pi*299792458.0*1e9*width)
         q=(lambda-model.center_nm+line.λ0*v/299792458.0)/width
