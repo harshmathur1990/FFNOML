@@ -523,25 +523,35 @@ function distributed_regularization_penalty(distributed::DistributedAtmosphere,s
         values=_atmospheric_variable(a,var)./get(spec.scales,var,one(eltype(a.temperature)))
         order=spec.horizontal_order; halo=exchange_halos(_field(values,distributed.tile,
             (size(values,1),length(distributed.global_grid.x),length(distributed.global_grid.y))),context,order)
-        sx=sy=0.0; cx=cy=0; nxg=length(distributed.global_grid.x); nyg=length(distributed.global_grid.y)
-        for k in axes(values,1),i in axes(values,2),j in axes(values,3)
-            gi=first(distributed.tile.xrange)+i-1; gj=first(distributed.tile.yrange)+j-1
-            if gi<=nxg-order
-                d=order==1 ? (halo[k,i+order+1,j+order]-halo[k,i+order,j+order])/dx :
-                    (halo[k,i+order+2,j+order]-2halo[k,i+order+1,j+order]+halo[k,i+order,j+order])/dx^2
-                sx+=d*d; cx+=1
-            end
-            if gj<=nyg-order
-                d=order==1 ? (halo[k,i+order,j+order+1]-halo[k,i+order,j+order])/dy :
-                    (halo[k,i+order,j+order+2]-2halo[k,i+order,j+order+1]+halo[k,i+order,j+order])/dy^2
-                sy+=d*d; cy+=1
-            end
-        end
+        sx,sy,cx,cy=_horizontal_sums(halo,size(values),distributed.tile,length(distributed.global_grid.x),
+            length(distributed.global_grid.y),order,dx,dy)
         gx=allreduce_sum(sx,context)/max(allreduce_sum(cx,context),1)
         gy=allreduce_sum(sy,context)/max(allreduce_sum(cy,context),1)
         terms[var]=get(terms,var,0.0)+weight*(gx+gy)
     end
     (total=sum(values(terms);init=0.0),terms=terms)
+end
+
+# a function barrier: the variable's array type is known only at run time (`_atmospheric_variable`), and inline every
+# cell's arithmetic boxed its Float64s (four allocations per cell and variable at every forward)
+"""Sums of the squared forward differences (order 1) or second differences (order 2) along x and y over the cells this
+rank owns, and their counts, from the haloed tile `halo` of a field of local shape `shape`."""
+function _horizontal_sums(halo,shape,tile,nxg,nyg,order,dx,dy)
+    sx=sy=0.0; cx=cy=0
+    for k in 1:shape[1],i in 1:shape[2],j in 1:shape[3]
+        gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
+        if gi<=nxg-order
+            d=order==1 ? (halo[k,i+order+1,j+order]-halo[k,i+order,j+order])/dx :
+                (halo[k,i+order+2,j+order]-2halo[k,i+order+1,j+order]+halo[k,i+order,j+order])/dx^2
+            sx+=d*d; cx+=1
+        end
+        if gj<=nyg-order
+            d=order==1 ? (halo[k,i+order,j+order+1]-halo[k,i+order,j+order])/dy :
+                (halo[k,i+order,j+order+2]-2halo[k,i+order,j+order+1]+halo[k,i+order,j+order])/dy^2
+            sy+=d*d; cy+=1
+        end
+    end
+    sx,sy,cx,cy
 end
 
 """Gradient of `_vertical_penalty(a, axis, typ)` with respect to `a`."""

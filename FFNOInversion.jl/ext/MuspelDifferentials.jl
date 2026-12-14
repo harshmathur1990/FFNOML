@@ -1,14 +1,17 @@
 const DScalar=FFNOInversion.Differential
 
-function _interpolant_differential(itp,x::DScalar{N},y::DScalar{N}) where N
+@inline function _interpolant_differential(itp,x::DScalar{N},y::DScalar{N}) where N
     gradient=Muspel.Interpolations.gradient(itp,x.value,y.value)
-    DScalar{N}(Float64(itp(x.value,y.value)),ntuple(i->real(gradient[1])*x.partials[i]+real(gradient[2])*y.partials[i],N))
+    DScalar{N}(Float64(itp(x.value,y.value)),ntuple(i->real(gradient[1])*x.partials[i]+real(gradient[2])*y.partials[i],Val(N)))
 end
-function _interpolant_differential(itp,x::DScalar{N}) where N
+@inline function _interpolant_differential(itp,x::DScalar{N}) where N
     slope=only(Muspel.Interpolations.gradient(itp,x.value))
-    DScalar{N}(Float64(itp(x.value)),ntuple(i->real(slope)*x.partials[i],N))
+    DScalar{N}(Float64(itp(x.value)),ntuple(i->real(slope)*x.partials[i],Val(N)))
 end
-function _continuum_differential(itp::Muspel.ExtinctionItpNLTE,t,ne,hi,hp)
+# inlined, with _prepare_cell_differential and _cell_pairing_differential: compiled as calls on some MPI ranks (which
+# ones depends on what each compiled before) they boxed their arguments, the continuum interpolants and the closure
+# once per cell and level
+@inline function _continuum_differential(itp::Muspel.ExtinctionItpNLTE,t,ne,hi,hp)
     lt=log10(t); ln=log10(ne)
     atoms=_interpolant_differential(itp.σ_atoms,lt,ln)
     hm=_interpolant_differential(itp.σ_hminus,lt)
@@ -26,12 +29,12 @@ end
     if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
         value=_voigt_table(f,a.value,u.value)
         gradient=_voigt_table_gradient(f,a.value,u.value)
-        return DScalar{N}(value,ntuple(i->gradient[1]*a.partials[i]+gradient[2]*u.partials[i],N))
+        return DScalar{N}(value,ntuple(i->gradient[1]*a.partials[i]+gradient[2]*u.partials[i],Val(N)))
     end
     z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
-    DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],N))
+    DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],Val(N)))
 end
-function _prepare_cell_differential(model,values)
+@inline function _prepare_cell_differential(model,values)
     t,n,v,h,p,u,l,b=values
     line=model.line
     alpha=model.include_continuum ? _continuum_differential(model.continuum,t,n,h,p) : zero(t)
@@ -57,7 +60,7 @@ function _prepare_cell_differential(model,values)
         factor*(l*line.Blu-u*line.Bul)*1e9+alpha,factor*u*line.Aul*1e-3+alpha*source
     end
 end
-function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,hp,nu,nl,vturb)
+@inline function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,hp,nu,nl,vturb)
     values=(temp,ne,vz,hi,hp,nu,nl,vturb)
     opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],Val(8),i),Val(8)))
     # a loop, not sum over a generator: the generator, holding the closure, was heap-allocated at every level.

@@ -519,8 +519,24 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     f=_cached_mesh_features(model,atmosphere)
     pm=_mesh_populations(model,atmosphere,f,T,levels)
     fill!(feature_bar,zero(T)); fill!(z_bar,zero(T))
+    pm_bar=_mesh_back_map_vjp!(fill!(_mesh_buffer(model,:pm_bar,T,nm,nx,ny,levels),zero(T)),z_bar,model,atmosphere,pm,
+        population_bar)
+    if model.mesh_population_bar!==nothing         # the spherical views' cotangent of the same mesh populations
+        features,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
+        features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
+        pm_bar.+=extra
+    end
+    fm_bar=fill!(_mesh_buffer(model,:fm_bar,T,6,nm,nx,ny),zero(T)); zm_bar=fill!(_mesh_buffer(model,:zm_bar,T,nm,nx,ny),zero(T))
+    set_population_inputs_key!(model.inner,f)       # f: the kept features, the same array while they are unchanged
+    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
+    _mesh_columns_vjp!(feature_bar,z_bar,model,atmosphere,f,fm_bar)
+end
+
+"""Transpose of the back-map from the mesh populations `pm` (nmesh, nx, ny, levels) to the column heights: adds the
+mesh-population cotangent of `population_bar` (nz, nx, ny, levels) to `pm_bar` and its height cotangent to `z_bar`."""
+function _mesh_back_map_vjp!(pm_bar,z_bar,model,atmosphere,pm,population_bar)
+    nz,nx,ny=size(atmosphere.temperature); levels=size(population_bar,4); mesh=model.mesh; nm=length(mesh)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
-    pm_bar=fill!(_mesh_buffer(model,:pm_bar,T,nm,nx,ny,levels),zero(T))
     # one scratch per task, reused across its columns
     _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
@@ -550,14 +566,13 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
             end
         end
     end
-    if model.mesh_population_bar!==nothing         # the spherical views' cotangent of the same mesh populations
-        features,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
-        features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
-        pm_bar.+=extra
-    end
-    fm_bar=fill!(_mesh_buffer(model,:fm_bar,T,6,nm,nx,ny),zero(T)); zm_bar=fill!(_mesh_buffer(model,:zm_bar,T,nm,nx,ny),zero(T))
-    set_population_inputs_key!(model.inner,f)       # f: the kept features, the same array while they are unchanged
-    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
+    pm_bar
+end
+
+"""Transpose of the mesh features of every column: adds the column feature and height cotangents of the mesh-feature
+cotangents `fm_bar` (6, nmesh, nx, ny) at the mesh features `f` to `feature_bar` and `z_bar`."""
+function _mesh_columns_vjp!(feature_bar,z_bar,model,atmosphere,f,fm_bar)
+    nz,nx,ny=size(atmosphere.temperature)
     # one scratch per task, reused across its columns
     _each_index(nx*ny,()->ColumnVJPScratch(model,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
@@ -580,16 +595,30 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     _mesh_for!(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
     f=_cached_mesh_features(model,atmosphere); pm=_mesh_populations(model,atmosphere,f,T,levels)
-    fm_dot=fill!(_mesh_buffer(model,:fm_dot,Float32,6,nm,nx,ny),0f0)
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
-        _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
-    end
+    fm_dot=_mesh_tangents!(_mesh_buffer(model,:fm_dot,Float32,6,nm,nx,ny),model,atmosphere,f,feature_dot,z_direction)
     # the spherical views keep the mesh tangent (`mesh_tangent`): then it is a new array
     pm_dot=model.keep_mesh_tangent ? zeros(T,nm,nx,ny,levels) : fill!(_mesh_buffer(model,:pm_dot,T,nm,nx,ny,levels),zero(T))
     set_population_inputs_key!(model.inner,f)
     population_jvp!(pm_dot,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),fm_dot)
     model.keep_mesh_tangent && (model.mesh_tangent=pm_dot; model.mesh_tangent_count+=1)
+    _mesh_back_map_jvp!(population_dot,model,atmosphere,pm,pm_dot,z_direction)
+end
+
+"""The mesh-feature tangents `fm_dot` (6, nmesh, nx, ny) of every column, from its feature tangents `feature_dot`
+(6, nz, nx, ny) and height tangents `z_direction` at the mesh features `f`."""
+function _mesh_tangents!(fm_dot,model,atmosphere,f,feature_dot,z_direction)
+    fill!(fm_dot,0); nz,nx,ny=size(atmosphere.temperature)
+    _each_index(nx*ny,()->nothing;chunk=1) do _,i
+        x=mod1(i,nx); y=cld(i,nx)
+        _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
+    end
+    fm_dot
+end
+
+"""Tangent of the back-map from the mesh populations `pm` to the column heights: the population tangents of the
+mesh-population tangents `pm_dot` (nmesh, nx, ny, levels) and height tangents `z_direction`, into `population_dot`."""
+function _mesh_back_map_jvp!(population_dot,model,atmosphere,pm,pm_dot,z_direction)
+    nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
     _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i

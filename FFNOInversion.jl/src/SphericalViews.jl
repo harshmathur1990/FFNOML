@@ -100,10 +100,18 @@ struct RayTable
     travel::Vector{NTuple{2,Float64}}
 end
 
-"""Runs `f(state, i)` for i in 1:n on one task per thread, each with its own `state = make()`, in chunks."""
+"""Runs `f(state, i)` for i in 1:n on one task per thread, each with its own `state = make()`, in chunks; index 1 first,
+alone on the calling task.
+
+The first index alone: it compiles the kernel on one thread before the others start. When several threads compile the
+same nested methods at once, Julia may cache a widened inference result for one of them, and the kernel then
+dispatches at run time and boxes every value, for good in that process: in the 4-rank crop of the en024048 inversion,
+0.2-4 GiB per derivative product on a random rank, none with one thread per rank. The threaded column loops of the
+synthesis tangent and pullback do the same."""
 function _each_index(f, n::Integer, make; chunk::Integer=64)
     n == 0 && return nothing
-    next = Threads.Atomic{Int}(1); ntasks = max(1, min(Threads.nthreads(), cld(n, chunk)))
+    f(make(), 1)
+    next = Threads.Atomic{Int}(2); ntasks = max(1, min(Threads.nthreads(), cld(n - 1, chunk)))
     run() = begin
         state = make()
         while (i0 = Threads.atomic_add!(next, chunk)) <= n
