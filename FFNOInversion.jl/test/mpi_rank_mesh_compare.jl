@@ -8,5 +8,7 @@ out=ARGS[1]
     for name in keys(runs[1]), R in 2:3
         @test runs[R][name].mesh==runs[1][name].mesh
         @test runs[R][name].populations==runs[1][name].populations
+        @test runs[R][name].jvp==runs[1][name].jvp
+        @test runs[R][name].vjp==runs[1][name].vjp
     end
 end

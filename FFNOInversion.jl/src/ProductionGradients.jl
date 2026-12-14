@@ -509,21 +509,23 @@ function _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model::MixedIntensi
     works=_acquire_workspaces(T,nz,nlambda,ntasks)
     try
         next=Threads.Atomic{Int}(1)
-        pull(work)=begin
+        pull(work,last)=begin
             chi=@view(work.chi[:,1:nlambda]); eta=@view(work.eta[:,1:nlambda])
             chi_bar=@view(work.chi_bar[:,1:nlambda]); eta_bar=@view(work.eta_bar[:,1:nlambda])
             while (i=Threads.atomic_add!(next,1))<=ncolumns
                 x=(i-1)%nx+1; y=(i-1)÷nx+1
                 # a column without cotangent adds only zeros (a dense LM row seeds one pixel)
-                all(iszero,@view(intrinsic_bar[:,1,x,y])) && continue
-                _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,work.z_bar,
-                    model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work)
+                all(iszero,@view(intrinsic_bar[:,1,x,y])) ||
+                    _mixed_synthesis_column_vjp!(atmosphere_bar,population_bar,lookup,chi,eta,chi_bar,eta_bar,work.z_bar,
+                        model,atmosphere,populations,wavelength,intrinsic_bar,x,y,work)
+                i>=last && break
             end
         end
         if threaded
-            _wait_all_rethrow([Threads.@spawn(pull(work)) for work in works])
+            pull(first(works),1)            # the first column alone, as _each_index does
+            _wait_all_rethrow([Threads.@spawn(pull(work,ncolumns)) for work in works])
         else
-            pull(only(works))
+            pull(only(works),ncolumns)
         end
     finally
         _release_workspaces!(works)
@@ -621,6 +623,7 @@ function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
         backend::RootDistributedPopulationModel,distributed,population_bar,context;
         exchange=PopulationExchange(eltype(population_bar),distributed,context))
     tile=distributed.tile; root=isroot(context); e=exchange
+    _rank_mesh_derivatives(backend,distributed,context) && return _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
     global_bar=_exchange_populations(e,distributed.global_grid,backend.levels,context)
     gather_levels!(global_bar,population_bar,tile,context,_packed_tiles(e,global_bar,context);tag=720)
     global_atmosphere=_gathered_atmosphere!(e,distributed,context)

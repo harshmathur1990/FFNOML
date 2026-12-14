@@ -16,6 +16,25 @@ function FFNOInversion.predict_populations!(out,::RankMeshPopulations,a::Atmosph
     end
     out
 end
+# d ln p_l / d feature (FFNO_INPUT_CHANNELS: T, vx, vy, vz, log10 nₑ, log10 ρ) of the stand-in, and of the height
+_rank_mesh_slope(l)=(l/5000,(0.3-0.1l)/1e4,-0.2/1e4,0.1/1e4,1/(10+l),1/8)
+function FFNOInversion.population_jvp!(out,m::RankMeshPopulations,a::Atmosphere3D,fd)
+    p=predict_populations!(similar(out),m,a)
+    for I in CartesianIndices(a.temperature), l in axes(out,4)
+        k,x,y=Tuple(I); c=_rank_mesh_slope(l)
+        out[k,x,y,l]=p[k,x,y,l]*sum(c[i]*fd[i,k,x,y] for i in 1:6)
+    end
+    out
+end
+function FFNOInversion.population_vjp!(fb,zb,m::RankMeshPopulations,a::Atmosphere3D,pb)
+    p=predict_populations!(similar(pb),m,a); fill!(fb,0); fill!(zb,0)
+    for I in CartesianIndices(a.temperature), l in axes(pb,4)
+        k,x,y=Tuple(I); c=_rank_mesh_slope(l); g=pb[k,x,y,l]*p[k,x,y,l]
+        for i in 1:6; fb[i,k,x,y]+=g*c[i]; end
+        zb[k,x,y]+=g*0.4/1e6
+    end
+    fb,zb
+end
 
 """Log-tau atmosphere (top first), heights varying by column: photosphere-like T, ρ and nₑ."""
 function rank_mesh_atmosphere(view=ViewGeometry();nx=11,ny=3,lt=collect(range(-6.0,1.4,length=34)))
@@ -60,9 +79,53 @@ function rank_mesh_checks(context)
             @test new_root.mesh==old_root.mesh
             @test new_root.last_features==old_root.last_features && new_root.last_populations==old_root.last_populations
         end
-        g=FFNOInversion.gather_field(FFNOInversion._field(permutedims(b,(1,4,2,3)),distributed.tile,(size(b,1),2,
-            length(distributed.global_grid.x),length(distributed.global_grid.y))),context;tag=361)
-        isroot(context) && (gathered[name]=(populations=permutedims(g,(1,3,4,2)),mesh=copy(new_root.mesh)))
+        g=_rank_mesh_gather(b,distributed,context)
+        jvp,vjp=rank_mesh_derivative_checks(old,new,distributed,context)
+        isroot(context) && (gathered[name]=(populations=g,mesh=copy(new_root.mesh),jvp=jvp,vjp=vjp))
     end
     gathered
+end
+
+"""`values` (nz, lx, ly, n) of every rank, as (nz, nx, ny, n) on rank 0."""
+function _rank_mesh_gather(values,distributed,context)
+    n=size(values,4); grid=distributed.global_grid
+    g=FFNOInversion.gather_field(FFNOInversion._field(permutedims(values,(1,4,2,3)),distributed.tile,(size(values,1),n,
+        length(grid.x),length(grid.y))),context;tag=361)
+    isroot(context) ? permutedims(g,(1,3,4,2)) : nothing
+end
+
+"""The population JVP and VJP with the column work on every rank (`new`) equal, bit for bit, those of rank 0 doing it
+for the gathered atmosphere (`old`), at the forward's state and at a changed one (new mesh features, mesh populations
+and FFNO inputs). The rank-mesh products never gather the atmosphere. Returns rank 0's gathered tangents and cotangents
+of the changed state."""
+function rank_mesh_derivative_checks(old,new,distributed,context)
+    F=FFNOInversion; a=distributed.local_atmosphere; tile=distributed.tile; nz=size(a.temperature,1)
+    @test F._rank_mesh_derivatives(new,distributed,context) && !F._rank_mesh_derivatives(old,distributed,context)
+    field(s)=[s*sin(0.7k+1.3gx-0.4gy) for k in 1:nz, gx in tile.xrange, gy in tile.yrange]
+    d=F.AtmosphereCotangent(a)
+    for (name,s) in ((:temperature,40.0),(:vx,300.0),(:vy,-200.0),(:vz,500.0),(:z,3e3))
+        getfield(d,name).=field(s)
+    end
+    d.ne.=a.ne.*field(0.05); d.rho.=a.rho.*field(-0.03)
+    w=cat(field(1.0),field(-0.6);dims=4)
+    jvp=vjp=nothing
+    for state in 1:2
+        state==2 && (a.temperature.*=1.001; a.vz.+=field(30.0))       # every rank's columns change
+        T=eltype(a.temperature); shape=(size(a.temperature)...,2)
+        ja=F.predict_distributed_populations_jvp!(zeros(shape),old,distributed,d,context)
+        e=F.PopulationExchange(T,distributed,context)
+        jb=F.predict_distributed_populations_jvp!(zeros(shape),new,distributed,d,context;exchange=e)
+        @test jb==ja
+        @test any(!iszero,jb)
+        ba=F.predict_distributed_populations_vjp!(F.AtmosphereCotangent(a),old,distributed,w,context)
+        bb=F.predict_distributed_populations_vjp!(F.AtmosphereCotangent(a),new,distributed,w,context;exchange=e)
+        for name in (:temperature,:vx,:vy,:vz,:rho,:ne,:z)
+            @test getfield(bb,name)==getfield(ba,name)
+        end
+        @test any(!iszero,bb.temperature) && any(!iszero,bb.z)
+        @test e.atmosphere===nothing                                  # rank 0 never gathered the atmosphere
+        jvp=_rank_mesh_gather(jb,distributed,context)
+        vjp=_rank_mesh_gather(cat(bb.temperature,bb.vz,bb.rho,bb.ne,bb.z;dims=4),distributed,context)
+    end
+    jvp,vjp
 end

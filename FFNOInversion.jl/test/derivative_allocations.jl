@@ -16,7 +16,7 @@ isdefined(Main,:SmoothMeshTestPopulations) || include("population_mesh_fixtures.
 # region setups (views of the output and of the column workspaces). Without the inlined opacity closure and Voigt
 # differential every wavelength boxed its argument, result, the closure and the line model: 1227 bytes per cell and
 # wavelength here, as in the en024048 inversion (9.9 GiB per residual JVP on a 21 x 21 crop); 26 bytes with them.
-@testset "Synthesis JVP: no allocation per wavelength in the line tangent" begin
+@testset "Synthesis JVP and VJP: no allocation per wavelength in the line terms" begin
     F=FFNOInversion
     atoms=get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms"))
     mktempdir() do dir
@@ -24,7 +24,7 @@ isdefined(Main,:SmoothMeshTestPopulations) || include("population_mesh_fixtures.
         run(`$(Base.julia_cmd()) --project=$(joinpath(@__DIR__,"..")) $(joinpath(@__DIR__,"..","scripts","build_wittmann_backend.jl")) $lib`)
         eos=WittmannEOS(lib,joinpath(@__DIR__,"..","..","scripts","pf_Kurucz.input"))
         nz=8; nl=101
-        function jvp_bytes(nx,ny)
+        function product_bytes(nx,ny,product)
             zs=collect(range(2e6,0.0;length=nz))
             grid=Grid3D(VerticalAxis(:z_m,zs),collect(0:nx-1).*4e4,collect(0:ny-1).*4e4,ViewGeometry())
             T=[8000.0*(5000.0/8000.0)^((k-1)/(nz-1))*(1+0.01x+0.02y) for k in 1:nz,x in 1:nx,y in 1:ny]
@@ -45,12 +45,16 @@ isdefined(Main,:SmoothMeshTestPopulations) || include("population_mesh_fixtures.
             d=F.AtmosphereCotangent(a); d.temperature.=1.0; d.ne.=1e15; d.vz.=10.0
             p=Dict(:H=>pH,:CA=>pC); pd=Dict(:H=>fill(1e3,size(pH)),:CA=>fill(1e-3,size(pC)))
             w=vcat(wh,wc); out=zeros(length(w),1,nx,ny)
-            jvp()=F.synthesis_jvp!(out,setups,a,p,d,pd,w)
-            jvp(); jvp()
-            minimum(@allocated(jvp()) for _ in 1:3)
+            cube=synthesize!(SpectralCube(zeros(length(w),1,nx,ny),w,StokesSet(:I)),setups,NonPRD(),a,p)
+            seed=reshape(sin.(1:length(out)),size(out)); bar=F.AtmosphereCotangent(a)
+            call=product===:jvp ? ()->F.synthesis_jvp!(out,setups,a,p,d,pd,w) :
+                ()->F.synthesis_vjp!(bar,setups,NonPRD(),a,p,cube,seed)
+            call(); call()
+            minimum(@allocated(call()) for _ in 1:3)
         end
-        per_cell=(jvp_bytes(8,8)-jvp_bytes(4,4))/(48*nz)
-        @test per_cell/(2nl)<200       # bytes per cell and wavelength: 26 (1227 when the closure is not inlined)
+        per_cell(product)=(product_bytes(8,8,product)-product_bytes(4,4,product))/(48*nz)
+        @test per_cell(:jvp)/(2nl)<200 # bytes per cell and wavelength: 26 (1227 when the closure is not inlined)
+        @test per_cell(:vjp)/(2nl)<200
     end
 end
 

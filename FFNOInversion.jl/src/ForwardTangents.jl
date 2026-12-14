@@ -77,6 +77,7 @@ end
 function predict_distributed_populations_jvp!(out,backend::RootDistributedPopulationModel,distributed,d,context;
         exchange=PopulationExchange(eltype(out),distributed,context))
     tile=distributed.tile;root=isroot(context);e=exchange
+    _rank_mesh_derivatives(backend,distributed,context) && return _rank_mesh_jvp!(out,backend,distributed,d,context,e)
     _feature_tangent!(e.features,distributed.local_atmosphere,d)
     gather_field!(root ? e.global_features : e.features,e.features,tile,context,e.scratch;tag=871)
     gather_field!(root ? e.global_z : d.z,d.z,tile,context,e.scratch;tag=872)
@@ -181,18 +182,20 @@ function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,
     # per thread with its own pooled workspace takes the next column from a shared counter.
     next=Threads.Atomic{Int}(1)
     lookup(source)=_population_lookup(p,pd,source)
-    tangent_task(work)=begin
+    tangent_task(work,last)=begin
         c=@view(work.chi[:,1:nl]);e=@view(work.eta[:,1:nl]);cd=@view(work.chi_bar[:,1:nl]);ed=@view(work.eta_bar[:,1:nl])
         cj=@view(work.cj[:,1:nl]);ej=@view(work.ej[:,1:nl]);zj=work.zj;ij=@view(work.ij[1:nl])
         while (i=Threads.atomic_add!(next,1))<=ncolumns
             x=(i-1)%nx+1;y=(i-1)÷nx+1
             _mixed_synthesis_column_jvp!(@view(output[:,1,x,y]),model,wavelength,a,p,d,pd,lookup,x,y,c,e,cd,ed,cj,ej,zj,ij,
                 work)
+            i>=last && break
         end
     end
     works=_acquire_workspaces(Float64,nz,nl,max(1,min(Threads.nthreads(),ncolumns)))
     try
-        _wait_all_rethrow([Threads.@spawn(tangent_task(work)) for work in works])
+        tangent_task(first(works),1)        # the first column alone, as _each_index does
+        _wait_all_rethrow([Threads.@spawn(tangent_task(work,ncolumns)) for work in works])
     finally
         _release_workspaces!(works)
     end
