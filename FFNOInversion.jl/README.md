@@ -742,6 +742,19 @@ six iterations gained 54% more than the fixed radius for 21 instead of 12 forwar
 change (variable, node, control x/y, scaled and physical), the per-variable median/p90/p99/max of the raw step, and
 the radius, scale factor, projection change and radius update.
 
+`debug_dump = "<directory>"` (Krylov only; default `""`, off; a relative path is resolved against the working directory, like
+`checkpoint_path`) makes rank 0 write `<directory>/iteration_NNNN.h5` after each iteration's trials, in scaled control
+units: the base point (`x`, `gradient`, floored curvature `diagonal`, bound-`active` mask, scaled `lower`/`upper`, the
+control `layout` per variable: offset, count, shape), each CG solve's raw step (`solve_<s>/raw`, with its CG
+iterations, residual, reason and damping), and per trial (`trial_<t>`) the radius, `alpha`, projected step, clipped
+count, `linear` (-g·delta), `curvature` (|J delta|²), predicted, actual, ratio and outcome. The data part of the model
+and of the actual decrease is split per column (global x × y maps `chi2_base`, `linear_map` = -2 Σ r·J delta,
+`curvature_map`, `chi2_trial`) and per (wavelength, Stokes) (`*_profile`); the regularization parts are trial
+attributes, so the maps plus those attributes add up to `linear`, `curvature`, predicted and actual. Delta is not stored:
+it is clamp(x + alpha raw, lower, upper) - x. A file is about four control vectors (~100 MB at 3.2M controls); the dump
+does not change the iterates. `scripts/lm_debug_dump_summary.py DIR` prints the split per trial (top-column shares,
+per-variable and clipped-control parts of -g·delta) and saves the predicted and actual per-column maps as PNG.
+
 The project pins the published HSEMHS and WittBifrostEOS revisions supplying `tangent_embedded!` and native
 `WittDifferentialContext`/`hydrogen_with_derivatives`. Native AD libraries compile lazily
 on the executing node using `CXX` (the validation commands use `CXX=g++`).

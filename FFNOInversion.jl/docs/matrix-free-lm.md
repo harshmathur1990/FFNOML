@@ -102,7 +102,10 @@ the physical objective or its predicted decrease. Rejected trials increase lambd
 and doubles it below 0.25. Each trial logs the raw, step-limited and projected step norms, the number of controls the
 bounds clipped, predicted and actual decrease, the next damping with the reason, and `damping_share =
 lambda s'Ds / (2 ||Js||^2)`, the damping relative to the Gauss–Newton curvature along the trial step (no extra
-products: J s is the JVP already used for the predicted decrease). `step_limit_policy = "adaptive"` adapts the
+products: J s is the JVP already used for the predicted decrease). `debug_dump = "<dir>"` writes these numbers per iteration to
+`<dir>/iteration_NNNN.h5` on rank 0, with the data parts of -g's, |Js|^2 and the actual decrease split per column and
+per (wavelength, Stokes) (gathered and summed over the ranks), from the same JVP and the trial's forward run; it adds
+no product and leaves the iterates unchanged. `step_limit_policy = "adaptive"` adapts the
 radius of the step cap between trials, grows it only when the radius set an accepted high-ratio step, retries a
 rejected direction shorter before a new solve, and saves the radius in the checkpoint (see the README).
 `step_limit_policy = "line_search"` starts every direction at `maximum_scaled_step`, doubles an accepted step while
