@@ -13,7 +13,7 @@ try
         preconditioner=Symbol(get(ENV,"LM_PRECONDITIONER","block_diagonal")),
         cg_relative_tolerance=1e-9,cg_max_iterations=20,
         gradient_tolerance=1e-12,objective_tolerance=0.0,checkpoint_path=get(ENV,"LM_CHECKPOINT",""),
-        restart_file=get(ENV,"LM_RESTART_FILE",""))
+        restart_file=get(ENV,"LM_RESTART_FILE",""),debug_dump=get(ENV,"LM_DEBUG_DUMP",""))
     source=get(ENV,"LM_INITIAL_CONTROLS","")
     initial=isempty(source) ? initial_parameters(f.layout) : FFNOInversion._lm_initial_controls(source,f.layout,f.problem,context)
     result=lm_invert!(f.problem,f.layout,context;initial,options,restart=get(ENV,"LM_RESTART","0")=="1")

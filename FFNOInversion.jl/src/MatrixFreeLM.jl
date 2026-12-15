@@ -230,6 +230,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         _end_log_section();return LMInversionResult(state,current,radius)
     end
     state.converged || (state.termination=:running);longest=0.0
+    debug=_lm_debug_dump(options,problem,layout,context)
     block_min=isempty(blocks) ? 0 : minimum(length,blocks)
     block_max=isempty(blocks) ? 0 : maximum(length,blocks)
     _log_line(context,"LM preconditioner=$(options.preconditioner) block_shape=$(options.preconditioner_block_shape) blocks=$(length(blocks)) block_controls_min=$block_min block_controls_max=$block_max block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
@@ -267,6 +268,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         state.termination===:running || break
         floor=max(maximum(diagonal)*options.damping_floor,eps(T));diagonal.=max.(diagonal,floor)
         active=_active_bounds(x,gradient,lower,upper,0.0);rhs=-gradient;rhs[active].=0
+        debug===nothing || _lm_dump_base!(debug,problem,layout,linear,iteration,state,x,gradient,diagonal,active,lower,upper,context)
         accepted=false;previous=state.objective;dirty=false
         # the CG solve a shorter retry rescales, whether it met its tolerance, the retries made of it, and the factor,
         # bound clipping and J times the displacement of the last trial along it (taken at this iteration's base point)
@@ -299,6 +301,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
                 cg=lm_pcg(normal,rhs,preconditioner,context;
                     relative_tolerance=options.cg_relative_tolerance,max_iterations=options.cg_max_iterations,stop=stop)
                 _log_line(context,"LM cg_iterations=$(cg.iterations) relative_residual=$(cg.relative_residual) tolerance=$(options.cg_relative_tolerance) reason=$(cg.reason) damping=$(state.damping)")
+                debug===nothing || _lm_dump_solve!(debug,cg,state.damping,context)
                 if cg.reason in (:walltime,:stop_requested)
                     state.termination=cg.reason;break
                 elseif cg.reason in (:nonpositive_curvature,:nonfinite)
@@ -327,7 +330,8 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             end
             jtried=jdelta;alpha_tried=alpha;clipped_tried=clipped
             curvature=residual_dot(linear,jdelta,jdelta)
-            predicted=-_control_dot(gradient,delta,context)-curvature
+            linear_term=-_control_dot(gradient,delta,context);predicted=linear_term-curvature
+            debug===nothing || _lm_dump_model!(debug,problem,linear,jdelta,trial,context)
             share=_damping_share(state.damping,_control_dot(delta,diagonal.*delta,context),curvature)
             projection=mpi_broadcast(isroot(context) ? (limited>0 ? norm(delta.-direction)/norm(direction) : zero(T)) : nothing,context)
             parameters=_physical_from_scaled(layout,candidate)
@@ -354,6 +358,10 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             _log_line(context,"LM backend=krylov trial=$trial total=$total data=$data regularization=$reg ratio=$ratio accepted=$accepted")
             _log_line(context,"LM step raw=$rawnorm limited=$limited projected=$step clipped_controls=$clipped predicted=$predicted actual=$actual damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share")
             _log_line(context,"LM step_limit policy=$(options.step_limit_policy) radius=$radius alpha=$alpha limit=$limit projection_change=$projection next_radius=$next_radius radius_update=$radius_update contraction=$contractions jvp=$(reused ? "rescaled" : "new") restored_base=$restored")
+            debug===nothing || _lm_dump_trial!(debug,problem,evaluated,(;trial,radius,alpha,raw=rawnorm,limited,step,clipped,
+                linear=linear_term,curvature,predicted,actual,ratio,accepted,total,data,regularization=reg,damping=state.damping,
+                next_damping=next,damping_share=share,projection_change=projection,step_limit=limit,jvp=reused ? :rescaled : :new,
+                restored_base=restored),context)
             # line_search: the raw direction of a step accepted at the full radius (before it is reset below)
             expand=accepted && options.step_limit_policy===:line_search && contractions==0 ? raw : nothing
             state.damping=next;radius=next_radius
@@ -390,6 +398,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             state.objective_streak=small ? state.objective_streak+1 : 0
             small && state.objective_streak>=options.objective_patience && (state.termination=:objective_tolerance)
         end
+        debug===nothing || _lm_dump_close!(debug,state,accepted,context)
         log_memory(context,problem.model.populations)
         _log_line(context,"LM iteration=$iteration seconds=$(round(time()-started;digits=1)) $(_churn_since(churn,context))")
         iteration%options.checkpoint_every==0 && _lm_checkpoint(options,layout,state,manifest,context,problem,radius)

@@ -49,6 +49,7 @@ include("camera_gates.jl")
 include("kurucz_analytic.jl")
 include("lm_damping_policy.jl")
 include("lm_step_limit.jl")
+include("lm_debug_dump.jl")
 include("initial_controls_checkpoint.jl")
 include("run_log.jl")
 

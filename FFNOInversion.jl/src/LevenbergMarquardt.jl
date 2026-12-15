@@ -39,6 +39,7 @@ Base.@kwdef struct LMSolverOptions
     walltime_margin::Float64=1.5
     walltime_reserve_seconds::Float64=600.0
     resume::Symbol=:never
+    debug_dump::String=""   # Krylov only: directory for per-iteration diagnostics (iteration_NNNN.h5); empty: off
 end
 
 _lm_common(o::LMSolverOptions)=LBFGSSolverOptions(max_iterations=o.max_iterations,
@@ -246,6 +247,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
     backend===:krylov && return matrix_free_lm_invert!(problem,layout,context;initial,options,restart,iterate,manifest)
     options.step_limit_policy===:line_search && throw(ArgumentError(
         "LM step_limit_policy = \"line_search\" needs the matrix-free solver (linear_solver = \"krylov\")"))
+    isempty(options.debug_dump) || throw(ArgumentError("LM debug_dump needs the matrix-free solver (linear_solver = \"krylov\")"))
     iterate || restart || throw(ArgumentError("LM finish requires a checkpoint"))
     layout.parameter_count<=options.maximum_parameters || throw(ArgumentError("LM control count exceeds maximum_parameters"))
     require_analytic_jacobian(problem)

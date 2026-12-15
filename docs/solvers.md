@@ -166,6 +166,7 @@ settings. See the [operator and preconditioner details](../FFNOInversion.jl/docs
 | `checkpoint_path` | `""` | output checkpoint path; empty disables checkpoint writing |
 | `stop_file` | `""` | file requesting a soft stop |
 | `restart_file` | `""` | LM restart signal; requires a checkpoint path |
+| `debug_dump` | `""` | Krylov LM only: directory for per-iteration diagnostics `iteration_NNNN.h5` (base point, CG steps, per-trial model terms with per-column and per-wavelength data splits); see the FFNOInversion.jl README |
 | `deadline` | infinity | Unix time by which outputs must be written; Olivia supplies the job deadline if unset |
 | `walltime_margin` | 1.5 | multiple of longest iteration reserved before the deadline |
 | `walltime_reserve_seconds` | 600 | additional reserve for writing outputs |
