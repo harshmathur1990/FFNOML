@@ -52,8 +52,11 @@ struct EquilibriumConfig
     column::Any                       # HSEMHS.ColumnZOptions or HSEMHS.ColumnTauOptions (= ColumnMassOptions)
     poisson::Any                      # nothing in Phase 3 (mhs arrives in Phase 4)
     eos_model::String                 # "lte" (Wittmann) or "nlte" (HSEMHS eos.model: hydrogen ionization of Bifrost hion runs); the table must be of it
+    align_reference::Symbol           # τ and mass axes, align = "ptot": :initial (fixed at the initial atmosphere's median), :median (of each solve) or :fixed (given)
 end
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson)=EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,"lte")
+EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model)=
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,:median)
 
 const _EQ_KEYS = ("backend","model","gravity_m_s2","eos_table_file","eos_model","on_nonconvergence","column_z","column_ltau","column_logm")
 const EOS_MODELS = ("lte","nlte")
@@ -66,12 +69,31 @@ function _eos_model(raw)
 end
 const _COLUMN_Z_KEYS = Dict("anchor"=>:anchor,"P_ref_pa"=>:P_ref,"z_ref_m"=>:z_ref,"n_sub"=>:n_sub,"adapt"=>:adapt,
     "rk_tol"=>:rk_tol,"n_sub_max"=>:n_sub_max,"tau_top"=>:tau_top,"H_max_m"=>:H_max)
-const _COLUMN_LTAU_KEYS = Dict("align"=>:align)
-const _COLUMN_LOGM_KEYS = Dict("align"=>:align)
+const _COLUMN_LTAU_KEYS = Dict("align"=>:align,"align_reference"=>:align_reference)
+const _COLUMN_LOGM_KEYS = Dict("align"=>:align,"align_reference"=>:align_reference)
+
+"""
+`align_reference` of `[equilibrium.column_ltau]` / `[equilibrium.column_logm]` (with align = "ptot"): the total pressure
+the columns are aligned on. "initial" (default) fixes it at the median bottom total pressure of the initial atmosphere's
+equilibrium, "median" takes the median of each reconstruction, a number is ln of the pressure in Pa. The median of many
+columns is not differentiable at the scale of a solver step (the columns reorder around it), and its derivative is
+taken as that of the middle column, so with "median" every derivative of the heights is wrong on a large map (the
+heights of every column move with the reference). Returns (the column options' keyword arguments, the policy).
+"""
+function _align_reference(options)
+    value=get(options,:align_reference,"initial")
+    rest=Base.structdiff(options,NamedTuple{(:align_reference,)})
+    get(options,:align,"ptot")=="ptot" || return (rest,:median)            # no alignment: nothing to fix
+    value isa Real && return (merge(rest,(align_reference=Float64(value),)),:fixed)
+    policy=Symbol(lowercase(String(value)))
+    policy in (:initial,:median) || throw(ArgumentError("align_reference must be \"initial\", \"median\" or a number (ln Pa), got \"$value\""))
+    (rest,policy)
+end
 
 function _option_value(field,value)
     field in (:anchor,:tau_top) && return Symbol(lowercase(String(value)))
     field===:align && return String(value)
+    field===:align_reference && return value isa Real ? Float64(value) : String(value)
     field===:adapt && return Bool(value)
     field in (:n_sub,:n_sub_max) && return Int(value)
     Float64(value)
@@ -110,17 +132,19 @@ function _equilibrium_config(raw,vertical_coordinate::Symbol,base::AbstractStrin
         haskey(raw,"column_z") && throw(ArgumentError(
             "[equilibrium.column_z] does not apply to a native log-m run ($mode): P = g m sets the pressure"))
         haskey(raw,"column_ltau") && throw(ArgumentError("[equilibrium.column_ltau] does not apply to a native log-m run ($mode)"))
-        HSEMHS.ColumnMassOptions(; _options(get(raw,"column_logm",Dict{String,Any}()),_COLUMN_LOGM_KEYS,"equilibrium.column_logm")...)
+        options,align_reference=_align_reference(_options(get(raw,"column_logm",Dict{String,Any}()),_COLUMN_LOGM_KEYS,"equilibrium.column_logm"))
+        HSEMHS.ColumnMassOptions(; options...)
     else
         haskey(raw,"column_logm") && throw(ArgumentError("[equilibrium.column_logm] does not apply to a native log-tau run ($mode)"))
         haskey(raw,"column_z") && throw(ArgumentError(
             "[equilibrium.column_z] does not apply to a native log-tau run ($mode): the τ-hydrostatic top closure sets the pressure"))
-        HSEMHS.ColumnTauOptions(; _options(get(raw,"column_ltau",Dict{String,Any}()),_COLUMN_LTAU_KEYS,"equilibrium.column_ltau")...)
+        options,align_reference=_align_reference(_options(get(raw,"column_ltau",Dict{String,Any}()),_COLUMN_LTAU_KEYS,"equilibrium.column_ltau"))
+        HSEMHS.ColumnTauOptions(; options...)
     end
     errors=column isa HSEMHS.ColumnTauOptions ? HSEMHS.option_errors(column,[0.0,1.0]) :
         filter(e->!occursin("z_ref",e),HSEMHS.option_errors(column,[1.0,0.0]))     # z_ref is checked against the axis at prepare
     isempty(errors) || throw(ArgumentError("[equilibrium] options: "*join(errors,"; ")))
-    EquilibriumConfig(backend,model,mode,g,table,policy,column,nothing,_eos_model(raw))
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,nothing,_eos_model(raw),height ? :median : align_reference)
 end
 
 hsemhs_mode_name(mode::Symbol) = replace(String(mode),"_"=>"-")
@@ -537,7 +561,37 @@ function _prepare_hsemhs(eq,distributed,context,synthesis_eos)
     provenance["eos_table_file"]=abspath(eq.eos_table_file); provenance["hsemhs_version"]=string(pkgversion(HSEMHS))
     ne_given=distributed.local_atmosphere.ne!==nothing
     ne_given && (provenance["ne_given"]=true)
-    HSEMHSBackend(eq,ws,provenance,false,ne_given,false)
+    backend=HSEMHSBackend(eq,ws,provenance,false,ne_given,false)
+    _fix_alignment_reference!(backend,distributed,context)
+    backend
+end
+
+"""
+`align_reference = "initial"` (`_align_reference`): reconstruct the initial atmosphere's equilibrium once and fix the
+alignment at its median bottom total pressure for every later reconstruction, then restore the atmosphere's fields. The
+initial atmosphere is that of the configuration also on a restart, and the median does not depend on the ranks, so every
+segment of a run aligns on the same pressure. Records the reference in the provenance. Collective.
+"""
+function _fix_alignment_reference!(backend::HSEMHSBackend,distributed,context)
+    eq=backend.config; ws=backend.workspace
+    aligned=ws.column isa HSEMHS.ColumnTauOptions && ws.column.align=="ptot"
+    backend.provenance["align_reference"]=aligned ? String(eq.align_reference) : "none"
+    if !(aligned && eq.align_reference===:initial && !backend.ne_given)
+        aligned && eq.align_reference===:fixed && (backend.provenance["align_reference_ln_pa"]=ws.column.align_reference)
+        return backend
+    end
+    a=distributed.local_atmosphere; names=(:pgas,:rho,:ne,:z,:logtau500,:chi500)
+    saved=[getfield(a,n)===nothing ? nothing : copy(getfield(a,n)) for n in names]
+    outcome=reconstruct_equilibrium!(backend,distributed,context)
+    for (n,v) in zip(names,saved); setfield!(a,n,v); end
+    outcome.valid || throw(ArgumentError("align_reference = \"initial\": the initial atmosphere has no valid equilibrium " *
+        "($(outcome.reason); $(join(outcome.messages,"; ")))"))
+    reference=HSEMHS.alignment_reference(ws)
+    HSEMHS.set_alignment_reference!(ws,reference)
+    backend.provenance["align_reference_ln_pa"]=reference
+    _log_line(context,"EQUILIBRIUM alignment reference fixed at the initial atmosphere's median: ln P_tot $(round(reference;digits=6)) " *
+        "($(round(exp(reference);sigdigits=6)) Pa)")
+    backend
 end
 
 _zxy_to_zyx(a)=permutedims(a,(1,3,2))

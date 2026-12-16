@@ -50,6 +50,20 @@ else
         bad("unknown key",merge(raw("column_hse"),Dict("pressure_top_pa"=>0.1)),:log10tau500,"/r")
         bad("unknown key",raw("column_hse";column_ltau=Dict("cap"=>1.0)),:log10tau500,"/r")
         bad("align",raw("column_hse";column_ltau=Dict("align"=>"median")),:log10tau500,"/r")
+        # align_reference (τ and mass axes, align = "ptot"): fixed at the initial atmosphere's median unless "median" or a
+        # number (ln Pa); nothing to fix without alignment or on the height axis
+        c=FFNOInversion._equilibrium_config(raw("column_hse"),:log10tau500,"/r")
+        @test c.align_reference===:initial && isnan(c.column.align_reference)
+        @test FFNOInversion._equilibrium_config(raw("column_hse";column_ltau=Dict("align_reference"=>"Median")),
+            :log10tau500,"/r").align_reference===:median
+        c=FFNOInversion._equilibrium_config(raw("column_hse";column_logm=Dict("align_reference"=>11.5)),:log10m,"/r")
+        @test c.align_reference===:fixed && c.column.align_reference==11.5
+        @test FFNOInversion._equilibrium_config(raw("column_hse";column_ltau=Dict("align"=>"none")),
+            :log10tau500,"/r").align_reference===:median
+        @test FFNOInversion._equilibrium_config(raw("column_hse";column_z=cz),:z_m,"/r").align_reference===:median
+        @test equilibrium_config(:log10tau500).align_reference===:median
+        bad("align_reference must be",raw("column_hse";column_ltau=Dict("align_reference"=>"first")),:log10tau500,"/r")
+        bad("align_reference must be finite",raw("column_hse";column_ltau=Dict("align_reference"=>Inf)),:log10tau500,"/r")
         bad("anchor",raw("column_hse";column_z=Dict("P_ref_pa"=>1e5,"anchor"=>"middle")),:z_m,"/r")
         # the EOS model: LTE unless set, "nlte" HSEMHS's eos.model, anything else rejected; the given route keeps it for the mesh
         @test FFNOInversion._equilibrium_config(raw("column_hse"),:log10tau500,"/r").eos_model=="lte"
@@ -106,6 +120,30 @@ logtau500 = "l"\ntemperature = "t"\nvx = "x"\nvy = "y"\nvz = "z"\n[grid]\ndx_m =
         B===nothing || @test a.magnetic_field.Bx==atmosphere.magnetic_field.Bx
         H.free_embedded!(ws); close_equilibrium!(backend)
         @test backend.closed
+    end
+
+    # align_reference = "initial": prepare_equilibrium reconstructs the initial atmosphere once, fixes the alignment at
+    # its median and leaves the atmosphere as it was; a later, hotter atmosphere aligns on that same pressure, where
+    # "median" follows each reconstruction
+    @testset "alignment reference fixed at the initial atmosphere" begin
+        atmosphere=equilibrium_atmosphere(:log10tau500;magnetic=true)
+        c=equilibrium_config(:log10tau500)
+        initial=EquilibriumConfig(c.backend,c.model,c.mode,c.gravity_m_s2,c.eos_table_file,c.on_nonconvergence,c.column,
+            c.poisson,"lte",:initial)
+        d_fixed=distribute_atmosphere(Float64,atmosphere,context); d_median=distribute_atmosphere(Float64,atmosphere,context)
+        fixed=prepare_equilibrium(initial,d_fixed,context)
+        @test d_fixed.local_atmosphere.pgas===nothing && d_fixed.local_atmosphere.z===nothing
+        @test fixed.provenance["align_reference"]=="initial"
+        reference=fixed.provenance["align_reference_ln_pa"]
+        median_backend=prepare_equilibrium(c,d_median,context)
+        @test median_backend.provenance["align_reference"]=="median"
+        @test reconstruct_equilibrium!(median_backend,d_median,context).valid
+        @test H.alignment_reference(median_backend.workspace)==reference
+        for d in (d_fixed,d_median); d.local_atmosphere.temperature.*=1.02; end
+        @test reconstruct_equilibrium!(fixed,d_fixed,context).valid && reconstruct_equilibrium!(median_backend,d_median,context).valid
+        @test H.alignment_reference(fixed.workspace)==reference
+        @test H.alignment_reference(median_backend.workspace)!=reference
+        close_equilibrium!(fixed); close_equilibrium!(median_backend)
     end
 
     @testset "hydrostatic physics (zero B, height grid)" begin
