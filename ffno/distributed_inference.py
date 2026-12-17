@@ -77,10 +77,10 @@ def free_device_memory(device):
     return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
-def depth_chunk(x, copies, collective=False):
+def depth_chunk(x, copies):
     """Levels of x [B, C, D, H, W] per pass of a step that holds `copies` tensors of the size of its input: all D
-    when they fit in DEVICE_MEMORY_FRACTION of the free device memory. collective: the smallest over the ranks, for a
-    step with a collective in every pass."""
+    when they fit in DEVICE_MEMORY_FRACTION of the free device memory. A step with a collective in every pass takes
+    the smallest over the ranks (DistributedSpectralConv2dFull._layout)."""
     depth = x.shape[2]
     chunk = depth
     free = free_device_memory(x.device)
@@ -88,10 +88,6 @@ def depth_chunk(x, copies, collective=False):
         # bfloat16 slabs still pass through float32 working tensors (FFTs, normalisation statistics)
         per_level = copies * x[:, :, :1].numel() * max(x.element_size(), 4)
         chunk = int(max(1, min(depth, DEVICE_MEMORY_FRACTION * free // per_level)))
-    if collective and is_dist():
-        smallest = torch.tensor([chunk], device=x.device)
-        dist.all_reduce(smallest, op=dist.ReduceOp.MIN)
-        chunk = int(smallest.item())
     return chunk
 
 
@@ -125,7 +121,12 @@ def _to_spacing_value(spacing):
     if torch.is_tensor(spacing):
         if spacing.numel() != 1:
             raise ValueError("spacing must be scalar.")
-        return float(spacing.detach().item())
+        # .item() waits for the device; every spectral pass of a forward gets the same tensor, so it is read once
+        value = getattr(spacing, "_spacing_value", None)
+        if value is None:
+            value = float(spacing.detach().item())
+            spacing._spacing_value = value
+        return value
     raise TypeError(f"Unsupported spacing type: {type(spacing)}")
 
 
@@ -410,21 +411,28 @@ class DistributedSpectralConv2dFull(nn.Module):
     def forward(self, x, dx, dy):
         if not is_dist():
             return self.source(x, dx, dy)
+        h_chunks, chunk = self._layout(x)
         # each level is transformed and mixed on its own: the batched mode runs the transposes a few levels at a time
-        spans = depth_spans(x.shape[2], depth_chunk(x, 8, collective=True))
+        spans = depth_spans(x.shape[2], chunk)
         if len(spans) == 1:
-            return self._levels(x, dx, dy)
+            return self._levels(x, dx, dy, h_chunks)
         self._progress(f"{x.shape[2]} levels in {len(spans)} passes")
-        return torch.cat([self._levels(x[:, :, a:z], dx, dy) for a, z in spans], dim=2)
+        return torch.cat([self._levels(x[:, :, a:z], dx, dy, h_chunks) for a, z in spans], dim=2)
 
-    def _levels(self, x, dx, dy):
+    @staticmethod
+    def _layout(x):
+        """Every rank's H slab size and the levels per pass (the smallest depth_chunk over the ranks), from one
+        all_gather and one host read: each read of a device value waits for the queued work."""
+        local = torch.tensor([x.shape[3], depth_chunk(x, 8)], device=x.device, dtype=torch.int64)
+        gathered = [torch.empty_like(local) for _ in range(get_world_size())]
+        dist.all_gather(gathered, local)
+        layout = torch.stack(gathered).tolist()
+        return [h for h, _ in layout], min(levels for _, levels in layout)
+
+    def _levels(self, x, dx, dy, h_chunks):
         b, c, d, h_local, w = x.shape
         rank = get_rank()
         world_size = get_world_size()
-        h_sizes = [torch.tensor(h_local, device=x.device, dtype=torch.int64)]
-        gathered_h = [torch.empty_like(h_sizes[0]) for _ in range(world_size)]
-        dist.all_gather(gathered_h, h_sizes[0])
-        h_chunks = [int(t.item()) for t in gathered_h]
         h_global = sum(h_chunks)
 
         dx = _to_spacing_value(dx)
