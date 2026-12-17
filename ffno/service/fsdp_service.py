@@ -15,6 +15,7 @@ from pathlib import Path
 import resource
 import socket
 import sys
+import time
 import tomllib
 import traceback
 
@@ -24,6 +25,7 @@ import torch.distributed as dist
 
 from ffno.distributed_inference import partition_range
 from ffno.service.fsdp_diagnostics import RankDiagnostics
+from ffno.service.fsdp_profile import CommandProfiler
 from ffno.service.fsdp_runtime import linearisation_enabled, linearisation_log_ranks, service_device_type
 from ffno.service.service_model import ServiceModel
 
@@ -219,6 +221,7 @@ def serve(configuration, backends, command_group, diagnostics):
     command_count = 0
     peak_allocated = 0
     held_inputs = {}       # model -> (shape, local features, local heights) of its last request with inputs
+    profiler = CommandProfiler(rank)
     while True:
         if rank == 0:
             line = reader.readline()
@@ -274,6 +277,19 @@ def serve(configuration, backends, command_group, diagnostics):
         dx = float(dx_raw)
         dy = float(dy_raw)
         diagnostics.record_memory("request_begin", device, reset_peak=True)
+        if device.type == "cuda":
+            peak_allocated = max(peak_allocated, torch.cuda.max_memory_allocated(device))
+            torch.cuda.reset_peak_memory_stats(device)
+        profiler.begin(command_count + 1, operation, name)
+        # rank 0's seconds per phase of this command, in its COMMAND_OK line
+        laps = {}
+        clock = [time.perf_counter()]
+
+        def lap(phase):
+            now = time.perf_counter()
+            laps[phase] = laps.get(phase, 0.0) + now - clock[0]
+            clock[0] = now
+
         if same_inputs:
             held = held_inputs.get(name)
             if held is None or held[0] != (nz, nx, ny):
@@ -294,6 +310,7 @@ def serve(configuration, backends, command_group, diagnostics):
             z_global = None
             population_bar_global = None
             feature_tangent_global = None
+        lap("read")
         if rank == 0:
             diagnostics.record("inputs_received", operation=operation, model=name, same_inputs=same_inputs)
             if not same_inputs:
@@ -311,15 +328,18 @@ def serve(configuration, backends, command_group, diagnostics):
         diagnostics.record_array("features_local", features_local)
         diagnostics.record_array("z_local", z_local)
         if operation == "PREDICT":
+            lap("scatter")
             diagnostics.record("predict_begin", model=name)
             populations_local = backend.predict(features_local, z_local, dx, dy)
             diagnostics.record("predict_end", model=name)
+            lap("compute")
             diagnostics.record_array("populations_local", populations_local)
             diagnostics.record("gather_begin")
             populations_global = gather_h(
                 populations_local, (nz, nx, ny, levels), 1, device
             )
             diagnostics.record("gather_end")
+            lap("gather")
             if rank == 0:
                 stream.sendall(f"OK PREDICT {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, populations_global)
@@ -327,14 +347,17 @@ def serve(configuration, backends, command_group, diagnostics):
             feature_tangent_local = scatter_h(
                 feature_tangent_global, (6, nz, nx, ny), 2, device
             ).numpy()
+            lap("scatter")
             diagnostics.record("jvp_begin", model=name)
             population_tangent_local = backend.jvp(features_local, z_local, dx, dy, feature_tangent_local)
             diagnostics.record("jvp_end", model=name)
+            lap("compute")
             diagnostics.record("gather_begin")
             population_tangent_global = gather_h(
                 population_tangent_local, (nz, nx, ny, levels), 1, device
             )
             diagnostics.record("gather_end")
+            lap("gather")
             if rank == 0:
                 stream.sendall(f"OK JVP {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, population_tangent_global)
@@ -342,6 +365,7 @@ def serve(configuration, backends, command_group, diagnostics):
             population_bar_local = scatter_h(
                 population_bar_global, (nz, nx, ny, levels), 1, device
             ).numpy()
+            lap("scatter")
             diagnostics.record("vjp_begin", model=name)
             result = backend.vjp(
                 features_local,
@@ -352,6 +376,7 @@ def serve(configuration, backends, command_group, diagnostics):
                 fixed_heights=fixed_heights,
             )
             diagnostics.record("vjp_end", model=name)
+            lap("compute")
             diagnostics.record("gather_begin")
             features_bar_global = gather_h(
                 result["features"], (6, nz, nx, ny), 2, device
@@ -360,11 +385,14 @@ def serve(configuration, backends, command_group, diagnostics):
                 result["z_scale"], (nz, nx, ny), 1, device
             )
             diagnostics.record("gather_end")
+            lap("gather")
             if rank == 0:
                 stream.sendall(f"OK VJP {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, features_bar_global)
                 if not fixed_heights:
                     write_array(stream, z_bar_global)
+        lap("send")
+        profiler.end()
         command_count += 1
         if device.type == "cuda":
             peak_allocated = max(peak_allocated, torch.cuda.max_memory_allocated(device))
@@ -375,10 +403,14 @@ def serve(configuration, backends, command_group, diagnostics):
         if rank == 0:
             print(
                 f"FFNO_FSDP_SERVICE_COMMAND_OK count={command_count} "
-                f"operation={operation} model={name} shape={nz}x{nx}x{ny}",
+                f"operation={operation} model={name} shape={nz}x{nx}x{ny} seconds "
+                + " ".join(f"{phase}={seconds:.3f}" for phase, seconds in laps.items())
+                + (f" peak_allocated_GiB={torch.cuda.max_memory_allocated(device) / 2**30:.2f}"
+                   f" reserved_GiB={torch.cuda.memory_reserved(device) / 2**30:.2f}" if device.type == "cuda" else ""),
                 flush=True,
             )
 
+    profiler.close()
     if reader is not None:
         reader.close()
     if stream is not None:
