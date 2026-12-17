@@ -235,7 +235,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     block_max=isempty(blocks) ? 0 : maximum(length,blocks)
     _log_line(context,"LM preconditioner=$(options.preconditioner) block_shape=$(options.preconditioner_block_shape) blocks=$(length(blocks)) block_controls_min=$block_min block_controls_max=$block_max block_limit=$(options.preconditioner_block_size) shrinkage=$(options.preconditioner_shrinkage) curvature_probes=$(options.curvature_probes)")
     options.curvature_probes==0 && _log_line(context,"LM curvature_probes=0: using identity curvature and scalar preconditioning")
-    _log_line(context,"LM damping_policy=$(options.damping_policy) damping=$(state.damping)$(restart ? " (from the checkpoint)" : "") bounds=[$(options.minimum_damping), $(options.maximum_damping)]")
+    _log_line(context,"LM damping_policy=$(options.damping_policy) damping_floor_rule=$(options.damping_floor_rule) damping=$(state.damping)$(restart ? " (from the checkpoint)" : "") bounds=[$(options.minimum_damping), $(options.maximum_damping)]")
     _log_line(context,"LM step_limit_policy=$(options.step_limit_policy) radius=$radius"*(options.step_limit_policy===:adaptive ?
         " bounds=[$(options.minimum_step_radius), $(options.maximum_step_radius)] contractions=$(options.step_contractions)" :
         options.step_limit_policy===:line_search ? " line_search steps=[$(options.line_search_min_step), "*
@@ -266,8 +266,11 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             use_blocks && (sketch[:,probe].=sqrt(T(2)/options.curvature_probes).*value)
         end
         state.termination===:running || break
-        floor=max(maximum(diagonal)*options.damping_floor,eps(T));diagonal.=max.(diagonal,floor)
         active=_active_bounds(x,gradient,lower,upper,0.0);rhs=-gradient;rhs[active].=0
+        free=diagonal[.!active]
+        scale=options.damping_floor_rule===:median && !isempty(free) ? partialsort!(free,cld(length(free),2)) :
+            maximum(diagonal)*options.damping_floor
+        floor=max(scale,eps(T));diagonal.=max.(diagonal,floor)
         debug===nothing || _lm_dump_base!(debug,problem,layout,linear,iteration,state,x,gradient,diagonal,active,lower,upper,context)
         accepted=false;previous=state.objective;dirty=false
         # the CG solve a shorter retry rescales, whether it met its tolerance, the retries made of it, and the factor,

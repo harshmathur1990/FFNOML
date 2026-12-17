@@ -10,6 +10,8 @@ Base.@kwdef struct LMSolverOptions
     maximum_damping::Float64=1e12
     damping_policy::Symbol=:legacy
     damping_floor::Float64=1e-3
+    damping_floor_rule::Symbol=:max   # Krylov LM: max floors D at damping_floor x its largest entry; median at the median
+                                      # of D over the free controls, so one outlier control cannot flatten D everywhere
     acceptance_ratio::Float64=1e-3
     maximum_damping_trials::Int=12
     maximum_scaled_step::Float64=1.0
@@ -76,6 +78,7 @@ function _validate(o::LMSolverOptions)
         throw(ArgumentError("invalid LM Krylov iteration, tolerance or probe options"))
     0<o.minimum_damping<=o.initial_damping<=o.maximum_damping<Inf || throw(ArgumentError("LM damping bounds must be finite, positive and ordered"))
     isfinite(o.damping_floor) && 0<o.damping_floor<=1 || throw(ArgumentError("LM damping_floor must be in (0,1]"))
+    o.damping_floor_rule in (:max,:median) || throw(ArgumentError("LM damping_floor_rule must be max or median"))
     0<o.acceptance_ratio<1 || throw(ArgumentError("LM acceptance_ratio must be in (0,1)"))
     o.damping_policy in (:legacy,:cg_aware) || throw(ArgumentError("LM damping_policy must be legacy or cg_aware"))
     o.maximum_damping_trials>0 && o.maximum_parameters>0 && o.maximum_jacobian_bytes>0 ||
