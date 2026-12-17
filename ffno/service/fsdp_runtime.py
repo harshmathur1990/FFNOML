@@ -26,6 +26,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
 
+import ffno.distributed_inference as distributed_inference
 from ffno.distributed_inference import enable_distributed_inference
 from ffno.models.ffno_model import FFNOBlock3dBalanced
 from ffno.train_utils import (
@@ -207,6 +208,9 @@ class DistributedFSDPBackend:
                     if buffer is not None and buffer.is_floating_point():
                         module._buffers[key] = buffer.float()
         raw_model.eval()
+        # the allocator keeps its cache between layers (distributed_inference.RELEASE_CACHE); FFNO_FSDP_RELEASE_CACHE=1
+        # gives it back after every large step, for a GPU too small to hold it
+        distributed_inference.RELEASE_CACHE = os.environ.get("FFNO_FSDP_RELEASE_CACHE", "0") == "1"
         raw_model = enable_distributed_inference(raw_model)
 
         checkpointed_blocks = bool(raw_model.checkpoint_blocks)

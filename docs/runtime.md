@@ -200,6 +200,7 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_FSDP_CPU_HOSTS`, `FFNO_FSDP_NPROC_PER_NODE`, `FFNO_FSDP_IFACE` | | the CPU-hosts launcher: hosts, ranks per host (8), network interface |
 | `FFNO_FSDP_CPU_THREADS`, `FFNO_FSDP_CPU_MEMORY_GB` | the domain's cores, none | threads and working memory of each CPU rank |
 | `FFNO_FSDP_PRECISION`, `FFNO_BATCHED_PRECISION` | `float32` | `bf16`: about a third less GPU memory, populations within about 0.01 dex; forward runs only (derivatives not validated), GPUs with native bfloat16 |
+| `FFNO_FSDP_RELEASE_CACHE` | 0 | 1: give the GPU allocator's cache back after every large step of a layer, as the prediction route does on a 16 GB GPU. Only for a GPU too small to keep it: on a GH200 it took about half of each service call (`cudaMalloc`/`cudaFree`) |
 | `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cuda:0,cuda:1` or `cpu` |
 | `FFNO_BATCHED_MODE` | `auto` | `full`: the whole network on one device or fail; `stream`: always stream |
 | `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | none | caps on the streamed batch sizes; batches that run out of memory are split anyway |

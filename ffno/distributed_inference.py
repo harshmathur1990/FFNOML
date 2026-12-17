@@ -47,6 +47,17 @@ def debug_progress(progress_label, message):
 DEVICE_MEMORY_FRACTION = 0.7
 FREE_MEMORY_BYTES = None
 
+# Give the caching allocator's unused blocks back to the device after the large steps, so a small GPU (a 16 GB T4)
+# fits the next one. On a large GPU this only costs a cudaMalloc and cudaFree per block on every layer (~half of an
+# FFNO service call's wall time on a GH200), so the FFNO service turns it off: free_device_memory counts the cache as
+# free, and the passes are sized the same either way.
+RELEASE_CACHE = True
+
+
+def release_cache(x):
+    if RELEASE_CACHE and x.is_cuda:
+        torch.cuda.empty_cache()
+
 
 def free_device_memory(device):
     """Bytes the caching allocator can still hand out on device (free memory plus its own unused cache); None, no
@@ -380,8 +391,7 @@ def chunked_fuse_branches(block, x, spec, vert, chunk_depth=32, normalize=True):
         fused[:, :, d0:d1] = fused_h
         del spec_mix, vert_mix, fused_h
 
-        if torch.cuda.is_available() and x.is_cuda:
-            torch.cuda.empty_cache()
+        release_cache(x)
 
     if normalize:
         fused = block.act(block.norm_fuse(fused))
@@ -453,8 +463,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         self._progress("fft over H")
         x_ft = torch.fft.fft(x_w, dim=-2)
         del x_w
-        if torch.cuda.is_available() and x.is_cuda:
-            torch.cuda.empty_cache()
+        release_cache(x)
 
         k_h, k_w = spectral_wavenumbers(h_global, w, dx, dy, x.device)
         k_h, k_w = k_h[:, wf_start:wf_stop], k_w[:, wf_start:wf_stop]
@@ -469,8 +478,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         out_channels = out.shape[1]
         to_h_owner = [chunk.contiguous() for chunk in torch.split(out, h_chunks, dim=3)]
         del out
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_cache(x)
         from_wf_owner_shapes = [
             (b, out_channels, d, h_local, wf_chunks[src])
             for src in range(world_size)
