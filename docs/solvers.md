@@ -96,7 +96,8 @@ derivatives require states inside its EOS table. See the [full LM reference](inv
 |---|---|---|
 | `initial_damping` | 0.01 | λ at a fresh start |
 | `minimum_damping`, `maximum_damping` | 1e-12, 1e12 | positive bounds on λ |
-| `damping_floor` | 0.001 | curvature floor as a fraction of the largest estimated diagonal entry |
+| `damping_floor` | 0.001 | dense LM, and Krylov LM with `damping_floor_rule = "max"`: curvature floor as a fraction of the largest estimated diagonal entry |
+| `damping_floor_rule` | `"median"` | Krylov LM: `"median"` floors the estimated diagonal at its median over the free controls; `"max"` at `damping_floor` times its largest entry |
 | `damping_policy` | `"legacy"` | accepted-step damping update; `"cg_aware"` also uses CG convergence |
 | `acceptance_ratio` | 0.001 | minimum actual/predicted decrease ratio for the initial trial test |
 | `maximum_damping_trials` | 12 | trial-loop budget per outer iteration; shorter retries also use this budget |
