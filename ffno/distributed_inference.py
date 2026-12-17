@@ -299,10 +299,10 @@ class DistributedGroupNorm(nn.Module):
             local_count = torch.tensor(local_count, device=x.device, dtype=torch.promote_types(x.dtype, torch.float32))
 
         if is_dist():
+            # one all-reduce for the three statistics (a JVP: primal and tangent; a VJP's backward: one more)
             reduce_sum = lambda t: dist_nn.all_reduce(t, op=dist.ReduceOp.SUM)
-            local_sum = _linear_collective(reduce_sum, local_sum)
-            local_sq = _linear_collective(reduce_sum, local_sq)
-            local_count = _linear_collective(reduce_sum, local_count)
+            statistics = torch.stack([local_sum, local_sq, local_count.expand_as(local_sum)])
+            local_sum, local_sq, local_count = _linear_collective(reduce_sum, statistics).unbind(0)
 
         mean = local_sum / local_count
         var = local_sq / local_count - mean * mean
