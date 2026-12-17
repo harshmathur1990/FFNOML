@@ -2,7 +2,7 @@
 # model with an exact JVP and VJP, and a log τ500 atmosphere with heights that vary by column.
 using FFNOInversion
 import WittBifrostEOS
-const MESH_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_fullz.h5")
+const MESH_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","")
 
 """CPU population model with an exact VJP: ln p_l = sum_c A[l,c] phi_c + B[l] z/1e6, phi from the FFNO features."""
 struct SmoothMeshTestPopulations <: AbstractPopulationModel

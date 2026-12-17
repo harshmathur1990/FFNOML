@@ -46,7 +46,7 @@ Needed only for synthesis and inversion.
 ```bash
 cd FFNOInversion.jl
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
-julia --project=. -e 'using Pkg; Pkg.test()'        # unit, integration and contract tests, no GPU needed
+HSEMHS_EOS_TABLE=/path/to/eos_table_fullz.h5 julia --project=. -e 'using Pkg; Pkg.test()'   # no GPU needed
 ```
 
 For MPI runs, point MPI.jl at the machine's MPI once:
@@ -66,5 +66,7 @@ on the node that runs the job, since login and compute nodes may differ. If the 
 ```
 
 runs every part where it can run: the Julia suite and the multi-rank MPI checks on a CPU host, the Python suite and the
-runtime tests on an NVIDIA GPU host, and the bf16 tests on a GPU with native bfloat16. Its header lists the parts and
-the variables that choose the hosts.
+runtime tests on an NVIDIA GPU host, and the bf16 tests on a GPU with native bfloat16. Each part runs on this machine
+unless a host is given. The settings (hosts, interpreters, `HSEMHS_EOS_TABLE`, and for the tests that need a trained
+model `FFNOML_TEST_H_CHECKPOINT` and `FFNOML_TEST_MODEL_DIR`) can be kept in a file named by `REGRESSION_ENV`; the
+script's header lists them all.

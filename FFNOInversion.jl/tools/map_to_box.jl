@@ -1,5 +1,5 @@
 """
-The initial atmosphere of a spherical run, in its box (docs/spherical-geometry/implementation.md §10).
+The initial atmosphere of a spherical run, in its box (docs/views.md).
 
 Writes the atmosphere file the run reads ([inputs] initial_atmosphere_file), with the box recorded (group
 spherical_box), from the run configuration's [spherical.box] (centre, rotation, nx, ny) and [grid] (dx_m, dy_m), as

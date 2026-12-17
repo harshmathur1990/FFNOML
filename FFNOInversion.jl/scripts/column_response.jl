@@ -18,7 +18,7 @@
 #   R/<variable>         (nλ, nz, ny', nx')  per unit log10 tau500: δI(λ) = Σ_k R[λ, k] δv(k) Δlog τ(k)
 #                        temperature [I/K], vz [I/(m/s)], vturb [I/(m/s)], ne and pgas [I per unit ln v],
 #                        vlos [I/(m/s)]: v moved along the line of sight n (equals vz for a vertical view; off the
-#                        vertical vz is the vertical component only, docs/viewing-angle/README.md)
+#                        vertical vz is the vertical component only, docs/views.md)
 #   intensity            (nλ, ny', nx')      intrinsic Stokes I of the same columns
 #   wavelength_air_m, wavelength_vacuum_m (nλ); logtau500, dlogtau500 (nz); x_index, y_index (0-based), x_m, y_m
 #

@@ -3,7 +3,7 @@ using LinearAlgebra
 using Random
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 7 (docs/spherical-geometry/implementation.md §12): inversions with spherical datasets. The
+# Spherical geometry, Phase 7 (docs/views.md): inversions with spherical datasets. The
 # full residual's JVP and VJP through the spherical views (the column tangent onto the mesh atmosphere, the rays, the
 # detector images) against each other and against finite differences, alone and mixed with Cartesian views.
 # Ranks: test/mpi_spherical_inversion_worker.jl.

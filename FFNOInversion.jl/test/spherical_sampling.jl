@@ -2,7 +2,7 @@ using Test
 using Random
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 2 (docs/spherical-geometry/implementation.md §12): sampling mesh fields along spherical
+# Spherical geometry, Phase 2 (docs/views.md): sampling mesh fields along spherical
 # rays. Linear fields (and exponentials, in their log) are reproduced to round-off; smooth fields converge at second
 # order under refinement of the box and the mesh; the ray step converges; JVP/VJP are transposes for every row of the
 # chain-rule table (§6.1); nothing allocates once the workspace has seen the longest ray.

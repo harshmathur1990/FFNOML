@@ -14,13 +14,13 @@ manifest=${1:?usage: ffno_fsdp_service.sh MANIFEST.toml}
 
 # GPUs per node: explicit setting, else the allocation's --gpus-per-node (Slurm may write it as type:count)
 allocated_gpus=${SLURM_GPUS_PER_NODE:-}
-gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${OLIVIA_GPUS_PER_NODE:-${allocated_gpus##*:}}}
+gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}}
 [[ "${gpus_per_node}" =~ ^[1-9][0-9]*$ ]] || {
     echo "GPUs per node unknown: set FFNO_FSDP_GPUS_PER_NODE or submit with --gpus-per-node (got '${gpus_per_node}')" >&2
     exit 2
 }
-cpus_per_node=${FFNO_FSDP_CPUS_PER_NODE:-${OLIVIA_GPU_CPUS_PER_NODE:-8}}
-python_executable=${FFNO_FSDP_PYTHON:-${OLIVIA_PYTHON:-python3}}
+cpus_per_node=${FFNO_FSDP_CPUS_PER_NODE:-${FFNO_FSDP_CPUS_PER_NODE:-8}}
+python_executable=${FFNO_FSDP_PYTHON:-${FFNO_FSDP_PYTHON:-python3}}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((26000 + SLURM_JOB_ID % 20000))
 rendezvous_id="${SLURM_JOB_ID}-ffno-fsdp-service"

@@ -14,7 +14,7 @@
 # populations are predicted there and the subsampled atmosphere with these populations, the linearization point, is
 # written to ATMOSPHERE_OUT (default OUTPUT with _atmosphere.h5) for column_response.jl --stride 1.
 #
-# usage (inside an Olivia GPU allocation; the FSDP service is launched by this process):
+# usage (inside a Slurm GPU allocation; the FSDP service is launched by this process):
 #   julia --project=<FFNOInversion env> ffno_population_tangents.jl FORWARD.toml MODEL_FACTORY.jl ATMOSPHERE.h5
 #       OUTPUT.h5 [--species H,CA] [--depths 1:95] [--stride 4] [--atmosphere-out PATH] [--fd-check STEP_K]
 # --fd-check also compares the first depth's JVP with central differences of two predictions, T ± STEP_K.

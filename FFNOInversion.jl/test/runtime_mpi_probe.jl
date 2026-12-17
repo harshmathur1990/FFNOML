@@ -1,11 +1,11 @@
 using FFNOInversion
 using Sockets
 
-mode=length(ARGS)==1 ? Symbol(ARGS[1]) : error("usage: olivia_mpi_probe.jl success|stall")
+mode=length(ARGS)==1 ? Symbol(ARGS[1]) : error("usage: runtime_mpi_probe.jl success|stall")
 mode in (:success,:stall) || error("unknown MPI probe mode: $mode")
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
-diagnostics_root=get(ENV,"OLIVIA_CASE_DIAGNOSTICS",pwd())
+diagnostics_root=get(ENV,"FFNO_RUNTIME_CASE_DIR",pwd())
 mkpath(diagnostics_root)
 log_path=joinpath(diagnostics_root,"mpi-rank-$(context.rank).log")
 
@@ -44,7 +44,7 @@ try
     reduced==expected || error("MPI allreduce returned $reduced, expected $expected")
     record("allreduce_complete";details="value=$reduced")
     barrier(context)
-    isroot(context) && println("OLIVIA_MPI_PROBE_OK ranks=$(context.size) threads=$(Threads.nthreads()) sum=$reduced")
+    isroot(context) && println("RUNTIME_MPI_PROBE_OK ranks=$(context.size) threads=$(Threads.nthreads()) sum=$reduced")
 finally
     stop_watchdog[]=true
     wait(watchdog)

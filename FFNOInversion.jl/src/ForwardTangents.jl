@@ -182,7 +182,7 @@ end
 function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd)
     model.solver isa ScalarFormalSolver || throw(ArgumentError("matrix-free LM requires the scalar formal-solver tangent"))
     nz,nx,ny=size(a.temperature);nl=length(wavelength);ncolumns=nx*ny
-    # columns, not x rows, on the threads: an x slab (16 x columns on an Olivia rank) still fills every thread. One task
+    # columns, not x rows, on the threads: an x slab (16 x columns on a rank) still fills every thread. One task
     # per thread with its own pooled workspace takes the next column from a shared counter.
     next=Threads.Atomic{Int}(1)
     lookup(source)=_population_lookup(p,pd,source)

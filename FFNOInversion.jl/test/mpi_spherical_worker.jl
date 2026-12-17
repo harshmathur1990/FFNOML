@@ -1,4 +1,4 @@
-# Spherical views across ranks and threads (docs/spherical-geometry/implementation.md §7): the spectra, tangent and
+# Spherical views across ranks and threads (docs/views.md): the spectra, tangent and
 # pullback of a view in tiles (disc centre) and in strips (μ = 0.3) are bit-identical for any number of ranks and threads,
 # and so are the spectra of a native height grid whose columns go straight from the ranks' tiles to the units' ranks.
 # `mpiexec -n R julia --project --threads=T test/mpi_spherical_worker.jl OUTDIR`, then test/mpi_spherical_compare.jl OUTDIR.

@@ -48,7 +48,7 @@ PRECISIONS = {"float32": None, "bf16": torch.bfloat16}
 
 
 def service_device_type():
-    """FFNO_FSDP_DEVICE: "cuda" (the default, one GPU per rank, NCCL) or "cpu" (ranks on CPU hosts over gloo, e.g. hyades,
+    """FFNO_FSDP_DEVICE: "cuda" (the default, one GPU per rank, NCCL) or "cpu" (ranks on CPU hosts over gloo,
     whose RAM holds the slabs of a cube too large for the GPU hosts)."""
     kind = os.environ.get("FFNO_FSDP_DEVICE", "cuda")
     if kind not in ("cuda", "cpu"):

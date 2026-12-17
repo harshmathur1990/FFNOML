@@ -3,7 +3,7 @@ using Sockets
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,
     threads_per_rank=Threads.nthreads()))
-diagnostics_root=get(ENV,"OLIVIA_CASE_DIAGNOSTICS",pwd()); mkpath(diagnostics_root)
+diagnostics_root=get(ENV,"FFNO_RUNTIME_CASE_DIR",pwd()); mkpath(diagnostics_root)
 log_path=joinpath(diagnostics_root,"fsdp-service-rank-$(context.rank).log")
 
 function record(event;details="")
@@ -70,7 +70,7 @@ try
     calls=mpi_broadcast(isroot(context) ? calls : nothing,context)
     calls==2 || error("persistent FSDP service was not reused across predict and VJP")
     record("fsdp_service_science_complete";details="calls=$calls gradient_norm=$gradient_norm")
-    isroot(context) && println("OLIVIA_FSDP_SERVICE_INTEGRATION_OK ranks=$(context.size) calls=$calls gradient_norm=$gradient_norm")
+    isroot(context) && println("RUNTIME_FSDP_SERVICE_INTEGRATION_OK ranks=$(context.size) calls=$calls gradient_norm=$gradient_norm")
 catch exception
     probe_failed[]=true
     record("fsdp_service_probe_exception";

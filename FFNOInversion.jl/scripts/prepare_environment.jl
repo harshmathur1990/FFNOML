@@ -1,11 +1,12 @@
-# Recreate a disposable Olivia project from the permanent package checkout.
+# Recreate a run's disposable Julia project from the permanent package checkout (FFNO_MUSPEL_DIR: a local Muspel checkout
+# at the pinned revision, for compute nodes without access to GitHub).
 using TOML
 
-function prepare_olivia_environment(package_dir, project_dir; muspel_dir="")
+function prepare_environment(package_dir, project_dir; muspel_dir="")
     package_dir = realpath(package_dir)
     mkpath(project_dir)
     project_dir = realpath(project_dir)
-    package_dir == project_dir && error("Use a separate OLIVIA_JULIA_PROJECT; the repository is the permanent source")
+    package_dir == project_dir && error("Use a separate FFNO_JULIA_PROJECT; the repository is the permanent source")
     project = TOML.parsefile(joinpath(package_dir, "Project.toml"))
     manifest_path = joinpath(package_dir, "Manifest.toml")
     manifest = isfile(manifest_path) ? TOML.parsefile(manifest_path) : nothing
@@ -54,6 +55,6 @@ function prepare_olivia_environment(package_dir, project_dir; muspel_dir="")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    length(ARGS) == 2 || error("usage: prepare_olivia_environment.jl PACKAGE_DIR PROJECT_DIR")
-    prepare_olivia_environment(ARGS...; muspel_dir=get(ENV, "OLIVIA_LOCAL_MUSPEL_DIR", ""))
+    length(ARGS) == 2 || error("usage: prepare_environment.jl PACKAGE_DIR PROJECT_DIR")
+    prepare_environment(ARGS...; muspel_dir=get(ENV, "FFNO_MUSPEL_DIR", ""))
 end

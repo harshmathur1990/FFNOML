@@ -3,7 +3,7 @@
 if Base.find_package("WittBifrostEOS")!==nothing
     import WittBifrostEOS
 else
-    import FFNOInversion; const WittBifrostEOS=FFNOInversion.WittBifrostEOS    # an environment with FFNOInversion only (an Olivia run's)
+    import FFNOInversion; const WittBifrostEOS=FFNOInversion.WittBifrostEOS    # an environment with FFNOInversion only (a Slurm run's disposable project)
 end
 function main(args)
     length(args)<=1 || error("usage: julia scripts/build_wittmann_backend.jl [output-library]")

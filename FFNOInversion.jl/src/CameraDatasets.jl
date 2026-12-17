@@ -251,7 +251,7 @@ end
 
 """The views of a run: `views[1]` is the normal view (μ = 1, the vertical columns themselves, always computed), then the
 Cartesian `[[views]]` (μ < 1, sampled along rays through the columns), then the spherical ones (`spherical_views`, rays
-from an observer, docs/spherical-geometry; `spherical` is `[spherical]`); the `[[datasets]]` fitted to them;
+from an observer, docs/views.md; `spherical` is `[spherical]`); the `[[datasets]]` fitted to them;
 `normal_output`: the normal view's spectra and atmosphere are written (always when the calculation uses it, else when
 `[outputs] normal_view = true`)."""
 struct MultiCameraConfig
@@ -271,7 +271,7 @@ _with_spherical(mc::MultiCameraConfig,spherical)=MultiCameraConfig(mc.line_names
 const NORMAL_VIEW="normal"
 """True when the run computes views along rays (μ < 1) besides the normal view."""
 has_inclined_views(mc)=mc!==nothing && length(mc.views)>1
-"""True when the run has spherical views (docs/spherical-geometry)."""
+"""True when the run has spherical views (docs/views.md)."""
 has_spherical_views(mc)=mc!==nothing && !isempty(mc.spherical_views)
 """True when the run fits camera datasets."""
 has_datasets(mc)=mc!==nothing && !isempty(mc.datasets)

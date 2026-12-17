@@ -1,4 +1,4 @@
-"""The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, the hyades route): two ranks, each holding an x slab,
+"""The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, ffno_fsdp_service_cpu_hosts.sh): two ranks, each holding an x slab,
 give the populations, VJP and JVP of one rank holding the whole cube. Needs the zaug H checkpoint
 (FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
 
@@ -17,10 +17,7 @@ sys.path.insert(0, str(ROOT))
 import torch  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
-CHECKPOINT = os.environ.get(
-    "FFNOML_TEST_H_CHECKPOINT",
-    "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/H/3D_sim_train_H.pt",
-)
+CHECKPOINT = os.environ.get("FFNOML_TEST_H_CHECKPOINT", "")   # a trained H checkpoint; the test is skipped without it
 LEVELS = tuple(f"H level {i}" for i in range(1, 7))
 DX = 4.8e4
 DY = 1.5 * DX   # an anisotropic grid: the split along x must keep each axis's spacing

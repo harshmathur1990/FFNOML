@@ -53,7 +53,7 @@ _lm_common(o::LMSolverOptions)=LBFGSSolverOptions(max_iterations=o.max_iteration
 _with_options(o::LMSolverOptions;changes...)=LMSolverOptions(;(n=>getfield(o,n) for n in fieldnames(LMSolverOptions))...,changes...)
 _resume_requested(o::LMSolverOptions,context)=_resume_requested(_lm_common(o),context)
 """Whether `restart_file` exists after an iteration (rank 0's verdict; collective). The run then ends with termination
-`:restart_requested` after its checkpoint, and run_olivia_inversion.sbatch, finding the file, starts a fresh run from that
+`:restart_requested` after its checkpoint, and run_slurm_inversion.sbatch, finding the file, starts a fresh run from that
 checkpoint in the same allocation, with the code now checked out."""
 _restart_requested(o::LMSolverOptions,context)=!isempty(o.restart_file) &&
     mpi_broadcast(isroot(context) ? isfile(o.restart_file) : nothing,context)

@@ -1,4 +1,4 @@
-# The growth of the spherical-planar difference (docs/spherical-geometry/implementation.md §12, Phase 6): the largest
+# The growth of the spherical-planar difference (docs/views.md, Phase 6): the largest
 # relative difference of the spectra over 9 rays of a box (a continuum and one line, test/spherical_comparison_fixtures.jl)
 # against box size L, mesh top H and the μ of the box centre, on the horizontally uniform exponential atmosphere, so that
 # only the curvature counts. Prints a Markdown table.

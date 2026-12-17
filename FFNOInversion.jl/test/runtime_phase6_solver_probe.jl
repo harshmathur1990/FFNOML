@@ -3,11 +3,11 @@ using Sockets
 
 include(joinpath(@__DIR__,"test_equilibrium.jl"))
 mode=length(ARGS)==1 ? Symbol(ARGS[1]) : error(
-    "usage: olivia_phase6_solver_probe.jl success|rejection")
+    "usage: runtime_phase6_solver_probe.jl success|rejection")
 mode in (:success,:rejection) || error("unknown Phase 6 solver probe mode: $mode")
 
-struct OliviaPhase6Synthesizer <: AbstractSynthesizer end
-function FFNOInversion.synthesize!(cube::SpectralCube{T},::OliviaPhase6Synthesizer,::NonPRD,
+struct Phase6Synthesizer <: AbstractSynthesizer end
+function FFNOInversion.synthesize!(cube::SpectralCube{T},::Phase6Synthesizer,::NonPRD,
         atmosphere::Atmosphere3D,populations,cache=nothing) where T
     nz,nx,ny=size(atmosphere.temperature)
     for i in 1:nx,j in 1:ny
@@ -19,8 +19,8 @@ function FFNOInversion.synthesize!(cube::SpectralCube{T},::OliviaPhase6Synthesiz
     cube
 end
 
-struct OliviaPhase6VJP <: AbstractObjectiveGradient end
-function FFNOInversion.objective_gradient!(::OliviaPhase6VJP,
+struct Phase6VJP <: AbstractObjectiveGradient end
+function FFNOInversion.objective_gradient!(::Phase6VJP,
         problem::DistributedInversionProblem,layout::ControlMapLayout{T},
         parameters::AbstractVector,context::ParallelContext) where T
     evaluation=evaluate_objective!(problem,layout,parameters,context)
@@ -42,10 +42,10 @@ function FFNOInversion.objective_gradient!(::OliviaPhase6VJP,
     ObjectiveGradientEvaluation(evaluation,gradient,1)
 end
 
-struct OliviaNegatedPhase6VJP <: AbstractObjectiveGradient end
-function FFNOInversion.objective_gradient!(::OliviaNegatedPhase6VJP,
+struct NegatedPhase6VJP <: AbstractObjectiveGradient end
+function FFNOInversion.objective_gradient!(::NegatedPhase6VJP,
         problem,layout,parameters,context)
-    result=objective_gradient!(OliviaPhase6VJP(),problem,layout,parameters,context)
+    result=objective_gradient!(Phase6VJP(),problem,layout,parameters,context)
     ObjectiveGradientEvaluation(result.evaluation,-result.gradient,result.forward_evaluations)
 end
 
@@ -57,7 +57,7 @@ function control_layout(temperature,vz)
 end
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
-diagnostics_root=get(ENV,"OLIVIA_CASE_DIAGNOSTICS",pwd()); mkpath(diagnostics_root)
+diagnostics_root=get(ENV,"FFNO_RUNTIME_CASE_DIR",pwd()); mkpath(diagnostics_root)
 log_path=joinpath(diagnostics_root,"phase6-solver-rank-$(context.rank).log")
 
 function record(event;details="")
@@ -88,7 +88,7 @@ try
     distributed=distribute_atmosphere(Float64,root_atmosphere,context); root_atmosphere=nothing
     wavelength=[500.0e-9,500.1e-9,500.2e-9,500.3e-9]
     model=HybridForwardModel(LocalDistributedPopulationModel(MockPopulationModel(1e10),1),NonPRD(),
-        OliviaPhase6Synthesizer(),IdentityObservation(),TestHydrostaticEquilibrium(),CapabilityManifest())
+        Phase6Synthesizer(),IdentityObservation(),TestHydrostaticEquilibrium(),CapabilityManifest())
     workspace=HybridForwardWorkspace(Float64,distributed,wavelength,StokesSet(:I),1)
     truth_layout=control_layout([5000,6000,5500,6500],[-1000,1000]); truth=initial_parameters(truth_layout)
     apply_control_maps!(distributed,truth_layout,truth)
@@ -101,11 +101,11 @@ try
     apply_control_maps!(distributed,layout,initial)
     distributed.local_atmosphere.temperature[2,:,:].+=200.0
     problem=DistributedInversionProblem(model,workspace,distributed,observation,regularization,50e3,50e3,context;
-        control_layout=layout,reference_id="olivia-phase6-structured-reference-v1")
+        control_layout=layout,reference_id="runtime-phase6-structured-reference-v1")
     record("solver_enter";details="mode=$mode ranks=$(context.size) controls=$(length(initial))")
 
     if mode==:success
-        result=lbfgs_invert!(problem,layout,OliviaPhase6VJP(),context;
+        result=lbfgs_invert!(problem,layout,Phase6VJP(),context;
             options=LBFGSSolverOptions(max_iterations=20,history_length=5,
                 gradient_tolerance=1e-8,objective_tolerance=1e-14))
         error_max=maximum(abs.(result.state.parameters.-truth))
@@ -116,11 +116,11 @@ try
             "L-BFGS used too many forward evaluations: $(result.state.forward_evaluations)")
 
         checkpoint_path=joinpath(diagnostics_root,"phase6-solver.checkpoint")
-        lbfgs_invert!(problem,layout,OliviaPhase6VJP(),context;initial=initial,
+        lbfgs_invert!(problem,layout,Phase6VJP(),context;initial=initial,
             options=LBFGSSolverOptions(max_iterations=1,history_length=5,
                 gradient_tolerance=1e-8,objective_tolerance=1e-14,
                 checkpoint_path=checkpoint_path))
-        restarted=lbfgs_invert!(problem,layout,OliviaPhase6VJP(),context;restart=true,
+        restarted=lbfgs_invert!(problem,layout,Phase6VJP(),context;restart=true,
             options=LBFGSSolverOptions(max_iterations=20,history_length=5,
                 gradient_tolerance=1e-8,objective_tolerance=1e-14,
                 checkpoint_path=checkpoint_path))
@@ -136,9 +136,9 @@ try
             "checkpoint restart forward-evaluation count differs")
         barrier(context)
         record("solver_success";details="objective=$(result.state.objective) error=$error_max forwards=$(result.state.forward_evaluations) restart=matched")
-        isroot(context) && println("OLIVIA_PHASE6_SOLVER_OK ranks=$(context.size) objective=$(result.state.objective) max_error=$error_max forward_evaluations=$(result.state.forward_evaluations) restart=matched")
+        isroot(context) && println("RUNTIME_PHASE6_SOLVER_OK ranks=$(context.size) objective=$(result.state.objective) max_error=$error_max forward_evaluations=$(result.state.forward_evaluations) restart=matched")
     else
-        result=lbfgs_invert!(problem,layout,OliviaNegatedPhase6VJP(),context;
+        result=lbfgs_invert!(problem,layout,NegatedPhase6VJP(),context;
             options=LBFGSSolverOptions(max_iterations=1,maximum_line_search_trials=4,
                 backtracking_factor=0.25))
         result.state.termination==:line_search_failed || error(
@@ -152,7 +152,7 @@ try
             "atmosphere was not restored after rejected trials")
         barrier(context)
         record("rejection_recovery_success";details="rejected_trials=4")
-        isroot(context) && println("OLIVIA_PHASE6_REJECTION_RECOVERY_OK ranks=$(context.size) rejected_trials=4")
+        isroot(context) && println("RUNTIME_PHASE6_REJECTION_RECOVERY_OK ranks=$(context.size) rejected_trials=4")
     end
 catch exception
     probe_failed[]=true
@@ -163,7 +163,7 @@ finally
     stop_watchdog[]=true
     wait(watchdog)
     if probe_failed[]
-        # Do not enter MPI_Finalize after rank-local failure: on Olivia the
+        # Do not enter MPI_Finalize after rank-local failure: on a cluster the
         # OFI teardown abort otherwise hides the exception that caused ranks
         # to diverge.  The scheduler kills remaining ranks on the nonzero exit.
         record("finalize_skipped_after_exception")

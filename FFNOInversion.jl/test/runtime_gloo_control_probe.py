@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Short mixed NCCL/Gloo control-plane smoke test for Olivia."""
+"""Short mixed NCCL/Gloo control-plane smoke test for a Slurm GPU allocation."""
 
 import datetime
 import os
@@ -52,7 +52,7 @@ def main():
         if rank == 0:
             formatted_waits = ",".join(f"{value:.3f}" for value in waits)
             print(
-                f"OLIVIA_GLOO_CONTROL_OK world={world} "
+                f"RUNTIME_GLOO_CONTROL_OK world={world} "
                 f"worker_wait_seconds={formatted_waits} nccl_sum={value.item()}",
                 flush=True,
             )

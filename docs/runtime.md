@@ -138,6 +138,41 @@ Each rank is bound to a NUMA domain with `FFNO_FSDP_CPU_THREADS` threads (defaul
 step with one `torchrun` per node on `--gpus-per-node` GPUs. Set `FFNO_FSDP_PYTHON`, and `FFNO_FSDP_SRUN_ARGS` for any
 extra option that step needs on your network.
 
+### Submitting with a preflight: `submit_slurm.sh`
+
+For production runs, `FFNOInversion.jl/scripts/submit_slurm.sh` checks the run on the login node before it asks for an
+allocation, then submits `run_slurm_inversion.sbatch`:
+
+```bash
+FFNO_SITE_ENV=/path/to/site.sh FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run/inversion.toml" \
+  bash $pkg/scripts/submit_slurm.sh --nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4 --cpus-per-task=64
+```
+
+- **The preflight** prints the run (mode, files, regions and their lines, outputs, layout) and checks the datasets and
+  their shapes, line lists, factory assets and the layout: x slabs for the ranks, an FSDP world no wider than nx and
+  ny/2 + 1, CPUs per node (`FFNO_CPUS_PER_NODE`). `sbatch` is called only after `Sanity check OK`; the report is kept in
+  `preflight/` of the run directory.
+- **The job** prepares a disposable Julia project from the checkout (MPI preferences, `FFNO_MUSPEL_DIR`), builds the EOS
+  library on the compute node, and starts the ranks. It passes the job's end time to the solver, so the run stops in time
+  with its outputs written; `FFNO_INVERSION_FINISH=1` writes the outputs of the checkpoint without iterating; touching
+  `outputs/RESTART` restarts the run from its checkpoint with the code now checked out, in the same allocation.
+- **The site file** (`FFNO_SITE_ENV`; template `FFNOInversion.jl/scripts/site_environment.example.sh`) holds everything
+  specific to a cluster. It is sourced on the login node with `FFNO_SITE_CONTEXT=login` and in the job with
+  `FFNO_SITE_CONTEXT=job`:
+
+| Setting | Context | Effect |
+|---|---|---|
+| `FFNO_SBATCH_ARGS` | both | sbatch options put before the command line's (account, partition, a default layout) |
+| `FFNO_CPUS_PER_NODE` | both | CPUs of a node, for the preflight's layout check |
+| `FFNO_PREFLIGHT_JULIA`, `FFNO_PREFLIGHT_JULIA_DEPOT` | login | the login node's Julia and depot (when login and compute nodes differ) |
+| `FFNO_JULIA`, `FFNO_JULIA_DEPOT` | job | the compute nodes' Julia and depot |
+| `FFNO_FSDP_PYTHON` | job | the Python with CUDA torch for the service |
+| `FFNO_CXX` | job | the C++ compiler of the EOS library (not an MPI wrapper) |
+| `FFNO_MUSPEL_DIR` | job | a local Muspel checkout at the pinned revision, for nodes without access to GitHub |
+| `FFNO_SRUN_ARGS`, `FFNO_MPI_ABI` | job | srun options of the Julia ranks (e.g. `--mpi=pmix`) and the MPI ABI for MPI.jl |
+| `FFNO_FSDP_SRUN_ARGS` | job | srun options of the service step |
+| module loads, `NCCL_*`, `FI_*` | either | whatever the cluster needs |
+
 ## Environment variables
 
 Set them where the run starts; the launchers pass on what the service needs.

@@ -1,7 +1,7 @@
 using Test
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 6 (docs/spherical-geometry/implementation.md §12): the spherical geometry against the planar
+# Spherical geometry, Phase 6 (docs/views.md): the spherical geometry against the planar
 # reference geometry on the same mesh, with the same sampler and solver, so that only the curvature differs. The
 # planar rays themselves; small boxes at disc centre; inclined views, where the difference levels off at a floor set by
 # the rays' horizontal travel ℓ = H tan θ; the full planar limit R → ∞; and the normal view, whose difference is one of

@@ -3,7 +3,7 @@ using Random
 using FFNOInversion
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 4 (docs/spherical-geometry/implementation.md §6–§9, §12): the runtime of spherical views.
+# Spherical geometry, Phase 4 (docs/views.md): the runtime of spherical views.
 # Rays through the per-task workspace (tangents and pullbacks), the engine over work units and tasks, detectors and their
 # masks under the PSF, and the decomposition with its memory model. Ranks: test/mpi_spherical_worker.jl.
 include("spherical_view_fixtures.jl")

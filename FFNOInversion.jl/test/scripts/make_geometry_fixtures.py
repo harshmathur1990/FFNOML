@@ -1,4 +1,4 @@
-"""Reference values for test/solar_geometry.jl from SunPy frames and astropy.wcs (docs/spherical-geometry §12, Phase 1).
+"""Reference values for test/solar_geometry.jl from SunPy frames and astropy.wcs (docs/views.md).
 
 usage: python make_geometry_fixtures.py OUT.h5   (SunPy 7.0.2 and astropy 7.1.0 were used for test/data)
 

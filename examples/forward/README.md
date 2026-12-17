@@ -40,6 +40,10 @@ Edit the top of `run_slurm.sbatch` (account, partition, modules, `REPO`, the Pyt
 sbatch run_slurm.sbatch
 ```
 
+For production runs, `FFNOInversion.jl/scripts/submit_slurm.sh` does the same with a login-node check of the whole run
+before it submits, a stop before the time limit and restarts in the allocation; it takes the cluster's settings from a
+site file ([How a run works](https://ffnoml.readthedocs.io/en/latest/runtime/#submitting-with-a-preflight-submit_slurmsh)).
+
 ## 4. Outputs
 
 - `outputs/synthesis.h5`: `intensity` (time, Stokes, wavelength, y, x), in `intensity_units` divided by each region's

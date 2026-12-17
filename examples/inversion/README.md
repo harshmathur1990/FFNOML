@@ -54,6 +54,10 @@ The layout in its header is one node, two Julia ranks of 16 threads and two GPUs
 columns, so 21 columns allow at most 10 ranks; the service needs at least two GPUs. The EOS library
 (`inputs/wittmann/libwitt_ffno.so`) is built in the job, on the compute node, the first time.
 
+For production runs, `FFNOInversion.jl/scripts/submit_slurm.sh` does the same with a login-node check of the whole run
+before it submits, a stop before the time limit and restarts in the allocation; it takes the cluster's settings from a
+site file ([How a run works](https://ffnoml.readthedocs.io/en/latest/runtime/#submitting-with-a-preflight-submit_slurmsh)).
+
 ## 4. Follow and finish
 
 - `slurm-JOBID.out` has one section per iteration (`LM iteration=... total=... data=... regularization=...`); the

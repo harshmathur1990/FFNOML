@@ -5,12 +5,12 @@ Wittmann EOS library and needs the HSEMHS EOS table.
 
 ```bash
 cd FFNOInversion.jl
-julia --project=. --threads=8 -e 'using Pkg; Pkg.test()'
+HSEMHS_EOS_TABLE=/path/to/eos_table_fullz.h5 julia --project=. --threads=8 -e 'using Pkg; Pkg.test()'
 ```
 
 | Variable | |
 |---|---|
-| `HSEMHS_EOS_TABLE` | the LTE EOS table (`eos_table_fullz.h5`); without it the HSEMHS tests are skipped |
+| `HSEMHS_EOS_TABLE` | the LTE EOS table (`eos_table_fullz.h5`); required, the suite stops without it |
 | `HSEMHS_NLTE_EOS_TABLE` | the NLTE table, optional; without it the NLTE equilibrium tests are skipped |
 | `CXX`, `CC` | a plain C++/C compiler for the Wittmann library (not an MPI wrapper) |
 

@@ -1,5 +1,5 @@
 """
-The mesh atmosphere of spherical views (docs/spherical-geometry/implementation.md §5): every field the synthesis reads,
+The mesh atmosphere of spherical views (docs/views.md): every field the synthesis reads,
 on one height grid shared by all columns, so that spherical rays can sample it (`SphericalRays.jl`). Heights ascend;
 fields are (nz, nx, ny), populations (nz, nx, ny, levels).
 

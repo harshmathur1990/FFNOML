@@ -1,5 +1,5 @@
 """
-Solar geometry of the spherical formal solution (docs/spherical-geometry/implementation.md §2–§4).
+Solar geometry of the spherical formal solution (docs/views.md).
 
 Frames follow SunPy: heliographic Stonyhurst (HGS: Sun centre, +Z north, +X the Sun–Earth line projected on the
 equator), heliocentric Cartesian (HCC: +Z toward the observer, +Y projected north, +X west) and helioprojective (HPC:

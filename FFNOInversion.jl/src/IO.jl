@@ -665,7 +665,7 @@ within the columns' own heights); `"fixed"` is the generated mesh, or `heights_m
 An inversion runs FFNO only on a mesh that stays fixed (`refinement = "fixed"`, its default there): the FFNO VJP then
 needs no height cotangent, whose per-column quadrature triples the GPU memory, and an adaptive mesh rebuilt for every
 trial makes the objective jump. `enabled = false` and `"adaptive"` are for forward syntheses only. Spherical views sample
-the mesh along their rays, so with them the mesh is fixed too (docs/spherical-geometry)."""
+the mesh along their rays, so with them the mesh is fixed too (docs/views.md)."""
 function _population_mesh(raw,vertical_coordinate,has_table=true;inversion::Bool=false,spherical::Bool=false)
     unknown=setdiff(collect(keys(raw)),["mesh","given"])
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [population]: $(join(sort(unknown),", "))"))

@@ -16,10 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 import torch  # noqa: E402
 
-CHECKPOINT = os.environ.get(
-    "FFNOML_TEST_H_CHECKPOINT",
-    "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug/H/3D_sim_train_H.pt",
-)
+CHECKPOINT = os.environ.get("FFNOML_TEST_H_CHECKPOINT", "")   # a trained H checkpoint; the test is skipped without it
 LEVELS = tuple(f"H level {i}" for i in range(1, 7))
 
 
@@ -51,7 +48,7 @@ class FixedHeightsVJPTest(unittest.TestCase):
 
         os.environ.setdefault("LOCAL_RANK", "0")
         torch.cuda.set_device(0)
-        # NCCL (RCCL on ROCm), as the service: gloo's collectives on GPU tensors hang on eagle9's MI100s (ROCm 6.4)
+        # NCCL (RCCL on ROCm), as the service: gloo's collectives on GPU tensors hang on MI100s (ROCm 6.4)
         dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1)
         try:
             backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,

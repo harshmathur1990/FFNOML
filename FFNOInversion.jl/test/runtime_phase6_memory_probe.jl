@@ -16,7 +16,7 @@ limit_gib=parse(Float64,get(ENV,"PHASE6_MEMORY_LIMIT_GIB","24"))
 limit_gib>0 || error("PHASE6_MEMORY_LIMIT_GIB must be positive")
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
-diagnostics_root=get(ENV,"OLIVIA_CASE_DIAGNOSTICS",pwd()); mkpath(diagnostics_root)
+diagnostics_root=get(ENV,"FFNO_RUNTIME_CASE_DIR",pwd()); mkpath(diagnostics_root)
 log_path=joinpath(diagnostics_root,"phase6-memory-rank-$(context.rank).log")
 
 function record(event;details="")
@@ -70,7 +70,7 @@ try
             println(io,"rank_count = $(context.size)\nmaximum_owned_bytes = $maximum_owned")
             println(io,"maximum_rss_bytes = $maximum_rss\nlimit_bytes = $limit_bytes")
         end
-        println("OLIVIA_PHASE6_MEMORY_LAYOUT_OK ranks=$(context.size) global_shape=($nz,$nx,$ny) maximum_owned_bytes=$maximum_owned maximum_rss_bytes=$maximum_rss limit_gib=$limit_gib")
+        println("RUNTIME_PHASE6_MEMORY_LAYOUT_OK ranks=$(context.size) global_shape=($nz,$nx,$ny) maximum_owned_bytes=$maximum_owned maximum_rss_bytes=$maximum_rss limit_gib=$limit_gib")
     end
     record("allocation_complete";details="rss_bytes=$rss_bytes")
     barrier(context)

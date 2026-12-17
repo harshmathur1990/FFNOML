@@ -2,7 +2,7 @@ using Test
 using FFNOInversion
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 5 (docs/spherical-geometry/implementation.md §10, §12): the box planner, the coverage of the
+# Spherical geometry, Phase 5 (docs/views.md): the box planner, the coverage of the
 # columns, initial atmospheres carried into the box, the box in the atmosphere file, and the per-sample outputs.
 isdefined(Main, :_spherical_document) || include("spherical_views.jl")
 

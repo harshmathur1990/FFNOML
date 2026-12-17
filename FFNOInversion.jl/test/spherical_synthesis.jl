@@ -2,7 +2,7 @@ using Test
 using Random
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 3 (docs/spherical-geometry/implementation.md §4.2, §12): the formal solution along rays.
+# Spherical geometry, Phase 3 (docs/views.md): the formal solution along rays.
 # The solver's incident-intensity option (default unchanged; its JVP/VJP), zero-length steps, the linear source
 # function on real chords (deep: I = S at the bottom shell; grazing: I = 0 incident), the whole ray pipeline on a
 # uniform atmosphere, and convergence for an exponential atmosphere under mesh refinement and the ray step.

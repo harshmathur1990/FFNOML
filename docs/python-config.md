@@ -7,8 +7,7 @@ variables listed below for scripted runs. The defaults are those of the released
 
 | Name | Default | Description |
 |---|---|---|
-| `DATA_DIR` | `EAGLE7_DIR` (env `FFNOML_DATA_DIR`) | root of the source data: `DATA_DIR/bifrost_data/<simulation>/<snapshot>/{atm3d, mesh, H/, CA/}` |
-| `OLIVIA_DIR`, `EAGLE7_DIR` | site paths | the two data roots in use; `DATA_DIR` picks one |
+| `DATA_DIR` | env `FFNOML_DATA_DIR`, else `data/` in the working directory | root of the source data: `DATA_DIR/bifrost_data/<simulation>/<snapshot>/{atm3d, mesh, H/, CA/}` |
 | `PRED_DIR` | `DATA_DIR` | old name of `DATA_DIR`, used by `--predname` and `Forward.jl` |
 | `PACKED_DATA` | `None` (env `FFNOML_PACKED_DATA`) | a packed-data file (`ffno/packed_data.py`) read instead of `DATA_DIR/bifrost_data` |
 | `PROJECT_DIR` | the repository | |

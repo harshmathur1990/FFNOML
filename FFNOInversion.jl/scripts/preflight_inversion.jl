@@ -116,7 +116,7 @@ function _validate_hdf5_inputs(config,run_dir)
 end
 
 """The job's layout: the batch script's #SBATCH defaults, replaced by the `--key=value` sbatch options given to
-submit_olivia_inversion.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does."""
+submit_slurm.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does."""
 function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGUMENTS","")))
     values=Dict{String,String}()
     for line in eachline(batch_script)
@@ -141,10 +141,9 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
     values
 end
 
-const _OLIVIA_ACCEL_CPUS_PER_NODE=288
-
 """Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, an FSDP world (nodes × GPUs per node) wider
-than the H slabs or the rfft bins, or more CPUs per node than an accel node has."""
+than the H slabs or the rfft bins, or more CPUs per node than a node has (FFNO_CPUS_PER_NODE, from the site file; not
+checked when unset)."""
 function _check_layout(resources,config,atmosphere_shape)
     _,ny,nx=atmosphere_shape
     tasks=parse(Int,resources["ntasks"]); tasks_per_node=parse(Int,resources["ntasks-per-node"])
@@ -154,8 +153,9 @@ function _check_layout(resources,config,atmosphere_shape)
     end
     nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
     ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
-    cpus*tasks_per_node<=_OLIVIA_ACCEL_CPUS_PER_NODE || throw(ArgumentError(
-        "$tasks_per_node ranks × $cpus CPUs exceed the $_OLIVIA_ACCEL_CPUS_PER_NODE CPUs of an accel node"))
+    node_cpus=tryparse(Int,get(ENV,"FFNO_CPUS_PER_NODE",""))
+    node_cpus===nothing || cpus*tasks_per_node<=node_cpus || throw(ArgumentError(
+        "$tasks_per_node ranks × $cpus CPUs exceed the $node_cpus CPUs of a node (FFNO_CPUS_PER_NODE)"))
     nothing
 end
 
@@ -435,7 +435,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
 end
 
 function main(args=ARGS)
-    length(args)==4 || error("usage: preflight_olivia_inversion.jl CONFIG.toml MODEL_FACTORY.jl RUN_DIR BATCH_SCRIPT")
+    length(args)==4 || error("usage: preflight_inversion.jl CONFIG.toml MODEL_FACTORY.jl RUN_DIR BATCH_SCRIPT")
     try
         run_submission_preflight(args...)
     catch exception

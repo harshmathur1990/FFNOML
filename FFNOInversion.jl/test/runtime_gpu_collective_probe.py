@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal CUDA/NCCL probe used by the Olivia runtime test harness."""
+"""Minimal CUDA/NCCL probe used by the runtime tests."""
 
 import datetime
 import argparse
@@ -20,7 +20,7 @@ parser.add_argument("--local-rank", "--local_rank", type=int)
 arguments, unknown_arguments = parser.parse_known_args()
 MODE = arguments.mode
 
-diagnostics = Path(os.environ.get("OLIVIA_CASE_DIAGNOSTICS", "."))
+diagnostics = Path(os.environ.get("FFNO_RUNTIME_CASE_DIR", "."))
 diagnostics.mkdir(parents=True, exist_ok=True)
 global_rank = int(os.environ.get("RANK", "-1"))
 local_rank = arguments.local_rank
@@ -49,7 +49,7 @@ def watchdog():
         record("watchdog_alive")
 
 
-threading.Thread(target=watchdog, name="olivia-gpu-watchdog", daemon=True).start()
+threading.Thread(target=watchdog, name="runtime-gpu-watchdog", daemon=True).start()
 
 try:
     current_stage = "python_started"
@@ -130,7 +130,7 @@ try:
         )
         if global_rank == 0:
             print(
-                f"OLIVIA_GPU_VJP_PROBE_OK world={world} "
+                f"RUNTIME_GPU_VJP_PROBE_OK world={world} "
                 f"maximum_error={maximum_error.item()} checksum={checksum.item()}",
                 flush=True,
             )
@@ -140,7 +140,7 @@ try:
         import sys
         import numpy as np
 
-        repository = Path(os.environ["OLIVIA_REPO_DIR"])
+        repository = Path(os.environ["FFNO_PACKAGE_DIR"])
         sys.path.insert(0, str(repository.parent))
         from ffno.distributed_inference import partition_range
         from ffno.service.fsdp_runtime import DistributedFSDPBackend
@@ -195,7 +195,7 @@ try:
 
         # A uniform physical direction nearly cancels for this checkpoint: its
         # true temperature contribution is about 3e-8, below the roughly 1e-5
-        # float32 differencing noise observed on Olivia.  Use bounded signs of
+        # float32 differencing noise observed on H200 GPUs.  Use bounded signs of
         # the computed gradients to form a well-conditioned direction while
         # retaining the original temperature and z-scale perturbation units.
         # The finite difference still independently checks the VJP magnitudes.
@@ -356,7 +356,7 @@ try:
         )
         if global_rank == 0:
             print(
-                "OLIVIA_PRODUCTION_FSDP_FFNO_VJP_OK "
+                "RUNTIME_PRODUCTION_FSDP_FFNO_VJP_OK "
                 f"world={world} relative_error={relative_error} "
                 f"analytic={analytic} finite_difference={finite_difference} "
                 f"finite_difference_step={step} "
@@ -379,7 +379,7 @@ try:
     current_stage = "final_barrier"
     dist.barrier()
     if global_rank == 0:
-        print(f"OLIVIA_GPU_PROBE_OK world={world} sum={actual}", flush=True)
+        print(f"RUNTIME_GPU_PROBE_OK world={world} sum={actual}", flush=True)
 except BaseException as exception:
     record(
         "python_failure",

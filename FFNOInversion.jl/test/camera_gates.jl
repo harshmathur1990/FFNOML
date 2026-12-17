@@ -1,5 +1,5 @@
 using Test, LinearAlgebra, Random, FFNOInversion
-# The validation gates of docs/multi-view-observations/implementation-plan.md that camera_observations.jl does not cover:
+# The validation gates of docs/views.md that camera_observations.jl does not cover:
 # independent quadrature of the instrument responses, the Airy kernel, analytic ray sampling, the line-of-sight velocity
 # on rays, a steep view, masks and padding, duplicate datasets and the HDF5 products of a TOML-driven run.
 const CG=FFNOInversion

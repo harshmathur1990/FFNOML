@@ -1,5 +1,5 @@
 """
-Spherical views at run time (docs/spherical-geometry/implementation.md §7, §8): detectors and their subpixel rays, the
+Spherical views at run time (docs/views.md): detectors and their subpixel rays, the
 masks under the PSF, the decomposition of the rays into work units with its memory model, and the streamed synthesis,
 tangent and pullback of every ray over ranks and threads.
 

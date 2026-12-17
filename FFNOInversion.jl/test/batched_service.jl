@@ -3,7 +3,7 @@ using Test, Sockets, FFNOInversion
     socket=TCPSocket()
     metadata=PopulationMetadata(FFNO_INPUT_CHANNELS,("H level 1",),"test-hash")
     try
-        client(backend)=FSDPServiceClient(socket,nothing,nothing,"eagle7",29971,"test-token",1,
+        client(backend)=FSDPServiceClient(socket,nothing,nothing,"gpuhost",29971,"test-token",1,
             Dict(:H=>metadata),ReentrantLock(),false,backend)
         batched=FSDPFFNOModel(client(:BATCHED_AD),:H,metadata)
         @test batched.service.world_size==1

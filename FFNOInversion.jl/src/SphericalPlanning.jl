@@ -1,5 +1,5 @@
 """
-Planning a spherical run (docs/spherical-geometry/implementation.md §10): the box that holds every ray of its
+Planning a spherical run (docs/views.md): the box that holds every ray of its
 detectors (dx and dy each from the pixel footprints along that axis), what a run on it holds (rays, samples, memory,
 inversion size), the coverage of its columns by the rays of valid pixels, and initial atmospheres carried into it.
 Everything traces the rays with the run's own geometry (`SphericalView`, `trace_rays`, `ray_geometry!`).

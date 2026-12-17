@@ -1,5 +1,5 @@
 """
-The box of a spherical run (docs/spherical-geometry/implementation.md §10).
+The box of a spherical run (docs/views.md).
 
 Traces every detector ray of a spherical view with the run's own geometry and proposes the smallest box, in its
 orientation, that holds every sample, the PSF support and a margin: dx and dy each from the finest pixel footprint along

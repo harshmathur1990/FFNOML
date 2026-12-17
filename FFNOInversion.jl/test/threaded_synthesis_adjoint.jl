@@ -2,7 +2,7 @@ using Test
 using FFNOInversion
 using Libdl
 
-# The synthesis pullback runs its columns on all threads (it ran on one: about 7 of the 7.3 minutes of an Olivia iteration,
+# The synthesis pullback runs its columns on all threads (it ran on one: about 7 of the 7.3 minutes of a large-map iteration,
 # job 3192771). Columns are independent, so the threaded result must equal the serial one to the bit, leave the
 # atmosphere as it found it (the Wittmann pullback perturbs cells in place), and match finite differences.
 @testset "Synthesis pullback runs columns in parallel, bit-identical to serial" begin

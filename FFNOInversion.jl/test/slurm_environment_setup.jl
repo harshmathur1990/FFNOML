@@ -1,9 +1,9 @@
 using Test
 using TOML
-include(joinpath(@__DIR__, "..", "scripts", "prepare_olivia_environment.jl"))
+include(joinpath(@__DIR__, "..", "scripts", "prepare_environment.jl"))
 
-@testset "Olivia thread topology has one source of truth" begin
-    batch = read(joinpath(@__DIR__, "..", "scripts", "run_olivia_inversion.sbatch"),String)
+@testset "Slurm thread topology has one source of truth" begin
+    batch = read(joinpath(@__DIR__, "..", "scripts", "run_slurm_inversion.sbatch"),String)
     topology = Dict{String,Int}()
     for line in eachline(IOBuffer(batch))
         matched = match(r"^#SBATCH --(nodes|ntasks|ntasks-per-node)=(\d+)$",line)
@@ -14,29 +14,29 @@ include(joinpath(@__DIR__, "..", "scripts", "prepare_olivia_environment.jl"))
     @test occursin("--threads=\"\${SLURM_CPUS_PER_TASK}\"",batch)
 end
 
-@testset "Login preflight and accelerator runtime are isolated" begin
+@testset "Login preflight and job environment are isolated" begin
     scripts=joinpath(@__DIR__,"..","scripts")
-    submission=read(joinpath(scripts,"submit_olivia_inversion.sh"),String)
-    preflight=read(joinpath(scripts,"run_olivia_login_preflight.sh"),String)
-    runtime=read(joinpath(scripts,"run_olivia_inversion.sbatch"),String)
-    initializer=read(joinpath(scripts,"initialize_olivia_environment.sh"),String)
+    submission=read(joinpath(scripts,"submit_slurm.sh"),String)
+    preflight=read(joinpath(scripts,"run_login_preflight.sh"),String)
+    runtime=read(joinpath(scripts,"run_slurm_inversion.sbatch"),String)
+    initializer=read(joinpath(scripts,"initialize_environment.sh"),String)
     model_factory=read(joinpath(scripts,"..","..","examples","inversion","model_factory.jl"),String)
-    @test occursin("module load \"\${FFNO_PREFLIGHT_STACK_MODULE:-NRIS/Login}\"",preflight)
-    @test occursin("/cluster/projects/nn2834k/harshm/julia-depot-login",preflight)
+    @test occursin("export FFNO_SITE_CONTEXT=login",preflight)
+    @test occursin("export JULIA_DEPOT_PATH=\"\${preflight_depot}\"",preflight)
     @test occursin("must be one absolute directory",preflight)
     @test occursin("Pkg.instantiate(; allow_build=false, allow_autoprecomp=false)",preflight)
     @test first(findfirst("Pkg.instantiate",preflight)) <
         first(findfirst("exec \"\${julia_executable}\"",preflight))
-    @test occursin("unset OLIVIA_ENV_SCRIPT OLIVIA_JULIA OLIVIA_PYTHON",preflight)
-    @test !occursin("OLIVIA_JULIA",submission)
-    @test !occursin("OLIVIA_PYTHON",submission)
+    @test occursin("unset FFNO_JULIA FFNO_FSDP_PYTHON FFNO_JULIA_DEPOT FFNO_JULIA_PROJECT",preflight)
+    @test !occursin("FFNO_JULIA",submission)
+    @test !occursin("FFNO_FSDP_PYTHON",submission)
     @test occursin("\"\${preflight_runner}\"",submission)
     @test !occursin("witt_eos_cpp.cpp",submission)          # the C++ source is WittBifrostEOS's, built through build_wittmann_backend.jl
     @test occursin("FFNO_SUBMITTED_REPO_DIR=\${package_dir}",submission)
-    @test occursin("source \"\${runtime_environment}\"",runtime)
+    @test occursin("export FFNO_SITE_CONTEXT=job",runtime) && occursin("source \"\${site_environment}\"",runtime)
     @test occursin("\"\${initializer}\"",runtime)
-    @test occursin("initializer=\${OLIVIA_REPO_DIR}/scripts/initialize_olivia_environment.sh",runtime)
-    @test occursin("export OLIVIA_REPO_DIR=\${submitted_repository}",runtime)
+    @test occursin("initializer=\${FFNO_PACKAGE_DIR}/scripts/initialize_environment.sh",runtime)
+    @test occursin("export FFNO_PACKAGE_DIR=\${submitted_repository}",runtime)
     @test !occursin("BASH_SOURCE",runtime)
     @test occursin("build_wittmann_backend.jl",initializer)
     @test occursin("Wittmann EOS load check OK",initializer)
@@ -45,7 +45,7 @@ end
         first(findfirst("srun --kill-on-bad-exit",runtime))
     @test first(findfirst("\"\${initializer}\"",runtime)) <
         first(findfirst("mkdir -p \"\${FFNOML_RUN_DIR}/outputs\"",runtime))
-    @test !occursin("Run setup_olivia_environment.sbatch",submission)
+    @test !occursin("setup_",submission)
     @test !occursin("runtime_project",submission)
     # the example factory prepares the HSEMHS equilibrium (checked against the synthesis EOS) before the GPU service
     @test occursin("equilibrium = prepare_equilibrium(config, distributed, context; synthesis_eos=eos)",model_factory)
@@ -54,7 +54,7 @@ end
         first(findfirst("launch_fsdp_population_models(",model_factory))
 end
 
-@testset "Disposable Olivia environment" begin
+@testset "Disposable Julia environment" begin
     mktempdir() do root
         package = joinpath(root, "permanent-package")
         muspel = joinpath(root, "permanent-muspel")
@@ -81,26 +81,26 @@ end
         git-tree-sha1 = "fixture"
         """)
         original = read(joinpath(package, "Manifest.toml"), String)
-        prepare_olivia_environment(package, project; muspel_dir=muspel)
+        prepare_environment(package, project; muspel_dir=muspel)
         @test TOML.parsefile(joinpath(project, "Project.toml"))["sources"]["Muspel"] == Dict("path"=>realpath(muspel))
         entry = only(TOML.parsefile(joinpath(project, "Manifest.toml"))["deps"]["Muspel"])
         @test entry == Dict("path"=>realpath(muspel))
         @test realpath(joinpath(project, "src")) == realpath(joinpath(package, "src"))
         @test read(joinpath(package, "Manifest.toml"), String) == original
         # Repeated setup and full work-directory expiration both recover.
-        prepare_olivia_environment(package, project; muspel_dir=muspel)
+        prepare_environment(package, project; muspel_dir=muspel)
         rm(dirname(project); recursive=true)
-        prepare_olivia_environment(package, project; muspel_dir=muspel)
+        prepare_environment(package, project; muspel_dir=muspel)
         @test isfile(joinpath(project, "Manifest.toml"))
         # Missing permanent manifest requests fresh resolution, not stale reuse.
         rm(joinpath(package, "Manifest.toml"))
-        prepare_olivia_environment(package, project; muspel_dir=muspel)
+        prepare_environment(package, project; muspel_dir=muspel)
         @test !isfile(joinpath(project, "Manifest.toml"))
         @test isfile(joinpath(project, "Project.toml"))
-        @test_throws ErrorException prepare_olivia_environment(package, package)
+        @test_throws ErrorException prepare_environment(package, package)
         write(joinpath(muspel, "extra"), "changed revision")
         run(`git -C $muspel add extra`)
         run(`git -C $muspel -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qm changed`)
-        @test_throws ErrorException prepare_olivia_environment(package, project; muspel_dir=muspel)
+        @test_throws ErrorException prepare_environment(package, project; muspel_dir=muspel)
     end
 end
