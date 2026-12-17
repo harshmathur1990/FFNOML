@@ -133,9 +133,9 @@ summary=${diagnostics_root}/summary.tsv
 printf 'test\texpectation\tresult\texit_code\ttimeout_seconds\trequired_marker\n' > "${summary}"
 test_group=${OLIVIA_TEST_GROUP:-regression}
 case "${test_group}" in
-    regression|internal_timeout|external_timeout|recovery) ;;
+    regression|internal_timeout|external_timeout|recovery|profile) ;;
     *)
-        echo "Unknown OLIVIA_TEST_GROUP=${test_group}; expected regression, internal_timeout, external_timeout, or recovery" >&2
+        echo "Unknown OLIVIA_TEST_GROUP=${test_group}; expected regression, internal_timeout, external_timeout, recovery, or profile" >&2
         exit 2
         ;;
 esac
@@ -528,6 +528,22 @@ case "${test_group}" in
     recovery)
         run_case hybrid_gpu_post_timeout_success success 240 OLIVIA_GPU_PROBE_OK reusable \
             "${mpi_command[@]}" "${OLIVIA_REPO_DIR}/test/olivia_hybrid_gpu_probe.jl" success
+        ;;
+    profile)
+        # The profiling tools on one node, in a Julia environment built from this checkout (submit with
+        # OLIVIA_JULIA_PROJECT=<run dir>/julia-environment and FFNO_TEST_CHECKPOINT): the persistent FSDP service under
+        # Nsight Systems (FFNO_NSYS=1, nsys on PATH) with the torch.profiler window over its two commands (PREDICT,
+        # VJP), then a check that both wrote their reports.
+        run_case julia_environment success 2400 FFNO_OLIVIA_JULIA_ENVIRONMENT_READY reusable \
+            "${OLIVIA_REPO_DIR}/scripts/initialize_olivia_environment.sh"
+        profiled=${diagnostics_root}/fsdp_service_profiled
+        run_case fsdp_service_profiled success 900 OLIVIA_FSDP_SERVICE_INTEGRATION_OK reusable \
+            env FFNO_NSYS=1 FFNO_FSDP_SHUTDOWN_TIMEOUT=600 FFNO_TORCH_PROFILE_SKIP=0 FFNO_TORCH_PROFILE_COMMANDS=2 \
+                FFNO_TORCH_PROFILE_DIR="${profiled}/torch_profile" \
+            "${mpi_command[@]}" "${OLIVIA_REPO_DIR}/test/olivia_fsdp_service_probe.jl"
+        run_case profile_reports success 60 OLIVIA_PROFILE_REPORTS_OK reusable \
+            bash -c 'ls -l "$1"/nsys-*/node0.nsys-rep "$1"/torch_profile/rank0_commands1-2.json.gz \
+                "$1"/torch_profile/rank1_commands1-2_device.txt && echo OLIVIA_PROFILE_REPORTS_OK' bash "${profiled}"
         ;;
 esac
 
