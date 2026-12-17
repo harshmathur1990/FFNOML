@@ -44,14 +44,17 @@ nav:
       - "Quick start: synthesis and inversion": quickstart-julia.md
   - Learning populations (Python):
       - The model: model.md
+      - "The pipeline: every command": pipeline.md
       - Configuration: python-config.md
       - Data formats: python-data.md
       - Forward.jl: forward-jl.md
   - Synthesis and inversion (Julia):
-      - Olivia starter guide: olivia.md
-      - The GPU service: service.md
+      - How a run works: runtime.md
+      - Configuration reference: configuration.md
+      - Inputs and outputs: io.md
+      - What a run computes: physics.md
       - Solvers, checkpoints and run logs: solvers.md
-      - FFNOInversion reference: inversion-reference.md
+      - Views, cameras and spherical geometry: views.md
   - Known limitations: limitations.md
   - Physics and technical documents: documents.md
 

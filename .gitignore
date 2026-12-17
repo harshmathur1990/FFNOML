@@ -238,6 +238,7 @@ examples/**/.DS_Store
 core
 *.h5
 !FFNOInversion.jl/test/data/solar_geometry_fixtures.h5
+!examples/*/inputs/*.h5
 *.hdf5
 /outputs/
 /figures_without_hion/

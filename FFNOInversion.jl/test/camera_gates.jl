@@ -188,7 +188,7 @@ begin
         HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),AnalyticFixtureEquilibrium(),CapabilityManifest())
     end)
     mktempdir() do directory
-        document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
+        document=F.TOML.parsefile(joinpath(@__DIR__,"configs","example_intensity_nonprd.toml"))
         foreach(k->delete!(document,k),("regions","view"))
         document["observation"]=Dict("stokes"=>["I"])
         document["grid"]=Dict("dx_m"=>40e3,"dy_m"=>40e3)
@@ -291,7 +291,7 @@ end
     grid=Grid3D([-5.0,-3.0,-1.0],[0.0,40e3,80e3,120e3],[0.0,40e3,80e3]);shape=(3,4,3)
     a()=Atmosphere3D(grid,repeat(reshape(4800.0 .+37.0 .*(1:12),1,4,3),3,1,1),zeros(shape),zeros(shape),zeros(shape),zeros(shape))
     mktempdir() do directory
-        document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
+        document=F.TOML.parsefile(joinpath(@__DIR__,"configs","example_intensity_nonprd.toml"))
         document["mode"]="forward";document["grid"]=Dict("dx_m"=>40e3,"dy_m"=>40e3)
         document["regions"]=[Dict("start_angstrom"=>6562.6,"step_angstrom"=>0.05,"count"=>5,"normalization"=>2.0,
             "psf_type"=>"none","sources"=>[Dict("mode"=>"ffno")])]

@@ -120,7 +120,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
 @testset "TOML LM selection reaches execution and HDF5 outputs" begin
     F=FFNOInversion; f=analytic_lm_fixture()
     mktempdir() do directory
-        document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
+        document=F.TOML.parsefile(joinpath(@__DIR__,"configs","example_intensity_nonprd.toml"))
         document["solver"]=Dict("method"=>"lm","max_iterations"=>1,
             "checkpoint_path"=>joinpath(directory,"lm.checkpoint"))
         document["regions"]=[Dict("start_angstrom"=>6562.7,"step_angstrom"=>0.1,"count"=>3,

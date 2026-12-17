@@ -26,7 +26,7 @@ end
                 f[name]=fill(name=="temperature" ? 6000. : name in ("vx","vy","vz") ? 0. : 1.,3,2,2)
             end
         end
-        cfg=TOML.parsefile(joinpath(@__DIR__,"..","..","examples","inversion_run","forward_z.toml"))
+        cfg=TOML.parsefile(joinpath(@__DIR__,"configs","forward_z.toml"))
         cfg["inputs"]["initial_atmosphere_file"]=path
         cfg["atmosphere"]["storage_order"]="julia"
         cfg["atmosphere"]["datasets"]=Dict(n=>n for n in ("z_m","x_m","y_m","z_columns_m","temperature","vx","vy","vz","rho","ne","pgas"))

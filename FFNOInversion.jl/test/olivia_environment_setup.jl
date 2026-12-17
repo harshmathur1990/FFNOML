@@ -20,10 +20,7 @@ end
     preflight=read(joinpath(scripts,"run_olivia_login_preflight.sh"),String)
     runtime=read(joinpath(scripts,"run_olivia_inversion.sbatch"),String)
     initializer=read(joinpath(scripts,"initialize_olivia_environment.sh"),String)
-    guide=read(joinpath(scripts,"..","..","examples","inversion_run","START_HERE.md"),String)
-    readme=read(joinpath(scripts,"..","..","examples","inversion_run","README.md"),String)
-    accelerator_environment=read(joinpath(scripts,"..","..","examples","inversion_run","olivia_runtime_environment.sh"),String)
-    model_factory=read(joinpath(scripts,"..","..","examples","inversion_run","model_factory.jl"),String)
+    model_factory=read(joinpath(scripts,"..","..","examples","inversion","model_factory.jl"),String)
     @test occursin("module load \"\${FFNO_PREFLIGHT_STACK_MODULE:-NRIS/Login}\"",preflight)
     @test occursin("/cluster/projects/nn2834k/harshm/julia-depot-login",preflight)
     @test occursin("must be one absolute directory",preflight)
@@ -44,16 +41,12 @@ end
     @test occursin("build_wittmann_backend.jl",initializer)
     @test occursin("Wittmann EOS load check OK",initializer)
     @test occursin("inputs/wittmann/libwitt_ffno.so",initializer)
-    @test occursin("export OLIVIA_CXX=c++",accelerator_environment)
     @test first(findfirst("\"\${initializer}\"",runtime)) <
         first(findfirst("srun --kill-on-bad-exit",runtime))
     @test first(findfirst("\"\${initializer}\"",runtime)) <
         first(findfirst("mkdir -p \"\${FFNOML_RUN_DIR}/outputs\"",runtime))
     @test !occursin("Run setup_olivia_environment.sbatch",submission)
     @test !occursin("runtime_project",submission)
-    @test !occursin("setup_olivia_environment.sbatch",guide)
-    @test !occursin("c++ -O3",guide)
-    @test !occursin("/permanent/lib/libwitt_ffno.so",readme)
     # the example factory prepares the HSEMHS equilibrium (checked against the synthesis EOS) before the GPU service
     @test occursin("equilibrium = prepare_equilibrium(config, distributed, context; synthesis_eos=eos)",model_factory)
     @test !occursin("pressure_top",model_factory) && !occursin("HE3DBoundaryState",model_factory)

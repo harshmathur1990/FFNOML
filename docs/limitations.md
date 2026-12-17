@@ -15,6 +15,13 @@
 * An inversion runs the networks on the fixed population mesh: the adaptive mesh changes with every trial atmosphere and
   breaks the gradient.
 * Reverse mode needs more host memory than forward prediction: size a crop first.
+* A region's `psf_type`/`psf_file` are checked but not applied; the instrument profile is `[observation.gaussian_psf]`
+  or a camera dataset's response.
+* Hα alone does not determine the atmosphere: on FAL-C, Hα-only fits reached χ² 0.13–3 with T off by 1–3 kK; Hα with
+  Ca II 8542 recovered log τ₅₀₀ −5 … 0 to about 250 K.
+* bf16 in the services is for forward runs only; its derivatives are not validated for inversions.
+* The FSDP service needs NVIDIA GPUs and at least two ranks; the batched service runs on one GPU or on the CPU.
+* Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 
 ## Python pipeline
@@ -24,4 +31,3 @@
 * Grouped patch datasets keep each snapshot's native depth, so `BATCH_SIZE` must be 1.
 * Some output names still contain historical strings such as `s5`; they are only names.
 
-The package's own list, in more detail: [Known limitations of FFNOInversion](inversion-reference.md#known-limitations).

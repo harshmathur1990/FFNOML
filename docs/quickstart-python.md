@@ -65,7 +65,7 @@ gradient clipping, in float32.
 
 `--train` refuses to overwrite an existing `MODEL_FILE` unless resuming.
 
-## On Olivia (Slurm)
+## On a Slurm cluster
 
 ```bash
 cd "$run"
@@ -73,9 +73,12 @@ sbatch "$repo/train_gpu.sh"            # or predict_gpu.sh
 ```
 
 The scripts set `FFNOML_RUN_DIR` to the submission directory and find the code from their own location; logs and outputs
-stay in the run directory. Run-directory templates are in `examples/python_run/`.
+stay in the run directory. Edit the account, the resources and the Python environment at their top first.
 
 ## All modes
+
+Each mode in detail: [The pipeline: every command](pipeline.md).
+
 
 | Flag | Does | Needs |
 |---|---|---|

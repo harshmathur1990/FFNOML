@@ -185,7 +185,7 @@ isdefined(Main, :fake_fsdp_population_backend) || include(joinpath(@__DIR__, "fa
 end
 
 @testset "spherical views: the example configuration (configs/example_spherical_views.toml)" begin
-    doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_spherical_views.toml"))
+    doc = SG.TOML.parsefile(joinpath(@__DIR__, "configs", "example_spherical_views.toml"))
     views = [v for v in doc["views"] if get(v, "geometry", "") == "spherical"]; v = only(views)
     @test SG._spherical_view(v).observer[1] == v["observer_hgs"]["lon_deg"]
     s = SG._spherical_config(doc["spherical"], [v["name"]], doc["outputs"])

@@ -34,12 +34,15 @@ log τ / log m / z atmosphere ─► FFNOInversion.jl ── HSEMHS ── FFNO 
 | predict populations for a Bifrost or MURaM snapshot with the trained model | [Quick start: train and predict](quickstart-python.md#predict-with-a-trained-model) |
 | train a network on my own MULTI3D runs | [Quick start: train and predict](quickstart-python.md#train) |
 | understand the network | [The model](model.md) |
+| know every mode and option of `ffno.pipeline` | [The pipeline: every command](pipeline.md) |
 | change splits, paths or hyperparameters | [Python configuration](python-config.md) |
 | know what the HDF5 files contain | [Python data formats](python-data.md) |
-| synthesize Hα and Ca II 8542 from an atmosphere | [Quick start: synthesis and inversion](quickstart-julia.md) |
-| invert observations | [Quick start: synthesis and inversion](quickstart-julia.md#inversion), then the [reference](inversion-reference.md) |
-| choose an LM solver, change its step policy or restart from a checkpoint | [Solvers, checkpoints and run logs](solvers.md) |
-| look up a TOML key of a synthesis or inversion run | [FFNOInversion reference](inversion-reference.md#configuration-reference) |
+| synthesize Hα and Ca II 8542 from an atmosphere | [Quick start: synthesis and inversion](quickstart-julia.md) and `examples/forward_local` |
+| invert observations | `examples/inversion_local`, then [Solvers](solvers.md) |
+| understand what runs where (Julia, the Python service, FSDP or batched, NCCL or gloo) | [How a run works](runtime.md) |
+| look up a TOML key | [Configuration reference](configuration.md) |
+| know the input and output files of a synthesis or inversion | [Inputs and outputs](io.md) |
+| synthesize off disk centre or fit camera images | [Views, cameras and spherical geometry](views.md) |
 
 ## The trained model
 

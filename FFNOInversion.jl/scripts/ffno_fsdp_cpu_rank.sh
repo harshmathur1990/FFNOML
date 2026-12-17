@@ -1,5 +1,5 @@
 #!/bin/bash
-# One CPU rank of the FFNO service (started by torchrun from ffno_fsdp_service_hyades.sh): on a host with as many NUMA
+# One CPU rank of the FFNO service (started by torchrun from ffno_fsdp_service_cpu_hosts.sh): on a host with as many NUMA
 # domains as ranks, bound to domain LOCAL_RANK, its memory preferably there, with one thread per physical core of it.
 set -o errexit
 set -o nounset

@@ -388,7 +388,7 @@ def main():
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if service_device_type() == "cpu":
-        # CPU ranks (scripts/ffno_fsdp_service_hyades.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
+        # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
         dist.init_process_group("gloo")
     else:
         torch.cuda.set_device(local_rank)

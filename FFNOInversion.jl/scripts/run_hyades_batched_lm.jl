@@ -27,7 +27,7 @@ configured=get(parallel,"threads_per_rank",threads)
 configured==threads || error("configuration threads_per_rank=$configured differs from FFNO_CPU_THREADS=$threads; update the configuration before launching")
 # The executable must exist at the same path on every worker.
 julia=get(ENV,"FFNO_JULIA",joinpath(Sys.BINDIR,Base.julia_exename()))
-# FFNO_FSDP_CPU_HOSTS: the FFNO service on the CPU ranks of these hyades hosts (ffno_fsdp_service_hyades.sh), their RAM
+# FFNO_FSDP_CPU_HOSTS: the FFNO service on the CPU ranks of these hyades hosts (ffno_fsdp_service_cpu_hosts.sh), their RAM
 # holding x slabs of the cube; otherwise the batched service on one Eagle GPU host
 cpu_service_hosts=split(get(ENV,"FFNO_FSDP_CPU_HOSTS",""),',';keepempty=false)
 if isempty(cpu_service_hosts)
@@ -41,7 +41,8 @@ else
     all(h->occursin(r"^hyades(?:[2-9]|1[0-9]|2[01])$",h),cpu_service_hosts) || error("FFNO_FSDP_CPU_HOSTS must list hyades2 through hyades21")
     length(cpu_service_hosts)>=2 || error("FFNO_FSDP_CPU_HOSTS: the CPU service needs at least two hosts")
     service_host=ENV["FFNO_FSDP_SERVICE_HOST"]=first(cpu_service_hosts)
-    ENV["FFNO_FSDP_LAUNCHER"]=joinpath(@__DIR__,"ffno_fsdp_service_hyades.sh")
+    ENV["FFNO_FSDP_LAUNCHER"]=joinpath(@__DIR__,"ffno_fsdp_service_cpu_hosts.sh")
+    ENV["FFNO_FSDP_IFACE"]=get(ENV,"FFNO_FSDP_IFACE","ibp65s0")      # the IPoIB interface of the InfiniBand nodes
     ENV["FFNO_FSDP_PYTHON"]=get(ENV,"FFNO_FSDP_PYTHON",joinpath(homedir(),"nvidiaenv","bin","python"))
 end
 ENV["FFNO_FSDP_SERVICE_PORT"]=get(ENV,"FFNO_FSDP_SERVICE_PORT","29971")

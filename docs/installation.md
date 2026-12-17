@@ -49,18 +49,22 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 julia --project=. -e 'using Pkg; Pkg.test()'        # unit, integration and contract tests, no GPU needed
 ```
 
-On hyades set `CXX=g++ CC=gcc` after `loadgcc.sh`.
+For MPI runs, point MPI.jl at the machine's MPI once:
 
-On Olivia the production job builds its own Julia environment and the EOS library on the accelerator node; see the
-[Olivia starter guide](olivia.md) and, for a fresh installation, the Olivia environment guide in
-`FFNOInversion.jl/docs/reports/olivia-runtime-test-guide.md`.
+```bash
+julia --project=. -e 'using MPIPreferences; MPIPreferences.use_system_binary()'
+```
 
-## The full regression
+The EOS library (`libwitt_ffno`) is built by `scripts/build_wittmann_backend.jl`; the example launch scripts build it
+on the node that runs the job, since login and compute nodes may differ. If the C++ compiler is not `g++`, set `CXX`
+(and `CC`) to it; MPI compiler wrappers do not work there.
+
+## All tests
 
 ```bash
 ./run_regression.sh OUTPUT_DIR
 ```
 
-runs every test where it can run: the Julia suite and the multi-rank MPI checks on a CPU host, the Python suite and the
-cluster runtime tests on an NVIDIA GPU host, and the bf16 tests on a GPU with native bfloat16. Its header lists the parts
-and the hosts.
+runs every part where it can run: the Julia suite and the multi-rank MPI checks on a CPU host, the Python suite and the
+runtime tests on an NVIDIA GPU host, and the bf16 tests on a GPU with native bfloat16. Its header lists the parts and
+the variables that choose the hosts.

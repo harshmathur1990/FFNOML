@@ -190,7 +190,7 @@ end
         mktempdir() do dir
             file=joinpath(dir,"atm_z.h5"); write_native_z_file(file)
             for example in ("forward_z.toml","inversion_z.toml")
-                path=joinpath(@__DIR__,"..","..","examples","inversion_run",example)
+                path=joinpath(@__DIR__,"configs",example)
                 isfile(path) || continue
                 text=replace(read(path,String),"inputs/initial_atmosphere_z.h5"=>file)
                 copy=joinpath(dir,example); write(copy,text)
@@ -203,12 +203,26 @@ end
         end
         # the log-tau example configurations parse as native log tau
         for example in ("forward.toml","inversion.toml")
-            path=joinpath(@__DIR__,"..","..","examples","inversion_run",example)
+            path=joinpath(@__DIR__,"configs",example)
             isfile(path) || continue
             c=load_config(path)
             @test c.atmosphere.vertical_coordinate===:log10tau500 && c.atmosphere.vertical_dataset=="logtau_500"
             @test c.equilibrium.mode===:column_hse_ltau && c.parallel.decomposition===:x_slabs
             all(cc->cc.kind===:log10tau500,c.controls) && @test true
+        end
+        # the run directories in examples/ load as they are
+        examples=joinpath(@__DIR__,"..","..","examples")
+        for (folder,file,mpi) in (("forward","forward.toml",true),("forward_local","forward.toml",false),
+                                  ("inversion","inversion.toml",true),("inversion_local","inversion.toml",false))
+            c=load_config(joinpath(examples,folder,file))
+            @test c.parallel.enabled==mpi && c.equilibrium.mode===:column_hse_ltau
+            if file=="inversion.toml"
+                @test c.mode===:inversion && c.solver isa LMSolverOptions && c.solver.linear_solver===:krylov
+                @test length(c.controls)==5 && all(cc->cc.control_nx==21 && cc.control_ny==21,c.controls)
+                @test !c.population_mesh.adaptive
+            else
+                @test c.mode===:forward && c.population_mesh.adaptive
+            end
         end
     end
 

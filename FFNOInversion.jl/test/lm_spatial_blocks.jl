@@ -63,7 +63,7 @@ using Test, FFNOInversion, LinearAlgebra, Random
         @test_throws ArgumentError F._solver(Dict("method"=>"lm","preconditioner_block_shape"=>bad))
     end
     mktempdir() do directory
-        document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
+        document=F.TOML.parsefile(joinpath(@__DIR__,"configs","example_intensity_nonprd.toml"))
         document["regions"]=[Dict("start_angstrom"=>6562.7,"step_angstrom"=>0.1,"count"=>3,
             "normalization"=>1.,"psf_type"=>"none","sources"=>[Dict("mode"=>"ffno")])]
         document["inversion"]=Dict("controls"=>[Dict("variable"=>"temperature","log_tau_nodes"=>[-5.,-1.],
