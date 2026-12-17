@@ -263,32 +263,44 @@ function coupled_residual_linearization(problem,layout,parameters,context)
     CoupledResidualLinearization(problem,layout,copy(parameters),context,evaluation,residual,blocks,length(data))
 end
 
-residual_jvp(linear::CoupledResidualLinearization,direction)=
-    _residual_jvp(linear,direction,_derivative_buffers(linear.problem,linear.context))
+function residual_jvp(linear::CoupledResidualLinearization,direction)
+    _product_begin!()
+    result=_residual_jvp(linear,direction,_derivative_buffers(linear.problem,linear.context))
+    _product_end!(:jvp,linear.context); result
+end
 function _residual_jvp(linear,direction,buffers::DerivativeBuffers)
     problem=linear.problem;context=linear.context;a=problem.distributed.local_atmosphere
     d=controls_tangent(problem,linear.layout,linear.parameters,direction;result=buffers.tangent,
         scratch=buffers.regularization.field)  # free again before the regularization blocks use it
-    equilibrium_jvp!(d,problem.model.equilibrium,problem.distributed,context)
+    _product_lap!(:controls)
+    equilibrium_jvp!(d,problem.model.equilibrium,problem.distributed,context); _product_lap!(:equilibrium)
     pd=_zero_populations!(buffers.population)
     predict_distributed_populations_jvp!(pd,problem.model.populations,problem.distributed,d,context;
         exchange=_population_exchange(buffers))
     intrinsic=buffers.intrinsic
     synthesis_jvp!(intrinsic,problem.model.synthesizer,a,problem.workspace.populations,d,pd,problem.workspace.intrinsic.wavelength_m;
         stokes=problem.workspace.intrinsic.stokes.components)
+    _product_lap!(:synthesis)
     cube=SpectralCube(intrinsic,problem.workspace.intrinsic.wavelength_m,problem.workspace.intrinsic.stokes)
     output=SpectralCube(fill!(buffers.output,0),problem.workspace.output.wavelength_m,problem.workspace.output.stokes)
     _distributed_observation!(output,cube,problem.model.observation,problem.distributed,context)
     obs=problem.observation;n=linear.data_length;result=Vector{Float64}(undef,length(linear.residual))
     reshape(view(result,1:n),size(output.data)).=obs.inversion_weights.*output.data./obs.sigma./sqrt(problem.active_residual_count)
+    _product_lap!(:observation)
     for block in linear.regularization
         m=length(block.residual);_block_jvp!(view(result,n+1:n+m),block,a,d,problem,context,buffers.regularization);n+=m
     end
+    _product_lap!(:regularization)
     result
 end
 
 function residual_vjp(linear::CoupledResidualLinearization,seed)
     length(seed)==length(linear.residual) || throw(DimensionMismatch("residual cotangent length differs"))
+    _product_begin!()
+    gradient=_residual_vjp(linear,seed)
+    _product_end!(:vjp,linear.context); gradient
+end
+function _residual_vjp(linear,seed)
     problem=linear.problem;context=linear.context;obs=problem.observation
     buffers=_derivative_buffers(problem,context)
     spectral=buffers.output
@@ -299,6 +311,7 @@ function residual_vjp(linear::CoupledResidualLinearization,seed)
         n=length(block.residual)
         _block_vjp!(bar,block,@view(seed[offset+1:offset+n]),problem,context,buffers.regularization);offset+=n
     end
+    _product_lap!(:regularization)
     _controls_pullback(problem,linear.layout,linear.parameters,bar,context)
 end
 

@@ -28,7 +28,7 @@ function require_analytic_jacobian(problem)
 end
 
 function _controls_pullback(problem,layout,parameters,bar,context)
-    status=equilibrium_vjp!(bar,problem.model.equilibrium,problem.distributed,context)
+    status=equilibrium_vjp!(bar,problem.model.equilibrium,problem.distributed,context); _product_lap!(:equilibrium)
     status in (:exact,:stationary) || error("analytic equilibrium pullback is unavailable or not stationary: $status")
     gradient=zeros(eltype(parameters),layout.parameter_count)
     for spec in layout.specs
@@ -37,6 +37,7 @@ function _controls_pullback(problem,layout,parameters,bar,context)
         accumulate_control_vjp!(gradient,layout,spec.variable,field,problem.distributed,context;parameters)
     end
     all(isfinite,gradient) || error("analytic residual pullback produced non-finite derivatives")
+    _product_lap!(:controls)
     gradient
 end
 
@@ -47,11 +48,12 @@ _spectrum_fields_pullback(problem,output_bar,context)=
 function _spectrum_fields_pullback(problem,output_bar,context,buffers::DerivativeBuffers)
     intrinsic_bar=buffers.intrinsic
     observation_vjp!(intrinsic_bar,output_bar,problem.model.observation,problem.workspace.intrinsic,
-        problem.distributed,context)
+        problem.distributed,context); _product_lap!(:observation)
     bar=_zero_cotangent!(buffers.bar)
     populations_bar=synthesis_vjp!(bar,problem.model.synthesizer,problem.model.redistribution,
         problem.distributed.local_atmosphere,problem.workspace.populations,
         problem.workspace.intrinsic,intrinsic_bar,problem.workspace.synthesis_cache;population_bar=buffers.population)
+    _product_lap!(:synthesis)
     predict_distributed_populations_vjp!(bar,problem.model.populations,problem.distributed,populations_bar,context;
         exchange=_population_exchange(buffers))
     bar

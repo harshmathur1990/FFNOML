@@ -71,7 +71,18 @@ exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none ${srun_extra[@]+"${s
             mkdir -p "${rank_log_dir}"
             rank_logs=(--log-dir "${rank_log_dir}" --redirects 3 --tee 3)
         fi
-        exec "${FFNO_FSDP_SERVICE_PYTHON}" -m torch.distributed.run \
+        # FFNO_NSYS=1: Nsight Systems (nsys on PATH, or FFNO_NSYS_BIN) around node 0 torchrun and its GPU ranks,
+        # recording only between the cudaProfilerStart and Stop of ffno/service/fsdp_profile.py. The report is
+        # written when the service ends, next to the manifest.
+        profiler=()
+        if [[ "${FFNO_NSYS:-0}" != "0" && "${node_rank}" == 0 ]]; then
+            nsys_dir="$(dirname "${FFNO_FSDP_SERVICE_MANIFEST}")/nsys-${SLURM_JOB_ID}"
+            mkdir -p "${nsys_dir}"
+            profiler=("${FFNO_NSYS_BIN:-nsys}" profile --trace=cuda,nvtx --sample=none --cpuctxsw=none
+                --capture-range=cudaProfilerApi --capture-range-end=stop --force-overwrite=true
+                --output="${nsys_dir}/node0")
+        fi
+        exec ${profiler[@]+"${profiler[@]}"} "${FFNO_FSDP_SERVICE_PYTHON}" -m torch.distributed.run \
         ${rank_logs[@]+"${rank_logs[@]}"} \
         --nnodes="${SLURM_NNODES}" \
         --nproc_per_node="${FFNO_FSDP_NPROC_PER_NODE}" \
