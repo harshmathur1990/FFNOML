@@ -94,3 +94,38 @@ end
         @test aware.state.damping==legacy.state.damping
     end
 end
+
+# no allocation per call: _median_free! runs every Krylov LM iteration
+_median_free_allocations(scratch,diagonal,active)=@allocated FFNOInversion._median_free!(scratch,diagonal,active)
+
+@testset "Krylov LM damping floor rule" begin
+    F=FFNOInversion
+    @test LMSolverOptions().damping_floor_rule===:median
+    @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov")).damping_floor_rule===:median
+    @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov","damping_floor_rule"=>"max")).damping_floor_rule===:max
+    @test_throws ArgumentError F._solver(Dict("method"=>"lm","damping_floor_rule"=>"p99"))
+    # the median is the ceil(n/2)-th smallest free entry, ties and repeated pivots included; D itself is unchanged
+    for n in (1,2,3,7,64,1001), trial in 1:5
+        diagonal=trial==5 ? rand([1.0,2.0,3.0],n) : exp.(4 .*randn(n))
+        active=rand(n).<0.3;active[1]=false
+        free=sort(diagonal[.!active]);saved=copy(diagonal)
+        @test F._median_free!(zeros(n),diagonal,active)==free[cld(length(free),2)]
+        @test diagonal==saved
+    end
+    @test F._median_free!(zeros(3),[1.0,2.0,3.0],trues(3))==0.0
+    # one outlier entry: max floors almost every entry at 1e-3 of it, median keeps the spread of the rest
+    diagonal=vcat(exp.(range(log(1e-3),log(10.0);length=999)),2.5e4);active=falses(1000)
+    @test count(<(1e-3*maximum(diagonal)),diagonal)>=900
+    @test 0.05<F._median_free!(zeros(1000),diagonal,active)<0.2
+    scratch=zeros(1000);_median_free_allocations(scratch,diagonal,active)
+    @test _median_free_allocations(scratch,diagonal,active)==0
+    # both rules run the Krylov LM and decrease the objective; they differ only in D
+    f=analytic_lm_fixture()
+    options=LMSolverOptions(linear_solver=:krylov,max_iterations=3,curvature_probes=2,objective_tolerance=0.,
+        gradient_tolerance=1e-14)
+    start=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=0)).state.objective
+    for rule in (:max,:median)
+        result=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;damping_floor_rule=rule))
+        @test result.state.objective<start
+    end
+end

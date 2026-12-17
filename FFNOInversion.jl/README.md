@@ -707,7 +707,7 @@ sources and a C++ compiler (`CXX`, default `g++`). NLTE hydrogen analytic deriva
 AD follows active branches: at flat Hermite nodes, quantile ties or other nonsmooth switches it is a branch
 linearization, not a classical derivative valid in every direction. Default node interpolation is unchanged.
 
-Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `acceptance_ratio`,
+Additional options are `minimum_damping`, `maximum_damping`, `damping_floor`, `damping_floor_rule`, `acceptance_ratio`,
 `maximum_damping_trials`, `gradient_tolerance`, `step_tolerance`, `objective_tolerance`, `objective_patience`,
 `maximum_forward_evaluations`, `checkpoint_every` and the shared stop/deadline/resume keys below. Only gradient
 tolerance marks convergence. Checkpoints retain accepted controls, damping, backend and patience state;
@@ -719,6 +719,15 @@ it when CG stopped at `cg_max_iterations` or the ratio is 0.25–0.75, and doubl
 accepted). A high ratio means the quadratic model fits along the step, not that the linear system was solved, so
 under `legacy` capped solves drive damping towards `minimum_damping`. Rejected trials multiply damping by 4 under
 both. The policy is not stored in the checkpoint: a resumed run uses the configured policy with the saved damping.
+
+`damping_floor_rule` sets the floor of the Krylov LM's curvature diagonal D, the probe estimate of diag(2J'J) that
+scales the damping term and builds the preconditioner. `"median"` (the default) floors D at its median over the
+controls not held at a bound; `"max"` (the rule before 17 Dec 2026) floors it at `damping_floor` times its largest
+entry. Under `"max"` one outlier control, such as a column with a strongly zig-zagging temperature, can set the
+largest entry, so that nearly every entry of D is floored: the preconditioner is then close to the identity and the
+damping is scaled by that outlier. On the en024048 Hα + Ca II map (job 3382655) this capped every CG solve and the
+first iteration after switching to `"median"` reduced the objective from 302.3 to 253.5. The rule is not stored in
+the checkpoint. Dense LM always uses `damping_floor` times the largest entry of the exact diagonal.
 
 `step_limit_policy` sets the step limit. Each trial's step is the CG solve scaled down uniformly until no scaled
 control changes by more than the radius (infinity norm, in units of each control's `scale`), then projected onto the
