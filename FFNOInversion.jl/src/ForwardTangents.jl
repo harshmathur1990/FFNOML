@@ -40,12 +40,16 @@ supports_equilibrium_tangent(backend::HSEMHSBackend)=!backend.ne_given &&
     backend.config.mode in (:column_hse_ltau,:column_hse_logm)
 function equilibrium_jvp!(direction,backend::HSEMHSBackend,distributed,context)
     supports_equilibrium_tangent(backend) || throw(ArgumentError("matrix-free LM requires an analytic equilibrium tangent for this mode"))
-    a=distributed.local_atmosphere;xd=_zxy_to_zyx(direction.temperature./a.temperature)
+    # the HSEMHS-layout directions and the tangent's arrays are the backend's buffers (no allocation per product)
+    a=distributed.local_atmosphere;dims=_zyx_dims(a.temperature)
+    xd=_to_zyx!(_hsemhs_buffer!(backend,:jvp_lnT,dims),direction.temperature,identity,a.temperature)
     bd=direction.magnetic_field
-    fields=bd===nothing ? (;) : (Bx=_zxy_to_zyx(bd.Bx),By=_zxy_to_zyx(bd.By),Bz=_zxy_to_zyx(bd.Bz))
-    tangent=HSEMHS.tangent_embedded!(backend.workspace,xd;fields...)
+    fields=bd===nothing ? (;) : (Bx=_to_zyx!(_hsemhs_buffer!(backend,:jvp_Bx,dims),bd.Bx),
+        By=_to_zyx!(_hsemhs_buffer!(backend,:jvp_By,dims),bd.By),Bz=_to_zyx!(_hsemhs_buffer!(backend,:jvp_Bz,dims),bd.Bz))
+    tangent=HSEMHS.tangent_embedded!(backend.workspace,xd;fields...,out=get(backend.buffers,:tangent,nothing))
+    backend.buffers[:tangent]=tangent
     for (name,source) in ((:pgas,:Pgas),(:rho,:rho),(:ne,:ne),(:z,:z),(:chi500,:chi500))
-        getfield(direction,name).=_zyx_to_zxy(getfield(tangent,source))
+        permutedims!(getfield(direction,name),getfield(tangent,source),(1,3,2))
     end
     direction
 end

@@ -34,8 +34,9 @@ regularization, which is an explicit function of the fields.
    adding ∂penalty/∂field to `bar` (temperature, vlos/vz, vturb, B, and pgas for the `pgas_boundary` slot). Validated
    against central differences of `distributed_regularization_penalty`.
 2. **Equilibrium VJP.** After the synthesis, population and regularization pull-backs, map `bar.pgas, rho, ne, z,
-   chi500` from (z, x, y) to HSEMHS's (z, y, x) slab order (`_zxy_to_zyx`), call `HSEMHS.adjoint_embedded!` on the
-   backend's workspace, and add `adj.lnT ./ T` to `bar.temperature` and `adj.B*` to `bar.magnetic_field` (when B is a
+   chi500` from (z, x, y) to HSEMHS's (z, y, x) slab order (into the backend's cotangent, kept across calls), call
+   `HSEMHS.adjoint_embedded!` on the backend's workspace (its result arrays kept too: `out`), and add `adj.lnT ./ T` to
+   `bar.temperature` and `adj.B*` to `bar.magnetic_field` (when B is a
    control or present). Then the direct accumulation as now. The solve must be recorded: `reconstruct_equilibrium!` passes
    `record = true` when the gradient backend is the adjoint one, and the gradient is taken at the state of the last
    evaluation (`evaluate_objective!` already reconstructs at `parameters`; the adjoint uses that record).

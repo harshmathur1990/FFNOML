@@ -477,6 +477,7 @@ mutable struct HSEMHSBackend <: AbstractEquilibriumBackend
     closed::Bool
     ne_given::Bool                    # the input supplies nₑ: HSEMHS derives P and rho from it on every reconstruction
     record::Bool                      # reconstructions keep what HSEMHS.adjoint_embedded! needs (set_equilibrium_record!)
+    buffers::Dict{Symbol,Any}         # HSEMHS-layout inputs, cotangents and results reused by every call (`_hsemhs_buffer!`)
 end
 
 function _backend_comm(context::ParallelContext)
@@ -561,7 +562,7 @@ function _prepare_hsemhs(eq,distributed,context,synthesis_eos)
     provenance["eos_table_file"]=abspath(eq.eos_table_file); provenance["hsemhs_version"]=string(pkgversion(HSEMHS))
     ne_given=distributed.local_atmosphere.ne!==nothing
     ne_given && (provenance["ne_given"]=true)
-    backend=HSEMHSBackend(eq,ws,provenance,false,ne_given,false)
+    backend=HSEMHSBackend(eq,ws,provenance,false,ne_given,false,Dict{Symbol,Any}())
     _fix_alignment_reference!(backend,distributed,context)
     backend
 end
@@ -594,7 +595,38 @@ function _fix_alignment_reference!(backend::HSEMHSBackend,distributed,context)
     backend
 end
 
-_zxy_to_zyx(a)=permutedims(a,(1,3,2))
+# The calls of every iteration (reconstruction, VJP, JVP) move fields between this package's (z, x, y) layout and HSEMHS's
+# (z, y, x) through the backend's buffers rather than new arrays, and HSEMHS writes its adjoint and tangent into arrays
+# kept here (`out`): nothing of the size of the atmosphere is allocated per call.
+
+"""The backend's Float64 (z, y, x) buffer `name` of size `dims`, made on first use and reused."""
+function _hsemhs_buffer!(backend::HSEMHSBackend,name::Symbol,dims::NTuple{3,Int})
+    b=get(backend.buffers,name,nothing)
+    b isa Array{Float64,3} && size(b)==dims && return b
+    b=zeros(dims); backend.buffers[name]=b
+    b
+end
+_zyx_dims(a)=(size(a,1),size(a,3),size(a,2))
+"""dst[k, y, x] = f(src[k, x, y]) (and divided by den[k, x, y] when given): a (z, x, y) field into the HSEMHS layout."""
+function _to_zyx!(dst,src,f=identity,den=nothing)
+    @inbounds for y in axes(src,3),x in axes(src,2),k in axes(src,1)
+        v=f(src[k,x,y]); dst[k,y,x]=den===nothing ? v : v/den[k,x,y]
+    end
+    dst
+end
+"""dst[k, x, y] += src[k, y, x] (divided by den[k, x, y] when given): an HSEMHS-layout result added to a (z, x, y) field."""
+function _add_zxy!(dst,src,den=nothing)
+    @inbounds for y in axes(dst,3),x in axes(dst,2),k in axes(dst,1)
+        dst[k,x,y]+=den===nothing ? src[k,y,x] : src[k,y,x]/den[k,x,y]
+    end
+    dst
+end
+"""A (z, y, x) result into the atmosphere's field `name` (z, x, y), in place when it exists."""
+function _set_field_zyx!(atmosphere,name,value)
+    destination=getfield(atmosphere,name)
+    destination===nothing ? setfield!(atmosphere,name,permutedims(value,(1,3,2))) : permutedims!(destination,value,(1,3,2))
+    nothing
+end
 
 function _set_field!(atmosphere,name,value)
     destination=getfield(atmosphere,name)
@@ -637,19 +669,22 @@ function reconstruct_equilibrium!(backend::HSEMHSBackend,distributed::Distribute
         _forward_stage(context,"equilibrium done seconds=$(round(time()-started;digits=1)) valid=$valid reason=$reason")
         return EquilibriumOutcome(valid,reason,backend.config.model,backend.config.mode,0,time()-started,messages,nothing)
     end
-    lnT=_zxy_to_zyx(log.(a.temperature))
+    dims=_zyx_dims(a.temperature)
+    lnT=_to_zyx!(_hsemhs_buffer!(backend,:lnT,dims),a.temperature,log)
     B=a.magnetic_field
     started=time()
     _forward_stage(context,"equilibrium begin mode=$(hsemhs_mode_name(backend.config.mode))")
-    given=backend.ne_given ? (;lnne=_zxy_to_zyx(log.(a.ne))) : (;)
+    given=backend.ne_given ? (;lnne=_to_zyx!(_hsemhs_buffer!(backend,:lnne,dims),a.ne,log)) : (;)
     rec=backend.record && !backend.ne_given
     res=try
         if B===nothing
             # no magnetic data means B = 0 (the τ- and m-grid alignment then uses the gas pressure alone)
+            zero_B=fill!(_hsemhs_buffer!(backend,:zero_B,dims),0.0)
             backend.config.mode===:column_hse_z ? HSEMHS.solve_embedded!(backend.workspace,lnT;given...,record=rec) :
-                HSEMHS.solve_embedded!(backend.workspace,lnT,zero(lnT),zero(lnT),zero(lnT);given...,record=rec)
+                HSEMHS.solve_embedded!(backend.workspace,lnT,zero_B,zero_B,zero_B;given...,record=rec)
         else
-            HSEMHS.solve_embedded!(backend.workspace,lnT,_zxy_to_zyx(B.Bx),_zxy_to_zyx(B.By),_zxy_to_zyx(B.Bz);given...,record=rec)
+            HSEMHS.solve_embedded!(backend.workspace,lnT,_to_zyx!(_hsemhs_buffer!(backend,:Bx,dims),B.Bx),
+                _to_zyx!(_hsemhs_buffer!(backend,:By,dims),B.By),_to_zyx!(_hsemhs_buffer!(backend,:Bz,dims),B.Bz);given...,record=rec)
         end
     catch e
         e isa WittBifrostEOS.InvalidInput ? throw(ArgumentError(e.msg)) : rethrow()
@@ -657,9 +692,9 @@ function reconstruct_equilibrium!(backend::HSEMHSBackend,distributed::Distribute
     st=res.status
     _forward_stage(context,"equilibrium done seconds=$(round(time()-started;digits=1)) valid=$(st.valid) reason=$(st.reason)")
     if st.valid
-        _set_field!(a,:pgas,_zxy_to_zyx(res.Pgas)); _set_field!(a,:rho,_zxy_to_zyx(res.rho))
-        _set_field!(a,:ne,_zxy_to_zyx(res.ne)); _set_field!(a,:z,_zxy_to_zyx(res.z))
-        _set_field!(a,:logtau500,_zxy_to_zyx(res.logtau500)); _set_field!(a,:chi500,_zxy_to_zyx(res.chi500))
+        _set_field_zyx!(a,:pgas,res.Pgas); _set_field_zyx!(a,:rho,res.rho)
+        _set_field_zyx!(a,:ne,res.ne); _set_field_zyx!(a,:z,res.z)
+        _set_field_zyx!(a,:logtau500,res.logtau500); _set_field_zyx!(a,:chi500,res.chi500)
         check_coordinate_consistency(a)
     end
     EquilibriumOutcome(st.valid,st.reason,backend.config.model,backend.config.mode,st.steps,st.seconds,copy(st.messages),
@@ -692,18 +727,20 @@ function equilibrium_vjp!(bar,backend::HSEMHSBackend,distributed::DistributedAtm
     backend.ne_given && return nothing
     backend.closed && throw(ArgumentError("the equilibrium backend is closed"))
     a=distributed.local_atmosphere
-    hb=HSEMHS.EquilibriumCotangent(backend.workspace)
-    hb.Pgas.=_zxy_to_zyx(bar.pgas); hb.rho.=_zxy_to_zyx(bar.rho); hb.ne.=_zxy_to_zyx(bar.ne)
-    hb.chi500.=_zxy_to_zyx(bar.chi500); hb.z.=_zxy_to_zyx(bar.z)
+    # the cotangent and the adjoint's arrays are the backend's (the cotangent's other fields stay zero)
+    hb=get!(()->HSEMHS.EquilibriumCotangent(backend.workspace),backend.buffers,:cotangent)::HSEMHS.EquilibriumCotangent
+    permutedims!(hb.Pgas,bar.pgas,(1,3,2)); permutedims!(hb.rho,bar.rho,(1,3,2)); permutedims!(hb.ne,bar.ne,(1,3,2))
+    permutedims!(hb.chi500,bar.chi500,(1,3,2)); permutedims!(hb.z,bar.z,(1,3,2))
+    out=get(backend.buffers,:adjoint,nothing)
     adj=try
-        HSEMHS.adjoint_embedded!(backend.workspace,hb)
+        HSEMHS.adjoint_embedded!(backend.workspace,hb;out=out)
     catch e
         e isa WittBifrostEOS.InvalidInput ? throw(ArgumentError(e.msg)) : rethrow()
     end
-    bar.temperature.+=_zyx_to_zxy(adj.lnT)./a.temperature
+    backend.buffers[:adjoint]=adj
+    _add_zxy!(bar.temperature,adj.lnT,a.temperature)
     if bar.magnetic_field!==nothing && a.magnetic_field!==nothing
-        bar.magnetic_field.Bx.+=_zyx_to_zxy(adj.Bx); bar.magnetic_field.By.+=_zyx_to_zxy(adj.By)
-        bar.magnetic_field.Bz.+=_zyx_to_zxy(adj.Bz)
+        _add_zxy!(bar.magnetic_field.Bx,adj.Bx); _add_zxy!(bar.magnetic_field.By,adj.By); _add_zxy!(bar.magnetic_field.Bz,adj.Bz)
     end
     adj.status
 end
