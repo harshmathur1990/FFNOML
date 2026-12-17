@@ -36,6 +36,19 @@ function FFNOInversion.population_vjp!(fb,zb,m::RankMeshPopulations,a::Atmospher
     fb,zb
 end
 
+"""The stand-in as the FSDP service answers: its tangents and cotangents cross the socket as Float32 (inputs and
+results rounded), so the rank-mesh products send them across MPI as Float32 (`_population_wire_type`)."""
+struct RankMeshPopulations32 <: AbstractPopulationModel end
+FFNOInversion._population_wire_type(::RankMeshPopulations32,::Type)=Float32
+FFNOInversion.predict_populations!(out,::RankMeshPopulations32,a::Atmosphere3D,cache=nothing)=
+    predict_populations!(out,RankMeshPopulations(),a,cache)
+FFNOInversion.population_jvp!(out,::RankMeshPopulations32,a::Atmosphere3D,fd)=
+    (out.=Float32.(population_jvp!(zeros(size(out)),RankMeshPopulations(),a,Float32.(fd))); out)
+function FFNOInversion.population_vjp!(fb,zb,::RankMeshPopulations32,a::Atmosphere3D,pb)
+    f64,z64=population_vjp!(zeros(size(fb)),zeros(size(zb)),RankMeshPopulations(),a,Float64.(Float32.(pb)))
+    fb.=Float32.(f64); zb.=Float32.(z64); fb,zb
+end
+
 """Log-tau atmosphere (top first), heights varying by column: photosphere-like T, ρ and nₑ."""
 function rank_mesh_atmosphere(view=ViewGeometry();nx=11,ny=3,lt=collect(range(-6.0,1.4,length=34)))
     nz=length(lt); tau=exp10.(lt); f(g)=[g(k,x,y) for k in 1:nz, x in 1:nx, y in 1:ny]
@@ -50,20 +63,21 @@ end
 
 const RANK_MESH_SETTINGS=(bottom_m=-1e6,top_m=3e6,uniform_top_m=2e6,max_spacing_m=1e5,min_spacing_m=5e3,growth=1.2)
 const RANK_MESH_CASES=[
-    ("fixed",ViewGeometry(),(;)),
-    ("adaptive cubic",ViewGeometry(),(adaptive=true,interpolation=:cubic)),
-    ("adaptive inside the columns",ViewGeometry(),(adaptive=true,extend=false)),
+    ("fixed",ViewGeometry(),(;),RankMeshPopulations()),
+    ("adaptive cubic",ViewGeometry(),(adaptive=true,interpolation=:cubic),RankMeshPopulations()),
+    ("adaptive inside the columns",ViewGeometry(),(adaptive=true,extend=false),RankMeshPopulations()),
+    ("adaptive cubic, Float32 service",ViewGeometry(),(adaptive=true,interpolation=:cubic),RankMeshPopulations32()),
 ]
 
 """Each case: populations from per-rank mesh features equal, bit for bit, those of rank 0 building them all; so do
 the mesh and rank 0's cached mesh prediction (which the VJP reuses). Returns rank 0's gathered populations per case."""
 function rank_mesh_checks(context)
     eos=WittBifrostEOS.load_table(RANK_MESH_EOS_TABLE); gathered=Dict{String,Any}()
-    for (name,view,settings) in RANK_MESH_CASES
+    for (name,view,settings,inner) in RANK_MESH_CASES
         config=PopulationMeshConfig(;RANK_MESH_SETTINGS...,settings...)
         root=isroot(context) ? rank_mesh_atmosphere(view) : nothing
         distributed=distribute_atmosphere(Float64,root,context)
-        mesh_model()=MeshPopulationModel(RankMeshPopulations(),config,eos,274.0;log=false)
+        mesh_model()=MeshPopulationModel(inner,config,eos,274.0;log=false)
         old_root=isroot(context) ? mesh_model() : nothing; new_root=isroot(context) ? mesh_model() : nothing
         old=RootDistributedPopulationModel(old_root,2)
         new=RootDistributedPopulationModel(new_root,2,isroot(context) ? new_root :
