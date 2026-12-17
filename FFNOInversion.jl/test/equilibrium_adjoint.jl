@@ -164,5 +164,36 @@ if isfile(HSEMHS_TABLE)
         @test rel(first,objective_gradient!(FiniteDifferenceObjectiveGradient(step=1e-5),prepared,layout,initial,context))<1e-4
         close_equilibrium!(backend)
     end
+
+    # The calls of every iteration move fields through the backend's buffers and HSEMHS's (`out`), and HSEMHS reuses its
+    # own: what they allocate does not grow with the atmosphere (bytes per call at 12 × 7 and 24 × 14 columns, the
+    # difference per added column; what is left is per call and per thread). The adjoint and tangent results of reused
+    # arrays equal those of the first call.
+    @testset "HSEMHS equilibrium calls: no allocation that grows with the atmosphere ($kind)" for kind in (:log10tau500,:log10m)
+        bytes(f)=(f(); f(); minimum(@allocated(f()) for _ in 1:3))
+        mode=kind===:log10m ? :column_hse_logm : :column_hse_ltau
+        per=map(((12,7),(24,14))) do (nx,ny)
+            distributed=distribute_atmosphere(Float64,equilibrium_atmosphere(kind;nx=nx,ny=ny,magnetic=true),context)
+            cfg=EquilibriumConfig("HSEMHS",:column_hse,mode,274.0,HSEMHS_TABLE,:reject_trial,column_options(kind),nothing,
+                "lte",:initial)
+            backend=prepare_equilibrium(cfg,distributed,context)
+            set_equilibrium_record!(backend,true)
+            a=distributed.local_atmosphere
+            reconstruct=bytes(()->reconstruct_equilibrium!(backend,distributed,context))
+            bar=AtmosphereCotangent(a); bar.rho.=1 ./ a.rho
+            first=(equilibrium_vjp!(bar,backend,distributed,context); copy(bar.temperature))
+            vjp=bytes(()->(fill!(bar.temperature,0.0); equilibrium_vjp!(bar,backend,distributed,context)))
+            @test bar.temperature==first
+            dir=AtmosphereCotangent(a); dir.temperature.=0.01 .* a.temperature
+            z1=copy(FFNOInversion.equilibrium_jvp!(dir,backend,distributed,context).z)
+            jvp=bytes(()->FFNOInversion.equilibrium_jvp!(dir,backend,distributed,context))
+            @test dir.z==z1
+            close_equilibrium!(backend)
+            (cols=nx*ny,b=(reconstruct,vjp,jvp))
+        end
+        growth=(per[2].b.-per[1].b)./(per[2].cols-per[1].cols)
+        @info "HSEMHS equilibrium bytes per call (12 x 7, 24 x 14) and per added column" kind per[1].b per[2].b growth
+        @test all(<(64),growth)
+    end
 end
 end
