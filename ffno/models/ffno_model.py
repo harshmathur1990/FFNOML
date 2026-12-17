@@ -287,7 +287,10 @@ class HeightSpectralConv(nn.Module):
         """The periodic length L for these columns, its wavenumbers k [M] and the Fourier series' mode factors [M]:
         reference_length and the module's own, unless twice the tallest column is longer; then L is that, with
         floor(L / min_wavelength) + 1 wavenumbers 2 pi m / L, the same band sampled more densely."""
-        span = float((z_scale.amax(dim=-3) - z_scale.amin(dim=-3)).max())
+        return self.box_for_span(float((z_scale.amax(dim=-3) - z_scale.amin(dim=-3)).max()))
+
+    def box_for_span(self, span):
+        """box for columns whose tallest spans span (z_scale units)."""
         if 2 * span <= self.reference_length:
             return self.reference_length, self.k, self.mode_factor
         length = 2 * span
@@ -296,7 +299,9 @@ class HeightSpectralConv(nn.Module):
         factor = torch.cat([k.new_ones(1), 2 * k.new_ones(modes - 1)])
         return length, k, factor
 
-    def forward(self, x, z_scale, *, box=None):
+    def forward(self, x, z_scale, *, box=None, shared=None):
+        """box: self.box(z_scale), when the caller has it. shared: whether every column has the same heights relative to
+        its lowest level, when the caller has it (each check waits for the device)."""
         if z_scale.ndim == 4:
             z_scale = z_scale.unsqueeze(1)
         length, k, mode_factor = self.box(z_scale) if box is None else box
@@ -309,8 +314,10 @@ class HeightSpectralConv(nn.Module):
         # Forward AD can carry a height tangent without requires_grad=True.
         height_ad = ((torch.is_grad_enabled() and z_scale.requires_grad)
                      or torch.autograd.forward_ad.unpack_dual(z_scale).tangent is not None)
-        shared = not height_ad and bool((z == z[..., :1, :1]).all())
-        shared = shared and bool((z == z[:1]).all())
+        if shared is None:
+            shared = not height_ad and bool((z == z[..., :1, :1]).all())
+            shared = shared and bool((z == z[:1]).all())
+        shared = shared and not height_ad
         if shared:
             column = z[0, 0, :, 0, 0]
             q_re, q_im = height_fourier_weights(column, k)           # [D, M]

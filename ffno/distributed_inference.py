@@ -324,7 +324,10 @@ class DistributedGroupNorm(nn.Module):
 class ChunkedHeightSpectralConv(nn.Module):
     """HeightSpectralConv on the local H slab, a few rows of columns at a time when its mode spectra ([B, C, M, rows,
     W], several of them at once) would not fit in the free device memory. The operator acts on each column alone, so the
-    chunks give the same result. budget (bytes for the spectra) overrides the free memory."""
+    chunks give the same result. budget (bytes for the spectra) overrides the free memory.
+
+    The periodic length comes from the tallest column over every rank, as on one device. It and whether the slab's
+    columns share their heights are read once per heights tensor (_height_layout); every block gets the same one."""
 
     def __init__(self, source, budget=None):
         super().__init__()
@@ -333,10 +336,12 @@ class ChunkedHeightSpectralConv(nn.Module):
         self.progress_label = None
 
     def forward(self, x, z_scale):
+        span, shared = _height_layout(z_scale)
         if z_scale.ndim == 4:
             z_scale = z_scale.unsqueeze(1)
         b, c, _, h, w = x.shape
-        modes = self.source.box(z_scale)[1].numel()               # more than source.modes for columns over L / 2
+        box = self.source.box_for_span(span)
+        modes = box[1].numel()                                     # more than source.modes for columns over L / 2
         per_row = 8 * b * c * modes * w * x.element_size()        # the mode spectra are in the model's dtype
         budget = self.budget
         if budget is None:
@@ -345,10 +350,30 @@ class ChunkedHeightSpectralConv(nn.Module):
             budget = float("inf") if free is None else DEVICE_MEMORY_FRACTION * free - 2 * x.numel() * x.element_size()
         rows = max(1, int(min(h, budget // per_row)))
         if rows >= h:
-            return self.source(x, z_scale)
+            return self.source(x, z_scale, box=box, shared=shared)
         debug_progress(self.progress_label, f"{h} rows in chunks of {rows}")
-        return torch.cat([self.source(x[:, :, :, i:i + rows], z_scale[:, :, :, i:i + rows])
+        return torch.cat([self.source(x[:, :, :, i:i + rows], z_scale[:, :, :, i:i + rows], box=box, shared=shared)
                           for i in range(0, h, rows)], dim=3)
+
+
+def _height_layout(z_scale):
+    """(span, shared) of heights z_scale [B, D, H, W] or [B, 1, D, H, W]: the tallest column's span over every rank,
+    and whether the local columns all have the same heights relative to their lowest level, from one all_reduce and one
+    host read. Cached on the tensor; the model hands every block the same one."""
+    layout = getattr(z_scale, "_height_layout", None)
+    if layout is None:
+        with torch.no_grad():
+            z = fwAD.unpack_dual(z_scale).primal.detach()
+            z = z.unsqueeze(1) if z.ndim == 4 else z
+            span = (z.amax(dim=-3) - z.amin(dim=-3)).max().float()
+            if is_dist():
+                dist.all_reduce(span, op=dist.ReduceOp.MAX)
+            z = z - z.amin(dim=2, keepdim=True)
+            shared = (z == z[..., :1, :1]).all() & (z == z[:1]).all()
+            span, shared = torch.stack([span, shared.float()]).tolist()
+        layout = (span, bool(shared))
+        z_scale._height_layout = layout
+    return layout
 
 
 class DepthChunkedPointwise(nn.Module):

@@ -1,5 +1,6 @@
-"""The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, ffno_fsdp_service_cpu_hosts.sh): two ranks, each holding an x slab,
-give the populations, VJP and JVP of one rank holding the whole cube. Needs the zaug H checkpoint
+"""The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, ffno_fsdp_service_cpu_hosts.sh): two ranks, each holding
+an x slab, give the populations, VJP and JVP of one rank holding the whole cube, also when only one rank holds a column
+taller than half the height operator's reference length (the periodic length is the whole cube's). Needs the zaug H checkpoint
 (FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
 
 import os
@@ -43,7 +44,7 @@ def _atmosphere(nz=96, nx=12, ny=12, seed=0):
     return features, zz.astype(np.float32)
 
 
-def _run(rank, world, port, output):
+def _run(rank, world, port, output, tall):
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_runtime import DistributedFSDPBackend
@@ -55,12 +56,17 @@ def _run(rank, world, port, output):
         backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
                                          factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
         features, z = _atmosphere()
+        if tall:
+            z[0, -2:] = 25e6       # 25 Mm tops in the last x rows only (rank 1 of 2): over half of the 40 Mm length
         rng = np.random.default_rng(1)
         cotangent = rng.standard_normal(z.shape + (len(LEVELS),)).astype(np.float32)
         tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3), keepdims=True)
         x0, x1 = partition_range(z.shape[1], rank, world)
         local = (features[:, :, x0:x1], z[:, x0:x1])
         populations = backend.predict_local(*local, DX, DY)
+        if tall:
+            np.savez(f"{output}/rank{rank}.npz", populations=populations)
+            return
         vjp = backend.vjp_local(*local, DX, DY, cotangent[:, x0:x1] / populations)
         jvp = backend.jvp_local(*local, DX, DY, tangent[:, :, x0:x1])
         np.savez(f"{output}/rank{rank}.npz", populations=populations, features_bar=vjp["features"],
@@ -70,9 +76,11 @@ def _run(rank, world, port, output):
         dist.destroy_process_group()
 
 
-def _spawn(world, output):
-    mp.start_processes(_run, args=(world, _free_port(), output), nprocs=world, join=True, start_method="spawn")
+def _spawn(world, output, tall=False):
+    mp.start_processes(_run, args=(world, _free_port(), output, tall), nprocs=world, join=True, start_method="spawn")
     parts = [dict(np.load(f"{output}/rank{rank}.npz")) for rank in range(world)]
+    if tall:
+        return np.concatenate([p["populations"] for p in parts], axis=1)
     whole = {key: np.concatenate([p[key] for p in parts], axis=axis)
              for key, axis in (("populations", 1), ("features_bar", 2), ("z_bar", 1), ("jvp", 1))}
     whole["device"] = {str(p["device"]) for p in parts}
@@ -94,6 +102,13 @@ class CPUGlooServiceTest(unittest.TestCase):
             scale = np.abs(single[key]).max()
             self.assertGreater(scale, 0, key)
             np.testing.assert_allclose(split[key] / scale, single[key] / scale, rtol=0, atol=1e-4, err_msg=key)
+
+    def test_tall_column_on_one_rank(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            single = _spawn(1, one, tall=True)
+            split = _spawn(2, two, tall=True)
+        self.assertTrue(np.all(single > 0))
+        np.testing.assert_allclose(np.log10(split), np.log10(single), rtol=0, atol=1e-4)
 
 
 if __name__ == "__main__":
