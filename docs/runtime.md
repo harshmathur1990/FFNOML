@@ -201,6 +201,7 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_FSDP_CPU_THREADS`, `FFNO_FSDP_CPU_MEMORY_GB` | the domain's cores, none | threads and working memory of each CPU rank |
 | `FFNO_FSDP_PRECISION`, `FFNO_BATCHED_PRECISION` | `float32` | `bf16`: about a third less GPU memory, populations within about 0.01 dex; forward runs only (derivatives not validated), GPUs with native bfloat16 |
 | `FFNO_FSDP_RELEASE_CACHE` | 0 | 1: give the GPU allocator's cache back after every large step of a layer, as the prediction route does on a 16 GB GPU. Only for a GPU too small to keep it: on a GH200 it took about half of each service call (`cudaMalloc`/`cudaFree`) |
+| `FFNO_FSDP_UNCHECKPOINTED_BLOCKS` | 1 | the last n FFNO blocks skip activation checkpointing: a VJP holds their activations instead of recomputing them. The last block costs almost no memory (+3%, its backward comes first) and saves about 20% of a VJP; each further block adds about a fully checkpointed VJP's peak (all 4: 3.8×, about 40% faster than 0). `0` checkpoints every block |
 | `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cuda:0,cuda:1` or `cpu` |
 | `FFNO_BATCHED_MODE` | `auto` | `full`: the whole network on one device or fail; `stream`: always stream |
 | `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | none | caps on the streamed batch sizes; batches that run out of memory are split anyway |
