@@ -150,6 +150,37 @@ function _lm_precondition!(out,m::LMBlockPreconditioner{T},rhs) where T
     out
 end
 
+"""Median of `diagonal` over the controls not in `active`, through `scratch` (no allocation); 0 when all are active."""
+function _median_free!(scratch,diagonal,active)
+    n=0
+    @inbounds for i in eachindex(diagonal)
+        active[i] && continue
+        n+=1;scratch[n]=diagonal[i]
+    end
+    n==0 ? zero(eltype(diagonal)) : _select!(scratch,1,n,cld(n,2))
+end
+
+# the k-th smallest of v[lo:hi], reordering v in place (quickselect, median-of-three pivot); Base.partialsort! allocates
+# scratch on every call
+function _select!(v,lo,hi,k)
+    @inbounds while lo<hi
+        mid=(lo+hi)>>>1
+        v[mid]<v[lo] && ((v[mid],v[lo])=(v[lo],v[mid]))
+        v[hi]<v[lo] && ((v[hi],v[lo])=(v[lo],v[hi]))
+        v[hi]<v[mid] && ((v[hi],v[mid])=(v[mid],v[hi]))
+        pivot=v[mid];i=lo;j=hi
+        while i<=j
+            while v[i]<pivot;i+=1;end
+            while pivot<v[j];j-=1;end
+            if i<=j
+                v[i],v[j]=v[j],v[i];i+=1;j-=1
+            end
+        end
+        k<=j ? (hi=j) : k>=i ? (lo=i) : return v[k]
+    end
+    v[k]
+end
+
 """Preconditioned CG on a fixed free subspace, returning a usable truncated step at its work limit."""
 function lm_pcg(action,rhs,preconditioner,context;relative_tolerance=0.1,max_iterations=20,stop=()->:none)
     x=zeros(eltype(rhs),length(rhs));r=copy(rhs);z=similar(r);_lm_precondition!(z,preconditioner,r);p=copy(z)
@@ -230,6 +261,8 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         _end_log_section();return LMInversionResult(state,current,radius)
     end
     state.converged || (state.termination=:running);longest=0.0
+    # damping_floor_rule = median: the free entries of D are copied here and partially sorted, allocated once per run
+    floor_scratch=options.damping_floor_rule===:median ? Vector{T}(undef,layout.parameter_count) : T[]
     debug=_lm_debug_dump(options,problem,layout,context)
     block_min=isempty(blocks) ? 0 : minimum(length,blocks)
     block_max=isempty(blocks) ? 0 : maximum(length,blocks)
@@ -267,9 +300,8 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         end
         state.termination===:running || break
         active=_active_bounds(x,gradient,lower,upper,0.0);rhs=-gradient;rhs[active].=0
-        free=diagonal[.!active]
-        scale=options.damping_floor_rule===:median && !isempty(free) ? partialsort!(free,cld(length(free),2)) :
-            maximum(diagonal)*options.damping_floor
+        scale=options.damping_floor_rule===:median ? _median_free!(floor_scratch,diagonal,active) : zero(T)
+        scale>0 || (scale=maximum(diagonal)*options.damping_floor)
         floor=max(scale,eps(T));diagonal.=max.(diagonal,floor)
         debug===nothing || _lm_dump_base!(debug,problem,layout,linear,iteration,state,x,gradient,diagonal,active,lower,upper,context)
         accepted=false;previous=state.objective;dirty=false
