@@ -17,6 +17,8 @@ Streaming derivatives are implemented in ffno/service/batched_derivatives.py.
 
 import contextlib
 import copy
+import math
+import os
 import queue
 import threading
 import time
@@ -62,13 +64,80 @@ def _is_out_of_memory(exception):
     return isinstance(exception, torch.cuda.OutOfMemoryError) or "out of memory" in str(exception).lower()
 
 
-class _GPUPool:
-    """One model replica per visible GPU, and threads that take index ranges from a shared queue. A range that runs out
-    of GPU memory is split in two and queued again; its results are written only once it has succeeded."""
+_WORKER = threading.local()     # the GPU worker thread's pinned staging buffers (unset on other threads)
 
-    def __init__(self, model, devices, precision="float32"):
+
+class _Staging:
+    """Pinned host buffers of one GPU worker thread, handed out in order within a batch and reused by its next batch
+    (the worker waits for its stream before that). Pageable copies run at 5-10 GB/s on a T4, pinned ones at 13 GB/s,
+    and a pinned host-to-device copy does not block the thread."""
+
+    def __init__(self):
+        self.buffers, self.next = [], 0
+
+    def take(self, shape, dtype):
+        size = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        if self.next == len(self.buffers):
+            self.buffers.append(None)
+        buffer = self.buffers[self.next]
+        if buffer is None or buffer.numel() < size:
+            buffer = self.buffers[self.next] = torch.empty(size, dtype=torch.uint8, pin_memory=True)
+        self.next += 1
+        return buffer[:size].view(dtype).view(shape)
+
+
+def plane_sums(values):
+    """values [G, ...] summed over all but the first axis, in double: each plane (the last two axes) in float32, the
+    plane sums in double, as accurate as float64 throughout for planes of up to 10^6 points."""
+    return values.sum(dim=(-2, -1)).double().flatten(1).sum(dim=1)
+
+
+def on_devices(*values):
+    """device -> float32 copies of the small host tensors `values` on that device, each made once."""
+    copies, lock = {}, threading.Lock()
+
+    def get(device):
+        with lock:
+            if device not in copies:
+                copies[device] = tuple(v.float().to(device) for v in values)
+            return copies[device]
+    return get
+
+
+def to_device(host, device):
+    """host (any strides) on device: on a GPU worker through its pinned staging, without waiting for the copy."""
+    staging = getattr(_WORKER, "staging", None)
+    if staging is None or torch.device(device).type != "cuda":
+        return host.to(device)
+    buffer = staging.take(host.shape, host.dtype)
+    buffer.copy_(host)
+    return buffer.to(device, non_blocking=True)
+
+
+def to_host(destination, value):
+    """destination[...] = value, a device tensor: on a GPU worker through its pinned staging."""
+    staging = getattr(_WORKER, "staging", None)
+    if staging is None or value.device.type != "cuda":
+        destination.copy_(value)
+        return
+    buffer = staging.take(value.shape, value.dtype)
+    buffer.copy_(value, non_blocking=True)
+    torch.cuda.current_stream(value.device).synchronize()
+    destination.copy_(buffer)
+
+
+class _GPUPool:
+    """One model replica per visible GPU, and `streams` threads per GPU, each with its own CUDA stream, that take index
+    ranges from a shared queue: one thread's copies overlap another's kernels. A range that runs out of GPU memory is
+    split in two and queued again; its results are written only once it has succeeded."""
+
+    def __init__(self, model, devices, precision="float32", streams=2):
         self.replicas = {device: copy.deepcopy(model).eval().to(device) for device in devices}
         self.precision = precision
+        self.streams = max(1, int(streams))
+        # (device, slot): the slot's CUDA stream and pinned buffers, kept from one pass to the next: the caching allocator
+        # reuses a freed block only on the stream that made it, and pinning host memory costs ~0.3 s per GB
+        self.slots = {}
         self.splits = 0
         self.context = None
         self.memory_limits = {}
@@ -92,10 +161,15 @@ class _GPUPool:
         nested_codes = tuple(nested_codes)
         code = getattr(work, "__code__", type(work))
 
-        def worker(device):
+        def worker(device, slot):
             replica = self.replicas[device]
+            gpu = torch.device(device).type == "cuda"
+            if gpu and (device, slot) not in self.slots:
+                self.slots[device, slot] = (torch.cuda.Stream(device), _Staging())
+            stream, _WORKER.staging = self.slots[device, slot] if gpu else (None, None)
             # grad and autocast modes are per thread
-            with torch.no_grad(), precision_context(device, self.precision):
+            with torch.no_grad(), precision_context(device, self.precision), \
+                    (torch.cuda.stream(stream) if gpu else contextlib.nullcontext()):
                 while True:
                     with lock:
                         if failures or pending[0] == 0:
@@ -116,7 +190,12 @@ class _GPUPool:
                         tasks.put((middle, b))
                         continue
                     try:
+                        if gpu:
+                            stream.synchronize()      # copies of a batch that failed may still be in flight
+                            _WORKER.staging.next = 0
                         work(replica, device, a, b)
+                        if gpu:
+                            stream.synchronize()      # its staged inputs are free for the next batch
                     except RuntimeError as exception:
                         if not _is_out_of_memory(exception):
                             with lock:
@@ -140,7 +219,8 @@ class _GPUPool:
                     with lock:
                         pending[0] -= 1
 
-        threads = [threading.Thread(target=worker, args=(device,)) for device in self.replicas]
+        threads = [threading.Thread(target=worker, args=(device, slot))
+                   for device in self.replicas for slot in range(self.streams)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -182,7 +262,8 @@ class BatchedFFNOBackend:
             raise ValueError("batch sizes must be positive")
         self.weights = None                    # depth_weights of the cube being predicted
         self.precision = precision
-        self.pool = _GPUPool(model, self.devices, precision)
+        # FFNO_BATCHED_STREAMS: worker threads (CUDA streams) per GPU
+        self.pool = _GPUPool(model, self.devices, precision, int(os.environ.get("FFNO_BATCHED_STREAMS", "2")))
         self.width = model.lift[0].out_channels
         self.n_blocks = len(model.blocks)
         self.log = log
@@ -194,6 +275,10 @@ class BatchedFFNOBackend:
             id(replica): [block.vertical.box(z[None]) for block in replica.blocks]
             for replica in self.pool.replicas.values()
         }
+        # whether every column has the same heights above its lowest level (HeightSpectralConv's shared quadrature),
+        # decided once for the cube: the module's own check waits for the GPU in every batch
+        relative = z - z.amin(dim=0, keepdim=True)
+        self.vertical_shared = bool((relative == relative[:, :1, :1]).all())
 
     def jvp_si(self, features, z_m, dx, dy, direction):
         from ffno.service.batched_derivatives import jvp_si
@@ -209,10 +294,10 @@ class BatchedFFNOBackend:
     def _map_depth(self, out, source, layer, post=None):
         """`out[:, a:b] = layer(replica)(source[:, a:b])` for a layer that acts on each point separately."""
         def work(replica, device, a, b):
-            y = layer(replica)(source[:, a:b].to(device)[None])
+            y = layer(replica)(to_device(source[:, a:b], device)[None])
             if post is not None:
                 y = post(y)
-            out[:, a:b] = y[0].cpu()
+            to_host(out[:, a:b], y[0])
         self.pool.run(source.shape[1], self.chunk_depth, work)
         return out
 
@@ -229,10 +314,12 @@ class BatchedFFNOBackend:
         lock = threading.Lock()
 
         def accumulate(replica, device, a, b):
-            v = values[:, a:b].to(device).double().reshape(groups, per_group, b - a, *values.shape[2:])
-            wv = v * weights[a:b].to(device).double()
-            total = wv.sum(dim=(1, 2, 3, 4)).cpu()
-            square = (wv * v).sum(dim=(1, 2, 3, 4)).cpu()
+            # float32 products, summed over each plane in float32 and the plane sums in double: float64 arithmetic on
+            # the whole batch costs a T4 (1/32 of its float32 rate) more than the copies
+            v = to_device(values[:, a:b], device).reshape(groups, per_group, b - a, *values.shape[2:])
+            wv = v * to_device(weights[a:b], device)
+            total = plane_sums(wv).cpu()
+            square = plane_sums(wv * v).cpu()
             with lock:
                 totals.add_(total)
                 squares.add_(square)
@@ -248,12 +335,12 @@ class BatchedFFNOBackend:
             view = (groups, 1, 1, 1, 1)
             m = mean.float().view(view).to(device)
             inverse = torch.rsqrt(variance.float() + module.eps).view(view).to(device)
-            y = ((values[:, a:b].to(device).reshape(shape) - m) * inverse).reshape(channels, b - a, *values.shape[2:])
+            y = ((to_device(values[:, a:b], device).reshape(shape) - m) * inverse).reshape(channels, b - a, *values.shape[2:])
             if module.affine:
                 y = y * module.weight.view(-1, 1, 1, 1) + module.bias.view(-1, 1, 1, 1)
             if post is not None:
                 y = post(replica, y)
-            values[:, a:b] = y.cpu()
+            to_host(values[:, a:b], y)
 
         self.pool.run(depth, self.chunk_depth, apply)
         return values
@@ -270,25 +357,26 @@ class BatchedFFNOBackend:
         act = lambda replica, y: block(replica).act(y)
 
         def spectral(replica, device, a, b):
-            spec[:, a:b] = spectral_by_frequency_rows(block(replica).spec, x[:, a:b].to(device)[None], dx, dy)[0].cpu()
+            to_host(spec[:, a:b], spectral_by_frequency_rows(block(replica).spec, to_device(x[:, a:b], device)[None], dx, dy)[0])
 
         spec = self._new_hidden(shape)
         self.pool.run(depth, self.chunk_depth, spectral)
         self._groupnorm(spec, lambda replica: block(replica).norm_spec, act)
 
         def vertical_columns(replica, device, a, b):
-            y = block(replica).vertical(x[:, :, a:b].to(device)[None], z[:, a:b].to(device)[None],
-                                        box=self.vertical_boxes[id(replica)][index])
-            vert[:, :, a:b] = y[0].cpu()
+            y = block(replica).vertical(to_device(x[:, :, a:b], device)[None], to_device(z[:, a:b], device)[None],
+                                        box=self.vertical_boxes[id(replica)][index], shared=self.vertical_shared)
+            to_host(vert[:, :, a:b], y[0])
 
         vert = self._new_hidden(shape)
         self.pool.run(rows, self.chunk_rows, vertical_columns)
         self._groupnorm(vert, lambda replica: block(replica).norm_vert, act)
 
         def fusion(replica, device, a, b):
-            y = chunked_fuse_branches(block(replica), x[:, a:b].to(device)[None], spec[:, a:b].to(device)[None],
-                                      vert[:, a:b].to(device)[None], chunk_depth=b - a, normalize=False)
-            fused[:, a:b] = y[0].cpu()
+            y = chunked_fuse_branches(block(replica), to_device(x[:, a:b], device)[None],
+                                      to_device(spec[:, a:b], device)[None], to_device(vert[:, a:b], device)[None],
+                                      chunk_depth=b - a, normalize=False)
+            to_host(fused[:, a:b], y[0])
 
         fused = self._new_hidden(shape)
         self.pool.run(depth, self.chunk_depth, fusion)
@@ -341,9 +429,9 @@ class BatchedFFNOBackend:
         output = torch.empty(self.levels, *shape, dtype=torch.float32)
 
         def head(replica, device, a, b):
-            y = replica.proj2(replica.act(replica.proj1(x[:, a:b].to(device)[None])))
-            y = replica.head_output(y, inputs[:, a:b].to(device)[None])[0]
-            output[:, a:b] = (y * self.std_y.to(device) + self.mean_y.to(device)).cpu()
+            y = replica.proj2(replica.act(replica.proj1(to_device(x[:, a:b], device)[None])))
+            y = replica.head_output(y, to_device(inputs[:, a:b], device)[None])[0]
+            to_host(output[:, a:b], y * self.std_y.to(device) + self.mean_y.to(device))
 
         self.pool.run(depth, self.chunk_depth, head)
         self.log(f"BATCHED prediction {rows}x{columns}x{depth}: {time.time() - started:.0f} s on {len(self.devices)} GPUs, "
