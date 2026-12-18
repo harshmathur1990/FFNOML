@@ -33,7 +33,7 @@ struct VerticalAxis{T<:AbstractFloat}
 end
 
 """
-A view (docs/multi-view-observations): `mu` = cos θ, `azimuth_deg` = φ from +x toward +y, `geometry` :plane_parallel
+A view (docs/views.md): `mu` = cos θ, `azimuth_deg` = φ from +x toward +y, `geometry` :plane_parallel
 (vertical columns, path dz/μ) or :inclined (rays x = ξ + t_x (z − z_ref), y = η + t_y (z − z_ref) through each ray
 origin (ξ, η), t = tan θ (cos φ, sin φ), z_ref = 0). The atmosphere itself is always vertical columns (the default
 view, μ = 1); an atmosphere with another view holds the rays of that view, sampled from the columns by

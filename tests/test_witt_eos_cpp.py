@@ -35,7 +35,7 @@ def shared_library_suffix():
 class WittEOSCppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # plain g++, never $CXX: on hyades CXX is mpic++, whose libraries (libhcoll) are missing on most nodes
+        # plain g++, never $CXX: CXX may be an MPI wrapper (mpic++) whose libraries are missing on some nodes
         cls.compiler = shutil.which("g++")
         if not cls.compiler:
             raise unittest.SkipTest("No C++ compiler found")

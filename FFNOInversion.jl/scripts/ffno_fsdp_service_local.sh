@@ -1,5 +1,5 @@
 #!/bin/bash
-# Persistent FFNO FSDP service on the GPUs of this host, without Slurm (e.g. eagle7): one torchrun over
+# Persistent FFNO FSDP service on the GPUs of this host, without Slurm: one torchrun over
 # FFNO_FSDP_NPROC GPUs (default: all). Pass it to launch_fsdp_service as `launcher`; the Julia client sets
 # FFNO_FSDP_LAUNCHER for ffno_population_tangents.jl. Set FFNO_FSDP_PYTHON to a Python with CUDA torch.
 set -o errexit

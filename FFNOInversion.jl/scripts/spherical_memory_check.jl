@@ -1,5 +1,5 @@
-# The memory model of spherical views against the buffers each rank holds (docs/spherical-geometry/implementation.md
-# §7, §12 Phase 4) on a CRISP-sized field: a 1000 × 1000 detector of 0.059″ pixels on a box at μ = 0.3 (dx 143 km
+# The memory model of spherical views against the buffers each rank holds (docs/views.md)
+# on a CRISP-sized field: a 1000 × 1000 detector of 0.059″ pixels on a box at μ = 0.3 (dx 143 km
 # radially, dy 43 km), a 31-level mesh, gray + line opacity, after one forward and one pullback.
 # `mpiexec -n R julia --project --threads=T scripts/spherical_memory_check.jl [pixels]`; prints one line per rank.
 using FFNOInversion, Random, Printf

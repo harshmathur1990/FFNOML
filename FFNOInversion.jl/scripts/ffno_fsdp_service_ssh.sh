@@ -1,9 +1,9 @@
 #!/bin/bash
-# FFNO FSDP service (forward, JVP and VJP) on the GPUs of another host, started over ssh: MPI ranks on CPU nodes (e.g. hyades),
-# GPUs on FFNO_FSDP_SERVICE_HOST (e.g. eagle7), which rank 0 also connects to. Pass it as FFNO_FSDP_LAUNCHER, with
+# FFNO FSDP service (forward, JVP and VJP) on the GPUs of another host, started over ssh: MPI ranks on CPU nodes,
+# GPUs on FFNO_FSDP_SERVICE_HOST, which rank 0 also connects to. Pass it as FFNO_FSDP_LAUNCHER, with
 # FFNO_FSDP_SERVICE_PORT free on that host. The manifest (in the diagnostics directory) and the checkpoints must be on a file
 # system both hosts see. CUDA_VISIBLE_DEVICES, FFNO_FSDP_PYTHON, FFNO_FSDP_NPROC, FFNO_FSDP_MASTER_PORT and FFNO_FSDP_PRECISION are passed on;
-# FFNO_FSDP_REMOTE_SETUP is run there first (e.g. "source ~/loadnvidia.sh"). As ffno_batched_service_ssh.sh.
+# FFNO_FSDP_REMOTE_SETUP is run there first (e.g. "module load cuda"). As ffno_batched_service_ssh.sh.
 set -o errexit
 set -o nounset
 set -o pipefail

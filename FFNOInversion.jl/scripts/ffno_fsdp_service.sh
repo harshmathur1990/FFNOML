@@ -1,34 +1,36 @@
 #!/bin/bash
-# Persistent multi-node torchrun/FSDP service launched only by Julia MPI rank 0.
+# Persistent multi-node torchrun/FSDP service launched only by Julia MPI rank 0, inside a Slurm allocation: one
+# torchrun per node on --gpus-per-node GPUs, NCCL between them. FFNO_FSDP_PYTHON is a Python with CUDA torch,
+# FFNO_FSDP_SRUN_ARGS extra options for the service's srun step (e.g. --network=no_vni on HPE Slingshot).
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
 manifest=${1:?usage: ffno_fsdp_service.sh MANIFEST.toml}
-: "${SLURM_JOB_ID:?must run inside an Olivia Slurm allocation}"
+: "${SLURM_JOB_ID:?must run inside a Slurm allocation}"
 : "${SLURM_NNODES:?SLURM_NNODES is not set}"
 : "${SLURM_JOB_NODELIST:?SLURM_JOB_NODELIST is not set}"
-: "${OLIVIA_REPO_DIR:?OLIVIA_REPO_DIR is not set}"
 
 # GPUs per node: explicit setting, else the allocation's --gpus-per-node (Slurm may write it as type:count)
 allocated_gpus=${SLURM_GPUS_PER_NODE:-}
-gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${OLIVIA_GPUS_PER_NODE:-${allocated_gpus##*:}}}
+gpus_per_node=${FFNO_FSDP_GPUS_PER_NODE:-${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}}
 [[ "${gpus_per_node}" =~ ^[1-9][0-9]*$ ]] || {
     echo "GPUs per node unknown: set FFNO_FSDP_GPUS_PER_NODE or submit with --gpus-per-node (got '${gpus_per_node}')" >&2
     exit 2
 }
-cpus_per_node=${FFNO_FSDP_CPUS_PER_NODE:-${OLIVIA_GPU_CPUS_PER_NODE:-8}}
-python_executable=${OLIVIA_PYTHON:-python3}
+cpus_per_node=${FFNO_FSDP_CPUS_PER_NODE:-${FFNO_FSDP_CPUS_PER_NODE:-8}}
+python_executable=${FFNO_FSDP_PYTHON:-${FFNO_FSDP_PYTHON:-python3}}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((26000 + SLURM_JOB_ID % 20000))
 rendezvous_id="${SLURM_JOB_ID}-ffno-fsdp-service"
-repository=$(realpath "${OLIVIA_REPO_DIR}/..")        # FFNOML: the ffno package
+repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)        # FFNOML: the ffno package
+read -r -a srun_extra <<< "${FFNO_FSDP_SRUN_ARGS:-}"
 service_script="${repository}/ffno/service/fsdp_service.py"
 manifest=$(realpath "${manifest}")
 
 echo "Launching persistent FFNO FSDP service nodes=${SLURM_NNODES} gpus_per_node=${gpus_per_node}"
-exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --cpu-bind=none \
+exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none ${srun_extra[@]+"${srun_extra[@]}"} --cpu-bind=none \
     --nodes="${SLURM_NNODES}" --ntasks="${SLURM_NNODES}" --ntasks-per-node=1 \
     --gpus-per-node="${gpus_per_node}" --cpus-per-task="${cpus_per_node}" \
     env FFNO_FSDP_SERVICE_SCRIPT="${service_script}" \
@@ -38,6 +40,7 @@ exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --c
         FFNO_FSDP_MASTER_PORT="${master_port}" \
         FFNO_FSDP_RENDEZVOUS_ID="${rendezvous_id}" \
         FFNO_FSDP_NPROC_PER_NODE="${gpus_per_node}" \
+        FFNO_FSDP_SERVICE_PYTHON="${python_executable}" \
     bash -c '
         # A nested overlapping srun is not guaranteed to assign SLURM_PROCID=0
         # to the first host in SLURM_JOB_NODELIST.  The Julia client advertises
@@ -68,7 +71,7 @@ exec srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --c
             mkdir -p "${rank_log_dir}"
             rank_logs=(--log-dir "${rank_log_dir}" --redirects 3 --tee 3)
         fi
-        exec "${OLIVIA_PYTHON}" -m torch.distributed.run \
+        exec "${FFNO_FSDP_SERVICE_PYTHON}" -m torch.distributed.run \
         ${rank_logs[@]+"${rank_logs[@]}"} \
         --nnodes="${SLURM_NNODES}" \
         --nproc_per_node="${FFNO_FSDP_NPROC_PER_NODE}" \

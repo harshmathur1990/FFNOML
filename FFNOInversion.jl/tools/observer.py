@@ -1,4 +1,4 @@
-"""The observer of a spherical dataset in heliographic Stonyhurst (docs/spherical-geometry/implementation.md §9).
+"""The observer of a spherical dataset in heliographic Stonyhurst (docs/views.md).
 
 FFNOInversion reads the observer from a detector's FITS header as HGLN_OBS, HGLT_OBS [deg] and DSUN_OBS [m]. This tool
 writes them, with SunPy, from either

@@ -1,5 +1,5 @@
 """
-The formal solution of spherical views along rays (docs/spherical-geometry/implementation.md §4.2, §6).
+The formal solution of spherical views along rays (docs/views.md).
 
 A ray, sampled on the mesh atmosphere (`SphericalRays.jl`), becomes an equivalent one-column vertical atmosphere: index
 1 is the sample nearest the observer, the height axis is the path coordinate s (descending, so top first, as the

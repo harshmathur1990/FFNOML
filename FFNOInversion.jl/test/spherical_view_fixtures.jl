@@ -121,7 +121,7 @@ const _DOCUMENT_BOX = SG.SphericalBox(deg2rad(20), deg2rad(5); rotation=deg2rad(
 """A spherical run's TOML document (forward, normal + an inclined Cartesian view + a spherical view), as a Dict; its
 initial atmosphere file records the box of [spherical.box], with 12 × 10 columns."""
 function _spherical_document(dir, fits)
-    doc = SG.TOML.parsefile(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml"))
+    doc = SG.TOML.parsefile(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml"))
     foreach(k -> delete!(doc, k), ("regions", "view"))
     doc["inputs"]["initial_atmosphere_file"] = _box_file(joinpath(dir, "box_atmosphere.h5"), _DOCUMENT_BOX)
     doc["mode"] = "forward"; doc["observation"] = Dict("stokes" => ["I"]); doc["grid"] = Dict("dx_m" => 4.8e4, "dy_m" => 4.8e4)

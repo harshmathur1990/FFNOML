@@ -8,7 +8,7 @@ end
 # a minimal LM run configuration (the analytic fixture's 2x2 map, two temperature nodes) in `directory`
 function _start_controls_document(directory;solver=Dict{String,Any}())
     F=FFNOInversion
-    document=F.TOML.parsefile(joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml"))
+    document=F.TOML.parsefile(joinpath(@__DIR__,"configs","example_intensity_nonprd.toml"))
     document["solver"]=merge(Dict{String,Any}("method"=>"lm","max_iterations"=>1,
         "checkpoint_path"=>joinpath(directory,"lm.checkpoint")),solver)
     document["regions"]=[Dict("start_angstrom"=>6562.7,"step_angstrom"=>0.1,"count"=>3,

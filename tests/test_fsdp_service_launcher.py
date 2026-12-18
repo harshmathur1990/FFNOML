@@ -33,8 +33,8 @@ class FSDPServiceLauncherTests(unittest.TestCase):
                 PATH=f"{work}:{os.environ['PATH']}",
                 SLURM_JOB_ID="2290846", SLURM_NNODES="2",
                 SLURM_JOB_NODELIST="gpu-1-[73,106]",
-                OLIVIA_REPO_DIR=str(ROOT / "FFNOInversion.jl"),
-                OLIVIA_PYTHON=str(python), TEST_ARGS=str(captured),
+                FFNO_PACKAGE_DIR=str(ROOT / "FFNOInversion.jl"),
+                FFNO_FSDP_PYTHON=str(python), TEST_ARGS=str(captured),
                 FFNO_FSDP_GPUS_PER_NODE="4")
 
             # The second host launches first and receives Slurm task rank 0.

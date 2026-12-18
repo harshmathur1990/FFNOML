@@ -116,7 +116,7 @@ _weighted_residuals(problem)=vec(problem.observation.inversion_weights.*(problem
     println("LBFGS_PRECONDITIONER plain=$(plain.state.objective) preconditioned=$(preconditioned.state.objective)")
 
     # adaptive: plain L-BFGS until it stalls, then per node, then per parameter. On the badly scaled layout plain L-BFGS
-    # stalls at an objective ~3e3 (iteration 5); the adaptive run switches twice and reaches ~1e-3 (probe on hyades14)
+    # stalls at an objective ~3e3 (iteration 5); the adaptive run switches twice and reaches ~1e-3
     stall=(;base...,max_iterations=40,objective_tolerance=1e-2,objective_patience=2)
     stuck=lbfgs_invert!(problem,skewed,backend,context;options=LBFGSSolverOptions(;stall...))
     @test stuck.state.termination===:objective_tolerance

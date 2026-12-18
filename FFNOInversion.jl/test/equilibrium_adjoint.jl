@@ -1,4 +1,4 @@
-# The equilibrium adjoint in the objective gradient (docs/equilibrium-adjoint): the regularization's analytic gradient,
+# The equilibrium adjoint in the objective gradient (docs/physics.md): the regularization's analytic gradient,
 # the HSEMHS equilibrium VJP (HSEMHS.adjoint_embedded!) and the objective gradient built from them, each against central
 # differences. Serial; the regularization's halo transpose on several ranks is in mpi_equilibrium_worker.jl.
 using LinearAlgebra, Random, Statistics

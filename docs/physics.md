@@ -1,0 +1,123 @@
+# What a run computes
+
+Every evaluation (a forward run, or one trial of an inversion) goes through the same steps on every rank:
+
+```text
+control nodes (inversion)   node values in depth, cubic Hermite, on each rank's columns
+   ▼
+equilibrium                 P, ρ, nₑ, heights or τ₅₀₀, χ₅₀₀: HSEMHS, or a given atmosphere (forward)
+   ▼
+population mesh             columns onto a training-like height mesh, extended above and below
+   ▼
+FFNO populations            the population service, one network per species
+   ▼
+synthesis                   FFNO NLTE lines + Kurucz LTE lines + continuum, per region, per column
+   ▼
+views                       inclined views sampled along rays from the vertical columns
+   ▼
+observation model           Gaussian PSF, or camera datasets on detector pixels
+   ▼
+objective (inversion)       weighted χ² + vertical and horizontal regularization
+```
+
+The cube is one problem: the columns are coupled through the networks' Fourier layers, the spatial PSF and the
+horizontal regularization, and an inversion accepts or rejects a step for the whole cube.
+
+## Equilibrium
+
+HSEMHS (in the same process, on the run's MPI communicator) computes pressure, density, electron density, the derived
+vertical coordinate and χ₅₀₀ from T and B by hydrostatic balance and the EOS table, every evaluation, without touching
+T, B or the velocities. A failure (outside the table, a column that folds) stops the run with the reason. The inversion's gradient includes the adjoint of the equilibrium; its cost does
+not depend on the number of controls. With `align = "ptot"` the columns are shifted so that one total pressure is at one
+height; the reference is fixed at the start (`align_reference = "initial"`) so that the heights stay differentiable.
+
+## Population mesh
+
+The networks were trained on simulation grids: one set of heights for every column, 12–30 km spacing through the
+photosphere and chromosphere, from 1–2.5 Mm below the surface to 14 Mm. A log τ column has spacing from 30 km to
+several Mm and different heights in every column; given to the network directly, H n₂ in the chromosphere is off by
+about 100×. The populations are therefore predicted on a height mesh:
+
+- **inside a column:** ln T, log nₑ and log ρ interpolated in height (linear, or natural cubic splines with
+  `interpolation = "cubic"`), velocities linearly;
+- **above its top:** a corona: T rises to `corona_temperature_k` (1 MK) over `corona_transition_m` (240 km), the
+  pressure is integrated hydrostatically up from the top, ρ and nₑ come from the EOS table, the velocities are held;
+- **below its bottom:** a hydrostatic extension with d ln T / d ln P = `nabla` (0.13);
+- **back:** the populations are interpolated onto the column's own heights. Synthesis uses only the column's levels.
+
+The extensions matter because the network is not local in height. For FAL-C, which stops at 2.16 Mm, holding the top
+values up to 14 Mm made the photospheric hydrogen populations up to 15× too high; lowering the corona from 1 MK to
+0.5 MK doubled them at 250 km. Columns that reach the mesh top never use it.
+
+The **adaptive mesh** (the forward default) keeps only the levels the atmosphere needs: per interval, the spacing that
+keeps each step's change of ln T, log nₑ, log ρ and the velocities within the `*_step` limits, the smallest over all
+columns. For FAL-C, Hα and Ca II 8542 against a 1401-level reference:
+
+| Mesh | Levels | rms vs reference, H / Ca |
+|---|---|---|
+| FAL-C's own grid (`enabled = false`) | 82 | 8.4 / 8.4 % |
+| adaptive, `extend = false` | 58–342 | ≈ 8 / 5–9 % |
+| fixed | 452 | 0.13 / 0.19 % |
+| adaptive (default) | 204 | 0.09 / 0.19 % |
+
+The extent of the mesh decides the lines, not its resolution. An inversion uses the **fixed** mesh: an adaptive mesh
+changes with every trial atmosphere, so the objective jumps and the gradient (which holds the mesh fixed) disagrees
+with finite differences. Use `interpolation = "cubic"` there as well: linear interpolation puts kinks into the
+objective where a column point crosses a mesh height. On the fixed mesh the network's derivatives need no height
+cotangent, which keeps the GPU memory of a VJP about three times lower.
+
+## Synthesis
+
+All line physics is prepared once per run: the atoms (Muspel), continuum and Voigt tables, Kurucz line selections and
+partition functions. Per region, the sources share one formal solution, so blends (Fe I 6569 in the Hα wing, Si I
+8536 near Ca II 8542) add their opacity to the FFNO line's. A Kurucz line of the FFNO transition itself is dropped.
+
+- **Continuum:** one per region, at its central wavelength, from T, nₑ and the EOS's hydrogen (the given atmosphere's,
+  when given). The network's populations never enter it.
+- **Formal solution:** short characteristics with the source function linear in τ, from the bottom (I = S) up. On a
+  log τ axis the optical depth is integrated in ln τ₅₀₀ with χ₅₀₀, not in height, so a step through the transition
+  region does not give the cool point's opacity to hot gas. Steps where ln χ or ln η change by more than 1 are split.
+- **Line centres:** `line_center = "reference"` puts Hα at 6562.80 Å and Ca II 8542 at 8542.09 Å (air);
+  `"atom"` uses the atom file's level energies (+0.16 Å and −0.03 Å from those). Air converts to vacuum with RH's
+  formula; synthesis runs in vacuum.
+- **Broadening:** Doppler widths include vturb in quadrature (vturb is not a network input). Van der Waals
+  broadening of Kurucz lines follows RH: ABO with σ and α from the list or the Barklem tables, the list's γ, then
+  Unsöld.
+- **Resonance lines** (Lyman, Ca II H and K) need partial redistribution, which is not implemented: their cores are
+  not reliable. Only Hα and Ca II 8542 have been compared with RH and MULTI3D.
+
+## Population limits
+
+Far outside its training data the network can predict impossible populations, e.g. far more hydrogen than ρ holds
+in hot dense gas, or an inverted Hα. Thin gas then emits without absorbing. Before each FFNO line's opacity, for H and
+Ca II:
+
+- if the total of a species' levels exceeds `ffno_population_limit` × what ρ holds, all levels are scaled down to it
+  (MULTI3D solutions reach 1.086 for H and 1.031 for Ca II);
+- with `ffno_no_inversion`, the upper level is capped where the line opacity would become negative.
+
+The gradients follow both; the atmosphere file keeps the populations as predicted.
+
+## Observation model and objective
+
+`[observation.gaussian_psf]` convolves the spectral–spatial cube with Gaussian kernels across the MPI slabs. The data
+term is a χ² with (wavelength, Stokes) and (y, x) weights, normalised by the number of active points. The vertical
+regularization penalises, per variable, a derivative or a deviation (`types`), the horizontal one differences between
+neighbouring columns; both are reported separately.
+
+## Inversion
+
+The parameters are node values on control maps (`control_nx` × `control_ny`, interpolated horizontally to the grid).
+With `node_model = "value"` the atmosphere of a trial is the nodes interpolated in depth (monotone cubic Hermite,
+constant beyond the end nodes); the start atmosphere only gives the initial node values. With `"correction"` the
+nodes carry linear corrections to the start. Points of the full field beyond a bound are held at it. A trial whose
+equilibrium fails, or whose network input is not finite, is rejected.
+
+The derivatives are analytic throughout: the formal solution, the line and continuum opacities, the Kurucz LTE
+populations and EOS, the population mesh and its extensions, the network (JVP and VJP from the service), the
+equilibrium (HSEMHS's tangent and adjoint), the PSF and the regularization. LM applies J v and Jᵀ w without forming
+J; L-BFGS uses the gradient. [Solvers, checkpoints and run logs](solvers.md) describes both.
+
+What worked on FAL-C (RH Hα and Ca II 8542 as the observations): the fixed cubic mesh, 10 nodes per variable at
+log τ₅₀₀ = −8, −7, −6, −5, −4, −3, −2, −1, 0, 1.5 with T up to 150 kK at the top, both lines together (Hα alone fits
+many atmospheres), and a relative `objective_tolerance` of 10⁻⁵ (Δχ² < 10⁻³ at χ² ≈ 100).

@@ -1,7 +1,7 @@
 using TOML
 
 @testset "configuration and checkpoints" begin
-    path = joinpath(@__DIR__,"..","configs","example_intensity_nonprd.toml")
+    path = joinpath(@__DIR__,"configs","example_intensity_nonprd.toml")
     cfg = load_config(path)
     @test cfg.stokes.components == (:I,)
     summary = dry_run_summary(cfg)

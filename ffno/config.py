@@ -58,13 +58,9 @@ def build_multi3d_entries(split_dict):
     return data
 
 
-OLIVIA_DIR = "/cluster/projects/nn2834k/harshm/"
-EAGLE7_DIR = "/mn/stornext/d9/data/harshm/data/"
-
-# DATA_DIR = OLIVIA_DIR
-DATA_DIR = EAGLE7_DIR
-# FFNOML_DATA_DIR overrides it for batch jobs (e.g. the learning-curve experiment on Olivia)
-DATA_DIR = os.path.join(os.environ["FFNOML_DATA_DIR"], "") if os.environ.get("FFNOML_DATA_DIR") else DATA_DIR
+# The root of the source data, DATA_DIR/bifrost_data/<simulation>/<snapshot>/: FFNOML_DATA_DIR, else data/ in the
+# directory Python starts in
+DATA_DIR = os.path.join(os.environ.get("FFNOML_DATA_DIR") or os.path.abspath("data"), "")
 
 # FFNOML_PACKED_DATA names a ffno/packed_data.py file: the build, the solving sets and the population scoring then read the
 # snapshots from it instead of DATA_DIR/bifrost_data

@@ -285,8 +285,8 @@ threads_per_rank = $(Threads.nthreads())
     end
 end
 
-@testset "Olivia batch script passes the job end and --finish" begin
-    batch=read(joinpath(@__DIR__,"..","scripts","run_olivia_inversion.sbatch"),String)
+@testset "Slurm batch script passes the job end and --finish" begin
+    batch=read(joinpath(@__DIR__,"..","scripts","run_slurm_inversion.sbatch"),String)
     @test occursin("squeue --noheader --jobs=\"\${SLURM_JOB_ID}\" --format=%e",batch)
     @test occursin("export FFNO_JOB_END_EPOCH",batch)
     @test occursin("invert_arguments+=(--finish)",batch)

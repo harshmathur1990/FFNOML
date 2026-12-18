@@ -126,8 +126,8 @@ import Muspel
     @test two ≈ vcat(1e3 .* si_scale ./ 4.2e-5, 1e3 .* si_scale ./ 2.0)
 
     # configuration: intensity_units defaults to si, accepts cgs, rejects anything else
-    text = read(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml"), String)
-    @test load_config(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml")).outputs.intensity_units === :si
+    text = read(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml"), String)
+    @test load_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.intensity_units === :si
     for (units, ok) in (("cgs", true), ("kw", false))
         p = joinpath(dir, "c_$units.toml")
         write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nintensity_units = \"$units\"\n"))
@@ -139,7 +139,7 @@ import Muspel
         end
     end
     # the wavelength frame defaults to air, accepts vacuum, rejects anything else; line_center is in the summary
-    @test load_config(joinpath(@__DIR__, "..", "configs", "example_intensity_nonprd.toml")).outputs.wavelength_frame === :air
+    @test load_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.wavelength_frame === :air
     p = joinpath(dir, "c_frame.toml")
     write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nwavelength_frame = \"vacuum\"\n"))
     @test load_config(p).outputs.wavelength_frame === :vacuum

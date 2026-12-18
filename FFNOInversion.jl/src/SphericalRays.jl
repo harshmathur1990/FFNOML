@@ -1,5 +1,5 @@
 """
-Sampling the mesh atmosphere along spherical rays (docs/spherical-geometry/implementation.md §6).
+Sampling the mesh atmosphere along spherical rays (docs/views.md).
 
 A ray's samples (`ray_samples!`) are recomputed per call into a per-thread `RayWorkspace`, with their interpolation
 weights: four columns (bilinear in the box coordinates of the cell centres, periodic) times two heights (linear in z

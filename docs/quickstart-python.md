@@ -65,17 +65,23 @@ gradient clipping, in float32.
 
 `--train` refuses to overwrite an existing `MODEL_FILE` unless resuming.
 
-## On Olivia (Slurm)
+## On a Slurm cluster
 
 ```bash
 cd "$run"
-sbatch "$repo/train_gpu.sh"            # or predict_gpu.sh
+FFNOML_REPO_DIR="$repo" sbatch --nodes=2 --gpus-per-node=4 "$repo/scripts/run_pipeline.sbatch" --train
+FFNOML_REPO_DIR="$repo" sbatch "$repo/scripts/run_pipeline.sbatch" --fsdppredict --predname en024048_hion_386
 ```
 
-The scripts set `FFNOML_RUN_DIR` to the submission directory and find the code from their own location; logs and outputs
-stay in the run directory. Run-directory templates are in `examples/python_run/`.
+The script starts one `torchrun` per node, one rank per GPU, with the pipeline's arguments; `FFNOML_RUN_DIR` is the
+submission directory, and the log goes to `output-<job>.txt` there. Cluster settings (account, modules, the Python with
+CUDA torch as `FFNO_FSDP_PYTHON`, NCCL) come from sbatch options and a site file named by `FFNO_SITE_ENV`
+([How a run works](runtime.md#a-slurm-job-with-gpus-nccl)).
 
 ## All modes
+
+Each mode in detail: [The pipeline: every command](pipeline.md).
+
 
 | Flag | Does | Needs |
 |---|---|---|

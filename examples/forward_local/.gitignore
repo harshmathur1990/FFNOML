@@ -1,0 +1,15 @@
+inputs/atoms/*
+!inputs/atoms/.gitkeep
+inputs/wittmann/*
+!inputs/wittmann/.gitkeep
+inputs/eos_table_fullz.h5
+inputs/pf_Kurucz.input
+inputs/kurucz_6302.list
+training_FFNO3D_zscale_expand_lognlte/*
+!training_FFNO3D_zscale_expand_lognlte/.gitkeep
+outputs/
+diagnostics/
+tmp/
+run.log
+slurm-*.out
+slurm-*.err

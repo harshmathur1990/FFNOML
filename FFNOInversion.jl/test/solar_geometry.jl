@@ -2,7 +2,7 @@ using Test
 using HDF5
 import FFNOInversion as SG
 
-# Spherical geometry, Phase 1 (docs/spherical-geometry/implementation.md §12): frames, WCS and the STG box against
+# Spherical geometry, Phase 1 (docs/views.md): frames, WCS and the STG box against
 # SunPy and astropy.wcs (test/data/solar_geometry_fixtures.h5, made by test/scripts/make_geometry_fixtures.py), the
 # round-off identities of the geometry, and the planar limit as a convergence test.
 

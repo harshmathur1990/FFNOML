@@ -23,7 +23,7 @@ _kurucz_jvp_bytes(j,k,model,wave,a,d)=(FFNOInversion._analytic_wittmann_jvp!(j,k
         d.temperature.=100;d.pgas.=a.pgas.*.1;d.ne.=a.ne.*.1;d.vturb.=200;d.vx.=300;d.vy.=-200;d.vz.=100
         models=Any[KuruczLTEModel(lines,eos;include_continuum=false),KuruczLTEModel(lines,eos;include_continuum=true),
             KuruczLTEModel(KuruczLine{Float64}[],eos;include_continuum=true)]
-        table=get(ENV,"HSEMHS_NLTE_EOS_TABLE","/mn/stornext/d9/data/harshm/data/hsemhs/cache/eos_table_nlte.h5")
+        table=get(ENV,"HSEMHS_NLTE_EOS_TABLE","")
         if isfile(table)
             hydrogen=NLTEHydrogenState(WittBifrostEOS.load_table(table;model="nlte"))
             push!(models,KuruczLTEModel(lines,eos,hydrogen;include_continuum=false))

@@ -26,7 +26,7 @@ OPERATOR = dict(z_reference_length=40.0, z_min_wavelength=0.3, z_feature_wavelen
 # the head's T, ne and rho on solar scales; the outputs stay normalised to themselves (mean 0, std 1)
 MEAN_X = np.array([3.8, 0.0, 0.0, 0.0, 16.0, -7.0], np.float32)
 STD_X = np.array([0.4, 5.0, 5.0, 5.0, 2.0, 2.5], np.float32)
-FINAL = "/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug"
+FINAL = os.environ.get("FFNOML_TEST_MODEL_DIR", "")   # the trained model: H/ and CA/ checkpoints; skipped without it
 
 
 def model_of(**overrides):
@@ -241,7 +241,7 @@ class HeightOperator(unittest.TestCase):
 
 
 class FinalModel(unittest.TestCase):
-    @unittest.skipUnless(os.path.isdir(FINAL), "the final model's checkpoints are not on this machine")
+    @unittest.skipUnless(FINAL and os.path.isdir(FINAL), "set FFNOML_TEST_MODEL_DIR to the trained model's directory")
     def test_checkpoints_load_into_the_defaults(self):
         """Both zaug checkpoints load into config.MODEL_CONFIG with every key matching (each with its own species)."""
         from ffno.model_factory import create_ffno3d

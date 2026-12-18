@@ -5,7 +5,7 @@ visible GPUs instead of by FSDP.
     python scripts/predict_batched.py CHECKPOINT SOLVING_SET OUTPUT [--vertical-norm-slabs N]
 
 The FSDP route computes the vertical branch's out_gn statistics per rank slab, so its result depends on the number of
-ranks; --vertical-norm-slabs N reproduces an FSDP run on N ranks (32 on Olivia's 8 nodes), 1 the single volume statistic.
+ranks; --vertical-norm-slabs N reproduces an FSDP run on N ranks (e.g. 32 on 8 nodes of 4 GPUs), 1 the single volume statistic.
 """
 import argparse
 import os

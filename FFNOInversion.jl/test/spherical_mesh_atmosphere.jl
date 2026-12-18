@@ -4,7 +4,7 @@ using FFNOInversion
 import FFNOInversion as SG
 import WittBifrostEOS
 
-# Spherical geometry, Phase 2 (docs/spherical-geometry/implementation.md §5, §12): the mesh atmosphere carries every
+# Spherical geometry, Phase 2 (docs/views.md): the mesh atmosphere carries every
 # synthesis field; its JVP matches finite differences and its VJP is the JVP's transpose, for linear and cubic
 # column <-> mesh interpolation; adaptive meshes and given hydrogen on per-column heights are refused.
 

@@ -471,14 +471,14 @@ Krylov defaults to a block-diagonal preconditioner on 7-by-7-by-7 control-grid t
 
 The current Krylov path requires column HSE on log tau or log column mass, and a fixed population mesh; native-$z$ and MHS tangents remain outside this path. Production Kurucz LTE kernels and adaptive meshes are rejected by analytic LM. The portable LM example uses LTE EOS and H/Ca synthesis. Derivatives follow the active discrete branches at interpolation switches; agreement with the surrogate's analytic derivative does not establish agreement with a MULTI3D response.
 
-The memory-aware FFNO service now selects the original unbatched GPU graph when it fits, and otherwise streams the same operator with analytic JVP/VJP. Execution changes are tested against the unbatched reference; floating-point rounding may differ. CPU MPI on Hyades can therefore fit with a GPU service on Eagle7, preserving full-map Fourier mixing and normalization. Reverse-mode checkpoints and live states demand more host memory than prediction. A real $21^2$ H/Ca integration test accepted one step, total objective 369.1795 to 254.9400, with eight ranks $\times$ sixteen threads and two T4s; it was not a converged inversion. The implementation and launch instructions are in \code{FFNOInversion.jl/docs/hyades-batched-lm.md}.
+The memory-aware FFNO service now selects the original unbatched GPU graph when it fits, and otherwise streams the same operator with analytic JVP/VJP. Execution changes are tested against the unbatched reference; floating-point rounding may differ. CPU MPI ranks on one machine can therefore fit with a GPU service on another, preserving full-map Fourier mixing and normalization. Reverse-mode checkpoints and live states demand more host memory than prediction. A real $21^2$ H/Ca integration test accepted one step, total objective 369.1795 to 254.9400, with eight ranks $\times$ sixteen threads and two T4s; it was not a converged inversion. Launching it is described in the user manual (\code{docs/runtime.md}).
 
 \subsection{What the lines constrain: FALC}
 Synthetic RH profiles of FALC, inverted from a cool start with 10 nodes, separate the lines' information content (Figure~\ref{fig:falcinv}). \Halpha{} alone fits to $\chi^2$ 0.1--3 at every regularization strength, yet the temperature is 1--3\,kK off somewhere between $\log\tau_{500}=-6$ and $-1$: its core forms over a wide height range, so a colder middle chromosphere and a hotter photosphere give the same profile. Ca\,\textsc{ii} 854.2\,nm alone recovers $\log\tau_{500}=-3\ldots0$ to about 300\,K but builds its transition region near $-4.7$. Together they recover FALC from $\log\tau_{500}=-5$ to 0 to about 250\,K (rms 83\,K; 79\,K with the \Halpha{} core weighted). None recovers FALC's chromospheric microturbulence, and every run puts the transition region near $-5.5$ instead of $-7.5$, which a node spacing of 1\,dex cannot resolve.
 
 \begin{figure}[H]\centering
 \includegraphics[width=.72\linewidth]{figures/falc_inversion_temperature_error.png}
-\caption{Inverted minus FALC temperature for \Halpha{} alone (no regularization and $0.1$), Ca\,\textsc{ii} 854.2\,nm alone, both, and both with the \Halpha{} core weighted $\times3$ (regularization 0.1, 10 nodes). Grey band: $\pm200$\,K. Report: \code{FFNOInversion.jl/docs/reports/falc-inversion-experiments}.}\label{fig:falcinv}
+\caption{Inverted minus FALC temperature for \Halpha{} alone (no regularization and $0.1$), Ca\,\textsc{ii} 854.2\,nm alone, both, and both with the \Halpha{} core weighted $\times3$ (regularization 0.1, 10 nodes). Grey band: $\pm200$\,K.}\label{fig:falcinv}
 \end{figure}
 
 \subsection{Regularization}
@@ -575,7 +575,7 @@ Missing coverage&H corona above $\log T=6.05$&Training coverage is about zero.\\
 Weak generalization&Cool, rarefied chromospheric gas in both species; time drift of \code{nw012023}&Coverage is normal, but held-out error is 3--4 times training error. The \code{nw012023} 1120 offset survives every crop.\\
 Physics, unconfirmed&Helium simulation&$\nel$ at fixed $(T,\rho)$ scatters by $\pm0.3$\,dex against the other runs.\\\bottomrule
 \end{tabularx}
-\caption{Failure regimes from the uncertainty study (\code{docs/ffno3d-uq-report.md} in FFNOML-Paper-Scripts). These are associations with partial experimental support, not proven causes.}
+\caption{Failure regimes from an uncertainty study of the model. These are associations with partial experimental support, not proven causes.}
 \end{table}
 
 The dependence on column extent is strong: even training snapshot \code{nw012023} 915 shifts by 0.1--0.3\,dex under a moderate crop, and a hard crop to $z\le4$\,Mm gives errors of 0.5--0.9\,dex. So predictions should be trusted only for column extents seen in training.
@@ -642,6 +642,6 @@ g&solar surface gravity, 274&m\,s$^{-2}$\\\bottomrule
 \item H.~Uitenbroek (2001), RH. T.~Pereira \& H.~Uitenbroek (2015), RH 1.5D. The reference codes in Section~\ref{sec:validation}.
 \item Z.~Li et al.\ (2021), Fourier neural operators. A.~Tran et al.\ (2023), factorized FNOs. The operator-learning background.
 \item J.~Fontenla, E.~Avrett \& R.~Loeser (1993), the FAL atmospheres.
-\item In this repository: \code{FFNOInversion.jl/docs/viewing-angle/README.md}; in FFNOML-Paper-Scripts: \code{docs/ffno3d-uq-report.md}. In the HSEMHS repository: \code{docs/physics/}.
+\item In this repository: the user manual, \code{docs/}. In the HSEMHS repository: \code{docs/physics/}.
 \end{itemize}
 \end{document}

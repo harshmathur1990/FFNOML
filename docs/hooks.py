@@ -14,9 +14,9 @@ LINK = re.compile(r"(\]\()([^)\s#]+)(#[^)\s]*)?(\))")
 SERVED = (".md", ".pdf", ".svg", ".png")
 NOT_SERVED = ("ffno_model_flowchart.md",)
 # pages that include a file from elsewhere in the repository: their relative links are relative to that file's directory
-INCLUDED_FROM = {"inversion-reference.md": "FFNOInversion.jl", "olivia.md": "examples/inversion_run"}
+INCLUDED_FROM = {}
 # repository files that are pages of this site: links to them stay in the site
-PAGE_OF = {"FFNOInversion.jl/README.md": "inversion-reference.md", "examples/inversion_run/START_HERE.md": "olivia.md"}
+PAGE_OF = {}
 SETTING = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=", re.M)
 log = logging.getLogger("mkdocs.hooks")
 

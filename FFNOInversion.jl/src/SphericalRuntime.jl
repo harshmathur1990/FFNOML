@@ -1,5 +1,5 @@
 """
-Spherical views in a run (docs/spherical-geometry/implementation.md §8, §9): their configuration and FITS pointing, the
+Spherical views in a run (docs/views.md): their configuration and FITS pointing, the
 mesh atmosphere of every state, the synthesis of their rays as extra intrinsic planes, and their datasets' detector
 images, masks and per-ray outputs.
 

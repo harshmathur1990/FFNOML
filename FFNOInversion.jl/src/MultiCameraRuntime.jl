@@ -478,7 +478,7 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
     names=haskey(cfg,"lines") ? String[String(_required(l,"name")) for l in cfg["lines"]] : String[]
     haskey(cfg,"lines") && isempty(names) && throw(ArgumentError("at least one named line is required"))
     # geometry per view: the top-level `geometry` is the default for [[views]] ("cartesian": inclined rays through the
-    # columns; "spherical": rays from an observer through the curved atmosphere, docs/spherical-geometry)
+    # columns; "spherical": rays from an observer through the curved atmosphere, docs/views.md)
     default=lowercase(String(get(cfg,"geometry","cartesian")))
     default in ("cartesian","spherical") || throw(ArgumentError("geometry must be \"cartesian\" or \"spherical\", got \"$default\""))
     rawviews=get(cfg,"views",Dict{String,Any}[])

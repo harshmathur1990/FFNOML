@@ -1,9 +1,11 @@
 using Test
 using FFNOInversion
+# The HSEMHS equilibrium tests need its LTE EOS table (HSEMHS cache/eos_table_fullz.h5); HSEMHS_NLTE_EOS_TABLE is optional.
+isfile(get(ENV,"HSEMHS_EOS_TABLE","")) || error("set HSEMHS_EOS_TABLE to the HSEMHS LTE EOS table (eos_table_fullz.h5) before running the tests")
 include("lm_block_preconditioner.jl")
 include("lm_spatial_blocks.jl")
 
-include("olivia_environment_setup.jl")
+include("slurm_environment_setup.jl")
 include("submission_preflight.jl")
 include("atom_lines.jl")
 include("unit_types.jl")

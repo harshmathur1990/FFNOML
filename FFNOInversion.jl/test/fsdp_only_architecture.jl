@@ -24,9 +24,9 @@ using Test
     @test occursin("dist.new_group(backend=\"gloo\", timeout=COMMAND_TIMEOUT)",service_source)
     @test occursin("group=command_group",service_source)
 
-    gloo_probe=read(joinpath(package_root,"test","olivia_gloo_control_probe.py"),String)
-    runtime_suite=read(joinpath(package_root,"scripts","run_olivia_runtime_tests.sbatch"),String)
+    gloo_probe=read(joinpath(package_root,"test","runtime_gloo_control_probe.py"),String)
+    runtime_suite=read(joinpath(package_root,"scripts","run_runtime_tests.sh"),String)
     @test occursin("dist.new_group(backend=\"gloo\"",gloo_probe)
-    @test occursin("OLIVIA_GLOO_CONTROL_OK",gloo_probe)
+    @test occursin("RUNTIME_GLOO_CONTROL_OK",gloo_probe)
     @test occursin("run_case gloo_control_plane success",runtime_suite)
 end

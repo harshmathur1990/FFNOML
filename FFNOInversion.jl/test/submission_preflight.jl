@@ -1,13 +1,13 @@
 using HDF5
-include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
+include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
 
-@testset "Olivia submission preflight" begin
+@testset "Slurm submission preflight" begin
     mktempdir() do run_dir
         config_path=joinpath(run_dir,"forward.toml")
         factory_path=joinpath(run_dir,"model_factory.jl")
         atmosphere_path=joinpath(run_dir,"atmosphere.h5")
         line_list_path=joinpath(run_dir,"lines.list")
-        batch_path=joinpath(@__DIR__,"..","scripts","run_olivia_inversion.sbatch")
+        batch_path=joinpath(@__DIR__,"..","scripts","run_slurm_inversion.sbatch")
         write(config_path,"""
         mode = "forward"
         [inputs]
@@ -83,7 +83,8 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
                 file[name]=python_stored_values
             end
         end
-        # the default 8 nodes × 4 GPUs is a 32-wide FSDP world: too wide for 4 × 3 columns
+        # 8 nodes × 4 GPUs is a 32-wide FSDP world: too wide for 4 × 3 columns
+        ENV["FFNO_SBATCH_ARGUMENTS"]="--nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4"
         @test_throws ArgumentError run_submission_preflight(config_path,factory_path,run_dir,batch_path;io=devnull)
         # sbatch options given to the submit helper replace the batch script's layout
         ENV["FFNO_SBATCH_ARGUMENTS"]="--time=00:10:00 --nodes=1 --ntasks=2 --ntasks-per-node=2 --gpus-per-node=h200:2 --cpus-per-task=4"
@@ -161,15 +162,15 @@ include(joinpath(@__DIR__,"..","scripts","preflight_olivia_inversion.jl"))
     end
 end
 
-@testset "Olivia job layouts from the submit options" begin
-    batch=joinpath(@__DIR__,"..","scripts","run_olivia_inversion.sbatch")
+@testset "Slurm job layouts from the submit options" begin
+    batch=joinpath(@__DIR__,"..","scripts","run_slurm_inversion.sbatch")
     default=_batch_resources(batch;arguments=String[])
-    @test (default["nodes"],default["ntasks"],default["ntasks-per-node"],default["gpus"])==("8","16","2","4")
+    @test (default["nodes"],default["ntasks"],default["ntasks-per-node"],default["gpus"])==("1","2","2","2")
     # 32 nodes with one GPU each, one Julia rank of 64 threads per node
     spread=_batch_resources(batch;arguments=["--time=06:00:00","--nodes=32","--ntasks=32","--ntasks-per-node=1",
         "--gpus-per-node=1","--cpus-per-task=64"])
     @test (spread["nodes"],spread["ntasks"],spread["gpus"],spread["cpus-per-task"],spread["time"])==("32","32","1","64","06:00:00")
-    # options that leave the batch script's ntasks=16 against 32 nodes × 1 rank are refused
+    # options that leave the batch script's ntasks=2 against 32 nodes × 1 rank are refused
     @test_throws ArgumentError _batch_resources(batch;arguments=["--nodes=32","--ntasks-per-node=1"])
     @test_throws ArgumentError _batch_resources(batch;arguments=["--gpus-per-node=0"])
     parallel(enabled)=(parallel=ParallelOptions(enabled=enabled,decomposition=:x_slabs),)
@@ -178,28 +179,34 @@ end
     @test_throws ArgumentError _check_layout(spread,parallel(true),(452,252,40))     # 32 ranks on 40 x columns
     @test_throws ArgumentError _check_layout(spread,parallel(false),(452,40,252))    # 32 GPUs, 40 y columns: 21 rfft bins
     wide=_batch_resources(batch;arguments=["--nodes=8","--ntasks=16","--ntasks-per-node=2","--cpus-per-task=160"])
-    @test_throws ArgumentError _check_layout(wide,parallel(true),(452,252,252))       # 320 CPUs on a 288-CPU node
+    @test _check_layout(wide,parallel(true),(452,252,252))===nothing                 # no node size given: not checked
+    withenv("FFNO_CPUS_PER_NODE"=>"288") do
+        @test_throws ArgumentError _check_layout(wide,parallel(true),(452,252,252))   # 320 CPUs on a 288-CPU node
+        @test _check_layout(default,parallel(true),(452,252,252))===nothing
+    end
 end
 
-@testset "Olivia submission keeps the preflight report in the run directory" begin
+@testset "Slurm submission keeps the preflight report in the run directory" begin
     Sys.which("bash")!==nothing && mktempdir() do root
         # the real submit helper beside a stand-in preflight runner, with a fake sbatch on PATH
         scripts=joinpath(root,"pkg","scripts"); mkpath(scripts)
         source=joinpath(@__DIR__,"..","scripts")
-        for name in ("submit_olivia_inversion.sh","run_olivia_inversion.sbatch","preflight_olivia_inversion.jl",
-                "initialize_olivia_environment.sh","build_wittmann_backend.jl","prepare_olivia_environment.jl")
+        for name in ("submit_slurm.sh","run_slurm_inversion.sbatch","preflight_inversion.jl",
+                "initialize_environment.sh","build_wittmann_backend.jl","prepare_environment.jl")
             cp(joinpath(source,name),joinpath(scripts,name))
         end
-        write(joinpath(scripts,"run_olivia_login_preflight.sh"),"#!/bin/bash\necho \"stand-in report for \$1\"\necho \"Sanity check OK\"\n")
-        chmod(joinpath(scripts,"run_olivia_login_preflight.sh"),0o755); chmod(joinpath(scripts,"initialize_olivia_environment.sh"),0o755)
+        write(joinpath(scripts,"run_login_preflight.sh"),"#!/bin/bash\necho \"stand-in report for \$1\"\necho \"Sanity check OK\"\n")
+        chmod(joinpath(scripts,"run_login_preflight.sh"),0o755); chmod(joinpath(scripts,"initialize_environment.sh"),0o755)
         bin=joinpath(root,"bin"); mkpath(bin)
         write(joinpath(bin,"sbatch"),"#!/bin/bash\necho \"Submitted batch job 4242\"\n"); chmod(joinpath(bin,"sbatch"),0o755)
         run_dir=joinpath(root,"run"); mkpath(run_dir)
-        for name in ("inversion.toml","model_factory.jl","olivia_runtime_environment.sh")
+        for name in ("inversion.toml","model_factory.jl")
             write(joinpath(run_dir,name),"# fixture\n")
         end
-        output=withenv("PATH"=>bin*":"*ENV["PATH"],"FFNOML_RUN_DIR"=>run_dir) do
-            read(`bash $(joinpath(scripts,"submit_olivia_inversion.sh")) --time=00:10:00`,String)
+        # the site file's default sbatch options come before the ones given on the command line
+        write(joinpath(run_dir,"site.sh"),"FFNO_SBATCH_ARGS=\"--account=test-project --partition=gpu\"\n")
+        output=withenv("PATH"=>bin*":"*ENV["PATH"],"FFNOML_RUN_DIR"=>run_dir,"FFNO_SITE_ENV"=>"site.sh") do
+            read(`bash $(joinpath(scripts,"submit_slurm.sh")) --time=00:10:00`,String)
         end
         @test occursin("Submitted batch job 4242",output)
         logs=readdir(joinpath(run_dir,"preflight"))
@@ -208,14 +215,14 @@ end
         saved=read(joinpath(run_dir,"preflight","preflight-4242.log"),String)
         @test occursin("stand-in report for "*joinpath(run_dir,"inversion.toml"),saved)
         @test occursin("Sanity check OK",saved)
-        @test occursin("Additional sbatch arguments: --time=00:10:00",saved)
+        @test occursin("Additional sbatch arguments: --account=test-project --partition=gpu --time=00:10:00",saved)
         @test occursin("Submitted batch job 4242",saved)
 
         # a failed preflight stops before sbatch and keeps its report
-        write(joinpath(scripts,"run_olivia_login_preflight.sh"),"#!/bin/bash\necho \"Sanity check FAILED: fixture\" >&2\nexit 2\n")
+        write(joinpath(scripts,"run_login_preflight.sh"),"#!/bin/bash\necho \"Sanity check FAILED: fixture\" >&2\nexit 2\n")
         failed=withenv("PATH"=>bin*":"*ENV["PATH"],"FFNOML_RUN_DIR"=>run_dir) do
             sleep(1.1)                    # a new timestamp for the second report
-            success(`bash $(joinpath(scripts,"submit_olivia_inversion.sh"))`)
+            success(`bash $(joinpath(scripts,"submit_slurm.sh"))`)
         end
         @test !failed
         reports=filter(name->occursin(r"^preflight-\d{8}-\d{6}\.log$",name),readdir(joinpath(run_dir,"preflight")))

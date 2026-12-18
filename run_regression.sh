@@ -18,39 +18,46 @@
 #
 # usage: ./run_regression.sh OUTPUT_DIR [PART...]        (no PART: every part)
 # Each part writes OUTPUT_DIR/<part>.log; the summary at the end lists PASS/FAIL per part, and the exit status is 0
-# only when every requested part passed. The hosts and environments below are the defaults at ITA (UiO); override
-# them with these variables:
-#   REGRESSION_CPU_HOST   (hyades14)  REGRESSION_JULIA      (/tmp/julia-1.12.3/bin/julia)
-#   REGRESSION_GPU_HOST   (eagle7)    REGRESSION_GPU_SETUP  (source ~/loadnvidia.sh)  REGRESSION_GPU_PYTHON (~/nvidiaenv/bin/python)
-#   REGRESSION_PYTHON_GPUS (0,1)      REGRESSION_RUNTIME_GPUS (2,3)
-#   REGRESSION_BF16_HOST  (eagle9)    REGRESSION_BF16_SETUP (source ~/loadamd.sh)     REGRESSION_BF16_PYTHON (~/amdenv/bin/python3.12)
-#   REGRESSION_MODEL_RUN_DIR (a run directory whose training_FFNO3D_zscale_expand_lognlte/ holds the zaug H and Ca
-#                             checkpoints)  REGRESSION_MODEL_ENV (the zaug experiment.env)
-#   REGRESSION_REFERENCE_ATMOSPHERE (the Bifrost en024048_hion 385 snapshot: mesh, atm3d; the Muspel reference check)
-#   REGRESSION_REFERENCE_PREDICTIONS (the model's predictions and syntheses of that snapshot)
+# only when every requested part passed. Settings come from the environment, or from a file named by REGRESSION_ENV
+# (sourced first). A part runs on this machine unless its host is given; other hosts are reached by ssh and must see
+# the repository at the same path.
+#   REGRESSION_CPU_HOST, REGRESSION_GPU_HOST, REGRESSION_BF16_HOST   hosts of the CPU, NVIDIA GPU and bf16 GPU parts
+#   REGRESSION_JULIA (julia)    REGRESSION_GPU_PYTHON, REGRESSION_BF16_PYTHON (python3): the interpreters there
+#   REGRESSION_GPU_SETUP, REGRESSION_BF16_SETUP (true): shell commands run first on those hosts (e.g. module load cuda)
+#   REGRESSION_PYTHON_GPUS (0,1), REGRESSION_RUNTIME_GPUS (2,3): CUDA devices of the python and runtime parts
+#   HSEMHS_EOS_TABLE (required), HSEMHS_NLTE_EOS_TABLE: the HSEMHS EOS tables (FFNOInversion.jl/test/README.md)
+#   FFNOML_TEST_H_CHECKPOINT, FFNOML_TEST_MODEL_DIR: a trained H checkpoint and the model directory (H/, CA/) for the
+#                             Python tests that need them (skipped without)
+#   REGRESSION_MODEL_RUN_DIR  runtime part: a run directory whose training_FFNO3D_zscale_expand_lognlte/ holds the H and
+#                             Ca checkpoints; REGRESSION_MODEL_ENV: an experiment.env with the model's FFNOML_* settings
+#   REGRESSION_REFERENCE_ATMOSPHERE, REGRESSION_REFERENCE_PREDICTIONS  runtime part: a MULTI3D snapshot (mesh, atm3d) and
+#                             the model's predictions and syntheses of it, for the Muspel reference check
 set -o nounset -o pipefail
 
 output=${1:?usage: run_regression.sh OUTPUT_DIR [PART...]}; shift
 parts=("$@"); [[ ${#parts[@]} -eq 0 ]] && parts=(julia mpi python bf16 runtime)
+[[ -n "${REGRESSION_ENV:-}" ]] && source "${REGRESSION_ENV}"
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 package=${repository}/FFNOInversion.jl
 mkdir -p "${output}"; output=$(cd "${output}" && pwd)
 
-cpu_host=${REGRESSION_CPU_HOST:-hyades14}; julia=${REGRESSION_JULIA:-/tmp/julia-1.12.3/bin/julia}
-gpu_host=${REGRESSION_GPU_HOST:-eagle7}; gpu_setup=${REGRESSION_GPU_SETUP:-'source $HOME/loadnvidia.sh >/dev/null 2>&1'}
-gpu_python=${REGRESSION_GPU_PYTHON:-'$HOME/nvidiaenv/bin/python'}
+cpu_host=${REGRESSION_CPU_HOST:-}; julia=${REGRESSION_JULIA:-julia}
+gpu_host=${REGRESSION_GPU_HOST:-}; gpu_setup=${REGRESSION_GPU_SETUP:-true}; gpu_python=${REGRESSION_GPU_PYTHON:-python3}
 python_gpus=${REGRESSION_PYTHON_GPUS:-0,1}; runtime_gpus=${REGRESSION_RUNTIME_GPUS:-2,3}
-bf16_host=${REGRESSION_BF16_HOST:-eagle9}; bf16_setup=${REGRESSION_BF16_SETUP:-'source $HOME/loadamd.sh >/dev/null 2>&1'}
-bf16_python=${REGRESSION_BF16_PYTHON:-'$HOME/amdenv/bin/python3.12'}
-models=/mn/stornext/d9/data/harshm/data/ffnoml/models/zaug
-model_run=${REGRESSION_MODEL_RUN_DIR:-${models}/ffnoinversion/en024048_hion_385_inv_halpha}
-model_env=${REGRESSION_MODEL_ENV:-${models}/H/experiment.env}
-reference=${REGRESSION_REFERENCE_ATMOSPHERE:-/mn/stornext/d9/data/harshm/data/bifrost_data/en024048_hion/385}
-predictions=${REGRESSION_REFERENCE_PREDICTIONS:-${models}/pipeline_predictions}
+bf16_host=${REGRESSION_BF16_HOST:-}; bf16_setup=${REGRESSION_BF16_SETUP:-true}; bf16_python=${REGRESSION_BF16_PYTHON:-python3}
+model_run=${REGRESSION_MODEL_RUN_DIR:-}; model_env=${REGRESSION_MODEL_ENV:-/dev/null}
+reference=${REGRESSION_REFERENCE_ATMOSPHERE:-}; predictions=${REGRESSION_REFERENCE_PREDICTIONS:-}
+[[ -n "${HSEMHS_EOS_TABLE:-}" ]] || { echo "set HSEMHS_EOS_TABLE (the HSEMHS EOS table) or REGRESSION_ENV" >&2; exit 2; }
+# the test data, passed to every host
+data=""
+for name in HSEMHS_EOS_TABLE HSEMHS_NLTE_EOS_TABLE FFNOML_TEST_H_CHECKPOINT FFNOML_TEST_MODEL_DIR FFNOML_DATA_DIR; do
+    [[ -n "${!name:-}" ]] && data+="export ${name}=$(printf %q "${!name}"); "
+done
 
-# run HOST COMMAND: the command in a login shell on HOST (the repository is on the shared file system); $HOME in
-# the defaults above is the remote user's
-run() { ssh -o BatchMode=yes "$1" "bash -lc $(printf %q "$2")"; }
+# run HOST COMMAND: the command in a login shell on HOST, or here when HOST is empty
+run() {
+    if [[ -z "$1" ]]; then bash -lc "${data}$2"; else ssh -o BatchMode=yes "$1" "bash -lc $(printf %q "${data}$2")"; fi
+}
 
 part_julia() {
     run "${cpu_host}" "cd ${package} && JULIA_PKG_USE_CLI_GIT=true ${julia} --project=. --threads=8 -e 'using Pkg; Pkg.test()'"

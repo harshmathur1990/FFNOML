@@ -1,4 +1,4 @@
-# Spherical inversions across ranks and threads (docs/spherical-geometry/implementation.md §12, Phase 7): the objective,
+# Spherical inversions across ranks and threads (docs/views.md, Phase 7): the objective,
 # its gradient (the residual VJP of the residuals) and the Gauss-Newton product Jᵀ J v of an inversion with a spherical
 # dataset, alone and mixed with a Cartesian one, agree to 1e-10 for any number of ranks and threads.
 # `mpiexec -n R julia --project --threads=T test/mpi_spherical_inversion_worker.jl OUTDIR`, then
