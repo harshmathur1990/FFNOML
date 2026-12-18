@@ -4,9 +4,9 @@
 # FFNO_FSDP_CPU_HOSTS (comma-separated, reached by ssh; the first holds service rank 0, which Julia rank 0 connects to),
 # FFNO_FSDP_NPROC_PER_NODE ranks each (default 8, one per NUMA domain; ffno_fsdp_cpu_rank.sh binds them). Collectives use
 # the network interface FFNO_FSDP_IFACE (required, e.g. an InfiniBand interface). FFNO_FSDP_PYTHON, FFNO_FSDP_PRECISION,
-# FFNO_FSDP_CPU_THREADS, FFNO_FSDP_CPU_MEMORY_GB (the working memory a rank may size its passes by) and
-# FFNO_FSDP_REMOTE_SETUP (run first on every host) are passed on. The manifest and checkpoints must be on a file system
-# every host sees.
+# FFNO_FSDP_CPU_THREADS, FFNO_FSDP_CPU_MEMORY_GB (the working memory a rank may size its passes by),
+# FFNO_FSDP_UNCHECKPOINTED_BLOCKS and FFNO_FSDP_REMOTE_SETUP (run first on every host) are passed on. The manifest and
+# checkpoints must be on a file system every host sees.
 set -o errexit
 set -o nounset
 set -o pipefail
@@ -23,7 +23,8 @@ port=${FFNO_FSDP_MASTER_PORT:-$((29500 + $$ % 1000))}
 master=$(ssh -o BatchMode=yes "${hosts[0]}" "ip -4 -br addr show ${iface}" | awk '{print $3}' | cut -d/ -f1)
 [[ -n "${master}" ]] || { echo "no ${iface} address on ${hosts[0]}" >&2; exit 2; }
 exports="export FFNO_FSDP_DEVICE=cpu GLOO_SOCKET_IFNAME=$(printf %q "${iface}") PYTHONPATH=$(printf %q "${repository}"); "
-for name in FFNO_FSDP_PRECISION FFNO_FSDP_CPU_THREADS FFNO_FSDP_CPU_MEMORY_GB FFNO_FSDP_DIAGNOSTICS; do
+for name in FFNO_FSDP_PRECISION FFNO_FSDP_CPU_THREADS FFNO_FSDP_CPU_MEMORY_GB FFNO_FSDP_DIAGNOSTICS \
+        FFNO_FSDP_UNCHECKPOINTED_BLOCKS; do
     [ -n "${!name+x}" ] && exports+="export ${name}=$(printf %q "${!name}"); "
 done
 echo "Launching the CPU FFNO service: ${#hosts[@]} hosts (${FFNO_FSDP_CPU_HOSTS}) x ${nproc} ranks, gloo over ${iface}, rank 0 on ${hosts[0]}"

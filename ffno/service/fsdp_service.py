@@ -75,13 +75,13 @@ def scatter_h(global_value, global_shape, h_axis, device):
         local = None
         operations = []
         send_buffers = []
+        # the array arrives in Fortran order: it goes to the device in one copy (its transpose is contiguous), and the
+        # slabs are cut and made contiguous there, not by a single-threaded NumPy transpose per slab
+        reverse = tuple(reversed(range(len(global_shape))))
+        whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).to(device).permute(reverse)
         for destination in range(world):
             d0, d1 = partition_range(h_global, destination, world)
-            selection = [slice(None)] * len(global_shape)
-            selection[h_axis] = slice(d0, d1)
-            part = torch.from_numpy(
-                np.ascontiguousarray(global_value[tuple(selection)], dtype=np.float32)
-            ).to(device)
+            part = whole.narrow(h_axis, d0, d1 - d0).contiguous()
             if destination == 0:
                 local = part
             else:
@@ -104,7 +104,9 @@ def gather_h(local_value, global_shape, h_axis, device):
     if rank != 0:
         run_p2p([dist.P2POp(dist.isend, local, 0)])
         return None
-    global_value = np.empty(global_shape, dtype=np.float32, order="F")
+    # assembled on the device in Fortran order (the transpose of a C-ordered tensor), then one copy to the host
+    reverse = tuple(reversed(range(len(global_shape))))
+    whole = torch.empty(tuple(reversed(global_shape)), dtype=torch.float32, device=device)
     parts = {}
     operations = []
     for source in range(world):
@@ -120,10 +122,8 @@ def gather_h(local_value, global_shape, h_axis, device):
     run_p2p(operations)
     for source in range(world):
         h0, h1 = partition_range(h_global, source, world)
-        selection = [slice(None)] * len(global_shape)
-        selection[h_axis] = slice(h0, h1)
-        global_value[tuple(selection)] = parts[source].detach().cpu().numpy()
-    return global_value
+        whole.permute(reverse).narrow(h_axis, h0, h1 - h0).copy_(parts[source])
+    return whole.cpu().numpy().T
 
 
 def build_backends(configuration, diagnostics):

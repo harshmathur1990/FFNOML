@@ -47,6 +47,17 @@ def debug_progress(progress_label, message):
 DEVICE_MEMORY_FRACTION = 0.7
 FREE_MEMORY_BYTES = None
 
+# Give the caching allocator's unused blocks back to the device after the large steps, so a small GPU (a 16 GB T4)
+# fits the next one. On a large GPU this only costs a cudaMalloc and cudaFree per block on every layer (~half of an
+# FFNO service call's wall time on a GH200), so the FFNO service turns it off: free_device_memory counts the cache as
+# free, and the passes are sized the same either way.
+RELEASE_CACHE = True
+
+
+def release_cache(x):
+    if RELEASE_CACHE and x.is_cuda:
+        torch.cuda.empty_cache()
+
 
 def free_device_memory(device):
     """Bytes the caching allocator can still hand out on device (free memory plus its own unused cache); None, no
@@ -66,10 +77,10 @@ def free_device_memory(device):
     return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
 
 
-def depth_chunk(x, copies, collective=False):
+def depth_chunk(x, copies):
     """Levels of x [B, C, D, H, W] per pass of a step that holds `copies` tensors of the size of its input: all D
-    when they fit in DEVICE_MEMORY_FRACTION of the free device memory. collective: the smallest over the ranks, for a
-    step with a collective in every pass."""
+    when they fit in DEVICE_MEMORY_FRACTION of the free device memory. A step with a collective in every pass takes
+    the smallest over the ranks (DistributedSpectralConv2dFull._layout)."""
     depth = x.shape[2]
     chunk = depth
     free = free_device_memory(x.device)
@@ -77,10 +88,6 @@ def depth_chunk(x, copies, collective=False):
         # bfloat16 slabs still pass through float32 working tensors (FFTs, normalisation statistics)
         per_level = copies * x[:, :, :1].numel() * max(x.element_size(), 4)
         chunk = int(max(1, min(depth, DEVICE_MEMORY_FRACTION * free // per_level)))
-    if collective and is_dist():
-        smallest = torch.tensor([chunk], device=x.device)
-        dist.all_reduce(smallest, op=dist.ReduceOp.MIN)
-        chunk = int(smallest.item())
     return chunk
 
 
@@ -114,7 +121,12 @@ def _to_spacing_value(spacing):
     if torch.is_tensor(spacing):
         if spacing.numel() != 1:
             raise ValueError("spacing must be scalar.")
-        return float(spacing.detach().item())
+        # .item() waits for the device; every spectral pass of a forward gets the same tensor, so it is read once
+        value = getattr(spacing, "_spacing_value", None)
+        if value is None:
+            value = float(spacing.detach().item())
+            spacing._spacing_value = value
+        return value
     raise TypeError(f"Unsupported spacing type: {type(spacing)}")
 
 
@@ -288,10 +300,10 @@ class DistributedGroupNorm(nn.Module):
             local_count = torch.tensor(local_count, device=x.device, dtype=torch.promote_types(x.dtype, torch.float32))
 
         if is_dist():
+            # one all-reduce for the three statistics (a JVP: primal and tangent; a VJP's backward: one more)
             reduce_sum = lambda t: dist_nn.all_reduce(t, op=dist.ReduceOp.SUM)
-            local_sum = _linear_collective(reduce_sum, local_sum)
-            local_sq = _linear_collective(reduce_sum, local_sq)
-            local_count = _linear_collective(reduce_sum, local_count)
+            statistics = torch.stack([local_sum, local_sq, local_count.expand_as(local_sum)])
+            local_sum, local_sq, local_count = _linear_collective(reduce_sum, statistics).unbind(0)
 
         mean = local_sum / local_count
         var = local_sq / local_count - mean * mean
@@ -312,7 +324,10 @@ class DistributedGroupNorm(nn.Module):
 class ChunkedHeightSpectralConv(nn.Module):
     """HeightSpectralConv on the local H slab, a few rows of columns at a time when its mode spectra ([B, C, M, rows,
     W], several of them at once) would not fit in the free device memory. The operator acts on each column alone, so the
-    chunks give the same result. budget (bytes for the spectra) overrides the free memory."""
+    chunks give the same result. budget (bytes for the spectra) overrides the free memory.
+
+    The periodic length comes from the tallest column over every rank, as on one device. It and whether the slab's
+    columns share their heights are read once per heights tensor (_height_layout); every block gets the same one."""
 
     def __init__(self, source, budget=None):
         super().__init__()
@@ -321,10 +336,12 @@ class ChunkedHeightSpectralConv(nn.Module):
         self.progress_label = None
 
     def forward(self, x, z_scale):
+        span, shared = _height_layout(z_scale)
         if z_scale.ndim == 4:
             z_scale = z_scale.unsqueeze(1)
         b, c, _, h, w = x.shape
-        modes = self.source.box(z_scale)[1].numel()               # more than source.modes for columns over L / 2
+        box = self.source.box_for_span(span)
+        modes = box[1].numel()                                     # more than source.modes for columns over L / 2
         per_row = 8 * b * c * modes * w * x.element_size()        # the mode spectra are in the model's dtype
         budget = self.budget
         if budget is None:
@@ -333,10 +350,30 @@ class ChunkedHeightSpectralConv(nn.Module):
             budget = float("inf") if free is None else DEVICE_MEMORY_FRACTION * free - 2 * x.numel() * x.element_size()
         rows = max(1, int(min(h, budget // per_row)))
         if rows >= h:
-            return self.source(x, z_scale)
+            return self.source(x, z_scale, box=box, shared=shared)
         debug_progress(self.progress_label, f"{h} rows in chunks of {rows}")
-        return torch.cat([self.source(x[:, :, :, i:i + rows], z_scale[:, :, :, i:i + rows])
+        return torch.cat([self.source(x[:, :, :, i:i + rows], z_scale[:, :, :, i:i + rows], box=box, shared=shared)
                           for i in range(0, h, rows)], dim=3)
+
+
+def _height_layout(z_scale):
+    """(span, shared) of heights z_scale [B, D, H, W] or [B, 1, D, H, W]: the tallest column's span over every rank,
+    and whether the local columns all have the same heights relative to their lowest level, from one all_reduce and one
+    host read. Cached on the tensor; the model hands every block the same one."""
+    layout = getattr(z_scale, "_height_layout", None)
+    if layout is None:
+        with torch.no_grad():
+            z = fwAD.unpack_dual(z_scale).primal.detach()
+            z = z.unsqueeze(1) if z.ndim == 4 else z
+            span = (z.amax(dim=-3) - z.amin(dim=-3)).max().float()
+            if is_dist():
+                dist.all_reduce(span, op=dist.ReduceOp.MAX)
+            z = z - z.amin(dim=2, keepdim=True)
+            shared = (z == z[..., :1, :1]).all() & (z == z[:1]).all()
+            span, shared = torch.stack([span, shared.float()]).tolist()
+        layout = (span, bool(shared))
+        z_scale._height_layout = layout
+    return layout
 
 
 class DepthChunkedPointwise(nn.Module):
@@ -380,8 +417,7 @@ def chunked_fuse_branches(block, x, spec, vert, chunk_depth=32, normalize=True):
         fused[:, :, d0:d1] = fused_h
         del spec_mix, vert_mix, fused_h
 
-        if torch.cuda.is_available() and x.is_cuda:
-            torch.cuda.empty_cache()
+        release_cache(x)
 
     if normalize:
         fused = block.act(block.norm_fuse(fused))
@@ -400,21 +436,28 @@ class DistributedSpectralConv2dFull(nn.Module):
     def forward(self, x, dx, dy):
         if not is_dist():
             return self.source(x, dx, dy)
+        h_chunks, chunk = self._layout(x)
         # each level is transformed and mixed on its own: the batched mode runs the transposes a few levels at a time
-        spans = depth_spans(x.shape[2], depth_chunk(x, 8, collective=True))
+        spans = depth_spans(x.shape[2], chunk)
         if len(spans) == 1:
-            return self._levels(x, dx, dy)
+            return self._levels(x, dx, dy, h_chunks)
         self._progress(f"{x.shape[2]} levels in {len(spans)} passes")
-        return torch.cat([self._levels(x[:, :, a:z], dx, dy) for a, z in spans], dim=2)
+        return torch.cat([self._levels(x[:, :, a:z], dx, dy, h_chunks) for a, z in spans], dim=2)
 
-    def _levels(self, x, dx, dy):
+    @staticmethod
+    def _layout(x):
+        """Every rank's H slab size and the levels per pass (the smallest depth_chunk over the ranks), from one
+        all_gather and one host read: each read of a device value waits for the queued work."""
+        local = torch.tensor([x.shape[3], depth_chunk(x, 8)], device=x.device, dtype=torch.int64)
+        gathered = [torch.empty_like(local) for _ in range(get_world_size())]
+        dist.all_gather(gathered, local)
+        layout = torch.stack(gathered).tolist()
+        return [h for h, _ in layout], min(levels for _, levels in layout)
+
+    def _levels(self, x, dx, dy, h_chunks):
         b, c, d, h_local, w = x.shape
         rank = get_rank()
         world_size = get_world_size()
-        h_sizes = [torch.tensor(h_local, device=x.device, dtype=torch.int64)]
-        gathered_h = [torch.empty_like(h_sizes[0]) for _ in range(world_size)]
-        dist.all_gather(gathered_h, h_sizes[0])
-        h_chunks = [int(t.item()) for t in gathered_h]
         h_global = sum(h_chunks)
 
         dx = _to_spacing_value(dx)
@@ -453,8 +496,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         self._progress("fft over H")
         x_ft = torch.fft.fft(x_w, dim=-2)
         del x_w
-        if torch.cuda.is_available() and x.is_cuda:
-            torch.cuda.empty_cache()
+        release_cache(x)
 
         k_h, k_w = spectral_wavenumbers(h_global, w, dx, dy, x.device)
         k_h, k_w = k_h[:, wf_start:wf_stop], k_w[:, wf_start:wf_stop]
@@ -469,8 +511,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         out_channels = out.shape[1]
         to_h_owner = [chunk.contiguous() for chunk in torch.split(out, h_chunks, dim=3)]
         del out
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        release_cache(x)
         from_wf_owner_shapes = [
             (b, out_channels, d, h_local, wf_chunks[src])
             for src in range(world_size)

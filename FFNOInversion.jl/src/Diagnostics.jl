@@ -13,6 +13,7 @@ mutable struct GPUControlDiagnostics
     stop_requested::Threads.Atomic{Bool}
     monitor_task::Any
     lock::ReentrantLock
+    wake::Base.Event     # the monitor's interval timer and stop_diagnostics! notify it
 end
 
 diagnostic_event!(::Nothing,event::AbstractString;kwargs...)=nothing
@@ -123,18 +124,18 @@ function initialize_gpu_control_diagnostics(context::ParallelContext;
     end
     diagnostics=GPUControlDiagnostics(selected,events,resources,failures,context.rank,
         gethostname(),time(),Float64(interval),Ref("setup"),Ref("initializing"),
-        Threads.Atomic{Bool}(false),nothing,ReentrantLock())
+        Threads.Atomic{Bool}(false),nothing,ReentrantLock(),Base.Event(true))
     diagnostic_checkpoint!(diagnostics,"gpu_diagnostics_initialized";
         mpi_size=context.size,interval_s=interval,julia_version=VERSION,
         slurm_node_id=get(ENV,"SLURM_NODEID",""),slurm_local_id=get(ENV,"SLURM_LOCALID",""))
     if interval>0
         diagnostics.monitor_task=Threads.@spawn begin
             try
+                # woken by the interval's timer, or at once by stop_diagnostics!: a sleep it had to wait out held up
+                # every launch_gpu! by up to a second (~1 s per FFNO call)
                 while !diagnostics.stop_requested[]
-                    remaining=diagnostics.interval
-                    while remaining>0 && !diagnostics.stop_requested[]
-                        duration=min(1.0,remaining); sleep(duration); remaining-=duration
-                    end
+                    timer=Timer(_ -> notify(diagnostics.wake),diagnostics.interval)
+                    wait(diagnostics.wake); close(timer)
                     diagnostics.stop_requested[] || write_resource_snapshot!(diagnostics)
                 end
             catch exception
@@ -150,7 +151,7 @@ function initialize_gpu_control_diagnostics(context::ParallelContext;
 end
 
 function stop_diagnostics!(diagnostics::GPUControlDiagnostics)
-    diagnostics.stop_requested[]=true
+    diagnostics.stop_requested[]=true; notify(diagnostics.wake)
     diagnostics.monitor_task===nothing || wait(diagnostics.monitor_task)
     set_diagnostic_context!(diagnostics;phase="stopped")
     diagnostic_checkpoint!(diagnostics,"gpu_diagnostics_stopped")

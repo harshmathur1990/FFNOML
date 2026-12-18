@@ -19,15 +19,15 @@ import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import ShardingStrategy
-from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
     CheckpointWrapper,
     checkpoint_wrapper,
 )
 
+import ffno.distributed_inference as distributed_inference
 from ffno.distributed_inference import enable_distributed_inference
-from ffno.models.ffno_model import FFNOBlock3dBalanced
 from ffno.train_utils import (
     get_checkpoint_io_metadata,
     get_checkpoint_normalization,
@@ -207,29 +207,31 @@ class DistributedFSDPBackend:
                     if buffer is not None and buffer.is_floating_point():
                         module._buffers[key] = buffer.float()
         raw_model.eval()
+        # the allocator keeps its cache between layers (distributed_inference.RELEASE_CACHE); FFNO_FSDP_RELEASE_CACHE=1
+        # gives it back after every large step, for a GPU too small to hold it
+        distributed_inference.RELEASE_CACHE = os.environ.get("FFNO_FSDP_RELEASE_CACHE", "0") == "1"
         raw_model = enable_distributed_inference(raw_model)
 
-        checkpointed_blocks = bool(raw_model.checkpoint_blocks)
-        if checkpointed_blocks:
+        if bool(raw_model.checkpoint_blocks):
+            # A VJP recomputes a checkpointed block's forward in its backward; one kept whole holds its activations
+            # instead and skips that. The last block's backward comes first, while the activations it would recompute
+            # are the only ones held, so keeping it whole costs almost no memory (+3%, T4 test); each further block
+            # adds about the peak of a fully checkpointed VJP. FFNO_FSDP_UNCHECKPOINTED_BLOCKS: how many of the last
+            # blocks are kept whole (default 1; 0 checkpoints all).
+            whole = int(os.environ.get("FFNO_FSDP_UNCHECKPOINTED_BLOCKS", "1"))
+            checkpointed = max(0, len(raw_model.blocks) - whole)
             raw_model.blocks = torch.nn.ModuleList(
-                checkpoint_wrapper(
-                    block,
-                    checkpoint_impl=CheckpointImpl.NO_REENTRANT,
-                )
-                for block in raw_model.blocks
+                checkpoint_wrapper(block, checkpoint_impl=CheckpointImpl.NO_REENTRANT) if i < checkpointed else block
+                for i, block in enumerate(raw_model.blocks)
             )
             raw_model.external_block_checkpointing = True
 
+        # FSDP must wrap the checkpoint wrapper, producing FSDP(checkpoint(block)). Wrapping the inner block instead
+        # would produce the unsupported checkpoint(FSDP(block)) composition; a block kept whole is wrapped itself.
+        top_blocks = {id(block) for block in raw_model.blocks}
         auto_wrap_policy = partial(
-            transformer_auto_wrap_policy,
-            # FSDP must wrap the checkpoint wrapper, producing
-            # FSDP(checkpoint(block)). Wrapping the inner block instead would
-            # produce the unsupported checkpoint(FSDP(block)) composition.
-            transformer_layer_cls=(
-                {CheckpointWrapper}
-                if checkpointed_blocks
-                else {FFNOBlock3dBalanced}
-            ),
+            lambda_auto_wrap_policy,
+            lambda_fn=lambda module: id(module) in top_blocks,
         )
         if self.device.type == "cpu":
             # On CPU hosts every rank keeps the whole model (a few MB next to the slabs): rank 0's weights are broadcast.

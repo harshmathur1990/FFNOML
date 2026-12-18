@@ -60,6 +60,8 @@ holds them; a key is used by one request.
 """
 set_population_inputs_key!(model,key)=nothing
 set_population_inputs_key!(model::FSDPFFNOModel,key)=(model.inputs_key=key; nothing)
+# the service computes in Float32 and its tangents and cotangents cross the socket as Float32
+_population_wire_type(::FSDPFFNOModel,::Type)=Float32
 """
 One run-log line per FFNO call (rank 0), in seconds: building the features, sending the request (the service reads it as
 it arrives), waiting for the reply (the service's scatter, compute and gather), and receiving the result; `inputs=held`

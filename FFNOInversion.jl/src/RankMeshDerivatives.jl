@@ -7,25 +7,32 @@
 """The state of one linearization for the rank-mesh derivative products of one species: the local atmosphere fields it
 belongs to (copies), its mesh features and mesh populations on this rank's columns, and on rank 0 the global mesh
 features (the FFNO request key, the root model's `last_features`) with their request atmosphere; and the products' work
-arrays, kept between products and linearizations."""
-mutable struct RankMeshDerivatives{T}
+arrays, kept between products and linearizations. W: the element type of the FFNO's mesh tangents and cotangents
+across MPI (`_population_wire_type`): Float32 for the FSDP service, whose values cross its socket as Float32 anyway, so
+half the bytes give the same bits."""
+mutable struct RankMeshDerivatives{T,W}
     key::Any                            # the local atmosphere fields (_feature_inputs), copied
     mesh::Vector{Float64}
     f::Array{Float64,4}                 # 6×nm×lx×ly: local mesh features
     pm::Array{T,4}                      # nm×lx×ly×levels: local mesh populations
     fm_dot::Array{Float32,4}            # 6×nm×lx×ly: local mesh-feature tangent
-    fm_bar::Array{T,4}                  # 6×nm×lx×ly: local mesh-feature cotangent
-    pm_d::Array{T,4}                    # nm×lx×ly×levels: local mesh-population tangent or cotangent
+    fm_bar::Array{W,4}                  # 6×nm×lx×ly: local mesh-feature cotangent
+    pm_d::Array{T,4}                    # nm×lx×ly×levels: local mesh-population cotangent (VJP, accumulated)
+    pm_w::Array{W,4}                    # nm×lx×ly×levels: local mesh-population tangent, or the cotangent as sent
     scratch32::Vector{Float32}          # one tile of the mesh features (gather_field!, distribute_field!)
     scratch64::Vector{Float64}
-    scratch::Vector{T}
+    scratch::Vector{W}
     global_f::Any                       # rank 0: 6×nm×nx×ny global mesh features
     request::Any                        # rank 0: (global_f, the FFNO request atmosphere of global_f)
     global_fm_dot::Array{Float32,4}     # rank 0: 6×nm×nx×ny
-    global_fm_bar::Array{T,4}           # rank 0: 6×nm×nx×ny
-    global_zm_bar::Array{T,3}           # rank 0: nm×nx×ny (fixed mesh heights: unused)
-    global_pm_d::Array{T,4}             # rank 0: nm×nx×ny×levels
+    global_fm_bar::Array{W,4}           # rank 0: 6×nm×nx×ny
+    global_zm_bar::Array{W,3}           # rank 0: nm×nx×ny (fixed mesh heights: unused)
+    global_pm_d::Array{W,4}             # rank 0: nm×nx×ny×levels
 end
+
+"""The element type the FFNO product of `model` takes and returns its mesh tangents and cotangents in, for values of
+type T: T, except for a model whose own precision is lower (the FSDP service: Float32)."""
+_population_wire_type(model,::Type{T}) where T=T
 
 """Whether the derivative products of `backend` run their column work on every rank: a population-mesh species whose
 forward builds the mesh features on every rank, unless rank 0's mesh model serves the spherical views (they read and
@@ -52,9 +59,12 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
         tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
             (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
         g(dims...)=root ? dims : map(_->0,dims)
-        s=RankMeshDerivatives{T}(nothing,Float64[],zeros(6,nm,lx,ly),zeros(T,nm,lx,ly,levels),zeros(Float32,6,nm,lx,ly),
-            zeros(T,6,nm,lx,ly),zeros(T,nm,lx,ly,levels),zeros(Float32,6nm*tilemax),zeros(6nm*tilemax),zeros(T,6nm*tilemax),nothing,nothing,
-            zeros(Float32,g(6,nm,nx,ny)...),zeros(T,g(6,nm,nx,ny)...),zeros(T,g(nm,nx,ny)...),zeros(T,g(nm,nx,ny,levels)...))
+        W=mpi_broadcast(root ? _population_wire_type(backend.root_model.inner,T) : nothing,context)
+        pm_d=zeros(T,nm,lx,ly,levels)
+        s=RankMeshDerivatives{T,W}(nothing,Float64[],zeros(6,nm,lx,ly),zeros(T,nm,lx,ly,levels),zeros(Float32,6,nm,lx,ly),
+            zeros(W,6,nm,lx,ly),pm_d,W===T ? pm_d : zeros(W,nm,lx,ly,levels),zeros(Float32,6nm*tilemax),zeros(6nm*tilemax),
+            zeros(W,6nm*tilemax),nothing,nothing,
+            zeros(Float32,g(6,nm,nx,ny)...),zeros(W,g(6,nm,nx,ny)...),zeros(W,g(nm,nx,ny)...),zeros(W,g(nm,nx,ny,levels)...))
         model.buffers[:rank_mesh]=s
         _log_line(context,"DERIVATIVE buffers (allocated once): rank-mesh products, $nm mesh heights, $levels levels")
     end
@@ -90,9 +100,9 @@ function _rank_mesh_jvp!(out,backend,distributed,d,context,e)
         population_jvp!(s.global_pm_d,inner,_rank_mesh_request(s,backend,grid),s.global_fm_dot)
         nothing
     end;launcher_rank=context.root),context)
-    distribute_levels!(s.pm_d,root ? s.global_pm_d : nothing,tile,context,
-        _packed_buffer!(backend.packed,T,root ? length(s.global_pm_d) : 0);tag=875)
-    _mesh_back_map_jvp!(out,model,a,s.pm,s.pm_d,d.z)
+    distribute_levels!(s.pm_w,root ? s.global_pm_d : nothing,tile,context,
+        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0);tag=875)
+    _mesh_back_map_jvp!(out,model,a,s.pm,s.pm_w,d.z)
 end
 
 function _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
@@ -100,7 +110,9 @@ function _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
     a=distributed.local_atmosphere; tile=distributed.tile; root=isroot(context); grid=distributed.global_grid
     fill!(e.features,0); fill!(e.z,0)
     _mesh_back_map_vjp!(fill!(s.pm_d,0),e.z,model,a,s.pm,population_bar)
-    gather_levels!(s.global_pm_d,s.pm_d,tile,context,_packed_buffer!(backend.packed,T,root ? length(s.global_pm_d) : 0);tag=876)
+    s.pm_w===s.pm_d || (s.pm_w.=s.pm_d)    # rounded as rank 0 would round it for the service
+    gather_levels!(s.global_pm_d,s.pm_w,tile,context,
+        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0);tag=876)
     launch_gpu!(RootGPUCoordinator(() -> begin
         inner=backend.root_model.inner; fill!(s.global_fm_bar,0); fill!(s.global_zm_bar,0)
         set_population_inputs_key!(inner,s.global_f)
