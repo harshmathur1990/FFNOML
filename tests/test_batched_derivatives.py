@@ -171,7 +171,8 @@ class StreamingDerivatives(unittest.TestCase):
                 raise torch.cuda.OutOfMemoryError('simulated batch memory limit')
             return x.square()
         values=torch.randn(2,7,3,2);direction=torch.randn_like(values)
-        tangent=_Stream(backend,'jvp').local(constrained,_Value(values,direction))
+        with torch.autograd.forward_ad.dual_level() as level:
+            tangent=_Stream(backend,'jvp',level).local(constrained,_Value(values,direction))
         torch.testing.assert_close(tangent.dot,2*values*direction)
         stream=_Stream(backend,'vjp');x=_Value(values);y=stream.local(constrained,x)
         bar,=stream.backward(y,torch.ones_like(values),(x,))

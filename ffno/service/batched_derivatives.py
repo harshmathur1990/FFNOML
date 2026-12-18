@@ -12,15 +12,16 @@ import threading
 
 import numpy as np
 import torch
+import torch.autograd.forward_ad as fwAD
 
 from ffno.service.batched_backend import on_devices, plane_sums, spectral_by_frequency_rows, to_device, to_host
 from ffno.service.fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
 from ffno.models.ffno_model import depth_weights
 
-# PyTorch forward-AD levels are process-global, even though grad mode is thread-local.
-# Keep each local JVP's dual level inside one critical section across GPU workers. The section only launches the
-# batch's kernels (nothing in it waits for a GPU), so the GPUs still compute concurrently; copies stay outside it.
-_JVP_LOCK = threading.Lock()
+# Forward-mode AD has one process-wide dual level, and torch.func.jvp opens and closes it per call (in order: two threads
+# in torch.func.jvp at once fail). A streamed JVP opens the level once for the whole request instead (jvp_si); every
+# GPU worker thread then makes its batch's duals at that level and reads their tangents back, concurrently and without
+# a lock: a batch's tensors carry only their own tangents.
 
 
 @dataclass(eq=False)
@@ -32,8 +33,11 @@ class _Value:
 
 
 class _Stream:
-    def __init__(self, backend, mode):
-        self.backend, self.mode, self.tape = backend, mode, []
+    def __init__(self, backend, mode, level=None):
+        # level: the dual level a JVP stream's batches use (jvp_si opens it)
+        if mode == 'jvp' and level is None:
+            raise ValueError('a JVP stream needs the dual level of its request (torch.autograd.forward_ad.dual_level)')
+        self.backend, self.mode, self.tape, self.level = backend, mode, [], level
 
     def local(self, function, *parents, axis=1, channels=None):
         """A pointwise/depth-plane or independent-column operation, with batch-local AD."""
@@ -57,18 +61,12 @@ class _Stream:
                 # makes HeightSpectralConv build per-column Fourier weights instead of the shared column's.
                 moving = [i for i, p in enumerate(parents) if p.dot is not None]
                 dots = tuple(to_device(parents[i].dot[sl], device)[None] for i in moving)
-                def along(*xs):
-                    full = list(inputs)
-                    for i, x in zip(moving, xs):
-                        full[i] = x
-                    return function(replica, *full)
-                with _JVP_LOCK:
-                    if moving:
-                        result, tangent = torch.func.jvp(along, tuple(inputs[i] for i in moving), dots)
-                    else:
-                        result = function(replica, *inputs)
-                        tangent = torch.zeros_like(result)
-                    result, tangent = result[0].detach(), tangent[0].detach()
+                duals = list(inputs)
+                for i, dot in zip(moving, dots):
+                    duals[i] = fwAD.make_dual(inputs[i], dot, level=self.level)
+                result, tangent = fwAD.unpack_dual(function(replica, *duals), level=self.level)
+                tangent = torch.zeros_like(result) if tangent is None else tangent
+                result, tangent = result[0].detach(), tangent[0].detach()
                 to_host(value.dot[sl], tangent)
             else:
                 result = function(replica, *inputs)[0].detach()
@@ -152,9 +150,11 @@ class _Stream:
             args = (to_device(source.data[:,a:b], device)[None], *constants[:2])
             if self.mode == 'jvp':
                 dots = (to_device(source.dot[:,a:b], device)[None], *constants[2:])
-                with _JVP_LOCK:
-                    y, yd = torch.func.jvp(lambda *xs: apply(replica,*xs), args, dots)
-                    y, yd = y.detach(), yd.detach()
+                # the batch is the thread's own; the per-device moments are shared: duals of private copies
+                duals = [fwAD.make_dual(args[0], dots[0], level=self.level)]
+                duals += [fwAD.make_dual(c.clone(), d, level=self.level) for c, d in zip(args[1:], dots[1:])]
+                y, yd = fwAD.unpack_dual(apply(replica, *duals), level=self.level)
+                y, yd = y.detach(), yd.detach()
                 to_host(result.dot[:,a:b], yd[0])
             else:
                 y = apply(replica,*args)
@@ -299,12 +299,13 @@ def jvp_si(backend,features,z_m,dx,dy,direction):
     features=_Value(normalized,direction)
     heights=_Value(z[None])
     weights=_Value(depth_weights(z[None,None])[0])
-    stream=_Stream(backend,'jvp')
-    x=_lift(stream,features,weights)
-    for index in range(backend.n_blocks):
-        x=_block(stream,x,heights,weights,float(dx),float(dy),index)
-        backend.log(f'BATCHED JVP block {index+1}/{backend.n_blocks}')
-    result=_head(stream,x,features).dot.permute(1,2,3,0).numpy()
+    with fwAD.dual_level() as level:
+        stream=_Stream(backend,'jvp',level)
+        x=_lift(stream,features,weights)
+        for index in range(backend.n_blocks):
+            x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+            backend.log(f'BATCHED JVP block {index+1}/{backend.n_blocks}')
+        result=_head(stream,x,features).dot.permute(1,2,3,0).numpy()
     if not np.isfinite(result).all():
         raise RuntimeError('non-finite batched JVP')
     return result
