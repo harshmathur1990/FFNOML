@@ -3,8 +3,7 @@
 ## Populations
 
 * The networks were trained on Bifrost simulations solved with MULTI3D (H I and Ca II, six levels each). Atmospheres far
-  outside the training range (temperatures, densities, heights) are extrapolation. FFNOInversion therefore predicts on a
-  height mesh inside the training range and extends columns above and below it.
+  outside the training range (temperatures, densities, heights) are extrapolation.
 * Only Hα and Ca II 8542 have been compared with RH or MULTI3D. Other lines of the two atoms use the same populations
   without such a comparison; resonance lines (Lyman, Ca II H and K) need PRD, which is not implemented.
 
@@ -12,8 +11,10 @@
 
 * Stokes I and non-PRD synthesis only.
 * The equilibrium is HSEMHS column hydrostatic equilibrium; the MHS modes are not yet available in the inversion.
-* An inversion runs the networks on the fixed population mesh: the adaptive mesh changes with every trial atmosphere and
-  breaks the gradient.
+* An inversion runs the networks on the fixed population mesh, never on the columns' own heights. Those heights move
+  with the equilibrium at every trial, and the adjoint would then need the network's derivative with respect to height,
+  which costs about three times the GPU memory of a VJP; on the fixed mesh the heights are constant and that derivative
+  is not needed. The adaptive mesh is not used either: it changes with every trial atmosphere and breaks the gradient.
 * Reverse mode needs more host memory than forward prediction: size a crop first.
 * A region's `psf_type`/`psf_file` are checked but not applied; the instrument profile is `[observation.gaussian_psf]`
   or a camera dataset's response.
