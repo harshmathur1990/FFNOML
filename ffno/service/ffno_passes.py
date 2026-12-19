@@ -28,8 +28,14 @@ and the smalls on the batch's device; `replica` is the model on that device.
 """
 import torch
 
-from ffno.models.ffno_model import _to_spacing_value, spectral_wavenumbers
-from ffno.service.fsdp_runtime import linear_populations
+from ffno.models.ffno_model import _to_spacing_value, as_reduced_input, at_least_float32, spectral_wavenumbers
+
+LOG10_POPULATION_LIMIT = 37.0
+
+
+def linear_populations(log10_populations):
+    """10^log10 n, within what the service's float32 can hold. Far from its training data the FFNO can predict 10^45; synthesis then scales such a cell's levels to what rho holds."""
+    return torch.pow(10.0, log10_populations.clamp(-LOG10_POPULATION_LIMIT, LOG10_POPULATION_LIMIT))
 
 
 def plane_sums(values):
@@ -41,7 +47,7 @@ def plane_sums(values):
 def moments(values, weights, groups):
     """Height-weighted sums of a batch [1, C, ...] and of its squares per group, and of the level weights [1, 1, ...]:
     float32 products, summed per plane in float32 and over the planes in double (plane_sums)."""
-    v = values.reshape(groups, -1, *values.shape[2:])
+    v = at_least_float32(values).reshape(groups, -1, *values.shape[2:])
     wv = v * weights[0]
     return plane_sums(wv), plane_sums(wv * v), plane_sums(weights[0])
 
@@ -61,11 +67,14 @@ def _statistics(module, channels):
 
 
 def normalized(module, x, mean, scale):
-    """The GroupNorm with the statistics of _statistics: (x - mean) * scale + bias, in two kernels."""
+    """The GroupNorm with the statistics of _statistics: (x - mean) * scale + bias, in two kernels; in float32 and the
+    result in x's dtype, as DepthWeightedGroupNorm for a bfloat16 model."""
     mean, scale = mean.view(1, -1, 1, 1, 1), scale.view(1, -1, 1, 1, 1)
     if module.affine:
-        return torch.addcmul(module.bias.view(1, -1, 1, 1, 1), x - mean, scale)
-    return (x - mean) * scale
+        y = torch.addcmul(at_least_float32(module.bias).view(1, -1, 1, 1, 1), at_least_float32(x) - mean, scale)
+    else:
+        y = (at_least_float32(x) - mean) * scale
+    return as_reduced_input(y, x)
 
 
 def _norm(run, module, sums):
@@ -78,7 +87,7 @@ def lift(run, x, weights):
     groups = template.lift[1].num_groups
 
     def project(r, f, _):
-        y = r.lift[0](f[0])
+        y = r.lift[0](f[0].to(r.lift[0].weight.dtype))      # the features stay float32 for the head
         return (y,), moments(y, f[1], groups)
     (y,), sums = run.segment(project, (x, weights), channels=(run.width,))
     statistics = _norm(run, template.lift[1], sums)
@@ -157,11 +166,12 @@ def head(run, x, features, *, linear=True):
     return y
 
 
-def network(run, features, z, weights, dx, dy, *, linear=True, after_block=None):
-    """The whole FFNO3D: lift, blocks and head; after_block(index, x) after each block (logging, checkpoints)."""
+def network(run, features, z, weights, dx, dy, *, linear=True, after_block=None, run_block=None):
+    """The whole FFNO3D: lift, blocks and head; after_block(index, x) after each block (logging, checkpoints);
+    run_block, with block's arguments, in place of block (activation checkpointing)."""
     x = lift(run, features, weights)
     for index in range(len(run.template.blocks)):
-        x = block(run, x, z, weights, dx, dy, index)
+        x = (run_block or block)(run, x, z, weights, dx, dy, index)
         if after_block is not None:
             after_block(index, x)
     return head(run, x, features, linear=linear)
@@ -185,31 +195,45 @@ def spectral_by_frequency_rows(spec, x, dx, dy, weight_bytes=2 ** 30):
 
 
 class Eager:
-    """The passes on whole tensors of one process: every field is one batch, reductions are the batch's own sums (with
-    `reduce`, e.g. an all_reduce, across ranks) and small functions run where their inputs are. Autograd and
-    forward-mode AD go through it as through FFNO3D.forward. `model` is the network (frozen), `z` the heights [1, 1, D, H,
-    W] for the height operator's period and quadrature."""
+    """The passes on whole tensors of one process: autograd and forward-mode AD go through it as through FFNO3D.forward.
+    `model` is the network (frozen) and `z` the heights [1, 1, D, H, W]. Options for a slab of a map split over ranks:
+    reduce (a differentiable sum of a pass's moment sums over the ranks, the tuple at once), spectral (the distributed 2D operator), span (the tallest
+    column's height span over every rank) and chunk(axis, fields), the levels (axis 1) or rows (axis 2) a pass takes
+    at a time, None for all; a pass with a collective must take the same on every rank."""
 
-    def __init__(self, model, z, std_y, mean_y, *, reduce=None, spectral=None):
+    def __init__(self, model, z, std_y, mean_y, *, reduce=None, spectral=None, span=None, shared=None, chunk=None):
         self.model = self.template = model
         self.width = model.lift[0].out_channels
         self.levels = sum(model.species_levels)
         self.std_y, self.mean_y = std_y, mean_y
-        self.reduce = reduce
+        self.reduce, self.chunk = reduce, chunk
         self.spectral = spectral or spectral_by_frequency_rows
-        heights = z[:, 0]
-        self.boxes = [b.vertical.box(heights) for b in model.blocks]
-        relative = heights - heights.amin(dim=1, keepdim=True)
-        self.shared = bool((relative == relative[:, :, :1, :1]).all())
+        heights = z[:, 0].detach()
+        if span is None:
+            span = float((heights.amax(dim=1) - heights.amin(dim=1)).max())
+        if shared is None:
+            relative = heights - heights.amin(dim=1, keepdim=True)
+            shared = bool((relative == relative[:, :, :1, :1]).all())
+        self.boxes = [b.vertical.box_for_span(span) for b in model.blocks]
+        self.shared = shared
 
     def vertical(self, replica, index, x, z):
         return replica.blocks[index].vertical(x, z[:, 0], box=self.boxes[index], shared=self.shared)
 
     def segment(self, function, fields, smalls=(), channels=(), axis=1):
-        # the statistics in float32, as the streamed executor sends them to the GPUs
-        outputs, reductions = function(self.model, fields, tuple(s.float() for s in smalls))
+        smalls = tuple(s.float() for s in smalls)    # the statistics in float32, as the streamed executor sends them
+        size = fields[0].shape[axis + 1]
+        step = None if self.chunk is None else self.chunk(axis, fields)
+        if step is None or step >= size:
+            outputs, reductions = function(self.model, fields, smalls)
+        else:
+            parts = [function(self.model, [f.narrow(axis + 1, a, min(step, size - a)) for f in fields], smalls)
+                     for a in range(0, size, step)]
+            outputs = tuple(torch.cat([p[0][i] for p in parts], dim=axis + 1) for i in range(len(parts[0][0])))
+            reductions = tuple(sum(p[1][i] for p in parts) for i in range(len(parts[0][1])))
+            del parts
         if self.reduce is not None:
-            reductions = tuple(self.reduce(r) for r in reductions)
+            reductions = self.reduce(tuple(reductions))
         return outputs, reductions
 
     def small(self, function, *inputs):

@@ -6,7 +6,6 @@ parameters (FSDP) gathered every block's weights in each forward and recomputati
 backward pass with weight gradients; the input gradients alone are cheaper (VJP -21%, peak memory -23%, 4 T4s).
 """
 
-from contextlib import contextmanager
 import hashlib
 import importlib
 import os
@@ -16,14 +15,15 @@ import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-    CheckpointImpl,
-    CheckpointWrapper,
-    checkpoint_wrapper,
-)
+import torch.distributed.nn.functional as dist_nn
+from torch.utils.checkpoint import checkpoint
 
 import ffno.distributed_inference as distributed_inference
-from ffno.distributed_inference import enable_distributed_inference
+from ffno.distributed_inference import (DEVICE_MEMORY_FRACTION, DistributedSpectralConv2dFull, _height_layout,
+                                        _linear_collective, free_device_memory)
+from ffno.models.ffno_model import depth_weights
+from ffno.service import ffno_passes as passes
+from ffno.service.ffno_passes import LOG10_POPULATION_LIMIT, linear_populations  # noqa: F401  (re-exported)
 from ffno.train_utils import (
     get_checkpoint_io_metadata,
     get_checkpoint_normalization,
@@ -38,7 +38,6 @@ INPUT_CHANNELS = ("temperature", "vx", "vy", "vz", "log10_ne", "log10_rho")
 # VJP cotangents stay with respect to the SI quantities Julia sent.
 Z_METRES_PER_MODEL_UNIT = 1.0e6
 VELOCITY_M_S_PER_MODEL_UNIT = 1.0e3
-LOG10_POPULATION_LIMIT = 37.0
 # FFNO_FSDP_PRECISION / FFNO_BATCHED_PRECISION: the dtype the network runs in (None: as stored, float32)
 PRECISIONS = {"float32": None, "bf16": torch.bfloat16}
 
@@ -86,24 +85,13 @@ def _model_inputs(x, z):
     return features, z / Z_METRES_PER_MODEL_UNIT
 
 
-@contextmanager
-def _without_activation_checkpointing(model):
-    """Run the checkpoint-wrapped blocks directly. Under no_grad a JVP keeps no graph, so recomputation buys
-    nothing, and the saved-tensor hooks of non-reentrant checkpointing do not take part in forward-mode AD."""
-    wrappers = [m for m in model.modules() if isinstance(m, CheckpointWrapper)]
-    saved = [w.checkpoint_fn for w in wrappers]
-    try:
-        for w in wrappers:
-            w.checkpoint_fn = lambda module, *args, **kwargs: module(*args, **kwargs)
-        yield
-    finally:
-        for w, fn in zip(wrappers, saved):
-            w.checkpoint_fn = fn
-
-
-def linear_populations(log10_populations):
-    """10^log10 n, within what the service's float32 can hold. Far from its training data the FFNO can predict 10^45; synthesis then scales such a cell's levels to what rho holds."""
-    return torch.pow(10.0, log10_populations.clamp(-LOG10_POPULATION_LIMIT, LOG10_POPULATION_LIMIT))
+def _sum_over_ranks(values):
+    """A pass's moment sums summed over the ranks, in one all_reduce (in a JVP its tangents in a second one)."""
+    if not values:
+        return values
+    flat = torch.cat([v.reshape(-1) for v in values])
+    flat = _linear_collective(lambda u: dist_nn.all_reduce(u, op=dist.ReduceOp.SUM), flat)
+    return tuple(part.view_as(v) for part, v in zip(flat.split([v.numel() for v in values]), values))
 
 
 class DistributedFSDPBackend:
@@ -203,21 +191,14 @@ class DistributedFSDPBackend:
         # the allocator keeps its cache between layers (distributed_inference.RELEASE_CACHE); FFNO_FSDP_RELEASE_CACHE=1
         # gives it back after every large step, for a GPU too small to hold it
         distributed_inference.RELEASE_CACHE = os.environ.get("FFNO_FSDP_RELEASE_CACHE", "0") == "1"
-        raw_model = enable_distributed_inference(raw_model)
-
-        if bool(raw_model.checkpoint_blocks):
-            # A VJP recomputes a checkpointed block's forward in its backward; one kept whole holds its activations
-            # instead and skips that. The last block's backward comes first, while the activations it would recompute
-            # are the only ones held, so keeping it whole costs almost no memory (+3%, T4 test); each further block
-            # adds about the peak of a fully checkpointed VJP. FFNO_FSDP_UNCHECKPOINTED_BLOCKS: how many of the last
-            # blocks are kept whole (default 1; 0 checkpoints all).
-            whole = int(os.environ.get("FFNO_FSDP_UNCHECKPOINTED_BLOCKS", "1"))
-            checkpointed = max(0, len(raw_model.blocks) - whole)
-            raw_model.blocks = torch.nn.ModuleList(
-                checkpoint_wrapper(block, checkpoint_impl=CheckpointImpl.NO_REENTRANT) if i < checkpointed else block
-                for i, block in enumerate(raw_model.blocks)
-            )
-            raw_model.external_block_checkpointing = True
+        # A VJP recomputes a checkpointed block's forward in its backward; one kept whole holds its activations
+        # instead and skips that. The last block's backward comes first, while the activations it would recompute are
+        # the only ones held, so keeping it whole costs almost no memory (+3%, T4 test); each further block adds about
+        # the peak of a fully checkpointed VJP. FFNO_FSDP_UNCHECKPOINTED_BLOCKS: how many of the last blocks are kept
+        # whole (default 1; 0 checkpoints all).
+        whole = int(os.environ.get("FFNO_FSDP_UNCHECKPOINTED_BLOCKS", "1"))
+        self.checkpointed = max(0, len(raw_model.blocks) - whole) if raw_model.checkpoint_blocks else 0
+        self.name = name
 
         # Every rank keeps the whole model, frozen: rank 0's weights are broadcast.
         raw_model.to(self.device)
@@ -297,22 +278,48 @@ class DistributedFSDPBackend:
         return x, z
 
     def _forward_linear(self, x, z, dx, dy):
-        dx_tensor = torch.as_tensor(
-            float(dx), dtype=torch.float32, device=self.device
-        )
-        dy_tensor = torch.as_tensor(
-            float(dy), dtype=torch.float32, device=self.device
-        )
+        """Linear populations [1, levels, D, H_local, W] of this rank's slab: the passes of ffno_passes on the whole slab
+        (Eager), with the normalization moments summed over the ranks and the 2D spectral operator's transposes."""
         # x and z stay the autograd leaves in SI, so VJP gradients are per K, per m/s and per metre
         features, z_model = _model_inputs(x, z)
-        pred_normalized = self.model(
-            (features - self.mean_x) / self.std_x,
-            z_model,
-            dx_tensor,
-            dy_tensor,
-        )
-        pred_log = pred_normalized * self.std_y + self.mean_y
-        return linear_populations(pred_log)
+        z_model = z_model[:, None]
+        span, shared = _height_layout(z_model)
+        run = passes.Eager(self.model, z_model, self.std_y[0], self.mean_y[0],
+                           reduce=_sum_over_ranks if self.world_size > 1 else None,
+                           spectral=lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec)(x, dx, dy),
+                           span=span, shared=shared, chunk=self._chunks(z_model))
+        return passes.network(run, (features - self.mean_x) / self.std_x, z_model, depth_weights(z_model),
+                              float(dx), float(dy), run_block=self._run_block)
+
+    def _run_block(self, run, x, z, weights, dx, dy, index):
+        stage = f"blocks.{index}"
+        if self.diagnostics is not None:
+            self.diagnostics.record("stage_begin", model=self.name, stage=stage)
+        if index < self.checkpointed and torch.is_grad_enabled():
+            x = checkpoint(lambda x, z, w: passes.block(run, x, z, w, dx, dy, index), x, z, weights, use_reentrant=False)
+        else:
+            x = passes.block(run, x, z, weights, dx, dy, index)
+        if self.diagnostics is not None:
+            self.diagnostics.record("stage_end", model=self.name, stage=stage)
+        return x
+
+    def _chunks(self, z):
+        """chunk(axis, fields) for Eager: the levels and rows of the slab a pass takes at a time, so that
+        FFNO_FSDP_PASS_COPIES (default 24) hidden fields of that size fit in DEVICE_MEMORY_FRACTION of the free device
+        memory. Decided once per request, the smallest over the ranks: a pass with a collective (the spectral one) must
+        take the same on every rank, and a checkpointed block's recomputation the same as its forward."""
+        free = free_device_memory(self.device)
+        if free is None:
+            return None
+        _, _, depth, rows, columns = z.shape
+        width = self.model.lift[0].out_channels
+        budget = DEVICE_MEMORY_FRACTION * free / int(os.environ.get("FFNO_FSDP_PASS_COPIES", "24"))
+        steps = torch.tensor([budget // (4 * width * rows * columns), budget // (4 * width * depth * columns)],
+                             dtype=torch.float64, device=self.device)
+        if self.world_size > 1:
+            dist.all_reduce(steps, op=dist.ReduceOp.MIN)
+        depth_step, row_step = (max(1, int(s)) for s in steps.tolist())
+        return lambda axis, fields: depth_step if axis == 1 else row_step
 
     @staticmethod
     def _canonical_populations(populations):
@@ -392,7 +399,7 @@ class DistributedFSDPBackend:
             raise ValueError("FSDP FFNO JVP tangent contains NaN or Inf")
         tangent = torch.as_tensor(feature_tangent, device=self.device)[None]
         # no_grad does not affect forward-mode AD; it only stops a reverse graph from being recorded.
-        with torch.no_grad(), _without_activation_checkpointing(self.model), fwAD.dual_level():
+        with torch.no_grad(), fwAD.dual_level():
             populations = self._forward_linear(fwAD.make_dual(x, tangent), z, dx, dy)
             population_tangent = fwAD.unpack_dual(populations).tangent
         if population_tangent is None:
