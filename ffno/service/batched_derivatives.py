@@ -14,8 +14,9 @@ import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from ffno.service.batched_backend import on_devices, plane_sums, spectral_by_frequency_rows, to_device, to_host_many
-from ffno.service.fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
+from ffno.service import ffno_passes as passes
+from ffno.service.batched_backend import on_devices, to_device, to_host_many
+from ffno.service.fsdp_runtime import Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
 from ffno.models.ffno_model import depth_weights
 
 # Forward-mode AD has one process-wide dual level, and torch.func.jvp opens and closes it per call (in order: two threads
@@ -40,15 +41,21 @@ class _Small:
 
 
 class _Stream:
-    """The operator as passes over the host fields, one per stretch between the global normalizations: each pass reads
-    its inputs once, runs every local layer of the stretch on the batch and returns the moment sums of the next
-    normalization, which is applied by the next pass. The moments' algebra runs on the CPU between passes (small)."""
+    """The executor of ffno_passes over host fields: each pass reads its inputs once, batch by batch through the GPUs, and
+    the moments' algebra runs on the CPU between passes (small). Records the passes for reverse mode (VJP)."""
 
     def __init__(self, backend, mode, level=None):
         # level: the dual level a JVP stream's batches use (jvp_si opens it)
         if mode == 'jvp' and level is None:
             raise ValueError('a JVP stream needs the dual level of its request (torch.autograd.forward_ad.dual_level)')
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
+        self.template = next(iter(backend.pool.replicas.values()))
+        self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
+        self.spectral = passes.spectral_by_frequency_rows
+
+    def vertical(self, replica, index, x, z):
+        return replica.blocks[index].vertical(x, z[:, 0], box=self.backend.vertical_boxes[id(replica)][index],
+                                              shared=self.backend.vertical_shared)
 
     def segment(self, function, fields, smalls=(), channels=(), axis=1):
         """One pass: `function(replica, fields, smalls) -> (outputs, reductions)` on batches of the host `fields` (sliced
@@ -203,124 +210,6 @@ class _Stream:
         return tuple(bars[value] if value in bars else torch.zeros_like(value.data) for value in inputs)
 
 
-def _moments(values, weights, groups):
-    """Height-weighted sums of a batch [1, C, ...] and of its squares per group, and of the level weights [1, 1, ...]:
-    float32 products, summed per plane in float32 and over the planes in double (plane_sums)."""
-    v = values.reshape(groups, -1, *values.shape[2:])
-    wv = v * weights[0]
-    return plane_sums(wv), plane_sums(wv * v), plane_sums(weights[0])
-
-
-def _statistics(module, channels):
-    """The GroupNorm `module`'s per-channel mean and scale (times its weight) from the sums of _moments, in double."""
-    per_group, eps = channels // module.num_groups, module.eps
-    weight = module.weight.detach().double().cpu() if module.affine else None
-
-    def statistics(total, squares, count):
-        count = count * per_group
-        mean = total / count
-        scale = torch.rsqrt((squares / count - mean.square()).clamp_min(0) + eps)
-        mean, scale = mean.repeat_interleave(per_group), scale.repeat_interleave(per_group)
-        return mean, scale if weight is None else scale * weight
-    return statistics
-
-
-def _normalized(module, x, mean, scale):
-    """The GroupNorm with the statistics of _statistics: (x - mean) * scale + bias, in two kernels."""
-    mean, scale = mean.view(1, -1, 1, 1, 1), scale.view(1, -1, 1, 1, 1)
-    if module.affine:
-        return torch.addcmul(module.bias.view(1, -1, 1, 1, 1), x - mean, scale)
-    return (x - mean) * scale
-
-
-def _norm(stream, module, sums, channels):
-    return stream.small(_statistics(module, channels), *sums)
-
-
-def _lift(stream, x, weights):
-    b = stream.backend
-    template = next(iter(b.pool.replicas.values()))
-    groups = template.lift[1].num_groups
-
-    def lift(r, f, _):
-        y = r.lift[0](f[0])
-        return (y,), _moments(y, f[1], groups)
-    (y,), sums = stream.segment(lift, (x, weights), channels=(b.width,))
-    statistics = _norm(stream, template.lift[1], sums, b.width)
-    (x,), _ = stream.segment(lambda r, f, c: ((r.lift[2](_normalized(r.lift[1], f[0], *c)),), ()), (y,), statistics,
-                             channels=(b.width,))
-    return x
-
-
-def _block(stream, x, z, weights, dx, dy, index):
-    """One block in six passes: spectral, vertical (columns), branch fusion, the fused residual with the pointwise layer,
-    the pointwise residual with the MLP, and the MLP residual; each applies the normalization of the one before."""
-    b = stream.backend
-    template = next(iter(b.pool.replicas.values())).blocks[index]
-    block = lambda r: r.blocks[index]
-    width = (b.width,)
-    groups = lambda name: getattr(template, name).num_groups
-    norm = lambda name, sums: _norm(stream, getattr(template, name), sums, b.width)
-    alpha = {name: float(getattr(template, name).item()) for name in ('res_fused', 'res_pw', 'res_mlp')}
-
-    def spectral(r, f, _):
-        y = spectral_by_frequency_rows(block(r).spec, f[0], dx, dy)
-        return (y,), _moments(y, f[1], groups('norm_spec'))
-    (spec,), sums = stream.segment(spectral, (x, weights), channels=width)
-    spec_statistics = norm('norm_spec', sums)
-
-    def vertical(r, f, _):
-        y = block(r).vertical(f[0], f[1][:, 0], box=b.vertical_boxes[id(r)][index], shared=b.vertical_shared)
-        return (y,), _moments(y, f[2], groups('norm_vert'))
-    (vert,), sums = stream.segment(vertical, (x, z, weights), channels=width, axis=2)
-    vert_statistics = norm('norm_vert', sums)
-
-    def fusion(r, f, c):
-        layer = block(r)
-        x = f[0]
-        s = layer.act(_normalized(layer.norm_spec, f[1], *c[:2]))
-        v = layer.act(_normalized(layer.norm_vert, f[2], *c[2:]))
-        sg, vg = layer.branch_gate(torch.cat((x, s, v), 1)).chunk(2, 1)
-        s, v = s * sg, v * vg
-        y = layer.fuse(torch.cat((s, v), 1)) + 0.5 * (s + v)
-        return (y,), _moments(y, f[3], groups('norm_fuse'))
-    (fused,), sums = stream.segment(fusion, (x, spec, vert, weights), (*spec_statistics, *vert_statistics), channels=width)
-    del spec, vert
-    fused_statistics = norm('norm_fuse', sums)
-
-    def pointwise(r, f, c):
-        layer = block(r)
-        x = torch.add(f[0], layer.act(_normalized(layer.norm_fuse, f[1], *c)), alpha=alpha['res_fused'])
-        y = layer.pw(x)
-        return (x, y), _moments(y, f[2], groups('norm_pw'))
-    (x, pw), sums = stream.segment(pointwise, (x, fused, weights), fused_statistics, channels=width * 2)
-    del fused
-    pw_statistics = norm('norm_pw', sums)
-
-    def mlp(r, f, c):
-        layer = block(r)
-        x = torch.add(f[0], _normalized(layer.norm_pw, f[1], *c), alpha=alpha['res_pw'])
-        y = layer.mlp(x)
-        return (x, y), _moments(y, f[2], groups('norm_mlp'))
-    (x, hidden), sums = stream.segment(mlp, (x, pw, weights), pw_statistics, channels=width * 2)
-    del pw
-    mlp_statistics = norm('norm_mlp', sums)
-
-    def residual(r, f, c):
-        return (torch.add(f[0], _normalized(block(r).norm_mlp, f[1], *c), alpha=alpha['res_mlp']),), ()
-    (x,), _ = stream.segment(residual, (x, hidden), mlp_statistics, channels=width)
-    return x
-
-
-def _head(stream,x,features):
-    b=stream.backend
-    def head(r,x,inputs):
-        y=r.proj2(r.act(r.proj1(x)))
-        log=r.head_output(y,inputs)*b.std_y.to(x.device)[None]+b.mean_y.to(x.device)[None]
-        return linear_populations(log)
-    return stream.local(head,x,features,channels=b.levels)
-
-
 class _Checkpoints:
     """Block-boundary storage, optionally on a filesystem with sufficient scratch capacity."""
     def __init__(self,directory):
@@ -371,11 +260,11 @@ def jvp_si(backend,features,z_m,dx,dy,direction):
     weights=_Value(depth_weights(z[None,None])[0])
     with fwAD.dual_level() as level:
         stream=_Stream(backend,'jvp',level)
-        x=_lift(stream,features,weights)
+        x=passes.lift(stream,features,weights)
         for index in range(backend.n_blocks):
-            x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+            x=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             backend.log(f'BATCHED JVP block {index+1}/{backend.n_blocks}')
-        result=_head(stream,x,features).dot.permute(1,2,3,0).numpy()
+        result=passes.head(stream,x,features).dot.permute(1,2,3,0).numpy()
     if not np.isfinite(result).all():
         raise RuntimeError('non-finite batched JVP')
     return result
@@ -426,26 +315,26 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_hei
             backend.log('BATCHED VJP forward pass reused (same inputs as the previous VJP)')
         else:
             stream=_Stream(backend,'forward')
-            x=_lift(stream,features,weights)
+            x=passes.lift(stream,features,weights)
             for index in range(backend.n_blocks):
                 checkpoints.save(x.data)
-                x=_block(stream,x,heights,weights,float(dx),float(dy),index)
+                x=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             if keep:
                 backend._vjp_forward=_ForwardCache(features_in,z_m,float(dx),float(dy),checkpoints,x.data)
                 x=_Value(x.data)
         stream=_Stream(backend,'vjp')
-        y=_head(stream,x,features)
+        y=passes.head(stream,x,features)
         xb,feature_bar=stream.backward(y,seed.permute(3,0,1,2),(x,features))
         del y,x,stream
         zb=torch.zeros_like(heights.data);wb=torch.zeros_like(weights.data)
         for index in reversed(range(backend.n_blocks)):
             stream=_Stream(backend,'vjp');x=_Value(checkpoints.load(index))
-            y=_block(stream,x,heights,weights,float(dx),float(dy),index)
+            y=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             xb,zd,wd=stream.backward(y,xb,(x,heights,weights))
             zb.add_(zd);wb.add_(wd)
             del x,y,stream,zd,wd
             backend.log(f'BATCHED VJP block {index+1}/{backend.n_blocks}')
-        stream=_Stream(backend,'vjp');y=_lift(stream,features,weights)
+        stream=_Stream(backend,'vjp');y=passes.lift(stream,features,weights)
         fb,wd=stream.backward(y,xb,(features,weights));feature_bar.add_(fb);wb.add_(wd)
         if fixed_heights:
             zb=torch.zeros_like(z)
