@@ -3,8 +3,8 @@
 # GPUs on FFNO_FSDP_SERVICE_HOST, which rank 0 also connects to. Pass it as FFNO_FSDP_LAUNCHER, with
 # FFNO_FSDP_SERVICE_PORT free on that host. The manifest (in the diagnostics directory) and the checkpoints must be on a file
 # system both hosts see. CUDA_VISIBLE_DEVICES, FFNO_FSDP_PYTHON, FFNO_FSDP_NPROC, FFNO_FSDP_MASTER_PORT, FFNO_FSDP_PRECISION,
-# FFNO_FSDP_RELEASE_CACHE and FFNO_FSDP_UNCHECKPOINTED_BLOCKS are passed on;
-# FFNO_FSDP_REMOTE_SETUP is run there first (e.g. "module load cuda"). As ffno_batched_service_ssh.sh.
+# FFNO_FSDP_RELEASE_CACHE, FFNO_FSDP_UNCHECKPOINTED_BLOCKS, FFNO_FSDP_DEVICE, FFNO_SERVICE_MODE and FFNO_BATCHED_* are
+# passed on; FFNO_FSDP_REMOTE_SETUP is run there first (e.g. "module load cuda").
 set -o errexit
 set -o nounset
 set -o pipefail
@@ -14,7 +14,8 @@ host=${FFNO_FSDP_SERVICE_HOST:?set FFNO_FSDP_SERVICE_HOST to the GPU host}
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 exports=""
 for name in CUDA_VISIBLE_DEVICES FFNO_FSDP_PYTHON FFNO_FSDP_NPROC FFNO_FSDP_MASTER_PORT FFNO_FSDP_PRECISION \
-        FFNO_FSDP_RELEASE_CACHE FFNO_FSDP_UNCHECKPOINTED_BLOCKS; do
+        FFNO_FSDP_RELEASE_CACHE FFNO_FSDP_UNCHECKPOINTED_BLOCKS FFNO_FSDP_DEVICE FFNO_SERVICE_MODE \
+        $(compgen -e | grep '^FFNO_BATCHED_' || true); do
     [ -n "${!name+x}" ] && exports+="export ${name}=$(printf %q "${!name}"); "
 done
 command="${FFNO_FSDP_REMOTE_SETUP:-true}; ${exports}exec $(printf %q "${here}/ffno_fsdp_service_local.sh") $(printf %q "${manifest}")"

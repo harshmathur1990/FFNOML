@@ -8,7 +8,7 @@ and no MPI installation are needed.
 |---|---|
 | `inversion.toml` | the run; every key, with the alternatives as comments (`[parallel] enabled = false`) |
 | `model_factory.jl` | loads the H and Ca II networks, the EOS and the equilibrium |
-| `run_local.sh` | starts the run and the batched service |
+| `run_local.sh` | starts the run and the FFNO service |
 | `inputs/` | the start atmosphere and the observations; `camera_mu05.h5` and `falc_252x252.h5` for the camera fit below |
 
 ## 1. Install once
@@ -46,10 +46,10 @@ The EOS library (`inputs/wittmann/libwitt_ffno.so`) is built the first time. `ru
 the service writes `diagnostics/ffno-fsdp-service-*.log`. Outputs, stopping and resuming are as in
 [`../inversion`](../inversion/README.md#4-follow-and-finish).
 
-The batched service keeps the network's hidden states in host memory and passes them through the GPUs in batches, so
-a cube larger than the GPU memory still runs; derivatives (the JVP and VJP an inversion needs) take more host memory
-than a forward run. On a CPU it is much slower. Its settings (`FFNO_BATCHED_*`) are in the documentation
-("How a run works").
+A cube larger than the GPU memory still runs: the service then keeps the network's hidden states in host memory and
+passes them through the GPUs in batches; derivatives (the JVP and VJP an inversion needs) take more host memory than a
+forward run. On a CPU it is much slower. Its settings (`FFNO_SERVICE_MODE`, `FFNO_BATCHED_*`) are in the
+documentation ("How a run works").
 
 ## Camera images
 

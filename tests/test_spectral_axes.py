@@ -40,6 +40,26 @@ class SpectralAxes(unittest.TestCase):
         torch.testing.assert_close(batched, out, rtol=1e-5, atol=1e-6)
         self.assertGreater(float((out - swapped).abs().max()), 1e-4)   # the spacings are not interchangeable
 
+    def test_mixing_is_the_gated_channel_matrix_at_every_frequency(self):
+        # mix_spectrum against the weight (Wr + i Wi) g(k) formed at each frequency and contracted frequency by frequency
+        torch.manual_seed(6)
+        spec = SpectralConv2dFull(4, 4, hidden=8, rank=2).double().eval()
+        with torch.no_grad():
+            spec.freq_u.weight.normal_()
+        x_ft = torch.complex(torch.randn(2, 4, 3, 8, 4, dtype=torch.float64), torch.randn(2, 4, 3, 8, 4, dtype=torch.float64))
+        k_feat = spec.k_features(*spectral_wavenumbers(8, 6, 30e3, 60e3)).double()
+        with torch.no_grad():
+            gate = spec.freq_mlp(k_feat)
+            g = torch.complex(gate[..., 0], gate[..., 1])                                           # [H, Wf]
+            w = torch.complex(spec.weight_real, spec.weight_imag)[:, :, None, None] * g              # [Cin, Cout, H, Wf]
+            expected = torch.einsum("b i d y x, i o y x -> b o d y x", x_ft, w)
+            h = spec.freq_lowrank(k_feat)
+            u = spec.freq_u(h).reshape(8, 4, -1, spec.rank).to(x_ft.dtype)
+            v = spec.freq_v(h).reshape(8, 4, spec.rank, -1).to(x_ft.dtype)
+            expected = expected + torch.einsum("b r d y x, y x o r -> b o d y x",
+                                               torch.einsum("b i d y x, y x r i -> b r d y x", x_ft, v), u)
+            torch.testing.assert_close(spec.mix_spectrum(x_ft, k_feat), expected, rtol=1e-12, atol=1e-12)
+
     def test_square_grid_unchanged(self):
         # dx = dy: the wavenumbers do not depend on which spacing goes to which axis
         a = spectral_wavenumbers(8, 6, 48e3, 48e3)

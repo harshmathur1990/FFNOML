@@ -111,6 +111,19 @@ class PhysicalWavenumbers(unittest.TestCase):
         z[0, 150, 1, 2] += 1e-9                                      # one column apart: the per-column path
         self.assertLess((conv(x, z) - shared).abs().max().item(), 1e-6)
 
+    def test_shared_grid_equals_per_column_path_in_batches_and_derivatives(self):
+        # the shared branch's matrix products for several samples, and their JVP and VJP, against the per-column path
+        torch.manual_seed(2)
+        conv = HeightSpectralConv(8, 40.0, 0.04, 0.3, hidden=8, rank=2).double()
+        x, tangent, seed = (torch.randn(2, 8, 120, 2, 3, dtype=torch.float64) for _ in range(3))
+        z = torch.linspace(6.0, 0.0, 120, dtype=torch.float64)[None, :, None, None].expand(2, 120, 2, 3).clone()
+        run = lambda shared: lambda a: conv(a, z, shared=shared)
+        for shared, per_column in ((run(True)(x), run(False)(x)),
+                                   (torch.func.jvp(run(True), (x,), (tangent,))[1],
+                                    torch.func.jvp(run(False), (x,), (tangent,))[1]),
+                                   (torch.func.vjp(run(True), x)[1](seed)[0], torch.func.vjp(run(False), x)[1](seed)[0])):
+            self.assertLess((shared - per_column).abs().max().item(), 1e-9 * per_column.abs().max().item())
+
 
 
 class HeightOperator(unittest.TestCase):

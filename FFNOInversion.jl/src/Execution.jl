@@ -512,11 +512,6 @@ function _population_service_provenance!(provenance,populations)
     service===nothing && return provenance
     provenance["population_service_backend"]=String(service.backend)
     provenance["population_service_devices"]=service.world_size
-    if service.backend in (:BATCHED_AD,:BATCHED_FORWARD)
-        capabilities=provenance["capabilities"]
-        filter!(!=("fsdp_distributed_h_slab"),capabilities)
-        push!(capabilities,"batched_whole_volume")
-    end
     provenance
 end
 

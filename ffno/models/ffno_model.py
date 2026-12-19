@@ -319,19 +319,13 @@ class HeightSpectralConv(nn.Module):
             shared = shared and bool((z == z[:1]).all())
         shared = shared and not height_ad
         if shared:
-            column = z[0, 0, :, 0, 0]
-            q_re, q_im = height_fourier_weights(column, k)           # [D, M]
-            phase = column[:, None] * k
-            x_re = torch.einsum("b c d h w, d m -> b c m h w", x, q_re.to(dtype))
-            x_im = torch.einsum("b c d h w, d m -> b c m h w", x, q_im.to(dtype))
-            taper = self.cutoff(column, k)[:, None, None]                                   # [M, 1, 1]
-        else:
-            columns = z[:, 0].permute(0, 2, 3, 1)                    # [B, H, W, D]
-            q_re, q_im = height_fourier_weights(columns, k)          # [B, H, W, D, M]
-            phase = z[:, 0, ..., None] * k                           # [B, D, H, W, M]
-            x_re = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_re.to(dtype))
-            x_im = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_im.to(dtype))
-            taper = self.cutoff(columns, k).permute(0, 3, 1, 2)[:, None]                    # [B, 1, M, H, W]
+            return self.post(self._shared_columns(x, z[0, 0, :, 0, 0], k, mode_factor, length))
+        columns = z[:, 0].permute(0, 2, 3, 1)                        # [B, H, W, D]
+        q_re, q_im = height_fourier_weights(columns, k)              # [B, H, W, D, M]
+        phase = z[:, 0, ..., None] * k                               # [B, D, H, W, M]
+        x_re = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_re.to(dtype))
+        x_im = torch.einsum("b c d h w, b h w d m -> b c m h w", x, q_im.to(dtype))
+        taper = self.cutoff(columns, k).permute(0, 3, 1, 2)[:, None]                        # [B, 1, M, H, W]
         cos, sin = torch.cos(phase).to(dtype), torch.sin(phase).to(dtype)
         features = self.k_features(k)
         gate = float32_mlp(self.freq_mlp, features).to(dtype)       # [M, 2]
@@ -351,13 +345,41 @@ class HeightSpectralConv(nn.Module):
             y_im = y_im + torch.einsum("b r m h w, m o r -> b o m h w", low_im, u)
         f = (mode_factor[:, None, None] * taper).to(dtype)
         y_re, y_im = y_re * f, y_im * f
-        if shared:
-            y = torch.einsum("b o m h w, d m -> b o d h w", y_re, cos) - \
-                torch.einsum("b o m h w, d m -> b o d h w", y_im, sin)
-        else:
-            y = torch.einsum("b o m h w, b d h w m -> b o d h w", y_re, cos) - \
-                torch.einsum("b o m h w, b d h w m -> b o d h w", y_im, sin)
+        y = torch.einsum("b o m h w, b d h w m -> b o d h w", y_re, cos) - \
+            torch.einsum("b o m h w, b d h w m -> b o d h w", y_im, sin)
         return self.post(y / length)
+
+    def _shared_columns(self, x, column, k, mode_factor, length):
+        """The operator before `post` when every column has the heights `column` above its lowest level, as matrix
+        products on x's own layout: there are more modes than levels (M ~ 10^3 > D), and the einsums of the general
+        branch copy the M-mode arrays into permuted layouts, more GPU time than the products themselves. Analysis
+        [2M, D] @ x [D, H W] per channel; the complex channel mixing as one real [2C, 2C] product over all modes; the
+        low-rank term per mode; synthesis [D, 2M] with the mode factors, the taper and 1 / length folded in."""
+        b, c, d, h, w = x.shape
+        dtype, modes, points = x.dtype, k.numel(), h * w
+        q_re, q_im = height_fourier_weights(column, k)                                   # [D, M]
+        analysis = torch.cat((q_re, q_im), dim=1).t().to(dtype)                          # [2M, D]
+        spectrum = torch.matmul(analysis, x.reshape(b, c, d, points))                   # [B, C, 2M, HW]: re, then im
+        features = self.k_features(k)
+        gate = float32_mlp(self.freq_mlp, features).to(dtype)                            # [M, 2]
+        wr, wi = self.weight_real.t().to(dtype), self.weight_imag.t().to(dtype)          # [out, in]
+        # rows (o, re/im), columns (i, re/im): re = Wr x_re - Wi x_im, im = Wi x_re + Wr x_im
+        mixing = torch.stack((torch.stack((wr, -wi), dim=-1), torch.stack((wi, wr), dim=-1)), dim=1).reshape(2 * c, 2 * c)
+        mixed = torch.matmul(mixing, spectrum.reshape(b, 2 * c, modes * points)).reshape(b, c, 2, modes, points)
+        a_re, a_im = mixed[:, :, 0], mixed[:, :, 1]
+        gr, gi = gate[:, 0, None], gate[:, 1, None]                                      # [M, 1]
+        y = torch.stack((a_re * gr - a_im * gi, a_re * gi + a_im * gr), dim=2).reshape(b, c, 2 * modes, points)
+        if self.rank:
+            hidden = float32_mlp(self.freq_lowrank, features)
+            u = float32_mlp(self.freq_u, hidden).reshape(modes, -1, self.rank).to(dtype)   # [M, C, r]
+            v = float32_mlp(self.freq_v, hidden).reshape(modes, self.rank, -1).to(dtype)   # [M, r, C]
+            per_mode = spectrum.transpose(1, 2)                                          # [B, 2M, C, HW], a view
+            low = torch.matmul(v.repeat(2, 1, 1), per_mode)                              # [B, 2M, r, HW]
+            y = y + torch.matmul(u.repeat(2, 1, 1), low).transpose(1, 2)                 # [B, C, 2M, HW]
+        f = mode_factor * self.cutoff(column, k) / length                                # [M]
+        phase = column[:, None] * k                                                      # [D, M]
+        synthesis = torch.cat((torch.cos(phase) * f, -torch.sin(phase) * f), dim=1).to(dtype)    # [D, 2M]
+        return torch.matmul(synthesis, y).reshape(b, c, d, h, w)
 
 
 # ============================================================
@@ -455,32 +477,15 @@ class SpectralConv2dFull(nn.Module):
     def mix_spectrum(self, x_ft, k_feat):
         """The channel mixing of the spectrum x_ft [B, Cin, D, H, Wf] at frequencies k_feat [H, Wf, 4] (shared with
         the distributed inference path)."""
-        dtype = self.weight_real.dtype  # the model's; the spectrum itself is complex64 (no bfloat16 FFT or complex type)
-        gate = float32_mlp(self.freq_mlp, k_feat).to(dtype)  # [H, Wf, 2]
-
-        wr = self.weight_real[:, :, None, None]  # [Cin, Cout, 1, 1]
-        wi = self.weight_imag[:, :, None, None]
-
-        gr = gate[..., 0][None, None]  # [1, 1, H, Wf]
-        gi = gate[..., 1][None, None]
-
-        w_real = wr * gr - wi * gi
-        w_imag = wr * gi + wi * gr
-
-        xr = x_ft.real.to(dtype)
-        xi = x_ft.imag.to(dtype)
-
-        out_r = (
-            torch.einsum("b i d y x, i o y x -> b o d y x", xr, w_real)
-            - torch.einsum("b i d y x, i o y x -> b o d y x", xi, w_imag)
-        )
-
-        out_i = (
-            torch.einsum("b i d y x, i o y x -> b o d y x", xr, w_imag)
-            + torch.einsum("b i d y x, i o y x -> b o d y x", xi, w_real)
-        )
-
-        out = torch.complex(at_least_float32(out_r), at_least_float32(out_i))   # no complex bfloat16
+        # The weight at frequency k is (Wr + i Wi) g(k), g a complex scalar: the same channel matrix at every frequency,
+        # so the mixing is one complex matrix product over all depths and frequencies, then g. Forming a C x C matrix
+        # per frequency and contracting it frequency by frequency (einsum) permutes the whole spectrum twice. In complex64
+        # whatever the model's dtype (there is no complex bfloat16).
+        gate = at_least_float32(float32_mlp(self.freq_mlp, k_feat))  # [H, Wf, 2]
+        weight = torch.complex(at_least_float32(self.weight_real), at_least_float32(self.weight_imag)).t()   # [Cout, Cin]
+        b, _, depth, ny, nx = x_ft.shape
+        out = torch.matmul(weight, x_ft.reshape(b, -1, depth * ny * nx)).reshape(b, -1, depth, ny, nx)
+        out = out * torch.complex(gate[..., 0], gate[..., 1])
         if self.rank:
             h = float32_mlp(self.freq_lowrank, k_feat)
             ny, nx = k_feat.shape[:2]

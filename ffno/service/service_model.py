@@ -1,0 +1,134 @@
+"""One checkpoint in the FFNO service, run resident or streamed, chosen per request.
+
+Every rank of the service holds an x-slab of the map (one rank: the whole map) and a frozen copy of the model. A
+request runs on each rank's slab either
+
+    resident   DistributedFSDPBackend: the passes of ffno_passes on the whole slab in device memory (Eager), with
+               autograd and forward-mode AD through them; the fastest, when the slab's working set fits
+    stream     BatchedFFNOBackend: the slab's hidden fields in host RAM, through the GPUs in batches; any size host RAM
+               holds. One rank streams through every visible GPU (threads); a rank of several through its own GPU.
+
+auto (FFNO_SERVICE_MODE, the default) takes resident when its estimated working set fits in DEVICE_MEMORY_FRACTION
+of every rank's free device memory, decided by all ranks together (a rank running out of memory inside a collective
+would leave the others waiting). One rank also falls back to streaming when a resident request runs out of memory.
+FFNO_SERVICE_MODE=resident or stream forces one.
+"""
+import gc
+import importlib
+import os
+
+import torch
+import torch.distributed as dist
+
+from ffno.distributed_inference import DEVICE_MEMORY_FRACTION, free_device_memory
+from ffno.service.batched_backend import BatchedFFNOBackend, _is_out_of_memory
+from ffno.service.fsdp_runtime import DistributedFSDPBackend
+
+# Peak device memory of a resident request in hidden fields of the rank's slab (4 bytes x width x levels x rows x
+# columns), measured on T4s and MI100s (JVP 48-52, VJP 71-76 with checkpointed blocks), with a margin
+RESIDENT_FIELDS = {"PREDICT": 32, "JVP": 60, "VJP": 86}
+
+
+class ServiceModel:
+    def __init__(self, model, *, group, diagnostics=None, precision="float32", log=print):
+        """model: the manifest's entry (checkpoint_path, level_names, factory_module, factory_name, factory_kwargs);
+        group: a gloo group of all ranks for the strategy's agreement."""
+        self.spec, self.group, self.log = model, group, log
+        self.name = str(model["name"])
+        self.mode = os.environ.get("FFNO_SERVICE_MODE", "auto")
+        if self.mode not in ("auto", "resident", "stream"):
+            raise ValueError(f"FFNO_SERVICE_MODE must be auto, resident or stream, got {self.mode!r}")
+        self.resident = DistributedFSDPBackend(
+            checkpoint_path=model["checkpoint_path"],
+            factory_module=model.get("factory_module", "ffno.model_factory"),
+            factory_name=model.get("factory_name", "create_ffno3d"),
+            level_names=model["level_names"],
+            factory_kwargs=model.get("factory_kwargs", {}),
+            require_multi_gpu=False,
+            diagnostics=diagnostics,
+            name=self.name,
+            precision=precision,
+        )
+        self.level_names, self.precision = self.resident.level_names, precision
+        self.world = dist.get_world_size()
+        self._streamed = None
+
+    @property
+    def streamed(self):
+        if self._streamed is None:
+            factory = getattr(importlib.import_module(self.spec.get("factory_module", "ffno.model_factory")),
+                              self.spec.get("factory_name", "create_ffno3d"))
+            kwargs = dict(self.spec.get("factory_kwargs", {}))
+            device = self.resident.device
+            if device.type == "cpu":
+                devices = ["cpu"]
+            elif self.world == 1:              # one rank streams through every visible GPU
+                devices = ([d for d in os.environ.get("FFNO_BATCHED_DEVICES", "").split(",") if d]
+                           or [f"cuda:{i}" for i in range(torch.cuda.device_count())])
+            else:
+                devices = [str(device)]
+            self._streamed = BatchedFFNOBackend(
+                self.spec["checkpoint_path"],
+                lambda Cin, Cout, device: factory(Cin=Cin, Cout=Cout, device=device, **kwargs),
+                devices=devices,
+                chunk_depth=int(os.environ.get("FFNO_BATCHED_CHUNK_DEPTH", "16")),
+                chunk_rows=int(os.environ.get("FFNO_BATCHED_CHUNK_ROWS", "4")),
+                precision=self.precision, log=self.log)
+        return self._streamed
+
+    def describe(self):
+        return self.resident.describe()
+
+    def _fits(self, operation, z_local):
+        """Whether a resident request fits on every rank (all ranks take part)."""
+        depth, rows, columns = z_local.shape
+        width = self.resident.model.lift[0].out_channels
+        need = RESIDENT_FIELDS[operation] * 4 * width * depth * rows * columns + 2**30
+        free = free_device_memory(self.resident.device)
+        fits = torch.tensor([1.0 if free is None or need <= DEVICE_MEMORY_FRACTION * free else 0.0])
+        if self.world > 1:
+            dist.all_reduce(fits, op=dist.ReduceOp.MIN, group=self.group)
+        return bool(fits.item()), need, free
+
+    def _run(self, operation, z_local, resident, streamed):
+        if self.mode == "auto":
+            fits, need, free = self._fits(operation, z_local)
+            path = "resident" if fits else "stream"
+        else:
+            path, need, free = self.mode, None, None
+        if path == "resident":
+            try:
+                result = resident()
+            except RuntimeError as error:
+                if self.mode != "auto" or self.world > 1 or not _is_out_of_memory(error):
+                    raise
+                del error
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                path = "stream (resident ran out of memory)"
+            else:
+                self._log(operation, path, need, free)
+                return result
+        self._log(operation, path, need, free)
+        return streamed()
+
+    def _log(self, operation, path, need, free):
+        if dist.get_rank() == 0:
+            estimate = "" if need is None else f" estimated_bytes={need} free_bytes={free}"
+            self.log(f"FFNO_SERVICE_EXECUTION model={self.name} operation={operation} path={path}{estimate}")
+
+    def predict(self, features, z, dx, dy):
+        return self._run("PREDICT", z, lambda: self.resident.predict_local(features, z, dx, dy),
+                         lambda: self.streamed.predict_si(features, z, dx, dy))
+
+    def jvp(self, features, z, dx, dy, tangent):
+        return self._run("JVP", z, lambda: self.resident.jvp_local(features, z, dx, dy, tangent),
+                         lambda: self.streamed.jvp_si(features, z, dx, dy, tangent))
+
+    def vjp(self, features, z, dx, dy, cotangent, *, fixed_heights=False):
+        return self._run("VJP", z,
+                         lambda: self.resident.vjp_local(features, z, dx, dy, cotangent, fixed_heights=fixed_heights),
+                         lambda: self.streamed.vjp_si(features, z, dx, dy, cotangent, fixed_heights=fixed_heights,
+                                                      checkpoint_directory=os.environ.get("FFNO_BATCHED_CHECKPOINT_DIR")
+                                                      or None))
