@@ -86,9 +86,10 @@ def _copy_threads():
 
 
 def scatter_h(global_value, global_shape, h_axis, device):
-    """This rank's slab along h_axis of rank 0's array (Fortran order, as received), C-contiguous: on the host on one
-    rank, which sends nothing; on several, rank 0 cuts every destination's slab on the host and sends them one at a
-    time, so no device holds more than a slab (a whole request is gigabytes on a large map)."""
+    """This rank's slab along h_axis of rank 0's array (Fortran order, as received), C-contiguous, on the host on every
+    rank: rank 0 cuts every destination's slab on the host and sends them one at a time, so no device holds more than a
+    slab (a whole request is gigabytes on a large map), and none after the call, so that requests judged by the free
+    device memory see all of it."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
@@ -98,7 +99,7 @@ def scatter_h(global_value, global_shape, h_axis, device):
         local_shape[h_axis] = h1 - h0
         local = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
         run_p2p([dist.P2POp(dist.irecv, local, 0)])
-        return local
+        return local.cpu()
     # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
     reverse = tuple(reversed(range(len(global_shape))))
     whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).permute(reverse)
@@ -303,12 +304,8 @@ def serve(configuration, backends, command_group, diagnostics):
         if same_inputs:
             _, features_local, z_local = held_inputs[name]
         else:
-            features_tensor = scatter_h(
-                features_global, (6, nz, nx, ny), 2, device
-            )
-            z_tensor = scatter_h(z_global, (nz, nx, ny), 1, device)
-            features_local = features_tensor.cpu().numpy()
-            z_local = z_tensor.cpu().numpy()
+            features_local = scatter_h(features_global, (6, nz, nx, ny), 2, device).numpy()
+            z_local = scatter_h(z_global, (nz, nx, ny), 1, device).numpy()
             held_inputs[name] = ((nz, nx, ny), features_local, z_local)
         diagnostics.record("scatter_end")
         diagnostics.record_array("features_local", features_local)
@@ -329,7 +326,7 @@ def serve(configuration, backends, command_group, diagnostics):
         elif operation == "JVP":
             feature_tangent_local = scatter_h(
                 feature_tangent_global, (6, nz, nx, ny), 2, device
-            ).cpu().numpy()
+            ).numpy()
             diagnostics.record("jvp_begin", model=name)
             population_tangent_local = backend.jvp(features_local, z_local, dx, dy, feature_tangent_local)
             diagnostics.record("jvp_end", model=name)
@@ -342,16 +339,16 @@ def serve(configuration, backends, command_group, diagnostics):
                 stream.sendall(f"OK JVP {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, population_tangent_global)
         else:
-            population_bar_tensor = scatter_h(
+            population_bar_local = scatter_h(
                 population_bar_global, (nz, nx, ny, levels), 1, device
-            )
+            ).numpy()
             diagnostics.record("vjp_begin", model=name)
             result = backend.vjp(
                 features_local,
                 z_local,
                 dx,
                 dy,
-                population_bar_tensor.cpu().numpy(),
+                population_bar_local,
                 fixed_heights=fixed_heights,
             )
             diagnostics.record("vjp_end", model=name)

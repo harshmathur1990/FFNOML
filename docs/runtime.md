@@ -58,6 +58,10 @@ Each request runs on every rank's slab (one process: the whole map) in one of tw
   machine's GPUs at once); any size host memory holds. A one-process service also streams when a resident request
   runs out of GPU memory.
 
+The JVPs and VJPs of one linearisation take one way, since the two agree only to float32 and the solver pairs them: a
+JVP is judged by the VJP's working set, and the way chosen for the first derivative at the inputs the service holds is
+kept for every later one at those inputs, whatever the free memory does meanwhile.
+
 `FFNO_SERVICE_MODE=resident` or `stream` forces one. Both compute in float32 (`FFNO_FSDP_PRECISION=bf16` on GPUs with
 bfloat16) and normalise over the whole volume, so the populations do not depend on the number of ranks, the mode or
 the batch sizes. The inputs are the training inputs: log₁₀ T, velocities in km s⁻¹ and heights in Mm, converted

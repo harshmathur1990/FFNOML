@@ -157,6 +157,17 @@ class PairedDerivativePaths(unittest.TestCase):
             for free, path in ((vjp_need, 'stream'), (2 * vjp_need, 'resident')):
                 with mock.patch.object(service_model, 'free_device_memory', lambda device, free=free: free):
                     self.assertEqual({model._fits(op, z)[0] for op in ('JVP', 'VJP')}, {path == 'resident'})
+            # and the path of a linearisation is kept while the free memory changes: decided by its first derivative,
+            # kept for later ones at the same inputs, decided afresh at new inputs; forward passes keep nothing
+            features = self.x.numpy()
+            run = lambda op, f, zz: model._run(op, f, zz, lambda: 'resident', lambda: 'stream')
+            paths = []
+            for free, op, f, zz in ((2 * vjp_need, 'JVP', features, z), (vjp_need, 'VJP', features, z),
+                                    (0, 'PREDICT', features, z), (vjp_need, 'JVP', features, z),
+                                    (vjp_need, 'VJP', features.copy(), z.copy()), (2 * vjp_need, 'JVP', features, z)):
+                with mock.patch.object(service_model, 'free_device_memory', lambda device, free=free: free):
+                    paths.append(run(op, f, zz))
+            self.assertEqual(paths, ['resident', 'resident', 'stream', 'resident', 'stream', 'resident'])
         finally:
             dist.destroy_process_group()
 

@@ -10,10 +10,12 @@ request runs on each rank's slab either
 
 auto (FFNO_SERVICE_MODE, the default) takes resident when its estimated working set fits in DEVICE_MEMORY_FRACTION
 of every rank's free device memory, decided by all ranks together (a rank running out of memory inside a collective
-would leave the others waiting). A JVP is judged by the VJP's working set, so that the JVP and VJP of a map take the same
-path: an inversion's Gauss-Newton products pair them, and the two paths agree only to float32 (their adjoint test
-<J v, w> = <v, J^T w> to 1e-5 across paths, 1e-7 within one). One rank also falls back to streaming when a resident request runs out of memory.
-FFNO_SERVICE_MODE=resident or stream forces one.
+would leave the others waiting). The JVPs and VJPs of one linearisation take one path: an inversion's Gauss-Newton
+products pair them, and the two paths agree only to float32 (their adjoint test <J v, w> = <v, J^T w> to 1e-5 across
+paths, 1e-7 within one). So a JVP is judged by the VJP's working set, and the path decided for the first derivative at
+the inputs the service holds is kept for every later one at those inputs (the same arrays: SAME_INPUTS requests), however
+the free memory changes meanwhile. One rank also falls back to streaming when a resident request runs out of memory,
+and keeps streaming at those inputs. FFNO_SERVICE_MODE=resident or stream forces one.
 """
 import gc
 import importlib
@@ -54,6 +56,7 @@ class ServiceModel:
         self.level_names, self.precision = self.resident.level_names, precision
         self.world = dist.get_world_size()
         self._streamed = None
+        self._derivative_path = None        # (features, z, path) of the linearisation held
 
     @property
     def streamed(self):
@@ -93,12 +96,18 @@ class ServiceModel:
             dist.all_reduce(fits, op=dist.ReduceOp.MIN, group=self.group)
         return bool(fits.item()), need, free
 
-    def _run(self, operation, z_local, resident, streamed):
-        if self.mode == "auto":
+    def _run(self, operation, features, z_local, resident, streamed):
+        held = self._derivative_path
+        derivative = operation != "PREDICT"
+        if self.mode != "auto":
+            path, need, free = self.mode, None, None
+        elif derivative and held is not None and held[0] is features and held[1] is z_local:
+            path, need, free = held[2], None, None          # every rank holds the same inputs: no agreement needed
+        else:
             fits, need, free = self._fits(operation, z_local)
             path = "resident" if fits else "stream"
-        else:
-            path, need, free = self.mode, None, None
+        if derivative:
+            self._derivative_path = (features, z_local, path)
         if path == "resident":
             try:
                 result = resident()
@@ -109,6 +118,8 @@ class ServiceModel:
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+                if derivative:
+                    self._derivative_path = (features, z_local, "stream")
                 path = "stream (resident ran out of memory)"
             else:
                 self._log(operation, path, need, free)
@@ -122,15 +133,15 @@ class ServiceModel:
             self.log(f"FFNO_SERVICE_EXECUTION model={self.name} operation={operation} path={path}{estimate}")
 
     def predict(self, features, z, dx, dy):
-        return self._run("PREDICT", z, lambda: self.resident.predict_local(features, z, dx, dy),
+        return self._run("PREDICT", features, z, lambda: self.resident.predict_local(features, z, dx, dy),
                          lambda: self.streamed.predict_si(features, z, dx, dy))
 
     def jvp(self, features, z, dx, dy, tangent):
-        return self._run("JVP", z, lambda: self.resident.jvp_local(features, z, dx, dy, tangent),
+        return self._run("JVP", features, z, lambda: self.resident.jvp_local(features, z, dx, dy, tangent),
                          lambda: self.streamed.jvp_si(features, z, dx, dy, tangent))
 
     def vjp(self, features, z, dx, dy, cotangent, *, fixed_heights=False):
-        return self._run("VJP", z,
+        return self._run("VJP", features, z,
                          lambda: self.resident.vjp_local(features, z, dx, dy, cotangent, fixed_heights=fixed_heights),
                          lambda: self.streamed.vjp_si(features, z, dx, dy, cotangent, fixed_heights=fixed_heights,
                                                       checkpoint_directory=os.environ.get("FFNO_BATCHED_CHECKPOINT_DIR")
