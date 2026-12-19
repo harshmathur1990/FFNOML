@@ -126,6 +126,24 @@ def to_host(destination, value):
     destination.copy_(buffer)
 
 
+def to_host_many(pairs, small=()):
+    """destination[...] = value for every (destination, device value) of `pairs`, and host copies of the small device
+    tensors `small` (returned), with one wait for the device."""
+    staging = getattr(_WORKER, "staging", None)
+    devices = [v.device for _, v in pairs] + [s.device for s in small]
+    if staging is None or not any(d.type == "cuda" for d in devices):
+        for destination, value in pairs:
+            destination.copy_(value)
+        return [s.cpu() for s in small]
+    buffers = [staging.take(v.shape, v.dtype) for _, v in pairs] + [staging.take(s.shape, s.dtype) for s in small]
+    for buffer, value in zip(buffers, [v for _, v in pairs] + list(small)):
+        buffer.copy_(value, non_blocking=True)
+    torch.cuda.current_stream(devices[0]).synchronize()
+    for (destination, _), buffer in zip(pairs, buffers):
+        destination.copy_(buffer)
+    return [b.clone() for b in buffers[len(pairs):]]
+
+
 class _GPUPool:
     """One model replica per visible GPU, and `streams` threads per GPU, each with its own CUDA stream, that take index
     ranges from a shared queue: one thread's copies overlap another's kernels. A range that runs out of GPU memory is

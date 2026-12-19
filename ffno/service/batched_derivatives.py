@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from ffno.service.batched_backend import on_devices, plane_sums, spectral_by_frequency_rows, to_device, to_host
+from ffno.service.batched_backend import on_devices, plane_sums, spectral_by_frequency_rows, to_device, to_host_many
 from ffno.service.fsdp_runtime import linear_populations, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
 from ffno.models.ffno_model import depth_weights
 
@@ -32,20 +32,37 @@ class _Value:
     constant: bool = False
 
 
+@dataclass(eq=False)
+class _Small:
+    """A small CPU tensor in double, such as a normalization's moments, with its tangent (JVP)."""
+    data: torch.Tensor
+    dot: torch.Tensor | None = None
+
+
 class _Stream:
+    """The operator as passes over the host fields, one per stretch between the global normalizations: each pass reads
+    its inputs once, runs every local layer of the stretch on the batch and returns the moment sums of the next
+    normalization, which is applied by the next pass. The moments' algebra runs on the CPU between passes (small)."""
+
     def __init__(self, backend, mode, level=None):
         # level: the dual level a JVP stream's batches use (jvp_si opens it)
         if mode == 'jvp' and level is None:
             raise ValueError('a JVP stream needs the dual level of its request (torch.autograd.forward_ad.dual_level)')
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
 
-    def local(self, function, *parents, axis=1, channels=None):
-        """A pointwise/depth-plane or independent-column operation, with batch-local AD."""
-        backend = self.backend
-        shape = list(parents[0].data.shape)
-        if channels is not None:
-            shape[0] = channels
-        value = _Value(torch.empty(shape), torch.empty(shape) if self.mode == 'jvp' else None)
+    def segment(self, function, fields, smalls=(), channels=(), axis=1):
+        """One pass: `function(replica, fields, smalls) -> (outputs, reductions)` on batches of the host `fields` (sliced
+        along `axis`, each [1, ...] on the device) with the `smalls` on every device. outputs: [1, channels[i], ...] tensors,
+        stored in host fields; reductions: small tensors summed over the batches in double. Returns both as _Value/_Small."""
+        backend, jvp = self.backend, self.mode == 'jvp'
+        base = fields[0].data.shape[1:]
+        outputs = [_Value(torch.empty(c, *base), torch.empty(c, *base) if jvp else None) for c in channels]
+        totals, lock = [], threading.Lock()
+        if jvp:
+            for s in smalls:
+                if s.dot is None:
+                    s.dot = torch.zeros_like(s.data)
+        constants = on_devices(*(s.data for s in smalls), *((s.dot for s in smalls) if jvp else ()))
         step = backend.chunk_depth if axis == 1 else backend.chunk_rows
 
         def selection(a, b):
@@ -53,193 +70,246 @@ class _Stream:
             sl[axis] = slice(a, b)
             return tuple(sl)
 
+        def accumulate(sums):
+            with lock:
+                if not totals:
+                    totals.extend(torch.zeros_like(s, dtype=torch.float64) for s in sums)
+                for total, s in zip(totals, sums):
+                    total.add_(s)
+
         def forward(replica, device, a, b):
             sl = selection(a, b)
-            inputs = tuple(to_device(p.data[sl], device)[None] for p in parents)
-            if self.mode == 'jvp':
-                # Parents without a tangent (fixed heights) enter as constants, not as zero-tangent duals: a dual height
+            xs = [to_device(f.data[sl], device)[None] for f in fields]
+            cs = list(constants(device))
+            if jvp:
+                # Fields without a tangent (fixed heights) enter as constants, not as zero-tangent duals: a dual height
                 # makes HeightSpectralConv build per-column Fourier weights instead of the shared column's.
-                moving = [i for i, p in enumerate(parents) if p.dot is not None]
-                dots = tuple(to_device(parents[i].dot[sl], device)[None] for i in moving)
-                duals = list(inputs)
-                for i, dot in zip(moving, dots):
-                    duals[i] = fwAD.make_dual(inputs[i], dot, level=self.level)
-                result, tangent = fwAD.unpack_dual(function(replica, *duals), level=self.level)
-                tangent = torch.zeros_like(result) if tangent is None else tangent
-                result, tangent = result[0].detach(), tangent[0].detach()
-                to_host(value.dot[sl], tangent)
-            else:
-                result = function(replica, *inputs)[0].detach()
-            to_host(value.data[sl], result)
+                xs = [x if f.dot is None else fwAD.make_dual(x, to_device(f.dot[sl], device)[None], level=self.level)
+                      for x, f in zip(xs, fields)]
+                # the per-device constants are shared by the threads: duals of private copies
+                cs = [fwAD.make_dual(c.clone(), d, level=self.level) for c, d in zip(cs[:len(smalls)], cs[len(smalls):])]
+            ys, rs = function(replica, xs, cs)
+            pairs, sums = [], []
+            for out, y in zip(outputs, ys):
+                if jvp:
+                    y, t = fwAD.unpack_dual(y, level=self.level)
+                    pairs.append((out.dot[sl], torch.zeros_like(y[0]) if t is None else t[0]))
+                pairs.append((out.data[sl], y[0]))
+            for r in rs:
+                if jvp:
+                    r, t = fwAD.unpack_dual(r, level=self.level)
+                    sums += [r, torch.zeros_like(r) if t is None else t]
+                else:
+                    sums.append(r)
+            accumulate([s.double() for s in to_host_many(pairs, sums)])
 
-        backend.pool.run(shape[axis], step, forward)
+        backend.pool.run(base[axis - 1], step, forward)
+        reductions = ([_Small(totals[i], totals[i + 1]) for i in range(0, len(totals), 2)] if jvp
+                      else [_Small(t) for t in totals])
         if self.mode == 'vjp':
-            def reverse(seed):
-                gradients = [torch.empty_like(p.data) for p in parents]
+            def reverse(bars):
+                output_bars = [bars.get(o) for o in outputs]
+                reduction_bars = [bars.get(r) for r in reductions]
+                seeds = on_devices(*(r for r in reduction_bars if r is not None))
+                moving = [f for f in fields if not f.constant]
+                new = {f: f not in bars for f in moving}
+                for f in moving:
+                    if new[f]:
+                        bars[f] = torch.empty_like(f.data)
+                small_totals = [torch.zeros_like(s.data) for s in smalls]
+
                 def work(replica, device, a, b):
                     sl = selection(a, b)
                     with torch.enable_grad():
-                        inputs = tuple(to_device(p.data[sl], device)[None].detach().requires_grad_(not p.constant)
-                                       for p in parents)
-                        result = function(replica, *inputs)
-                        varying = [x for p, x in zip(parents, inputs) if not p.constant]
-                        found = iter(torch.autograd.grad(result, varying, to_device(seed[sl], device)[None],
-                                                         allow_unused=True))
-                        bars = [None if p.constant else next(found) for p in parents]
-                    # No writes until the complete batch succeeds, so OOM subdivision is safe.
-                    for gradient, bar in zip(gradients, bars):
-                        if bar is None:
-                            gradient[sl] = 0
-                        else:
-                            to_host(gradient[sl], bar[0].detach())
-                backend.pool.run(shape[axis], step, work)
-                return gradients
-            self.tape.append((value, parents, reverse))
-        return value
-
-    def add(self, left, right, alpha):
-        # Streaming this addition avoids a whole-volume temporary beyond the result.
-        return self.local(lambda _, x, y: x + alpha * y, left, right)
-
-    def norm(self, source, weights, module):
-        """Height-weighted global moments and their exact streaming linearization."""
-        backend = self.backend
-        template = module(next(iter(backend.pool.replicas.values())))
-        groups = template.num_groups
-        channels, depth, rows, columns = source.data.shape
-        per_group = channels // groups
-        sums = torch.zeros(2, groups, dtype=torch.float64)
-        sums_dot = torch.zeros_like(sums)
-        lock = threading.Lock()
-
-        def accumulate(replica, device, a, b):
-            # float32 products, summed per plane in float32 and over the planes in double (plane_sums)
-            v = to_device(source.data[:, a:b], device).reshape(groups, per_group, b-a, rows, columns)
-            w = to_device(weights.data[:, a:b], device)
-            total = torch.stack((plane_sums(v*w), plane_sums(v*v*w))).cpu()
-            if self.mode == 'jvp':
-                vd = to_device(source.dot[:, a:b], device).reshape_as(v)
-                wd = 0 if weights.dot is None else to_device(weights.dot[:, a:b], device)
-                total_dot = torch.stack((plane_sums(vd*w+v*wd), plane_sums(2*v*vd*w+v*v*wd))).cpu()
-            with lock:
-                sums.add_(total)
-                if self.mode == 'jvp':
-                    sums_dot.add_(total_dot)
-        backend.pool.run(depth, backend.chunk_depth, accumulate)
-        count = per_group * weights.data.double().sum()
-        mean = sums[0] / count
-        raw_var = sums[1] / count - mean.square()
-        variance = raw_var.clamp_min(0)
-        if self.mode == 'jvp':
-            cd = 0 if weights.dot is None else per_group * weights.dot.double().sum()
-            md = (sums_dot[0]-mean*cd)/count
-            vd = ((sums_dot[1]-(sums[1]/count)*cd)/count - 2*mean*md)*(raw_var >= 0)
-        result = _Value(torch.empty_like(source.data), torch.empty_like(source.data) if self.mode == 'jvp' else None)
-        moments = on_devices(mean, variance, *((md, vd) if self.mode == 'jvp' else ()))
-
-        def apply(replica, x, m, v):
-            norm = module(replica)
-            y = ((x.reshape(1, groups, per_group, *x.shape[2:])-m.reshape(1,groups,1,1,1,1))
-                 * torch.rsqrt(v.reshape(1,groups,1,1,1,1)+norm.eps)).reshape_as(x)
-            if norm.affine:
-                y = y*norm.weight[None,:,None,None,None]+norm.bias[None,:,None,None,None]
-            return y
-
-        def forward(replica, device, a, b):
-            constants = moments(device)
-            args = (to_device(source.data[:,a:b], device)[None], *constants[:2])
-            if self.mode == 'jvp':
-                dots = (to_device(source.dot[:,a:b], device)[None], *constants[2:])
-                # the batch is the thread's own; the per-device moments are shared: duals of private copies
-                duals = [fwAD.make_dual(args[0], dots[0], level=self.level)]
-                duals += [fwAD.make_dual(c.clone(), d, level=self.level) for c, d in zip(args[1:], dots[1:])]
-                y, yd = fwAD.unpack_dual(apply(replica, *duals), level=self.level)
-                y, yd = y.detach(), yd.detach()
-                to_host(result.dot[:,a:b], yd[0])
-            else:
-                y = apply(replica,*args)
-            to_host(result.data[:,a:b], y[0].detach())
-        backend.pool.run(depth, backend.chunk_depth, forward)
-
-        if self.mode == 'vjp':
-            def reverse(seed):
-                gradient = torch.empty_like(source.data)
-                moment_bar = torch.zeros(2, groups, dtype=torch.float64)
-                def direct(replica, device, a, b):
-                    with torch.enable_grad():
-                        args = (to_device(source.data[:,a:b], device)[None].detach().requires_grad_(True),
-                                *(c.detach().requires_grad_(True) for c in moments(device)[:2]))
-                        bars = torch.autograd.grad(apply(replica,*args),args,to_device(seed[:,a:b], device)[None])
-                    xb, mb, vb = (v.detach() for v in bars)
-                    mb, vb = mb.cpu(), vb.cpu()
-                    to_host(gradient[:,a:b], xb[0])
+                        xs = [to_device(f.data[sl], device)[None].detach().requires_grad_(not f.constant) for f in fields]
+                        cs = [c.detach().requires_grad_(True) for c in constants(device)]
+                        ys, rs = function(replica, xs, cs)
+                        targets, gradients = [], []
+                        for y, bar in zip(ys, output_bars):
+                            if bar is not None and y.requires_grad:
+                                targets.append(y)
+                                gradients.append(to_device(bar[sl], device)[None])
+                        reduction_seeds = iter(seeds(device))
+                        for r, bar in zip(rs, reduction_bars):
+                            if bar is not None:
+                                seed = next(reduction_seeds)
+                                if r.requires_grad:
+                                    targets.append(r)
+                                    gradients.append(seed.to(r.dtype))
+                        varying = [x for x in xs if x.requires_grad] + cs
+                        found = (torch.autograd.grad(targets, varying, gradients, allow_unused=True) if targets
+                                 else [None] * len(varying))
+                    found = iter(found)
+                    # Every write after the whole batch has succeeded (OOM subdivision); a field's earlier cotangent is
+                    # added on the device.
+                    pairs = []
+                    for f, x in zip(fields, xs):
+                        if f.constant:
+                            continue
+                        g = next(found)
+                        if new[f]:
+                            pairs.append((bars[f][sl], torch.zeros_like(x[0]) if g is None else g[0]))
+                        elif g is not None:
+                            pairs.append((bars[f][sl], g[0] + to_device(bars[f][sl], device)))
+                    small = [torch.zeros_like(c) if g is None else g for c, g in zip(cs, found)]
+                    small = to_host_many(pairs, small)
                     with lock:
-                        moment_bar[0].add_(mb.double()); moment_bar[1].add_(vb.double())
-                backend.pool.run(depth, backend.chunk_depth, direct)
-                vb = moment_bar[1]*(raw_var >= 0)
-                mb = moment_bar[0]-2*mean*vb
-                sb, qb = mb/count, vb/count
-                cb = -(mb*sums[0]+vb*sums[1])/count.square()
-                weight_bar = torch.empty_like(weights.data)
-                cotangents = on_devices(sb.view(groups,1,1,1,1), qb.view(groups,1,1,1,1))
-                def indirect(replica, device, a, b):
-                    # float32 on the GPU (the moment cotangents are formed in double above)
-                    v = to_device(source.data[:,a:b], device).reshape(groups,per_group,b-a,rows,columns)
-                    w = to_device(weights.data[:,a:b], device)
-                    s, q = cotangents(device)
-                    correction = (to_device(gradient[:,a:b], device)
-                                  + (w*(s+2*v*q)).reshape(channels,b-a,rows,columns))
-                    wb = (s*v+q*v*v).sum((0,1))+float(per_group*cb.sum())
-                    to_host(gradient[:,a:b], correction)
-                    to_host(weight_bar[:,a:b], wb[None])
-                backend.pool.run(depth, backend.chunk_depth, indirect)
-                return gradient, weight_bar
-            self.tape.append((result,(source,weights),reverse))
-        return result
+                        for total, s in zip(small_totals, small):
+                            total.add_(s.double())
+
+                backend.pool.run(base[axis - 1], step, work)
+                for s, total in zip(smalls, small_totals):
+                    bars[s] = bars[s] + total if s in bars else total
+            self.tape.append((outputs + reductions, reverse))
+        return outputs, reductions
+
+    def small(self, function, *inputs):
+        """`function(*inputs)` of small CPU tensors (double), between passes."""
+        if self.mode == 'jvp':
+            outputs = function(*(s.data if s.dot is None else fwAD.make_dual(s.data, s.dot, level=self.level)
+                                 for s in inputs))
+            results = []
+            for y in outputs:
+                y, t = fwAD.unpack_dual(y, level=self.level)
+                results.append(_Small(y.detach(), torch.zeros_like(y) if t is None else t.detach()))
+            return results
+        results = [_Small(y.detach()) for y in function(*(s.data for s in inputs))]
+        if self.mode == 'vjp':
+            def reverse(bars):
+                with torch.enable_grad():
+                    xs = [s.data.detach().requires_grad_(True) for s in inputs]
+                    ys = [(y, bars[r]) for y, r in zip(function(*xs), results) if r in bars and y.requires_grad]
+                    found = torch.autograd.grad([y for y, _ in ys], xs, [b for _, b in ys], allow_unused=True)
+                for s, g in zip(inputs, found):
+                    if g is not None:
+                        bars[s] = bars[s] + g if s in bars else g
+            self.tape.append((results, reverse))
+        return results
+
+    def local(self, function, *parents, axis=1, channels=None):
+        """A pointwise/depth-plane or independent-column operation, one output."""
+        channels = parents[0].data.shape[0] if channels is None else channels
+        (value,), _ = self.segment(lambda r, xs, _: ((function(r, *xs),), ()), parents, channels=(channels,), axis=axis)
+        return value
 
     def backward(self, output, seed, inputs):
         bars = {output: seed}
         while self.tape:
-            result, parents, reverse = self.tape.pop()
-            bar = bars.pop(result, None)
-            if bar is None:
-                continue
-            for parent, gradient in zip(parents, reverse(bar)):
-                if parent in bars:
-                    bars[parent].add_(gradient)
-                else:
-                    bars[parent] = gradient
+            results, reverse = self.tape.pop()
+            if any(r in bars for r in results):
+                reverse(bars)
+            for r in results:
+                bars.pop(r, None)
         return tuple(bars[value] if value in bars else torch.zeros_like(value.data) for value in inputs)
+
+
+def _moments(values, weights, groups):
+    """Height-weighted sums of a batch [1, C, ...] and of its squares per group, and of the level weights [1, 1, ...]:
+    float32 products, summed per plane in float32 and over the planes in double (plane_sums)."""
+    v = values.reshape(groups, -1, *values.shape[2:])
+    wv = v * weights[0]
+    return plane_sums(wv), plane_sums(wv * v), plane_sums(weights[0])
+
+
+def _statistics(module, channels):
+    """The GroupNorm `module`'s per-channel mean and scale (times its weight) from the sums of _moments, in double."""
+    per_group, eps = channels // module.num_groups, module.eps
+    weight = module.weight.detach().double().cpu() if module.affine else None
+
+    def statistics(total, squares, count):
+        count = count * per_group
+        mean = total / count
+        scale = torch.rsqrt((squares / count - mean.square()).clamp_min(0) + eps)
+        mean, scale = mean.repeat_interleave(per_group), scale.repeat_interleave(per_group)
+        return mean, scale if weight is None else scale * weight
+    return statistics
+
+
+def _normalized(module, x, mean, scale):
+    """The GroupNorm with the statistics of _statistics: (x - mean) * scale + bias, in two kernels."""
+    mean, scale = mean.view(1, -1, 1, 1, 1), scale.view(1, -1, 1, 1, 1)
+    if module.affine:
+        return torch.addcmul(module.bias.view(1, -1, 1, 1, 1), x - mean, scale)
+    return (x - mean) * scale
+
+
+def _norm(stream, module, sums, channels):
+    return stream.small(_statistics(module, channels), *sums)
 
 
 def _lift(stream, x, weights):
     b = stream.backend
-    y = stream.local(lambda r,x: r.lift[0](x),x,channels=b.width)
-    y = stream.norm(y,weights,lambda r:r.lift[1])
-    return stream.local(lambda r,x:r.lift[2](x),y)
+    template = next(iter(b.pool.replicas.values()))
+    groups = template.lift[1].num_groups
+
+    def lift(r, f, _):
+        y = r.lift[0](f[0])
+        return (y,), _moments(y, f[1], groups)
+    (y,), sums = stream.segment(lift, (x, weights), channels=(b.width,))
+    statistics = _norm(stream, template.lift[1], sums, b.width)
+    (x,), _ = stream.segment(lambda r, f, c: ((r.lift[2](_normalized(r.lift[1], f[0], *c)),), ()), (y,), statistics,
+                             channels=(b.width,))
+    return x
 
 
 def _block(stream, x, z, weights, dx, dy, index):
-    block = lambda r:r.blocks[index]
-    act = lambda r,x:block(r).act(x)
-    spec = stream.local(lambda r,x:spectral_by_frequency_rows(block(r).spec,x,dx,dy),x)
-    spec = stream.local(act,stream.norm(spec,weights,lambda r:block(r).norm_spec))
-    vert = stream.local(lambda r,x,z:block(r).vertical(x,z[:,0],box=stream.backend.vertical_boxes[id(r)][index],
-                                                     shared=stream.backend.vertical_shared),x,z,axis=2)
-    vert = stream.local(act,stream.norm(vert,weights,lambda r:block(r).norm_vert))
-    def fusion(r,x,s,v):
-        layer=block(r)
-        sg,vg=layer.branch_gate(torch.cat((x,s,v),1)).chunk(2,1)
-        s,v=s*sg,v*vg
-        return layer.fuse(torch.cat((s,v),1))+0.5*(s+v)
-    fused = stream.local(fusion,x,spec,vert)
-    fused = stream.local(act,stream.norm(fused,weights,lambda r:block(r).norm_fuse))
-    template=block(next(iter(stream.backend.pool.replicas.values())))
-    x=stream.add(x,fused,float(template.res_fused.item()))
-    pw=stream.local(lambda r,x:block(r).pw(x),x)
-    x=stream.add(x,stream.norm(pw,weights,lambda r:block(r).norm_pw),float(template.res_pw.item()))
-    mlp=stream.local(lambda r,x:block(r).mlp(x),x)
-    return stream.add(x,stream.norm(mlp,weights,lambda r:block(r).norm_mlp),float(template.res_mlp.item()))
+    """One block in six passes: spectral, vertical (columns), branch fusion, the fused residual with the pointwise layer,
+    the pointwise residual with the MLP, and the MLP residual; each applies the normalization of the one before."""
+    b = stream.backend
+    template = next(iter(b.pool.replicas.values())).blocks[index]
+    block = lambda r: r.blocks[index]
+    width = (b.width,)
+    groups = lambda name: getattr(template, name).num_groups
+    norm = lambda name, sums: _norm(stream, getattr(template, name), sums, b.width)
+    alpha = {name: float(getattr(template, name).item()) for name in ('res_fused', 'res_pw', 'res_mlp')}
+
+    def spectral(r, f, _):
+        y = spectral_by_frequency_rows(block(r).spec, f[0], dx, dy)
+        return (y,), _moments(y, f[1], groups('norm_spec'))
+    (spec,), sums = stream.segment(spectral, (x, weights), channels=width)
+    spec_statistics = norm('norm_spec', sums)
+
+    def vertical(r, f, _):
+        y = block(r).vertical(f[0], f[1][:, 0], box=b.vertical_boxes[id(r)][index], shared=b.vertical_shared)
+        return (y,), _moments(y, f[2], groups('norm_vert'))
+    (vert,), sums = stream.segment(vertical, (x, z, weights), channels=width, axis=2)
+    vert_statistics = norm('norm_vert', sums)
+
+    def fusion(r, f, c):
+        layer = block(r)
+        x = f[0]
+        s = layer.act(_normalized(layer.norm_spec, f[1], *c[:2]))
+        v = layer.act(_normalized(layer.norm_vert, f[2], *c[2:]))
+        sg, vg = layer.branch_gate(torch.cat((x, s, v), 1)).chunk(2, 1)
+        s, v = s * sg, v * vg
+        y = layer.fuse(torch.cat((s, v), 1)) + 0.5 * (s + v)
+        return (y,), _moments(y, f[3], groups('norm_fuse'))
+    (fused,), sums = stream.segment(fusion, (x, spec, vert, weights), (*spec_statistics, *vert_statistics), channels=width)
+    del spec, vert
+    fused_statistics = norm('norm_fuse', sums)
+
+    def pointwise(r, f, c):
+        layer = block(r)
+        x = torch.add(f[0], layer.act(_normalized(layer.norm_fuse, f[1], *c)), alpha=alpha['res_fused'])
+        y = layer.pw(x)
+        return (x, y), _moments(y, f[2], groups('norm_pw'))
+    (x, pw), sums = stream.segment(pointwise, (x, fused, weights), fused_statistics, channels=width * 2)
+    del fused
+    pw_statistics = norm('norm_pw', sums)
+
+    def mlp(r, f, c):
+        layer = block(r)
+        x = torch.add(f[0], _normalized(layer.norm_pw, f[1], *c), alpha=alpha['res_pw'])
+        y = layer.mlp(x)
+        return (x, y), _moments(y, f[2], groups('norm_mlp'))
+    (x, hidden), sums = stream.segment(mlp, (x, pw, weights), pw_statistics, channels=width * 2)
+    del pw
+    mlp_statistics = norm('norm_mlp', sums)
+
+    def residual(r, f, c):
+        return (torch.add(f[0], _normalized(block(r).norm_mlp, f[1], *c), alpha=alpha['res_mlp']),), ()
+    (x,), _ = stream.segment(residual, (x, hidden), mlp_statistics, channels=width)
+    return x
 
 
 def _head(stream,x,features):
