@@ -4,6 +4,7 @@ taller than half the height operator's reference length (the periodic length is 
 runs its slab: resident (DistributedFSDPBackend) and streamed from host memory in batches (BatchedFFNOBackend). Needs
 the zaug H checkpoint (FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
 
+from datetime import timedelta
 import os
 from pathlib import Path
 import socket
@@ -69,14 +70,16 @@ class _Streamed:
         return self.backend.jvp_si(features, z, dx, dy, direction)
 
 
-def _run(rank, world, port, output, tall, streamed=False):
+def _run(rank, world, port, output, tall, streamed=False, changed=False):
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_runtime import DistributedFSDPBackend
 
     os.environ.update(FFNO_FSDP_DEVICE="cpu", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world))
     torch.set_num_threads(2)
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+    # a collective the ranks enter in different order fails after 5 min instead of hanging the suite
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+                            timeout=timedelta(minutes=5))
     try:
         backend = _Streamed() if streamed else DistributedFSDPBackend(
             CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS, factory_kwargs={"atoms": ["H"]},
@@ -88,6 +91,12 @@ def _run(rank, world, port, output, tall, streamed=False):
         cotangent = rng.standard_normal(z.shape + (len(LEVELS),)).astype(np.float32)
         tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3), keepdims=True)
         x0, x1 = partition_range(z.shape[1], rank, world)
+        if changed:
+            # a VJP the backend keeps the forward pass of, then a change in rank 0's rows only (of 2 ranks): every rank
+            # must compute the forward pass again, rank 1 too (its slab depends on rank 0's through the 2D FFT)
+            backend.vjp_local(features[:, :, x0:x1], z[:, x0:x1], DX, DY, cotangent[:, x0:x1])
+            features = features.copy()
+            features[0, :, :2] *= 1.02
         local = (features[:, :, x0:x1], z[:, x0:x1])
         populations = backend.predict_local(*local, DX, DY)
         if tall:
@@ -102,8 +111,8 @@ def _run(rank, world, port, output, tall, streamed=False):
         dist.destroy_process_group()
 
 
-def _spawn(world, output, tall=False, streamed=False):
-    mp.start_processes(_run, args=(world, _free_port(), output, tall, streamed), nprocs=world, join=True,
+def _spawn(world, output, tall=False, streamed=False, changed=False):
+    mp.start_processes(_run, args=(world, _free_port(), output, tall, streamed, changed), nprocs=world, join=True,
                        start_method="spawn")
     parts = [dict(np.load(f"{output}/rank{rank}.npz")) for rank in range(world)]
     if tall:
@@ -127,6 +136,12 @@ class CPUGlooServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
             single = _spawn(1, one)
             split = _spawn(2, two, streamed=True)
+        self.check_split(single, split)
+
+    def test_streamed_ranks_recompute_the_kept_forward_pass_together(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            single = _spawn(1, one, changed=True)
+            split = _spawn(2, two, streamed=True, changed=True)
         self.check_split(single, split)
 
     def check_split(self, single, split):

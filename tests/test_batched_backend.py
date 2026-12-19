@@ -85,6 +85,45 @@ class BatchedBackendEqualsForward(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_precision("fp16", [])
 
+    def test_requests_give_the_pool_their_geometry(self):
+        # the pool keeps a pass's batch size that fitted per request kind and geometry (its context); without one, every
+        # pass of every request ran out of GPU memory and split again (+22% for a 252^2 JVP on T4s)
+        backend = BatchedFFNOBackend(self.path, lambda Cin, Cout, device: FFNO3D(**CONFIG), devices=["cpu"],
+                                     chunk_depth=5, chunk_rows=3, log=lambda _: None)
+        features = self.x.numpy().copy()
+        features[0] = 5500 + 100 * features[0]
+        z = self.z.numpy() * 1e6
+        span = float((self.z.amax(dim=0) - self.z.amin(dim=0)).max())
+        backend.predict_si(features, z, 48e3, 48e3)
+        self.assertEqual(backend.pool.context[:2], ("PREDICT", tuple(z.shape)))
+        self.assertAlmostEqual(backend.pool.context[2], span, places=5)
+        backend.jvp_si(features, z, 48e3, 48e3, np.ones_like(features) * 0.01)
+        self.assertEqual(backend.pool.context[:2], ("JVP", tuple(z.shape)))
+
+    def test_any_worker_exception_ends_the_pass(self):
+        # an exception other than RuntimeError (out of memory is one) must end the pass at once, not leave its batch
+        # pending and the other workers waiting for it
+        import threading
+        backend = BatchedFFNOBackend(self.path, lambda Cin, Cout, device: FFNO3D(**CONFIG), devices=["cpu"],
+                                     log=lambda _: None)
+        backend.pool.streams = 3
+
+        def work(replica, device, a, b):
+            if a == 4:
+                raise ValueError("a batch's own error")
+        done = threading.Event()
+        errors = []
+
+        def run():
+            try:
+                backend.pool.run(20, 2, work)
+            except ValueError as error:
+                errors.append(error)
+            done.set()
+        threading.Thread(target=run, daemon=True).start()
+        self.assertTrue(done.wait(30), "the pass did not end")
+        self.assertEqual([str(e) for e in errors], ["a batch's own error"])
+
     def test_populations_beyond_float32_are_limited(self):
         messages = []
         backend = BatchedFFNOBackend(self.path, lambda Cin, Cout, device: FFNO3D(**CONFIG), devices=["cpu"], log=messages.append)

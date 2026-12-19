@@ -10,7 +10,9 @@ request runs on each rank's slab either
 
 auto (FFNO_SERVICE_MODE, the default) takes resident when its estimated working set fits in DEVICE_MEMORY_FRACTION
 of every rank's free device memory, decided by all ranks together (a rank running out of memory inside a collective
-would leave the others waiting). One rank also falls back to streaming when a resident request runs out of memory.
+would leave the others waiting). A JVP is judged by the VJP's working set, so that the JVP and VJP of a map take the same
+path: an inversion's Gauss-Newton products pair them, and the two paths agree only to float32 (their adjoint test
+<J v, w> = <v, J^T w> to 1e-5 across paths, 1e-7 within one). One rank also falls back to streaming when a resident request runs out of memory.
 FFNO_SERVICE_MODE=resident or stream forces one.
 """
 import gc
@@ -83,7 +85,8 @@ class ServiceModel:
         """Whether a resident request fits on every rank (all ranks take part)."""
         depth, rows, columns = z_local.shape
         width = self.resident.model.lift[0].out_channels
-        need = RESIDENT_FIELDS[operation] * 4 * width * depth * rows * columns + 2**30
+        fields = RESIDENT_FIELDS["VJP" if operation == "JVP" else operation]
+        need = fields * 4 * width * depth * rows * columns + 2**30
         free = free_device_memory(self.resident.device)
         fits = torch.tensor([1.0 if free is None or need <= DEVICE_MEMORY_FRACTION * free else 0.0])
         if self.world > 1:

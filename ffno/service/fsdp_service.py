@@ -7,6 +7,7 @@ runs resident or streamed per request (service_model.ServiceModel).
 """
 
 import argparse
+from contextlib import contextmanager
 from datetime import timedelta
 import faulthandler
 import os
@@ -72,66 +73,76 @@ def run_p2p(operations):
         request.wait()
 
 
+@contextmanager
+def _copy_threads():
+    """torch's CPU threads for rank 0's rearranging of whole requests and replies (FFNO_SERVICE_COPY_THREADS, default 8),
+    while the client waits for them; the service's own count otherwise."""
+    previous = torch.get_num_threads()
+    torch.set_num_threads(max(previous, int(os.environ.get("FFNO_SERVICE_COPY_THREADS", "8"))))
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def scatter_h(global_value, global_shape, h_axis, device):
+    """This rank's slab along h_axis of rank 0's array (Fortran order, as received), C-contiguous: on the host on one
+    rank, which sends nothing; on several, rank 0 cuts every destination's slab on the host and sends them one at a
+    time, so no device holds more than a slab (a whole request is gigabytes on a large map)."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
     h0, h1 = partition_range(h_global, rank, world)
-    local_shape = list(global_shape)
-    local_shape[h_axis] = h1 - h0
-    if rank == 0:
-        local = None
-        operations = []
-        send_buffers = []
-        # the array arrives in Fortran order: it goes to the device in one copy (its transpose is contiguous), and the
-        # slabs are cut and made contiguous there, not by a single-threaded NumPy transpose per slab
-        reverse = tuple(reversed(range(len(global_shape))))
-        whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).to(device).permute(reverse)
+    if rank != 0:
+        local_shape = list(global_shape)
+        local_shape[h_axis] = h1 - h0
+        local = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
+        run_p2p([dist.P2POp(dist.irecv, local, 0)])
+        return local
+    # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
+    reverse = tuple(reversed(range(len(global_shape))))
+    whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).permute(reverse)
+    local = None
+    with _copy_threads():
         for destination in range(world):
             d0, d1 = partition_range(h_global, destination, world)
             part = whole.narrow(h_axis, d0, d1 - d0).contiguous()
             if destination == 0:
                 local = part
             else:
-                send_buffers.append(part)
-                operations.append(dist.P2POp(dist.isend, part, destination))
-        run_p2p(operations)
-        return local
-    local = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
-    run_p2p([dist.P2POp(dist.irecv, local, 0)])
+                part = part.to(device)
+                run_p2p([dist.P2POp(dist.isend, part, destination)])
+                del part
     return local
 
 
 def gather_h(local_value, global_shape, h_axis, device):
+    """Every rank's slab along h_axis assembled on rank 0 in Fortran order, on the host (None on the other ranks); the
+    slabs arrive one at a time, so no device holds more than one."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
-    local = torch.from_numpy(
-        np.ascontiguousarray(local_value, dtype=np.float32)
-    ).to(device)
     if rank != 0:
+        local = torch.from_numpy(np.ascontiguousarray(local_value, dtype=np.float32)).to(device)
         run_p2p([dist.P2POp(dist.isend, local, 0)])
         return None
-    # assembled on the device in Fortran order (the transpose of a C-ordered tensor), then one copy to the host
     reverse = tuple(reversed(range(len(global_shape))))
-    whole = torch.empty(tuple(reversed(global_shape)), dtype=torch.float32, device=device)
-    parts = {}
-    operations = []
-    for source in range(world):
-        h0, h1 = partition_range(h_global, source, world)
-        local_shape = list(global_shape)
-        local_shape[h_axis] = h1 - h0
-        part = local if source == 0 else torch.empty(
-            tuple(local_shape), dtype=torch.float32, device=device
-        )
-        parts[source] = part
-        if source != 0:
-            operations.append(dist.P2POp(dist.irecv, part, source))
-    run_p2p(operations)
-    for source in range(world):
-        h0, h1 = partition_range(h_global, source, world)
-        whole.permute(reverse).narrow(h_axis, h0, h1 - h0).copy_(parts[source])
-    return whole.cpu().numpy().T
+    buffer = np.empty(tuple(reversed(global_shape)), dtype=np.float32)      # C order of the transpose: Fortran order
+    whole = torch.from_numpy(buffer).permute(reverse)
+    with _copy_threads():
+        for source in range(world):
+            h0, h1 = partition_range(h_global, source, world)
+            if source == 0:
+                part = torch.from_numpy(np.asarray(local_value, dtype=np.float32))
+            else:
+                local_shape = list(global_shape)
+                local_shape[h_axis] = h1 - h0
+                part = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
+                run_p2p([dist.P2POp(dist.irecv, part, source)])
+                part = part.cpu()
+            whole.narrow(h_axis, h0, h1 - h0).copy_(part)
+            del part
+    return buffer.T
 
 
 def build_backends(configuration, diagnostics, command_group):

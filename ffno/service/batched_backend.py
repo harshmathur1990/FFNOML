@@ -147,6 +147,15 @@ class _GPUPool:
         code = getattr(work, "__code__", type(work))
 
         def worker(device, slot):
+            # any exception ends the run: a worker that died silently would leave its batch pending and the others
+            # waiting for it
+            try:
+                serve(device, slot)
+            except BaseException as exception:
+                with lock:
+                    failures.append(exception)
+
+        def serve(device, slot):
             replica = self.replicas[device]
             gpu = torch.device(device).type == "cuda"
             if gpu and (device, slot) not in self.slots:
@@ -214,6 +223,8 @@ class _GPUPool:
             thread.join()
         if failures:
             raise failures[0]
+        if pending[0] != 0:
+            raise RuntimeError(f"{pending[0]} batches of a pass were not run")
 
 
 class BatchedFFNOBackend:
@@ -261,6 +272,15 @@ class BatchedFFNOBackend:
         self.spectral = (lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec)(x, dx, dy)) if self.distributed \
             else spectral_by_frequency_rows
 
+    def on_every_rank(self, flag):
+        """Whether `flag` holds on every rank (one all_reduce); `flag` on one rank."""
+        if not self.distributed:
+            return bool(flag)
+        device = self.devices[0] if dist.get_backend() == "nccl" else "cpu"
+        value = torch.tensor([1.0 if flag else 0.0], device=device)
+        dist.all_reduce(value, op=dist.ReduceOp.MIN)
+        return bool(value.item())
+
     def sum_over_ranks(self, values):
         """Small CPU tensors summed over the ranks (one all_reduce), unchanged on one rank."""
         if not self.distributed or not values:
@@ -271,15 +291,19 @@ class BatchedFFNOBackend:
         flat = flat.cpu()
         return [part.view_as(v).to(v.dtype) for part, v in zip(flat.split([v.numel() for v in values]), values)]
 
-    def prepare_vertical_boxes(self, z):
+    def prepare_vertical_boxes(self, z, operation):
         # HeightSpectralConv selects its period from the tallest column of the entire
         # cube (over every rank). Selecting it separately per row batch would change the operator.
+        # The request's geometry is also the pool's context: a pass's batch that ran out of GPU memory is split, and
+        # the size that fitted is kept for the pass at this operation, shape and span, so later passes and requests
+        # start from it instead of running out of memory again (134 splits in one 252^2 JVP without it: +22% time).
         span = (z.amax(dim=0) - z.amin(dim=0)).max().reshape(1)
         if self.distributed:
             device = self.devices[0] if dist.get_backend() == "nccl" else "cpu"
             span = span.to(device)
             dist.all_reduce(span, op=dist.ReduceOp.MAX)
         span = float(span)
+        self.pool.context = (operation, tuple(z.shape), span)
         self.vertical_boxes = {
             id(replica): [block.vertical.box_for_span(span) for block in replica.blocks]
             for replica in self.pool.replicas.values()
@@ -313,7 +337,7 @@ class BatchedFFNOBackend:
             raise ValueError("FFNO request contains NaN or Inf")
         depth, rows, columns = z.shape
         self.pool.splits = 0
-        self.prepare_vertical_boxes(z)
+        self.prepare_vertical_boxes(z, "PREDICT")
         done = lambda index, _: self.log(f"BATCHED block {index + 1}/{self.n_blocks} done {time.time() - started:.0f} s")
         output = passes.network(_Stream(self, 'forward'), _Value((features - self.mean_x) / self.std_x), _Value(z[None]),
                                 _Value(depth_weights(z[None, None])[0]), float(dx), float(dy), linear=False,

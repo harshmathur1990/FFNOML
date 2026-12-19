@@ -236,7 +236,7 @@ class _Checkpoints:
             self.directory.cleanup()
 
 
-def _inputs(backend,features,z_m):
+def _inputs(backend,features,z_m,operation):
     x=torch.as_tensor(np.array(features,dtype=np.float32))
     z=torch.as_tensor(np.array(z_m,dtype=np.float32))/Z_METRES_PER_MODEL_UNIT
     if x.ndim!=4 or x.shape[0]!=6 or tuple(x.shape[1:])!=tuple(z.shape):
@@ -247,13 +247,13 @@ def _inputs(backend,features,z_m):
     normalized[0]=normalized[0].log10()
     normalized[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
     normalized=(normalized-backend.mean_x)/backend.std_x
-    backend.prepare_vertical_boxes(z)
+    backend.prepare_vertical_boxes(z,operation)
     return x,normalized,z
 
 
 def jvp_si(backend,features,z_m,dx,dy,direction):
     """Fixed-height, SI-feature directional derivative; no finite differences."""
-    original,normalized,z=_inputs(backend,features,z_m)
+    original,normalized,z=_inputs(backend,features,z_m,'JVP')
     direction=torch.as_tensor(np.asarray(direction,dtype=np.float32)).clone()
     if direction.shape!=original.shape or not torch.isfinite(direction).all():
         raise ValueError('invalid SI feature tangent')
@@ -303,13 +303,15 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_hei
     FFNO_BATCHED_VJP_CACHE=0; boundaries in a checkpoint directory are removed after every request, as before."""
     keep=os.environ.get('FFNO_BATCHED_VJP_CACHE','1')!='0' and not checkpoint_directory
     cache=getattr(backend,'_vjp_forward',None)
-    reuse=keep and cache is not None and cache.matches(features,z_m,float(dx),float(dy))
+    # every rank reuses or none: the passes' collectives must match, and a slab's hidden fields depend on every rank's
+    # inputs (the 2D Fourier operator), so one rank's changed inputs invalidate every rank's forward pass
+    reuse=backend.on_every_rank(keep and cache is not None and cache.matches(features,z_m,float(dx),float(dy)))
     if not reuse:
         forget_forward(backend)
     features_in=features
     checkpoints=cache.checkpoints if reuse else _Checkpoints(checkpoint_directory)
     try:
-        original,normalized,z=_inputs(backend,features,z_m)
+        original,normalized,z=_inputs(backend,features,z_m,'VJP')
         seed=torch.as_tensor(np.asarray(seed,dtype=np.float32))
         if seed.shape!=(*z.shape,backend.levels) or not torch.isfinite(seed).all():
             raise ValueError('invalid population cotangent')
