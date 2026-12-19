@@ -25,9 +25,11 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from ffno.service.fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT,
                                check_precision, linear_populations)
+from ffno.distributed_inference import DistributedSpectralConv2dFull
 from ffno.models.ffno_model import depth_weights
 from ffno.service import ffno_passes as passes
 from ffno.service.ffno_passes import plane_sums, spectral_by_frequency_rows  # noqa: F401  (re-exported)
@@ -110,7 +112,9 @@ def to_host_many(pairs, small=()):
 class _GPUPool:
     """One model replica per visible GPU, and `streams` threads per GPU, each with its own CUDA stream, that take index
     ranges from a shared queue: one thread's copies overlap another's kernels. A range that runs out of GPU memory is
-    split in two and queued again; its results are written only once it has succeeded."""
+    split in two and queued again; its results are written only once it has succeeded. An ordered run (a pass with a
+    collective, which every rank must enter with the same batches in the same order) has one thread on one GPU, takes
+    the batches in order and is never split."""
 
     def __init__(self, model, devices, precision="float32", streams=2):
         self.replicas = {device: copy.deepcopy(model).eval().to(device) for device in devices}
@@ -123,7 +127,7 @@ class _GPUPool:
         self.context = None
         self.memory_limits = {}
 
-    def run(self, total, step, work):
+    def run(self, total, step, work, ordered=False):
         tasks = queue.Queue()
         for start in range(0, total, step):
             tasks.put((start, min(start + step, total)))
@@ -161,7 +165,7 @@ class _GPUPool:
                         continue
                     key = (device, context, code, nested_codes)
                     with lock:
-                        limit = self.memory_limits.get(key) if context is not None else None
+                        limit = self.memory_limits.get(key) if context is not None and not ordered else None
                     if limit is not None and b - a > limit:
                         middle = a + limit
                         with lock:
@@ -178,7 +182,7 @@ class _GPUPool:
                         if gpu:
                             stream.synchronize()      # its staged inputs are free for the next batch
                     except RuntimeError as exception:
-                        if not _is_out_of_memory(exception):
+                        if not _is_out_of_memory(exception) or ordered:
                             with lock:
                                 failures.append(exception)
                             return
@@ -200,8 +204,10 @@ class _GPUPool:
                     with lock:
                         pending[0] -= 1
 
+        if ordered and len(self.replicas) != 1:
+            raise RuntimeError("a pass with a collective runs on one GPU per rank")
         threads = [threading.Thread(target=worker, args=(device, slot))
-                   for device in self.replicas for slot in range(self.streams)]
+                   for device in self.replicas for slot in range(1 if ordered else self.streams)]
         for thread in threads:
             thread.start()
         for thread in threads:
@@ -247,12 +253,35 @@ class BatchedFFNOBackend:
         self.width = model.lift[0].out_channels
         self.n_blocks = len(model.blocks)
         self.log = log
+        # one rank of a map split in x-slabs over torch.distributed ranks (the FFNO service): moment sums and their
+        # cotangents are summed over the ranks, and the spectral pass exchanges its transposes (DistributedSpectralConv2dFull)
+        self.distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        if self.distributed and len(self.devices) != 1:
+            raise RuntimeError("a rank of the distributed FFNO service streams through one device")
+        self.spectral = (lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec)(x, dx, dy)) if self.distributed \
+            else spectral_by_frequency_rows
+
+    def sum_over_ranks(self, values):
+        """Small CPU tensors summed over the ranks (one all_reduce), unchanged on one rank."""
+        if not self.distributed or not values:
+            return values
+        device = self.devices[0] if dist.get_backend() == "nccl" else "cpu"
+        flat = torch.cat([v.reshape(-1).double() for v in values]).to(device)
+        dist.all_reduce(flat)
+        flat = flat.cpu()
+        return [part.view_as(v).to(v.dtype) for part, v in zip(flat.split([v.numel() for v in values]), values)]
 
     def prepare_vertical_boxes(self, z):
         # HeightSpectralConv selects its period from the tallest column of the entire
-        # cube. Selecting it separately per row batch would change the operator.
+        # cube (over every rank). Selecting it separately per row batch would change the operator.
+        span = (z.amax(dim=0) - z.amin(dim=0)).max().reshape(1)
+        if self.distributed:
+            device = self.devices[0] if dist.get_backend() == "nccl" else "cpu"
+            span = span.to(device)
+            dist.all_reduce(span, op=dist.ReduceOp.MAX)
+        span = float(span)
         self.vertical_boxes = {
-            id(replica): [block.vertical.box(z[None]) for block in replica.blocks]
+            id(replica): [block.vertical.box_for_span(span) for block in replica.blocks]
             for replica in self.pool.replicas.values()
         }
         # whether every column has the same heights above its lowest level (HeightSpectralConv's shared quadrature),

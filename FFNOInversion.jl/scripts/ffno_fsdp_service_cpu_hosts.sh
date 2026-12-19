@@ -24,7 +24,7 @@ master=$(ssh -o BatchMode=yes "${hosts[0]}" "ip -4 -br addr show ${iface}" | awk
 [[ -n "${master}" ]] || { echo "no ${iface} address on ${hosts[0]}" >&2; exit 2; }
 exports="export FFNO_FSDP_DEVICE=cpu GLOO_SOCKET_IFNAME=$(printf %q "${iface}") PYTHONPATH=$(printf %q "${repository}"); "
 for name in FFNO_FSDP_PRECISION FFNO_FSDP_CPU_THREADS FFNO_FSDP_CPU_MEMORY_GB FFNO_FSDP_DIAGNOSTICS \
-        FFNO_FSDP_UNCHECKPOINTED_BLOCKS; do
+        FFNO_FSDP_UNCHECKPOINTED_BLOCKS FFNO_SERVICE_MODE $(compgen -e | grep '^FFNO_BATCHED_' || true); do
     [ -n "${!name+x}" ] && exports+="export ${name}=$(printf %q "${!name}"); "
 done
 echo "Launching the CPU FFNO service: ${#hosts[@]} hosts (${FFNO_FSDP_CPU_HOSTS}) x ${nproc} ranks, gloo over ${iface}, rank 0 on ${hosts[0]}"

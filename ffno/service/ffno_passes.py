@@ -16,7 +16,7 @@ An executor runs them (`run` below): the streamed one (batched_derivatives._Stre
 its own forward-mode and reverse-mode bookkeeping; the eager one (Eager) on whole tensors, where autograd and
 forward-mode AD apply directly. `run` provides:
 
-    segment(function, fields, smalls, channels, axis) -> (outputs, reductions)
+    segment(function, fields, smalls, channels, axis, collective) -> (outputs, reductions)
     small(function, *inputs) -> outputs
     template            a model instance (constants: groups, eps, residual weights)
     width, levels       hidden and output channels
@@ -110,7 +110,7 @@ def block(run, x, z, weights, dx, dy, index):
     def spectral(r, f, _):
         y = run.spectral(layer(r).spec, f[0], dx, dy)
         return (y,), moments(y, f[1], groups('norm_spec'))
-    (spec,), sums = run.segment(spectral, (x, weights), channels=width)
+    (spec,), sums = run.segment(spectral, (x, weights), channels=width, collective=True)
     spec_statistics = norm('norm_spec', sums)
 
     def vertical(r, f, _):
@@ -220,7 +220,7 @@ class Eager:
     def vertical(self, replica, index, x, z):
         return replica.blocks[index].vertical(x, z[:, 0], box=self.boxes[index], shared=self.shared)
 
-    def segment(self, function, fields, smalls=(), channels=(), axis=1):
+    def segment(self, function, fields, smalls=(), channels=(), axis=1, collective=False):
         smalls = tuple(s.float() for s in smalls)    # the statistics in float32, as the streamed executor sends them
         size = fields[0].shape[axis + 1]
         step = None if self.chunk is None else self.chunk(axis, fields)

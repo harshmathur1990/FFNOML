@@ -51,15 +51,16 @@ class _Stream:
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
         self.template = next(iter(backend.pool.replicas.values()))
         self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
-        self.spectral = passes.spectral_by_frequency_rows
+        self.spectral = backend.spectral
 
     def vertical(self, replica, index, x, z):
         return replica.blocks[index].vertical(x, z[:, 0], box=self.backend.vertical_boxes[id(replica)][index],
                                               shared=self.backend.vertical_shared)
 
-    def segment(self, function, fields, smalls=(), channels=(), axis=1):
+    def segment(self, function, fields, smalls=(), channels=(), axis=1, collective=False):
         """One pass: `function(replica, fields, smalls) -> (outputs, reductions)` on batches of the host `fields` (sliced
-        along `axis`, each [1, ...] on the device) with the `smalls` on every device. outputs: [1, channels[i], ...] tensors,
+        along `axis`, each [1, ...] on the device) with the `smalls` on every device. collective: the function has a
+        collective (the distributed spectral pass), so a rank of a split map runs its batches in order (_GPUPool). outputs: [1, channels[i], ...] tensors,
         stored in host fields; reductions: small tensors summed over the batches in double. Returns both as _Value/_Small."""
         backend, jvp = self.backend, self.mode == 'jvp'
         base = fields[0].data.shape[1:]
@@ -110,7 +111,9 @@ class _Stream:
                     sums.append(r)
             accumulate([s.double() for s in to_host_many(pairs, sums)])
 
-        backend.pool.run(base[axis - 1], step, forward)
+        ordered = collective and backend.distributed
+        backend.pool.run(base[axis - 1], step, forward, ordered=ordered)
+        totals = backend.sum_over_ranks(totals)
         reductions = ([_Small(totals[i], totals[i + 1]) for i in range(0, len(totals), 2)] if jvp
                       else [_Small(t) for t in totals])
         if self.mode == 'vjp':
@@ -164,7 +167,9 @@ class _Stream:
                         for total, s in zip(small_totals, small):
                             total.add_(s.double())
 
-                backend.pool.run(base[axis - 1], step, work)
+                backend.pool.run(base[axis - 1], step, work, ordered=ordered)
+                # the statistics are every rank's: their cotangent is the sum of every rank's part
+                small_totals = backend.sum_over_ranks(small_totals)
                 for s, total in zip(smalls, small_totals):
                     bars[s] = bars[s] + total if s in bars else total
             self.tape.append((outputs + reductions, reverse))

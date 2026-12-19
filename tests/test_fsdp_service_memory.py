@@ -1,5 +1,6 @@
-"""The FSDP service's MEMORY command: every GPU rank's peak allocated, reserved and total memory, gathered on rank 0 and
-sent to Julia as one line per rank (host, local rank, bytes). Needs CUDA (one GPU, one rank)."""
+"""The FFNO service's MEMORY command: every GPU rank's peak allocated, reserved and total memory, gathered on rank 0 and
+sent to Julia as one line per rank (host, local rank, bytes); a service of one rank, which streams through every visible
+GPU, sends one line per GPU (host, GPU index, bytes). Needs CUDA (one rank, any number of GPUs)."""
 
 import os
 from pathlib import Path
@@ -86,8 +87,9 @@ class MemoryCommandTest(unittest.TestCase):
 
             self.assertTrue(replies[0].startswith("READY "))
             (header, rows), (_, second) = replies[1], replies[2]
-            self.assertEqual(header, ["OK", "MEMORY", "1"])
-            self.assertEqual(len(rows), 1)
+            gpus = torch.cuda.device_count()
+            self.assertEqual(header, ["OK", "MEMORY", str(gpus)])
+            self.assertEqual([row[:2] for row in rows], [[socket.gethostname(), str(i)] for i in range(gpus)])
             host, local_rank, peak, reserved, total = rows[0]
             self.assertEqual((host, local_rank), (socket.gethostname(), "0"))
             self.assertGreaterEqual(int(peak), 64 * 2**20)

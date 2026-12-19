@@ -1,7 +1,8 @@
 """The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, ffno_fsdp_service_cpu_hosts.sh): two ranks, each holding
 an x slab, give the populations, VJP and JVP of one rank holding the whole cube, also when only one rank holds a column
-taller than half the height operator's reference length (the periodic length is the whole cube's). Needs the zaug H checkpoint
-(FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
+taller than half the height operator's reference length (the periodic length is the whole cube's). Both ways a rank
+runs its slab: resident (DistributedFSDPBackend) and streamed from host memory in batches (BatchedFFNOBackend). Needs
+the zaug H checkpoint (FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
 
 import os
 from pathlib import Path
@@ -44,7 +45,31 @@ def _atmosphere(nz=96, nx=12, ny=12, seed=0):
     return features, zz.astype(np.float32)
 
 
-def _run(rank, world, port, output, tall):
+class _Streamed:
+    """BatchedFFNOBackend with the resident backend's calls, on the CPU, in small batches."""
+
+    def __init__(self):
+        from ffno.model_factory import create_ffno3d
+        from ffno.service.batched_backend import BatchedFFNOBackend
+        self.backend = BatchedFFNOBackend(CHECKPOINT, lambda Cin, Cout, device: create_ffno3d(Cin=Cin, Cout=Cout,
+                                          device=device, atoms=["H"]), devices=["cpu"], chunk_depth=40, chunk_rows=5,
+                                          log=lambda _: None)
+        self.device = "cpu"
+
+    def describe(self):
+        return {"sharding_strategy": "replicated"}
+
+    def predict_local(self, features, z, dx, dy):
+        return self.backend.predict_si(features, z, dx, dy)
+
+    def vjp_local(self, features, z, dx, dy, seed):
+        return self.backend.vjp_si(features, z, dx, dy, seed)
+
+    def jvp_local(self, features, z, dx, dy, direction):
+        return self.backend.jvp_si(features, z, dx, dy, direction)
+
+
+def _run(rank, world, port, output, tall, streamed=False):
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_runtime import DistributedFSDPBackend
@@ -53,8 +78,9 @@ def _run(rank, world, port, output, tall):
     torch.set_num_threads(2)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
     try:
-        backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
-                                         factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
+        backend = _Streamed() if streamed else DistributedFSDPBackend(
+            CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS, factory_kwargs={"atoms": ["H"]},
+            require_multi_gpu=False)
         features, z = _atmosphere()
         if tall:
             z[0, -2:] = 25e6       # 25 Mm tops in the last x rows only (rank 1 of 2): over half of the 40 Mm length
@@ -76,8 +102,9 @@ def _run(rank, world, port, output, tall):
         dist.destroy_process_group()
 
 
-def _spawn(world, output, tall=False):
-    mp.start_processes(_run, args=(world, _free_port(), output, tall), nprocs=world, join=True, start_method="spawn")
+def _spawn(world, output, tall=False, streamed=False):
+    mp.start_processes(_run, args=(world, _free_port(), output, tall, streamed), nprocs=world, join=True,
+                       start_method="spawn")
     parts = [dict(np.load(f"{output}/rank{rank}.npz")) for rank in range(world)]
     if tall:
         return np.concatenate([p["populations"] for p in parts], axis=1)
@@ -94,6 +121,15 @@ class CPUGlooServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
             single = _spawn(1, one)
             split = _spawn(2, two)
+        self.check_split(single, split)
+
+    def test_two_streamed_cpu_ranks_match_one(self):
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+            single = _spawn(1, one)
+            split = _spawn(2, two, streamed=True)
+        self.check_split(single, split)
+
+    def check_split(self, single, split):
         self.assertEqual(single["device"] | split["device"], {"cpu"})
         self.assertEqual(split["sharding"], {"replicated"})
         self.assertTrue(np.all(single["populations"] > 0))
@@ -104,11 +140,14 @@ class CPUGlooServiceTest(unittest.TestCase):
             np.testing.assert_allclose(split[key] / scale, single[key] / scale, rtol=0, atol=1e-4, err_msg=key)
 
     def test_tall_column_on_one_rank(self):
-        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two, \
+                tempfile.TemporaryDirectory() as three:
             single = _spawn(1, one, tall=True)
             split = _spawn(2, two, tall=True)
+            streamed = _spawn(2, three, tall=True, streamed=True)
         self.assertTrue(np.all(single > 0))
         np.testing.assert_allclose(np.log10(split), np.log10(single), rtol=0, atol=1e-4)
+        np.testing.assert_allclose(np.log10(streamed), np.log10(single), rtol=0, atol=1e-4)
 
 
 if __name__ == "__main__":

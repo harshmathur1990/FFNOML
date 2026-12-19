@@ -1,5 +1,5 @@
 #!/bin/bash
-# Inversion on one machine: one Julia process and the batched FFNO service, on the GPUs if there are any, else on the
+# Inversion on one machine: one Julia process and the FFNO service, on the GPUs if there are any, else on the
 # CPU. Run it from anywhere: bash run_local.sh   (or nohup bash run_local.sh > run.log 2>&1 &)
 
 # ---- edit for your machine ----------------------------------------------------------------------------------------
@@ -18,15 +18,15 @@ cd "${FFNOML_RUN_DIR}"
 mkdir -p outputs diagnostics
 package=${REPO}/FFNOInversion.jl
 
-export FFNO_FSDP_LAUNCHER=${package}/scripts/ffno_batched_service_local.sh
+export FFNO_FSDP_LAUNCHER=${package}/scripts/ffno_fsdp_service_local.sh
 export FFNO_GPU_CONTROL_HOST=127.0.0.1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 export FFNO_THREADS_PER_RANK=${THREADS}
 # No GPU: the service runs on the CPU, with as many threads as Julia
-if [[ -z "${FFNO_BATCHED_DEVICES:-}" ]] && ! "${FFNO_FSDP_PYTHON}" -c 'import sys, torch; sys.exit(not torch.cuda.is_available())'; then
-    export FFNO_BATCHED_DEVICES=cpu
+if [[ -z "${FFNO_FSDP_DEVICE:-}" ]] && ! "${FFNO_FSDP_PYTHON}" -c 'import sys, torch; sys.exit(not torch.cuda.is_available())'; then
+    export FFNO_FSDP_DEVICE=cpu
 fi
-[[ "${FFNO_BATCHED_DEVICES:-}" == cpu ]] && export FFNO_BATCHED_CPU_THREADS=${FFNO_BATCHED_CPU_THREADS:-${THREADS}}
+[[ "${FFNO_FSDP_DEVICE:-}" == cpu ]] && export FFNO_BATCHED_CPU_THREADS=${FFNO_BATCHED_CPU_THREADS:-${THREADS}}
 
 library=inputs/wittmann/libwitt_ffno.so
 [[ -f "${library}" ]] || "${JULIA}" --project="${package}" --startup-file=no \

@@ -11,10 +11,10 @@ A synthesis or inversion is two programs that talk over a socket:
 ```text
             Julia: MPI ranks × threads                                   Python: the population service
  ┌──────────────────────────────────────────────┐                 ┌──────────────────────────────────────┐
- │ rank 0 ─ rank 1 ─ … ─ rank N-1  (x slabs)     │   TCP socket    │ FSDP service: torchrun ranks,        │
- │ equilibrium, mesh, synthesis, PSF, objective  │ ◄─────────────► │   NCCL (GPUs) or gloo (CPUs)         │
- │ rank 0 gathers mesh features, talks to the    │  PREDICT/JVP/VJP│ or batched service: one process,     │
- │ service, scatters the populations back        │                 │   GPUs or CPU                        │
+ │ rank 0 ─ rank 1 ─ … ─ rank N-1  (x slabs)     │   TCP socket    │ FFNO service: one process with the   │
+ │ equilibrium, mesh, synthesis, PSF, objective  │ ◄─────────────► │   machine's GPUs (or CPU), or        │
+ │ rank 0 gathers mesh features, talks to the    │  PREDICT/JVP/VJP│   torchrun ranks, NCCL (GPUs) or     │
+ │ service, scatters the populations back        │                 │   gloo (CPUs)                        │
  └──────────────────────────────────────────────┘                 └──────────────────────────────────────┘
 ```
 
@@ -38,35 +38,46 @@ MPIPreferences.use_system_binary()'`.
 The model factory (`model_factory.jl` in each example) chooses the networks, the atom files and the EOS library, and
 starts the service; it is the place to change any of them.
 
-## The Python side: two services
+## The Python side: one service
 
-| | FSDP service | batched service |
+The service (`ffno/service/fsdp_service.py`) runs the network as passes, one per stretch of layers between two
+normalizations (`ffno/service/ffno_passes.py`). It starts as one of:
+
+| | one process (`FFNO_FSDP_NPROC=1`) | torchrun ranks |
 |---|---|---|
-| module | `ffno/service/fsdp_service.py` | `ffno/service/batched_service.py` |
-| processes | one `torchrun` rank per GPU (or per NUMA domain of a CPU host), on one or several nodes | one process |
-| how the network is split | parameters sharded (FSDP), activations and FFTs split into slabs across the ranks | the whole network on one device when it fits; otherwise the same network streamed through the GPUs in batches, with the hidden states in host memory |
-| communication | NCCL between GPUs; gloo between CPU ranks (`FFNO_FSDP_DEVICE=cpu`) | none |
-| devices | NVIDIA GPUs (at least two ranks), or CPUs | one or more GPUs, or the CPU (`FFNO_BATCHED_DEVICES=cpu`) |
-| use it for | large cubes on a GPU cluster | one machine, small GPUs, or no GPU |
+| devices | every visible GPU of the machine, or the CPU | one GPU (or NUMA domain of a CPU host) per rank, on one or several nodes |
+| how the map is split | not split | x-slabs, one per rank; the normalization sums and the 2D FFTs' transposes go between the ranks (NCCL, or gloo on CPUs) |
+| use it for | one machine | a GPU cluster, or the CPUs of several machines |
 
-Both compute in float32 and normalise over the whole volume, so the populations do not depend on the number of GPUs or
-on the batch sizes. Both answer `PREDICT`, `JVP` and `VJP`, so either runs forward syntheses and inversions. The inputs
-are the training inputs: log₁₀ T, velocities in km s⁻¹ and heights in Mm, converted inside the service, so the
-derivatives Julia receives are with respect to the SI quantities it sent.
+Each request runs on every rank's slab (one process: the whole map) in one of two ways, chosen per request
+(`FFNO_SERVICE_MODE=auto`, the default):
+
+- **resident**: the whole slab in device memory, with autograd and forward-mode AD through the network; the fastest,
+  taken when its estimated working set fits in every rank's free device memory.
+- **streamed**: the slab's hidden fields in host memory, through the GPUs in batches (one process: through all of the
+  machine's GPUs at once); any size host memory holds. A one-process service also streams when a resident request
+  runs out of GPU memory.
+
+`FFNO_SERVICE_MODE=resident` or `stream` forces one. Both compute in float32 (`FFNO_FSDP_PRECISION=bf16` on GPUs with
+bfloat16) and normalise over the whole volume, so the populations do not depend on the number of ranks, the mode or
+the batch sizes. The inputs are the training inputs: log₁₀ T, velocities in km s⁻¹ and heights in Mm, converted
+inside the service, so the derivatives Julia receives are with respect to the SI quantities it sent. Streaming options:
+`FFNO_BATCHED_CHUNK_DEPTH` and `FFNO_BATCHED_CHUNK_ROWS` (the batches: levels for depth passes, default 16, and rows
+for the height operator, default 4), `FFNO_BATCHED_STREAMS` (threads per GPU, default 2), `FFNO_BATCHED_DEVICES` (one
+process: the GPUs, default all visible), `FFNO_BATCHED_CPU_THREADS` (torch's CPU threads next to GPUs, default 1).
 
 ## Launchers
 
-`FFNO_FSDP_LAUNCHER` names the script rank 0 runs to start the service; unset, it is the Slurm FSDP launcher. The
-examples set it: `run_slurm.sbatch` leaves it unset, `run_local.sh` sets the batched one.
+`FFNO_FSDP_LAUNCHER` names the script rank 0 runs to start the service; unset, it is the Slurm launcher. The examples
+set it: `run_slurm.sbatch` leaves it unset, `run_local.sh` sets the local one.
 
-| Launcher (`FFNOInversion.jl/scripts/`) | Service | Where it runs |
-|---|---|---|
-| `ffno_fsdp_service.sh` (default) | FSDP, NCCL | inside a Slurm job: one `torchrun` per node on its GPUs (`srun --overlap`), next to the Julia ranks |
-| `ffno_fsdp_service_local.sh` | FSDP, NCCL | this machine's GPUs (`torchrun --standalone`) |
-| `ffno_fsdp_service_ssh.sh` | FSDP, NCCL | another machine's GPUs, started over ssh (`FFNO_FSDP_SERVICE_HOST`) |
-| `ffno_batched_service_local.sh` | batched | this machine: GPUs or CPU |
-| `ffno_batched_service_ssh.sh` | batched | another machine, started over ssh |
-| `ffno_fsdp_service_cpu_hosts.sh` | FSDP, gloo | the CPUs of several machines, started over ssh (`FFNO_FSDP_CPU_HOSTS`) |
+| Launcher (`FFNOInversion.jl/scripts/`) | Where it runs |
+|---|---|
+| `ffno_fsdp_service.sh` (default) | inside a Slurm job: one `torchrun` per node, one rank per GPU (`srun --overlap`), next to the Julia ranks |
+| `ffno_fsdp_service_local.sh` | this machine: one process with its GPUs (or `FFNO_FSDP_DEVICE=cpu`), or `FFNO_FSDP_NPROC` ranks |
+| `ffno_fsdp_service_ssh.sh` | another machine, as `ffno_fsdp_service_local.sh` there, started over ssh (`FFNO_FSDP_SERVICE_HOST`) |
+| `ffno_fsdp_service_cpu_hosts.sh` | the CPUs of several machines, started over ssh (`FFNO_FSDP_CPU_HOSTS`) |
+| `ffno_batched_service_local.sh`, `ffno_batched_service_ssh.sh` | the local and ssh launchers as one process, reading the earlier batched service's `FFNO_BATCHED_MODE` (`full` is resident) and `FFNO_BATCHED_DEVICES=cpu` |
 
 With a service on another machine, the manifest and the checkpoints must be on a file system both machines see, and
 `FFNO_FSDP_SERVICE_PORT` must be free there.
@@ -79,24 +90,22 @@ checkout, `$pkg` is `$REPO/FFNOInversion.jl`, and the run directory holds the TO
 inputs (as the folders in `examples/`). Build the EOS library once on the machine type that runs it:
 `julia --project=$pkg $pkg/scripts/build_wittmann_backend.jl inputs/wittmann/libwitt_ffno.so`.
 
-### One process, batched service on this machine (GPUs or CPU)
+### One Julia process, the service on this machine (GPUs or CPU)
 
 `[parallel] enabled = false`. This is `examples/*_local/run_local.sh`.
 
 ```bash
 export FFNOML_RUN_DIR=$PWD FFNO_GPU_CONTROL_HOST=127.0.0.1 OMP_NUM_THREADS=1
-export FFNO_FSDP_LAUNCHER=$pkg/scripts/ffno_batched_service_local.sh
+export FFNO_FSDP_LAUNCHER=$pkg/scripts/ffno_fsdp_service_local.sh
 export FFNO_FSDP_PYTHON=/path/to/python            # with torch
 export CUDA_VISIBLE_DEVICES=0,1                    # the GPUs; or, for the CPU:
-# export FFNO_BATCHED_DEVICES=cpu FFNO_BATCHED_CPU_THREADS=32
+# export FFNO_FSDP_DEVICE=cpu OMP_NUM_THREADS=32
 julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.toml model_factory.jl
 ```
 
-### One process, FSDP service on this machine's GPUs (NCCL)
-
-The same, with `FFNO_FSDP_LAUNCHER=$pkg/scripts/ffno_fsdp_service_local.sh`, `FFNO_FSDP_NPROC` GPU ranks (at least
-two; default every GPU of the machine, so set it with `CUDA_VISIBLE_DEVICES`) and optionally `FFNO_FSDP_MASTER_PORT`. Use it when the cube's activations fit in the
-GPUs together; the batched service when they do not.
+With `FFNO_FSDP_NPROC=N` (and optionally `FFNO_FSDP_MASTER_PORT`) the same launcher starts N torchrun ranks, one GPU
+each. A map that fits in the GPUs together runs resident and faster that way; for a map that must stream, one process
+is faster (its threads share the host memory; ranks exchange the FFTs' transposes).
 
 ### MPI ranks on one or more machines
 
@@ -111,12 +120,12 @@ mpiexec -n 8 julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.
 
 Rank 0 starts the service and every rank must reach rank 0: set `FFNO_GPU_CONTROL_HOST` to an address of rank 0's
 machine that the others can reach (or `127.0.0.1` when all ranks are on one machine). On a machine without GPUs,
-start the service elsewhere: `ffno_batched_service_ssh.sh` or `ffno_fsdp_service_ssh.sh` with
+start the service elsewhere: `ffno_fsdp_service_ssh.sh` with
 `FFNO_FSDP_SERVICE_HOST=gpuhost`, `FFNO_FSDP_SERVICE_PORT=29971` (free on that host), `FFNO_FSDP_REMOTE_SETUP` (e.g.
-`"module load cuda"`) and `FFNO_FSDP_PYTHON` as a path valid there; `CUDA_VISIBLE_DEVICES` and the `FFNO_BATCHED_*`
-variables are passed on.
+`"module load cuda"`) and `FFNO_FSDP_PYTHON` as a path valid there; `CUDA_VISIBLE_DEVICES`, `FFNO_FSDP_NPROC`,
+`FFNO_SERVICE_MODE` and the `FFNO_BATCHED_*` variables are passed on.
 
-### FSDP over gloo on CPU machines
+### The service on the CPUs of several machines (gloo)
 
 For a cube too large for the GPUs at hand, the service can run on the CPUs of several machines, the slabs in their RAM:
 
@@ -189,24 +198,24 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_JOB_END_EPOCH` | none | Unix time the job ends; the solver then stops in time to write its outputs (`deadline`) |
 | `FFNO_INITIAL_CONTROLS_CHECKPOINT` | none | as `[inputs] initial_controls_checkpoint` |
 | `FFNO_PROFILE_DIR` | none | writes a CPU profile per rank there |
-| `FFNO_FSDP_NPROC` | every GPU of the machine | FSDP ranks of the local/ssh launchers |
-| `FFNO_FSDP_GPUS_PER_NODE` | `--gpus-per-node` | FSDP ranks per node of the Slurm launcher |
+| `FFNO_FSDP_NPROC` | 1 | service ranks of the local/ssh launchers: 1 is one process with every visible GPU, N is torchrun with N GPU ranks |
+| `FFNO_FSDP_GPUS_PER_NODE` | `--gpus-per-node` | service ranks per node of the Slurm launcher |
 | `FFNO_FSDP_CPUS_PER_NODE` | 8 | CPUs of the Slurm launcher's service step per node |
 | `FFNO_FSDP_SRUN_ARGS` | none | extra options of the service's `srun` step, e.g. `--network=no_vni` on HPE Slingshot |
 | `FFNO_FSDP_MASTER_PORT` | derived | the `torchrun` rendezvous port of the local launcher |
 | `FFNO_FSDP_SERVICE_HOST`, `FFNO_FSDP_SERVICE_PORT` | none | where an ssh-started service runs and listens |
 | `FFNO_FSDP_REMOTE_SETUP` | none | a command the ssh launchers run first on the other machine (e.g. loading modules) |
-| `FFNO_FSDP_DEVICE` | `cuda` | `cpu`: FSDP ranks on CPUs, over gloo (set by `ffno_fsdp_service_cpu_hosts.sh`) |
+| `FFNO_FSDP_DEVICE` | `cuda` | `cpu`: the service on the CPU, its ranks over gloo (set by `ffno_fsdp_service_cpu_hosts.sh`) |
+| `FFNO_SERVICE_MODE` | `auto` | `resident` or `stream`: run every request that way (see "The Python side") |
 | `FFNO_FSDP_CPU_HOSTS`, `FFNO_FSDP_NPROC_PER_NODE`, `FFNO_FSDP_IFACE` | | the CPU-hosts launcher: hosts, ranks per host (8), network interface |
 | `FFNO_FSDP_CPU_THREADS`, `FFNO_FSDP_CPU_MEMORY_GB` | the domain's cores, none | threads and working memory of each CPU rank |
-| `FFNO_FSDP_PRECISION`, `FFNO_BATCHED_PRECISION` | `float32` | `bf16`: about a third less GPU memory, populations within about 0.01 dex; forward runs only (derivatives not validated), GPUs with native bfloat16 |
+| `FFNO_FSDP_PRECISION` | `float32` | `bf16`: about a third less GPU memory, populations within about 0.01 dex; forward runs only (derivatives not validated), GPUs with native bfloat16 |
 | `FFNO_FSDP_RELEASE_CACHE` | 0 | 1: give the GPU allocator's cache back after every large step of a layer, as the prediction route does on a 16 GB GPU. Only for a GPU too small to keep it: on a GH200 it took about half of each service call (`cudaMalloc`/`cudaFree`) |
 | `FFNO_FSDP_UNCHECKPOINTED_BLOCKS` | 1 | the last n FFNO blocks skip activation checkpointing: a VJP holds their activations instead of recomputing them. The last block costs almost no memory (+3%, its backward comes first) and saves about 20% of a VJP; each further block adds about a fully checkpointed VJP's peak (all 4: 3.8×, about 40% faster than 0). `0` checkpoints every block |
-| `FFNO_BATCHED_DEVICES` | the visible GPUs | comma-separated torch devices, e.g. `cuda:0,cuda:1` or `cpu` |
-| `FFNO_BATCHED_MODE` | `auto` | `full`: the whole network on one device or fail; `stream`: always stream |
-| `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | none | caps on the streamed batch sizes; batches that run out of memory are split anyway |
-| `FFNO_BATCHED_MEMORY_FRACTION` | 0.75 | share of GPU memory a batch may plan for |
-| `FFNO_BATCHED_CPU_THREADS` | 1 | the service's CPU threads (use the cores when it runs on the CPU) |
+| `FFNO_BATCHED_DEVICES` | the visible GPUs | a one-process service: the GPUs it streams through, comma-separated torch devices, e.g. `cuda:0,cuda:1` |
+| `FFNO_BATCHED_CHUNK_DEPTH`, `FFNO_BATCHED_CHUNK_ROWS` | 16, 4 | streamed batches: levels of a depth pass, rows of the height operator's; a batch that runs out of memory is split |
+| `FFNO_BATCHED_STREAMS` | 2 | streaming threads (CUDA streams) per GPU |
+| `FFNO_BATCHED_CPU_THREADS` | 1 next to GPUs | torch's CPU threads; on the CPU (`FFNO_FSDP_DEVICE=cpu`) the network's, default `OMP_NUM_THREADS` |
 | `FFNO_BATCHED_CHECKPOINT_DIR` | host memory | scratch directory for the derivative checkpoints |
 | `FFNO_BATCHED_VJP_CACHE` | 1 | keep the forward pass of the last VJP for the next one at the same inputs; 0 frees it |
 | `FFNO_FSDP_DIAGNOSTICS` | 0 | 1 or 2: per-rank logs of inputs, memory and progress through every block (slow) |

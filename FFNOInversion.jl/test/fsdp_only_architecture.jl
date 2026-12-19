@@ -20,7 +20,7 @@ using Test
     @test occursin("raw_model.requires_grad_(False)",fsdp_source)
     @test occursin("dist.broadcast(tensor, 0)",fsdp_source)
     @test occursin("require_multi_gpu",fsdp_source)
-    @test occursin("FULL_SHARD_H_SLAB",service_source)
+    @test occursin("FFNO_PASSES",service_source)
     @test occursin("PROTOCOL_VERSION = 2",service_source)
     @test occursin("dist.new_group(backend=\"gloo\", timeout=COMMAND_TIMEOUT)",service_source)
     @test occursin("group=command_group",service_source)

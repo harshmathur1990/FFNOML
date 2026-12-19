@@ -52,7 +52,7 @@ using Sockets
 
     socket=connect(ip"127.0.0.1",port)
     metadata=PopulationMetadata(FFNO_INPUT_CHANNELS,("H level 1",),"test-hash")
-    undersized=FSDPServiceClient(socket,nothing,nothing,"127.0.0.1",port,"token",1,
+    undersized=FSDPServiceClient(socket,nothing,nothing,"127.0.0.1",port,"token",0,
         Dict(:H=>metadata),ReentrantLock(),false)
     @test_throws ArgumentError FSDPFFNOModel(undersized,:H,metadata,0)
     service=FSDPServiceClient(socket,nothing,nothing,"127.0.0.1",port,"token",2,

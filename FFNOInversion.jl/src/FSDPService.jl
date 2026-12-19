@@ -30,9 +30,9 @@ mutable struct FSDPServiceClient
     backend::Symbol
 end
 
-# Compatibility for callers constructing the original FSDP client explicitly.
+# The service's own backend name (the handshake's last field) unless given.
 FSDPServiceClient(socket,process,log_stream,host,port,token,world,models,lock,closed)=
-    FSDPServiceClient(socket,process,log_stream,host,port,token,world,models,lock,closed,:FULL_SHARD_H_SLAB)
+    FSDPServiceClient(socket,process,log_stream,host,port,token,world,models,lock,closed,:FFNO_PASSES)
 
 mutable struct FSDPFFNOModel <: AbstractPopulationModel
     service::FSDPServiceClient
@@ -43,8 +43,7 @@ mutable struct FSDPFFNOModel <: AbstractPopulationModel
     sent_key::Any
     function FSDPFFNOModel(service::FSDPServiceClient,name::Symbol,
             metadata::PopulationMetadata,calls::Integer=0)
-        (service.backend in (:BATCHED_AD,:BATCHED_FORWARD) ? service.world_size>=1 : service.world_size>=2) || throw(ArgumentError(
-            "FFNO inversion requires an FSDP service with at least two GPU ranks"))
+        service.world_size>=1 || throw(ArgumentError("FFNO inversion requires an FFNO service with at least one rank"))
         haskey(service.models,name) || throw(ArgumentError(
             "FSDP service does not host model $name"))
         new(service,name,metadata,Int(calls),nothing,nothing)
@@ -55,8 +54,7 @@ end
 Names the inputs (features and heights) of a population model's next request by `key`: a value that identifies them,
 an array never changed in place and replaced whenever they change (the population mesh's features). A request whose
 key is the one the service last received carries `SAME_INPUTS` instead of them, and the service reuses its copy:
-every derivative product of an LM iteration has the same inputs (0.8 GB on a full map). Only the FSDP H-slab service
-holds them; a key is used by one request.
+every derivative product of an LM iteration has the same inputs (0.8 GB on a full map). A key is used by one request.
 """
 set_population_inputs_key!(model,key)=nothing
 set_population_inputs_key!(model::FSDPFFNOModel,key)=(model.inputs_key=key; nothing)
@@ -75,7 +73,7 @@ end
 """Takes the request's key: whether the service holds its inputs, and the key to record once they are sent."""
 function _take_inputs_key!(model::FSDPFFNOModel)
     key=model.inputs_key; model.inputs_key=nothing
-    key!==nothing && key===model.sent_key && model.service.backend===:FULL_SHARD_H_SLAB,key
+    key!==nothing && key===model.sent_key,key
 end
 
 # Arrays cross the socket as Float32 in their linear order. A full map is gigabytes: a Float32 array is written as it
@@ -242,11 +240,9 @@ function _connect_fsdp_service(host,port,token,process,timeout_seconds)
             length(fields)==5 && fields[1]=="READY" || error(
                 "invalid FSDP service handshake: $(join(fields,' '))")
             parse(Int,fields[2])==2 || error("unsupported FSDP service protocol")
-            # Host-streamed services can use a single GPU; their capabilities are explicit.
-            world=parse(Int,fields[3]); (fields[5] in ("BATCHED_FORWARD","BATCHED_AD") ? world>=1 : world>=2) || error(
-                "FSDP service started with fewer than two GPU processes")
-            fields[5] in ("FULL_SHARD_H_SLAB","BATCHED_FORWARD","BATCHED_AD") || error(
-                "FSDP service did not advertise the required FULL_SHARD H-slab backend")
+            # one rank (a plain process: every visible GPU) or several (torchrun: one GPU or CPU domain each)
+            world=parse(Int,fields[3]); world>=1 || error("FFNO service started without ranks")
+            fields[5]=="FFNO_PASSES" || error("FFNO service advertised $(fields[5]), not FFNO_PASSES")
             return socket,world,Symbol(fields[5])
         catch exception
             last_error=exception; sleep(0.2)
@@ -264,7 +260,7 @@ or Python process launches occur.
 """
 function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
         launcher::AbstractString=joinpath(dirname(@__DIR__),"scripts","ffno_fsdp_service.sh"),
-        # FFNO_FSDP_SERVICE_HOST: a service on another host than rank 0 (scripts/ffno_batched_service_ssh.sh)
+        # FFNO_FSDP_SERVICE_HOST: a service on another host than rank 0 (scripts/ffno_fsdp_service_ssh.sh)
         host::AbstractString=get(ENV,"FFNO_FSDP_SERVICE_HOST",get(ENV,"FFNO_GPU_CONTROL_HOST",gethostname())),
         port::Int=let raw=get(ENV,"FFNO_FSDP_SERVICE_PORT",""); isempty(raw) ?
             _available_service_port() : parse(Int,raw) end,

@@ -63,7 +63,7 @@ function build_production_model(config, distributed, workspace, context)
             population_mesh=population_mesh_options(config),
             timeout_seconds=max(180.0, config.parallel.gpu_connect_timeout_seconds),
             diagnostics_directory=diagnostics,
-            # FFNO_FSDP_LAUNCHER names the service launcher (run_local.sh sets the batched service). Unset: the Slurm FSDP service.
+            # FFNO_FSDP_LAUNCHER names the service launcher (run_local.sh sets the local one). Unset: the Slurm launcher.
             (haskey(ENV, "FFNO_FSDP_LAUNCHER") ? (;launcher=ENV["FFNO_FSDP_LAUNCHER"]) : (;))...,
         )
     catch exception

@@ -1,6 +1,6 @@
 \input{../preamble.tex}
 \begin{document}
-\doctitle{FFNOML: technical reference}{Implementation of the Python training and inference code, the GPU service and the FFNOInversion.jl synthesis and inversion package. Written from the source at commit \code{3cb9c14} on \code{main}, 4 November 2026; the configuration, network, training and inference sections updated on 23 November 2026 for the final model (zaug) on branch \code{level-fractions-capacity}; the dependencies, equilibrium adjoint, population mesh, batched service and cluster sections updated on 25 November 2026 (branch \code{adaptive-population-mesh}); the controls, regularization, gradient, optimizer, configuration and cluster sections updated on 30 November 2026 for the STiC node model, the cubic mesh interpolation, non-finite trials, the regularization defaults, the patience rule and the diagonal Gauss-Newton preconditioner (\code{main} at \code{88d37d3}). Also updated on 30 November 2026 for analytic dense/Krylov LM and batched inversion derivatives. The physics is in \code{docs/physics/ffno-physics.pdf}.}
+\doctitle{FFNOML: technical reference}{Implementation of the Python training and inference code, the GPU service and the FFNOInversion.jl synthesis and inversion package. Written from the source at commit \code{3cb9c14} on \code{main}, 4 November 2026; the configuration, network, training and inference sections updated on 23 November 2026 for the final model (zaug) on branch \code{level-fractions-capacity}; the dependencies, equilibrium adjoint, population mesh, batched service and cluster sections updated on 25 November 2026 (branch \code{adaptive-population-mesh}); the controls, regularization, gradient, optimizer, configuration and cluster sections updated on 30 November 2026 for the STiC node model, the cubic mesh interpolation, non-finite trials, the regularization defaults, the patience rule and the diagonal Gauss-Newton preconditioner (\code{main} at \code{88d37d3}). Also updated on 30 November 2026 for analytic dense/Krylov LM and batched inversion derivatives, and on 19 December 2026 for the one GPU service (\code{ffno_passes}, resident or streamed per request; branch \code{t4-batched-speed}). The physics is in \code{docs/physics/ffno-physics.pdf}.}
 
 \tableofcontents
 
@@ -299,15 +299,14 @@ Fusion at inference&\code{chunked_fuse_branches}: over depth in chunks of 32, be
 \section{The GPU service}
 
 \subsection{Purpose}
-A checkpoint load and FSDP setup per evaluation would dominate the cost of an inversion. One torchrun job therefore keeps H and Ca loaded for the entire run and answers requests, and \code{PROTOCOL_VERSION} is 2.
+A checkpoint load per evaluation would dominate the cost of an inversion. One service therefore keeps H and Ca loaded for the entire run and answers requests, and \code{PROTOCOL_VERSION} is 2. It runs on CPUs, small GPUs and large ones: one plain process with every visible GPU, or torchrun ranks (one GPU or CPU domain each, on one or several nodes) holding $x$-slabs of the map.
 
 \subsection{Startup}
 \begin{enumerate}
 \item Rank 0 of the Julia job writes a TOML manifest, \code{ffno-fsdp-service-<pid>.toml}, with the models, port and a token (\code{<pid>-<time_ns>}). \textbf{The manifest holds the token: do not commit these files.}
-\item It starts the launcher: \code{scripts/ffno_fsdp_service.sh} (Slurm, nested \code{srun --overlap}, static rendezvous, node rank from hostname order) or \code{ffno_fsdp_service_local.sh} (one host, \code{--standalone}, \code{FFNO_FSDP_NPROC}).
-\item Each rank initializes NCCL, plus a CPU Gloo group for command broadcast, so idle GPU ranks block in a socket rather than spin. Only torchrun rank 0 reads each checkpoint. Other ranks receive states by FSDP's \code{sync_module_states} broadcast.
-\item The composition is \code{FSDP(checkpoint(block))}, with \code{FULL_SHARD}, \code{use_orig_params}, \code{limit_all_gathers}. Wrapping the other way round is unsupported.
-\item Rank 0 listens and accepts one client. Handshake: \code{HELLO <token>}, reply \code{READY 2 <world> <models> FULL_SHARD_H_SLAB}.
+\item It starts the launcher: \code{scripts/ffno_fsdp_service.sh} (Slurm, nested \code{srun --overlap}, static rendezvous, node rank from hostname order, one rank per GPU) or \code{ffno_fsdp_service_local.sh} (one host: one plain process by default, \code{FFNO_FSDP_NPROC} torchrun ranks otherwise).
+\item Each rank initializes NCCL (gloo on CPUs), plus a CPU Gloo group for command broadcast, so idle GPU ranks block in a socket rather than spin. A plain process is a world of one rank. Only rank 0 reads each checkpoint and broadcasts the weights; every rank keeps the whole model, frozen (a few MB next to the slabs).
+\item Rank 0 listens and accepts one client. Handshake: \code{HELLO <token>}, reply \code{READY 2 <world> <models> FFNO_PASSES}.
 \end{enumerate}
 
 \subsection{Wire protocol}
@@ -327,15 +326,17 @@ Features are $(T,v_x,v_y,v_z,\log_{10}\nel,\log_{10}\rho)$ in SI. Rank 0 scatter
 \subsection{Evaluation}
 \begin{lstlisting}
 features, z_model = cat[log10(x[:,0:1]), x[:,1:4]/1e3, x[:,4:6]], z/1e6
-pred = model((features - mean_x)/std_x, z_model, dx, dy)
+pred = network((features - mean_x)/std_x, z_model, dx, dy)   # ffno_passes
 populations = 10 ** (pred*std_y + mean_y)         # linear m^-3
 \end{lstlisting}
 Normalization comes from the checkpoint. The service checks inputs for finiteness and positive temperature, and outputs for positivity.
 
+The network is \code{ffno/service/ffno_passes.py}: \code{FFNO3D} as passes, one per stretch of layers between two GroupNorms (six per block: spectral, vertical, fusion, the fused residual with the pointwise layer, the pointwise residual with the MLP, the MLP residual). A pass returns its outputs and the height-weighted moment sums of the next normalization (float32 per plane, double over planes); the moments' algebra runs between passes on small tensors in double, and the next pass applies the normalization. \code{tests/test_ffno_passes.py} checks the passes against \code{FFNO3D.forward} in values, JVP and VJP. Each request runs on every rank's slab in one of two ways (\code{ffno/service/service_model.py}):
 \begin{itemize}
-\item \textbf{VJP.} \code{torch.autograd.backward} with the cotangent, then read leaf gradients. \code{autograd.grad} restricted to inputs is deliberately not used, because it can prune FSDP's parameter accumulators, skip its post-backward reshard hooks and corrupt later calls.
-\item \textbf{JVP.} Dual tensors under \code{no_grad} with activation checkpointing bypassed (\code{_without_activation_checkpointing}). Heights stay fixed.
+\item \textbf{Resident} (\code{DistributedFSDPBackend}, \code{Eager} executor): the whole slab in device memory. A pass's moment sums are summed over the ranks in one all\_reduce, the spectral pass exchanges its transposes (\code{DistributedSpectralConv2dFull}) and the height operator takes the tallest column over every rank. The VJP is \code{autograd.grad} for the inputs only, with blocks checkpointed (\code{FFNO_FSDP_UNCHECKPOINTED_BLOCKS}); the JVP carries dual tensors under \code{no_grad}, heights fixed. A pass takes the slab in chunks of levels or rows when it would not fit, the same on every rank and in a checkpointed block's recomputation.
+\item \textbf{Streamed} (\code{BatchedFFNOBackend}, \code{_Stream} executor): the slab's hidden fields in host memory, through the GPUs in batches with pinned staging and one CUDA stream per worker thread; one rank streams through every visible GPU. Forward mode opens one dual level per request and every worker makes its batch's duals at it; reverse mode keeps the block boundaries (\code{FFNO_BATCHED_CHECKPOINT_DIR}: on disk), recomputes one block and reverses its passes, the moments' cotangents included in the same pass and field cotangents added on the device. On several ranks the spectral pass runs its batches in order on one thread (its collectives must match) and the moment sums and their cotangents are summed over the ranks.
 \end{itemize}
+\code{FFNO_SERVICE_MODE=auto} takes resident when its estimated working set (\code{RESIDENT_FIELDS}, measured hidden fields per slab) fits in every rank's free device memory, decided by all ranks together; one rank also streams after a resident out-of-memory. \code{resident} and \code{stream} force one. Each request logs \code{FFNO_SERVICE_EXECUTION ... path=}.
 
 \subsection{Diagnostics}
 \begin{table}[H]\centering\small
@@ -349,12 +350,8 @@ Variable&Effect\\\midrule
 \end{tabularx}
 \end{table}
 
-\subsection{Memory-aware GPU service}
-\code{ffno/service/batched_service.py} now uses \code{ffno/service/adaptive_backend.py}: \code{FFNO_BATCHED_MODE=auto} prefers the original complete network on one GPU for prediction and analytic JVP/VJP. Memory admission uses current free memory and an unavoidable-footprint bound; a conservative upper estimate does not alone exclude a capable GPU. An actual full-graph OOM falls back to the existing globally coupled host-backed stream. \code{full} explicitly forbids fallback and \code{stream} forces the reference stream. The wire capability remains \code{BATCHED_AD}; each request logs \code{path=full} or \code{path=stream}. The ordinary two-or-more-rank FSDP service remains a separate unbatched distributed route.
-
-Streaming starts from full independent-axis chunks unless the user explicitly caps depth or rows. Operations subdivide on OOM and retain per-device/per-operation limits. Horizontal FFT planes, whole-volume moments and the global vertical period are preserved. Mathematical operator equivalence is checked for predictions, feature JVP and feature/height VJP; floating-point reduction order does not promise bitwise identity. A shared-height quadrature optimization is disabled during height differentiation so independent column cotangents are not concentrated in one column. The real H/Ca checkpoint CPU comparisons give relative discrepancies below $5\times10^{-6}$ after this correction. GPU validation is a separate gate using only free devices. The GPU service defaults to one Torch/OMP/OpenBLAS/MKL/NumExpr CPU thread, independently of Julia workers.
-
-JVP carries primal/tangent fields; VJP saves block boundaries, recomputes one block and reverses batch-local AD graphs. \code{FFNO_BATCHED_CHECKPOINT_DIR} offloads block boundaries to sufficiently large GPU-host scratch; live block states and cotangents still require host RAM. At width 96, depth 452 and $252^2$ pixels one float32 hidden field occupies about 10.27\,GiB, and reverse mode may require hundreds of GiB. Forward prediction measurements are not inversion memory estimates. GPU JVP critical sections are serialized because PyTorch forward-AD levels are process-wide; additional GPUs need not accelerate them. Older \code{BATCHED_FORWARD} services cannot run analytic LM.
+\subsection{Memory and speed}
+At width 96, depth 452 and $252^2$ pixels one float32 hidden field occupies about 11\,GB; a streamed VJP holds the block boundaries and one block's fields and cotangents in host memory. On three T4s (126$^2$ and 252$^2$) streaming takes 43\,s and 161\,s per JVP and 58\,s and 217\,s per VJP; a map that fits runs about three times faster resident (48$^2$, four T4s). Streaming through one process's GPUs is about a third faster than streaming slabs over ranks of the same GPUs, whose spectral passes exchange transposes in step.
 
 \section{FFNOInversion.jl: structure}
 
@@ -669,7 +666,7 @@ torchrun ... -m ffno.pipeline --fsdppredict --predname ...
 Output: \code{output_3D_sim_s5_<NAME>_<MODEL>_<ATOMS>.hdf5}, with \code{nlte_populations} in m$^{-3}$, consumed by \code{Forward.jl}.
 
 \subsection{Synthesis and inversion}
-The run directories of \code{examples/} cover the two common cases: one machine (\code{forward_local}, \code{inversion_local}: one Julia process, the batched service on its GPUs or CPU) and a Slurm cluster (\code{forward}, \code{inversion}: MPI ranks and the FSDP service over NCCL). Other layouts set \code{FFNO_FSDP_LAUNCHER}: MPI ranks on CPU machines with the service on another machine's GPUs (\code{ffno_fsdp_service_ssh.sh}, \code{ffno_batched_service_ssh.sh}), or FSDP over gloo on the CPUs of several machines (\code{ffno_fsdp_service_cpu_hosts.sh}).
+The run directories of \code{examples/} cover the two common cases: one machine (\code{forward_local}, \code{inversion_local}: one Julia process, the service as one process on its GPUs or CPU) and a Slurm cluster (\code{forward}, \code{inversion}: MPI ranks and the service's ranks over NCCL). Other layouts set \code{FFNO_FSDP_LAUNCHER}: MPI ranks on CPU machines with the service on another machine's GPUs (\code{ffno_fsdp_service_ssh.sh}), or the service's ranks over gloo on the CPUs of several machines (\code{ffno_fsdp_service_cpu_hosts.sh}).
 
 \code{FFNOInversion.jl/scripts/submit_slurm.sh} submits \code{run_slurm_inversion.sbatch} after a login-node preflight that checks files, datasets, shapes, factory assets and the rank layout, and calls \code{sbatch} only after \code{Sanity check OK}. The job recreates a disposable Julia project, writes MPI preferences, builds \code{libwitt_ffno.so} on the compute node and prints \code{FFNO_JULIA_ENVIRONMENT_READY} before the ranks start; it stops before the time limit with its outputs written, and restarts in the allocation from its checkpoint when \code{outputs/RESTART} appears. Everything specific to a cluster (modules, the Julia and Python of login and compute nodes, depots, MPI and network settings, default sbatch options) is in a site file named by \code{FFNO_SITE_ENV}, sourced with \code{FFNO_SITE_CONTEXT=login} or \code{job}; \code{scripts/site_environment.example.sh} is the template. On clusters whose login and compute nodes differ in architecture, the preflight and the job each use their own Julia and depot.
 
