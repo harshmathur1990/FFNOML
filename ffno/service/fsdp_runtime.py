@@ -1,13 +1,12 @@
-"""FSDP plus distributed-H-slab FFNO inference, input VJPs and input JVPs.
+"""Distributed-H-slab FFNO inference, input VJPs and input JVPs.
 
-Each torchrun rank owns one spatial H slab. FSDP shards parameters, while the
-distributed inference adapters preserve the global 2D Fourier operator and
-provide differentiable collectives. FSDP alone would replicate the dominant
-full-volume activations and is therefore not the inversion execution model.
+Each torchrun rank owns one spatial H slab and a frozen copy of the model (a few MB next to the slabs). The distributed
+inference adapters preserve the global 2D Fourier operator and provide differentiable collectives. Sharding the
+parameters (FSDP) gathered every block's weights in each forward and recomputation, and its hooks required a full
+backward pass with weight gradients; the input gradients alone are cheaper (VJP -21%, peak memory -23%, 4 T4s).
 """
 
 from contextlib import contextmanager
-from functools import partial
 import hashlib
 import importlib
 import os
@@ -17,9 +16,6 @@ import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
 import torch.distributed as dist
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import ShardingStrategy
-from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
     CheckpointWrapper,
@@ -147,11 +143,8 @@ class DistributedFSDPBackend:
 
         self.checkpoint_path = str(Path(checkpoint_path).resolve())
         self.checkpoint_loaded_locally = self.rank == 0
-        # Only torchrun rank 0 reads the full checkpoint.  FSDP's
-        # sync_module_states broadcast initializes the other ranks while the
-        # constructor immediately shards each wrapped unit.  Loading the
-        # checkpoint independently on every GPU would defeat the purpose of
-        # the multi-GPU production path during startup.
+        # Only torchrun rank 0 reads the full checkpoint and broadcasts the weights: loading it independently on every
+        # GPU would make startup slower with every rank.
         checkpoint = (
             load_checkpoint(self.checkpoint_path, map_location="cpu")
             if self.rank == 0
@@ -197,7 +190,7 @@ class DistributedFSDPBackend:
             parameter.numel() for parameter in raw_model.parameters()
         )
         if PRECISIONS[precision] is not None:
-            # Weights and activations in bfloat16 (on every rank, before sync_module_states). The buffers (input/output
+            # Weights and activations in bfloat16 (on every rank, before the broadcast). The buffers (input/output
             # normalisation, wavenumbers, particle masses) stay float32, and so does the arithmetic the model keeps in
             # float32 whatever its dtype: heights, phases and quadrature, FFTs, normalisation statistics, the frequency
             # MLPs and the last head layer.
@@ -226,28 +219,12 @@ class DistributedFSDPBackend:
             )
             raw_model.external_block_checkpointing = True
 
-        # FSDP must wrap the checkpoint wrapper, producing FSDP(checkpoint(block)). Wrapping the inner block instead
-        # would produce the unsupported checkpoint(FSDP(block)) composition; a block kept whole is wrapped itself.
-        top_blocks = {id(block) for block in raw_model.blocks}
-        auto_wrap_policy = partial(
-            lambda_auto_wrap_policy,
-            lambda_fn=lambda module: id(module) in top_blocks,
-        )
-        if self.device.type == "cpu":
-            # On CPU hosts every rank keeps the whole model (a few MB next to the slabs): rank 0's weights are broadcast.
-            for tensor in raw_model.state_dict().values():
-                dist.broadcast(tensor, 0)
-            self.model = raw_model
-        else:
-            self.model = FSDP(
-                raw_model,
-                auto_wrap_policy=auto_wrap_policy,
-                device_id=self.device,
-                sharding_strategy=ShardingStrategy.FULL_SHARD,
-                use_orig_params=True,
-                limit_all_gathers=True,
-                sync_module_states=True,
-            )
+        # Every rank keeps the whole model, frozen: rank 0's weights are broadcast.
+        raw_model.to(self.device)
+        raw_model.requires_grad_(False)
+        for tensor in raw_model.state_dict().values():
+            dist.broadcast(tensor, 0)
+        self.model = raw_model
         self.model.eval()
         self.diagnostics = diagnostics
         self.hook_handles = (
@@ -287,8 +264,7 @@ class DistributedFSDPBackend:
             "checkpoint_loaded_locally": self.checkpoint_loaded_locally,
             "device": str(self.device),
             "world_size": self.world_size,
-            "fsdp_enabled": isinstance(self.model, FSDP),
-            "sharding_strategy": str(self.model.sharding_strategy) if isinstance(self.model, FSDP) else "replicated",
+            "sharding_strategy": "replicated",
             "full_parameter_count": self.full_parameter_count,
             "local_parameter_count": self.local_parameter_count,
             "output_representation": "linear_population_m3",
@@ -383,16 +359,10 @@ class DistributedFSDPBackend:
         cotangent = torch.as_tensor(
             population_cotangent, device=self.device
         ).permute(3, 0, 1, 2)[None]
-        # A backward pass must reach the FSDP parameter accumulators even
-        # though this API only returns input gradients.  Restricting
-        # torch.autograd.grad() to (x, z) can prune those accumulators and skip
-        # FSDP's post-backward reshard/cleanup hooks, corrupting later service
-        # calls.  Run the ordinary backward lifecycle, retain the leaf input
-        # gradients, and discard the unused parameter gradients immediately.
-        self.model.zero_grad(set_to_none=True)
-        torch.autograd.backward(populations, grad_tensors=cotangent)
-        feature_gradient = x.grad
-        z_gradient = torch.zeros_like(z) if fixed_heights else z.grad
+        # frozen weights: autograd computes the input gradients only
+        gradients = torch.autograd.grad(populations, (x,) if fixed_heights else (x, z), cotangent)
+        feature_gradient = gradients[0]
+        z_gradient = torch.zeros_like(z) if fixed_heights else gradients[1]
         if feature_gradient is None or z_gradient is None:
             raise RuntimeError("FSDP FFNO VJP did not produce input gradients")
         if (
@@ -403,7 +373,6 @@ class DistributedFSDPBackend:
         synchronize(self.device)
         feature_gradient = feature_gradient[0].float().detach().cpu().numpy()
         z_gradient = z_gradient[0].float().detach().cpu().numpy()
-        self.model.zero_grad(set_to_none=True)
         self.call_count += 1
         return {
             "features": feature_gradient,

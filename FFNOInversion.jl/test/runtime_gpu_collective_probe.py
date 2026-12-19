@@ -301,16 +301,16 @@ try:
         )
         dist.all_reduce(checkpoint_readers, op=dist.ReduceOp.SUM)
         checkpoint_reader_count = int(checkpoint_readers.item())
-        if not description["fsdp_enabled"]:
-            raise RuntimeError("production FFNO backend is not wrapped in FSDP")
+        if description["sharding_strategy"] != "replicated":
+            raise RuntimeError("production FFNO backend must keep a replicated, frozen model on every rank")
         if checkpoint_reader_count != 1:
             raise RuntimeError(
                 "the full checkpoint must be read by exactly torchrun rank 0; "
                 f"observed readers={checkpoint_reader_count}"
             )
-        if maximum_local_parameters >= description["full_parameter_count"]:
+        if maximum_local_parameters != description["full_parameter_count"]:
             raise RuntimeError(
-                "FSDP did not shard model parameters: "
+                "every rank must hold the whole model: "
                 f"maximum_local={maximum_local_parameters} "
                 f"full={description['full_parameter_count']}"
             )
