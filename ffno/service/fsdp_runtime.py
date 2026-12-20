@@ -399,7 +399,7 @@ class DistributedFSDPBackend:
             raise ValueError("FSDP FFNO JVP tangent contains NaN or Inf")
         tangent = torch.as_tensor(feature_tangent, device=self.device)[None]
         # no_grad does not affect forward-mode AD; it only stops a reverse graph from being recorded.
-        with torch.no_grad(), fwAD.dual_level():
+        with torch.no_grad(), fwAD.dual_level(), passes.split_dual_products():
             populations = self._forward_linear(fwAD.make_dual(x, tangent), z, dx, dy)
             population_tangent = fwAD.unpack_dual(populations).tangent
         if population_tangent is None:

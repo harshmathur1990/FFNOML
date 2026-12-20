@@ -27,10 +27,59 @@ forward-mode AD apply directly. `run` provides:
 and the smalls on the batch's device; `replica` is the model on that device.
 """
 import torch
+import torch.autograd.forward_ad as fwAD
+import torch.nn.functional as F
+from torch.overrides import TorchFunctionMode
 
 from ffno.models.ffno_model import _to_spacing_value, as_reduced_input, at_least_float32, spectral_wavenumbers
 
 LOG10_POPULATION_LIMIT = 37.0
+
+# the products linear in each operand: convolutions (input, weight; the bias belongs to the primal only), matrix products
+# and einsum
+_CONVOLUTIONS = {F.conv1d, F.conv2d, F.conv3d, torch.conv1d, torch.conv2d, torch.conv3d}
+_PRODUCTS = {torch.matmul, torch.Tensor.matmul, torch.Tensor.__matmul__, torch.mm, torch.bmm, torch.Tensor.mm,
+             torch.Tensor.bmm}
+
+
+class split_dual_products(TorchFunctionMode):
+    """Forward-mode AD of the network's products with one dual operand (the frozen weights, the mesh matrices and the
+    spectral gates carry no tangent): the product of the primal and the product of the tangent, the layer's own call
+    twice. PyTorch's rule for a convolution or matrix product makes three products there, not two (the frozen operand's
+    term too), a third of a JVP's linear work. Anything else, or two dual operands, goes to PyTorch's rule. Thread-local:
+    enter it in the thread that runs the passes."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in _CONVOLUTIONS:
+            (x, weight, *rest), bias = args, kwargs.pop("bias", None)
+            if rest:
+                bias, rest = rest[0], rest[1:]
+            p, t = _dual(x)
+            if t is not None and _dual(weight)[1] is None and (bias is None or _dual(bias)[1] is None):
+                return fwAD.make_dual(func(p, weight, bias, *rest, **kwargs), func(t, weight, None, *rest, **kwargs))
+            return func(x, weight, bias, *rest, **kwargs)
+        if func in _PRODUCTS and len(args) == 2 and not kwargs:
+            (a, at), (b, bt) = _dual(args[0]), _dual(args[1])
+            if (at is None) != (bt is None):
+                return fwAD.make_dual(func(a, b), func(at, b) if bt is None else func(a, bt))
+        elif func is torch.einsum and isinstance(args[0], str):
+            operands = args[1:] if len(args) > 2 or not isinstance(args[1], (list, tuple)) else tuple(args[1])
+            parts = [_dual(o) for o in operands]
+            duals = [i for i, (_, t) in enumerate(parts) if t is not None]
+            if len(duals) == 1:
+                primals = [p for p, _ in parts]
+                tangents = list(primals)
+                tangents[duals[0]] = parts[duals[0]][1]
+                return fwAD.make_dual(torch.einsum(args[0], *primals), torch.einsum(args[0], *tangents))
+        return func(*args, **kwargs)
+
+
+def _dual(value):
+    if not isinstance(value, torch.Tensor):
+        return value, None
+    unpacked = fwAD.unpack_dual(value)
+    return unpacked.primal, unpacked.tangent
 
 
 def linear_populations(log10_populations):

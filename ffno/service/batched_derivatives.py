@@ -4,6 +4,7 @@ GPU graphs exist for one depth/column batch only. Reverse mode checkpoints block
 inputs in host RAM (or a configured scratch directory) and rematerializes one block.
 Volume normalization includes derivatives of its global, height-weighted moments.
 """
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -96,7 +97,8 @@ class _Stream:
                       for x, f in zip(xs, fields)]
                 # the per-device constants are shared by the threads: duals of private copies
                 cs = [fwAD.make_dual(c.clone(), d, level=self.level) for c, d in zip(cs[:len(smalls)], cs[len(smalls):])]
-            ys, rs = function(replica, xs, cs)
+            with passes.split_dual_products() if jvp else contextlib.nullcontext():
+                ys, rs = function(replica, xs, cs)
             pairs, sums = [], []
             for out, y in zip(outputs, ys):
                 if jvp:
