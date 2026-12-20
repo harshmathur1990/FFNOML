@@ -87,9 +87,6 @@ class ServiceModel:
         fields = RESIDENT_FIELDS["VJP" if operation == "JVP" else operation]
         need = fields * 4 * width * depth * rows * columns + 2**30
         free = free_device_memory(self.resident.device)
-        if free is not None and operation != "PREDICT":
-            # a derivative at other inputs releases the kept core outputs first (at the same inputs it reuses them)
-            free += self.resident.linearisation_bytes()
         fits = torch.tensor([1.0 if free is None or need <= DEVICE_MEMORY_FRACTION * free else 0.0])
         if self.world > 1:
             dist.all_reduce(fits, op=dist.ReduceOp.MIN, group=self.group)
@@ -103,6 +100,9 @@ class ServiceModel:
         elif derivative and held is not None and held[0] is features and held[1] is z_local:
             path, need, free = held[2], None, None          # every rank holds the same inputs: no agreement needed
         else:
+            if derivative:
+                # kept core outputs at other inputs are released before the request is sized; at these inputs they stay
+                self.resident.release_linearisation_unless(features, z_local)
             fits, need, free = self._fits(operation, z_local)
             path = "resident" if fits else "stream"
         if derivative:

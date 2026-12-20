@@ -157,14 +157,28 @@ class PairedDerivativePaths(unittest.TestCase):
             for free, path in ((vjp_need, 'stream'), (2 * vjp_need, 'resident')):
                 with mock.patch.object(service_model, 'free_device_memory', lambda device, free=free: free):
                     self.assertEqual({model._fits(op, z)[0] for op in ('JVP', 'VJP')}, {path == 'resident'})
-            # a derivative counts the kept core outputs as free (at other inputs it releases them); a forward pass not
-            with mock.patch.object(service_model, 'free_device_memory', lambda device: vjp_need), \
-                    mock.patch.object(model.resident, 'linearisation_bytes', lambda: vjp_need):
-                self.assertEqual([model._fits(op, z)[0] for op in ('JVP', 'VJP')], [True, True])
-                self.assertEqual(model._fits('PREDICT', z)[2], vjp_need)
+            # kept core outputs count as used: they are released only when held at other inputs, before a derivative
+            # there is sized
+            features = self.x.numpy()
+            resident = model.resident
+            hold = lambda f, zz: setattr(resident, '_linearisation', {'features': f.copy(), 'z': zz.copy(),
+                                                                         'spacing': (48e3, 48e3), 'cores': [{}]})
+            hold(features, z)
+            resident.release_linearisation_unless(features.copy(), z.copy())
+            self.assertIsNotNone(resident._linearisation)
+            moved = features.copy(); moved[0, 0, 0, 0] += 1
+            resident.release_linearisation_unless(moved, z)
+            self.assertIsNone(resident._linearisation)
+            with mock.patch.object(service_model, 'free_device_memory', lambda device: 2 * vjp_need):
+                for op, f, released in (('PREDICT', moved, False), ('JVP', features, False), ('VJP', moved, True)):
+                    hold(features, z)
+                    model._derivative_path = None
+                    model._run(op, f, z, lambda: 'resident', lambda: 'stream')
+                    self.assertEqual(resident._linearisation is None, released, op)
+            resident.forget_linearisation()
             # and the path of a linearisation is kept while the free memory changes: decided by its first derivative,
             # kept for later ones at the same inputs, decided afresh at new inputs; forward passes keep nothing
-            features = self.x.numpy()
+            model._derivative_path = None
             run = lambda op, f, zz: model._run(op, f, zz, lambda: 'resident', lambda: 'stream')
             paths = []
             for free, op, f, zz in ((2 * vjp_need, 'JVP', features, z), (vjp_need, 'VJP', features, z),

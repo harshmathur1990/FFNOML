@@ -90,6 +90,11 @@ def _model_inputs(x, z):
 RESIDENT_FIELDS = {"PREDICT": 32, "JVP": 60, "VJP": 86}
 
 
+def linearisation_enabled():
+    """FFNO_LINEARISATION: the resident backend keeps the linearisation (default 1; 0 turns it off)."""
+    return os.environ.get("FFNO_LINEARISATION", "1") != "0"
+
+
 def _sum_over_ranks(values):
     """A pass's moment sums summed over the ranks, in one all_reduce (in a JVP its tangents in a second one)."""
     if not values:
@@ -328,6 +333,14 @@ class DistributedFSDPBackend:
         """Release the kept core outputs."""
         self._linearisation = None
 
+    def release_linearisation_unless(self, features, z_scale):
+        """Release the kept core outputs unless this rank's are at these inputs (no collective): before a derivative is
+        sized, so that the free memory it is judged by is what it will have. Where the inputs match they stay, and
+        count as used; a rank whose neighbours' inputs changed releases its own in the request (_held_cores)."""
+        held = self._linearisation
+        if held is not None and not (np.array_equal(held["features"], features) and np.array_equal(held["z"], z_scale)):
+            self.forget_linearisation()
+
     def linearisation_bytes(self):
         held = self._linearisation
         return 0 if held is None else sum(u.numel() * u.element_size() for block in held["cores"] for u in block.values())
@@ -341,7 +354,7 @@ class DistributedFSDPBackend:
     def _cores(self, features, z_scale, dx, dy):
         """(kept, keep) for _forward_linear: the held core outputs at these inputs, or a list to keep this request's in
         (FFNO_LINEARISATION=1, the default, and room for them), or neither."""
-        if os.environ.get("FFNO_LINEARISATION", "1") == "0":
+        if not linearisation_enabled():
             self.forget_linearisation()
             return None, None
         kept = self._held_cores(features, z_scale, dx, dy)

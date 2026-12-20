@@ -24,7 +24,7 @@ import torch.distributed as dist
 
 from ffno.distributed_inference import partition_range
 from ffno.service.fsdp_diagnostics import RankDiagnostics
-from ffno.service.fsdp_runtime import service_device_type
+from ffno.service.fsdp_runtime import linearisation_enabled, service_device_type
 from ffno.service.service_model import ServiceModel
 
 
@@ -428,6 +428,7 @@ def main():
         torch.set_num_threads(threads)
     if dist.get_rank() == 0:
         print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()}", flush=True)
+        print(f"FFNO_LINEARISATION={int(linearisation_enabled())}", flush=True)
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)
     diagnostics.enable_core_dumps()
     diagnostics.record_versions(_service_device(local_rank))

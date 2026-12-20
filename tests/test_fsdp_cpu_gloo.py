@@ -1,8 +1,10 @@
 """The FFNO service on CPU ranks over gloo (FFNO_FSDP_DEVICE=cpu, ffno_fsdp_service_cpu_hosts.sh): two ranks, each holding
 an x slab, give the populations, VJP and JVP of one rank holding the whole cube, also when only one rank holds a column
 taller than half the height operator's reference length (the periodic length is the whole cube's). Both ways a rank
-runs its slab: resident (DistributedFSDPBackend) and streamed from host memory in batches (BatchedFFNOBackend). Needs
-the zaug H checkpoint (FFNOML_TEST_H_CHECKPOINT overrides its path); no GPU."""
+runs its slab: resident (DistributedFSDPBackend) and streamed from host memory in batches (BatchedFFNOBackend). And the
+resident service's kept linearisation over an LM iteration's products and their edge cases (PRODUCTS), with H and CA,
+also over NCCL on two GPUs. Needs the zaug H and CA checkpoints (FFNOML_TEST_H_CHECKPOINT overrides H's path; CA's is
+beside it); no GPU except for the NCCL case."""
 
 from datetime import timedelta
 import os
@@ -21,6 +23,7 @@ import torch  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
 CHECKPOINT = os.environ.get("FFNOML_TEST_H_CHECKPOINT", "")   # a trained H checkpoint; the test is skipped without it
+CA_CHECKPOINT = os.path.join(os.path.dirname(os.path.dirname(CHECKPOINT)), "CA", "3D_sim_train_CA.pt")
 LEVELS = tuple(f"H level {i}" for i in range(1, 7))
 DX = 4.8e4
 DY = 1.5 * DX   # an anisotropic grid: the split along x must keep each axis's spacing
@@ -111,44 +114,87 @@ def _run(rank, world, port, output, tall, streamed=False, changed=False):
         dist.destroy_process_group()
 
 
-def _run_products(rank, world, port, output, keep):
-    """A CG-like sequence at one atmosphere (JVP, JVP, VJP, VJP with fixed heights), then a change in rank 0's rows
-    only and a JVP and a VJP there, with the kept linearisation on or off (keep)."""
+# The products of an LM iteration and their edge cases, in order: (name, operation, atmosphere, dx factor, fixed heights).
+# A VJP first (the gradient, which builds the linearisation); a JVP at the same point; a forward pass at a trial
+# atmosphere and the original re-sent (a rejected step); a VJP that differentiates the heights (which does not use
+# it); a changed dx and a change in rank 0's rows only (each builds a new one on every rank); and products repeated
+# there (memory and the held linearisation stay the same).
+PRODUCTS = (("vjp0", "VJP", "original", 1.0, True), ("jvp0", "JVP", "original", 1.0, True),
+            ("trial", "PREDICT", "moved", 1.0, True), ("jvp1", "JVP", "original", 1.0, True),
+            ("vjp_z", "VJP", "original", 1.0, False), ("vjp1", "VJP", "original", 1.0, True),
+            ("jvp_dx", "JVP", "original", 1.5, True), ("jvp2", "JVP", "moved", 1.0, True),
+            ("vjp2", "VJP", "moved", 1.0, True), ("jvp3", "JVP", "moved", 1.0, True), ("vjp3", "VJP", "moved", 1.0, True))
+BUILDS = ("vjp0", "jvp_dx", "jvp2")           # the products that build a linearisation
+
+
+def _run_products(rank, world, port, output, keep, backend_name):
+    """PRODUCTS with the H and CA models side by side (both linearisations held at once) and the kept linearisation on
+    or off (keep), on CPU ranks over gloo or on GPUs over NCCL."""
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_runtime import DistributedFSDPBackend
+    from ffno.train_utils import get_checkpoint_io_metadata, load_checkpoint
 
-    os.environ.update(FFNO_FSDP_DEVICE="cpu", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world),
-                      FFNO_LINEARISATION=keep)
+    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world), FFNO_LINEARISATION=keep)
+    if backend_name == "gloo":
+        os.environ["FFNO_FSDP_DEVICE"] = "cpu"
+    else:
+        torch.cuda.set_device(rank)
     torch.set_num_threads(2)
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+    dist.init_process_group(backend_name, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
                             timeout=timedelta(minutes=5))
     try:
-        backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
-                                         factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
+        models = {}
+        for atom, path in (("H", CHECKPOINT), ("CA", CA_CHECKPOINT)):
+            levels = int(get_checkpoint_io_metadata(load_checkpoint(path, map_location="cpu"))["Cout"])
+            models[atom] = DistributedFSDPBackend(path, "ffno.model_factory", "create_ffno3d",
+                                                  tuple(f"{atom} level {i}" for i in range(levels)),
+                                                  factory_kwargs={"atoms": [atom]}, require_multi_gpu=False)
+        builds = {atom: 0 for atom in models}
+        for atom, model in models.items():
+            keep_cores = model._keep_cores
+            def counting(*args, atom=atom, keep_cores=keep_cores):
+                builds[atom] += 1
+                return keep_cores(*args)
+            model._keep_cores = counting
         features, z = _atmosphere()
-        rng = np.random.default_rng(2)
-        x0, x1 = partition_range(z.shape[1], rank, world)
-        tangents = [rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3), keepdims=True)
-                    for _ in range(3)]
-        seeds = [rng.standard_normal(z.shape + (len(LEVELS),)).astype(np.float32) for _ in range(3)]
         moved = features.copy()
-        moved[0, :, :2] *= 1.02
-        out = {}
-        for name, f, index in (("jvp0", features, 0), ("jvp1", features, 1), ("vjp0", features, 0),
-                               ("vjp1", features, 1), ("jvp2", moved, 2), ("vjp2", moved, 2)):
-            local = (f[:, :, x0:x1], z[:, x0:x1], DX, DY)
-            out[name] = (backend.jvp_local(*local, tangents[index][:, :, x0:x1]) if name.startswith("jvp") else
-                         backend.vjp_local(*local, seeds[index][:, x0:x1], fixed_heights=True)["features"])
-        held = backend._linearisation
-        out["kept"] = np.array(0 if held is None else sum(len(block) for block in held["cores"]))
+        if rank == 0:
+            moved[0, :, :2] *= 1.02           # rank 0's rows only (2 ranks: rows 0-5): every rank must build anew
+        x0, x1 = partition_range(z.shape[1], rank, world)
+        rng = np.random.default_rng(2)
+        out, held_bytes = {}, {}
+        for name, operation, atmosphere, factor, fixed in PRODUCTS:
+            f = (features if atmosphere == "original" else moved)[:, :, x0:x1]
+            local = (f, z[:, x0:x1], DX * factor, DY)
+            for atom, model in models.items():
+                if operation == "PREDICT":
+                    model.predict_local(*local)
+                    continue
+                if operation == "JVP":
+                    tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3),
+                                                                                                    keepdims=True)
+                    out[f"{atom}_{name}"] = model.jvp_local(*local, tangent[:, :, x0:x1])
+                else:
+                    seed = rng.standard_normal(z.shape + (len(model.level_names),)).astype(np.float32)
+                    vjp = model.vjp_local(*local, seed[:, x0:x1], fixed_heights=fixed)
+                    out[f"{atom}_{name}"] = vjp["features"]
+                    if not fixed:
+                        out[f"{atom}_{name}_z"] = vjp["z_scale"]
+                held_bytes[f"{atom}_{name}"] = model.linearisation_bytes()
+        for atom in models:
+            out[f"{atom}_builds"] = np.array(builds[atom])
+            out[f"{atom}_held_bytes"] = np.array([held_bytes[f"{atom}_{name}"] for name, operation, *_ in PRODUCTS
+                                                  if operation != "PREDICT"])
+        if backend_name == "nccl":
+            out["device_bytes"] = np.array(torch.cuda.memory_allocated())
         np.savez(f"{output}/rank{rank}.npz", **out)
     finally:
         dist.destroy_process_group()
 
 
-def _spawn_products(world, output, keep):
-    mp.start_processes(_run_products, args=(world, _free_port(), output, keep), nprocs=world, join=True,
+def _spawn_products(world, output, keep, backend_name="gloo"):
+    mp.start_processes(_run_products, args=(world, _free_port(), output, keep, backend_name), nprocs=world, join=True,
                        start_method="spawn")
     return [dict(np.load(f"{output}/rank{rank}.npz")) for rank in range(world)]
 
@@ -187,16 +233,38 @@ class CPUGlooServiceTest(unittest.TestCase):
         self.check_split(single, split)
 
     def test_products_at_a_kept_linearisation_equal_products_without(self):
-        """Two resident ranks: the products that use the kept core outputs equal those that do not, exactly, and one
-        rank's changed rows make every rank build a new linearisation."""
+        """Two CPU ranks: the products of PRODUCTS that use the kept linearisation equal those that do not, exactly."""
+        self.check_kept_linearisation("gloo", exact=True)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() >= 2, "needs two GPUs")
+    def test_products_at_a_kept_linearisation_over_nccl(self):
+        """Two GPU ranks: the same over NCCL; the VJP's adjoint kernels differ from autograd's, so to float32 rounding."""
+        self.check_kept_linearisation("nccl", exact=False)
+
+    def check_kept_linearisation(self, backend_name, exact):
         with tempfile.TemporaryDirectory() as on, tempfile.TemporaryDirectory() as off:
-            kept = _spawn_products(2, on, "1")
-            plain = _spawn_products(2, off, "0")
+            kept = _spawn_products(2, on, "1", backend_name)
+            plain = _spawn_products(2, off, "0", backend_name)
+        names = [key for key in plain[0] if key.split("_", 1)[1] not in ("builds", "held_bytes") and key != "device_bytes"]
         for rank, (k, p) in enumerate(zip(kept, plain)):
-            self.assertEqual(int(k["kept"]), 8, rank)          # 4 blocks x (spectral, vertical)
-            self.assertEqual(int(p["kept"]), 0, rank)
-            for name in ("jvp0", "jvp1", "vjp0", "vjp1", "jvp2", "vjp2"):
-                np.testing.assert_array_equal(k[name], p[name], err_msg=f"rank {rank} {name}")
+            for atom in ("H", "CA"):
+                self.assertEqual(int(k[f"{atom}_builds"]), len(BUILDS), f"rank {rank} {atom}")
+                self.assertEqual(int(p[f"{atom}_builds"]), 0, f"rank {rank} {atom}")
+                held = k[f"{atom}_held_bytes"]
+                # every product holds one linearisation of one size (8 fields of the slab: 4 blocks x 2 cores)
+                self.assertTrue(np.all(held == held[0]) and held[0] > 0, f"rank {rank} {atom} {held}")
+                self.assertTrue(np.all(p[f"{atom}_held_bytes"] == 0), f"rank {rank} {atom}")
+            if "device_bytes" in k:
+                # the two linearisations held, and nothing else growing: about H's and CA's 8 fields over the plain run
+                self.assertLess(int(k["device_bytes"]) - int(p["device_bytes"]),
+                                1.5 * (k["H_held_bytes"][0] + k["CA_held_bytes"][0]), f"rank {rank}")
+            for name in names:
+                if exact:
+                    np.testing.assert_array_equal(k[name], p[name], err_msg=f"rank {rank} {name}")
+                else:
+                    scale = np.abs(p[name]).max()
+                    np.testing.assert_allclose(k[name] / scale, p[name] / scale, rtol=0, atol=1e-5,
+                                               err_msg=f"rank {rank} {name}")
 
     def check_split(self, single, split):
         self.assertEqual(single["device"] | split["device"], {"cpu"})
