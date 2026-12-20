@@ -178,28 +178,46 @@ end
     g1/step(f.a),g2/step(f.v)
 end
 
+# Read-only tables that line models share: a sublevel atom gives a region several lines from one file (7 for Hα), and
+# each line read the whole atom and built its own Voigt table (200 MB at the default resolution) before
+const _SHARED_ATOMS=Dict{Tuple{String,Float64},Any}()
+const _SHARED_VOIGT=Dict{Any,BoundedVoigt}()
+const _SHARED_LOCK=ReentrantLock()
+"""The Muspel atom of a file, read once while the file is unchanged."""
+_shared_atom(path)=lock(()->get!(()->Muspel.read_atom(FFNOInversion.resolve_abo_broadening(path)),_SHARED_ATOMS,(abspath(path),mtime(path))),
+    _SHARED_LOCK)
+"""The Voigt table of the settings `voigt`, built once."""
+_shared_voigt(voigt)=lock(_SHARED_LOCK) do
+    get!(_SHARED_VOIGT,voigt) do
+        BoundedVoigt(LinRange(Float32(voigt.a_min),Float32(voigt.a_max),voigt.a_n),LinRange(Float32(voigt.v_min),Float32(voigt.v_max),voigt.v_n))
+    end
+end
+
 function FFNOInversion.build_muspel_line_model(atmosphere,hydrogen_populations,atom_file::AbstractString,line_index::Integer,
                                                 lower_level::Integer,upper_level::Integer;
                                                 voigt=(a_min=1f-4,a_max=1f1,a_n=20000,v_min=0f0,v_max=5f2,v_n=2500),
                                                 include_continuum=true,neutral_hydrogen=nothing,center_nm=nothing,
-                                                population_limit=0.0,no_inversion=false)
-    atom=Muspel.read_atom(FFNOInversion.resolve_abo_broadening(atom_file)); line=atom.lines[line_index]
-    matmos=_muspel_atmosphere(atmosphere,hydrogen_populations)
-    names=("Al.yaml","C.yaml","Ca.yaml","Fe.yaml","H_6.yaml","He.yaml","KI.yaml","Mg.yaml","N.yaml","Na.yaml","NiI.yaml","O.yaml","S.yaml","Si.yaml")
-    files=[joinpath(Muspel.AtomicData.get_atom_dir(),name) for name in names]
-    continuum=Muspel.get_σ_itp(matmos,line.λ0,files)
-    vitp=BoundedVoigt(LinRange(Float32(voigt.a_min),Float32(voigt.a_max),voigt.a_n),
-                      LinRange(Float32(voigt.v_min),Float32(voigt.v_max),voigt.v_n))
+                                                population_limit=0.0,no_inversion=false,lower_fraction=1.0,upper_fraction=1.0)
+    atom=_shared_atom(atom_file); line=atom.lines[line_index]
+    size(hydrogen_populations)[1:3]==size(atmosphere.temperature) || throw(DimensionMismatch("H-population grid differs from atmosphere"))
+    size(hydrogen_populations,4)>=6 || throw(DimensionMismatch("six-level H populations are required for Muspel continuum"))
+    # the line's own continuum only when it is included (the regions' FFNO lines leave it to the region's continuum model)
+    continuum=include_continuum ? Muspel.get_σ_itp(_muspel_atmosphere(atmosphere,hydrogen_populations),line.λ0,
+        [joinpath(Muspel.AtomicData.get_atom_dir(),name) for name in _CONTINUUM_ATOMS]) : nothing
+    vitp=_shared_voigt(voigt)
     MuspelLineOpacityModel(line,continuum,vitp,hydrogen_populations,Int(lower_level),Int(upper_level),include_continuum,neutral_hydrogen,
         center_nm===nothing ? Float64(line.λ0) : Float64(center_nm),
-        Float64(population_limit)*exp10(Float64(atom.abundance)-12)/FFNOInversion._GIVEN_MASS_PER_H_KG,Bool(no_inversion))
+        Float64(population_limit)*exp10(Float64(atom.abundance)-12)/FFNOInversion._GIVEN_MASS_PER_H_KG,Bool(no_inversion),
+        Float64(lower_fraction),Float64(upper_fraction))
 end
 
-"""What synthesis reads of an FFNO line at one level: nₗ and nᵤ, all the species' levels scaled down when their total exceeds what ρ holds,
-and nᵤ capped where the line opacity would turn negative. Also the scale and whether the cap acted, for the VJP. An atmosphere without ρ has no
-total to compare with."""
+"""What synthesis reads of an FFNO line at one level: nₗ and nᵤ (a sublevel line's shares of its parent levels), all the species' levels
+scaled down when their total exceeds what ρ holds, and nᵤ capped where the line opacity would turn negative. Also the scale and whether the
+cap acted, for the VJP. An atmosphere without ρ has no total to compare with."""
 @inline function _limited_levels(model,populations,atmosphere,k,x,y)
     nl=populations[k,x,y,model.lower_level]; nu=populations[k,x,y,model.upper_level]; scale=one(nl); capped=false
+    # in the populations' type: a fraction of 1 leaves them bit for bit
+    nl*=oftype(nl,model.lower_fraction); nu*=oftype(nu,model.upper_fraction)
     if model.total_per_rho>0 && atmosphere.rho!==nothing
         total=sum(@view populations[k,x,y,:]); limit=model.total_per_rho*atmosphere.rho[k,x,y]
         total>limit && (scale=oftype(nl,limit/total); nl*=scale; nu*=scale)
@@ -329,15 +347,17 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
             atmosphere_bar.pgas[k,x,y]+=derivatives[4]*h[3]
         end
         hydrogen_bar[k,x,y,6]+=derivatives[5]
-        # through _limited_levels: nₗ' = s nₗ, nᵤ' = s nᵤ or, capped, s r nₗ, where the opacity cancels; s = limit/total, when the total is over
+        # through _limited_levels: nₗ' = s fₗ nₗ, nᵤ' = s fᵤ nᵤ or, capped, s r fₗ nₗ, where the opacity cancels; s = limit/total, when the
+        # total is over; f the line levels' shares of the population levels (1 but for a sublevel atom)
         lower,upper_opacity,upper_emissivity=_level_coefficients(model,wavelength,cb,eb,temp,ne,vz,hi,vturb)
-        raw_l=populations[k,x,y,model.lower_level]; raw_u=populations[k,x,y,model.upper_level]; ratio=model.line.Blu/model.line.Bul
+        fl=model.lower_fraction; fu=model.upper_fraction
+        raw_l=fl*populations[k,x,y,model.lower_level]; raw_u=fu*populations[k,x,y,model.upper_level]; ratio=model.line.Blu/model.line.Bul
         if capped
-            population_bar[k,x,y,model.lower_level]+=level_scale*ratio*upper_emissivity
+            population_bar[k,x,y,model.lower_level]+=level_scale*ratio*upper_emissivity*fl
             through_scale=ratio*upper_emissivity*raw_l
         else
-            population_bar[k,x,y,model.lower_level]+=level_scale*lower
-            population_bar[k,x,y,model.upper_level]+=level_scale*(upper_opacity+upper_emissivity)
+            population_bar[k,x,y,model.lower_level]+=level_scale*lower*fl
+            population_bar[k,x,y,model.upper_level]+=level_scale*(upper_opacity+upper_emissivity)*fu
             through_scale=lower*raw_l+(upper_opacity+upper_emissivity)*raw_u
         end
         if level_scale<1

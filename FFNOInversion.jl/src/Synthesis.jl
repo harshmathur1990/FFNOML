@@ -178,7 +178,8 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
             model=build_muspel_line_model(atmosphere,populations[:H],atom_files[species],line.line_index,line.lower_level,line.upper_level;
                 include_continuum=false,neutral_hydrogen=hydrogen_state(),
                 center_nm=line_center===:reference ? line.reference_vacuum_nm : nothing,
-                population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species))
+                population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species),
+                lower_fraction=line.lower_fraction,upper_fraction=line.upper_fraction)
             push!(contributors,OpacityContributor(model,populations[species]))
         end
         for source in region.sources

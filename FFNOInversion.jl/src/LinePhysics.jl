@@ -25,6 +25,8 @@ struct MuspelLineOpacityModel{L,C,V,H} <: AbstractLineOpacityModel
     center_nm::Float64        # vacuum line centre of the profile: a reference wavelength, or the atom's (level energies)
     total_per_rho::Float64    # largest total of the species' levels per unit ρ, [kg⁻¹]; 0: no limit (`[physics] ffno_population_limit`)
     no_inversion::Bool        # the upper level holds at most what the line opacity allows (`[physics] ffno_no_inversion`)
+    lower_fraction::Float64   # share of the population level each line level holds: below 1 for a sublevel atom's line
+    upper_fraction::Float64   # (`FFNOLine`), whose lower_level and upper_level are its parent levels
 end
 struct MuspelFormalSolver <: AbstractFormalSolver end
 
@@ -67,7 +69,15 @@ struct KuruczLine{T<:AbstractFloat}
     vdw_coefficient::T
     vdw_exponent::T
     vdw_recipe::Symbol  # :abo_explicit, :abo_table, :list, :unsold or :none
+    # Landé factors of the levels (J = (g - 1)/2): the list's, else LS from the level labels; NaN when neither gives one
+    lower_lande::T
+    upper_lande::T
 end
+KuruczLine(wavelength0_m::T,species::String,atomic_number::Int,ion_stage::Int,loggf::T,lower_energy_j::T,upper_energy_j::T,
+           lower_g::T,upper_g::T,grad_s::T,gstark_m3_s::T,gvdwaals_m3_s::T,atomic_mass_kg::T,vdw_coefficient::T,vdw_exponent::T,
+           vdw_recipe::Symbol) where T =
+    KuruczLine(wavelength0_m,species,atomic_number,ion_stage,loggf,lower_energy_j,upper_energy_j,lower_g,upper_g,grad_s,
+               gstark_m3_s,gvdwaals_m3_s,atomic_mass_kg,vdw_coefficient,vdw_exponent,vdw_recipe,T(NaN),T(NaN))
 KuruczLine(wavelength0_m::T,species::String,atomic_number::Int,ion_stage::Int,loggf::T,lower_energy_j::T,upper_energy_j::T,
            lower_g::T,upper_g::T,grad_s::T,gstark_m3_s::T,gvdwaals_m3_s::T,atomic_mass_kg::T) where T =
     KuruczLine(wavelength0_m,species,atomic_number,ion_stage,loggf,lower_energy_j,upper_energy_j,lower_g,upper_g,
@@ -226,6 +236,13 @@ end
     sq=(1e7/λ)^2
     λ*(1.0000834213+2.406030e6/(1.30e10-sq)+1.5997e4/(3.89e9-sq))
 end
+"""Landé factor of a K94 level: the list's (columns 145-149 for the first level, 150-154 for the second, × 1000, as RH reads
+them), else LS from its label, else NaN. A J = 0 level's factor does not enter any component."""
+function _kurucz_lande(line,column,J,label)
+    value=ncodeunits(line)>=column ? tryparse(Int,strip(line[column:min(column+4,ncodeunits(line))])) : nothing
+    value!==nothing && (value!=0 || iszero(J)) && return value/1000
+    term=ls_term(label); term===nothing ? NaN : lande_ls(term...,J)
+end
 function _kurucz_fields(line::AbstractString,line_number::Int)
     clean=strip(first(split(line,'#';limit=2))); isempty(clean) && return nothing
     fields=occursin(',',clean) ? strip.(split(clean,',')) : split(clean)
@@ -260,8 +277,10 @@ function load_kurucz_linelist(path::AbstractString;T::Type{<:AbstractFloat}=Floa
                 # level labels (RH reads them at columns 42 and 70) in the order of the energies
                 labels = ei<=ej ? (line[42:51],line[70:79]) : (line[70:79],line[42:51])
                 gv,cvdw,evdw,recipe=_kurucz_vdw(z,stage,elo*_HC_J_CM,λ,lgv,labels,mass_amu)
+                landes=(_kurucz_lande(line,145,ji,line[42:51]),_kurucz_lande(line,150,jj,line[70:79]))
+                lande_lo,lande_up = ei<=ej ? landes : reverse(landes)
                 push!(lines,KuruczLine(λ,"Z$(z).$(stage)",z,stage,loggf,T(elo*_HC_J_CM),T(eup*_HC_J_CM),gl,gu,grad,gs,
-                    T(gv),mass,T(cvdw),T(evdw),recipe))
+                    T(gv),mass,T(cvdw),T(evdw),recipe,T(lande_lo),T(lande_up)))
             else
                 f=_kurucz_fields(line,line_number); f===nothing && continue
                 λ=parse(T,f[1])*T(1e-10); loggf=parse(T,f[3]); elo=parse(T,f[4])*T(_EV_J); eup=parse(T,f[5])*T(_EV_J)

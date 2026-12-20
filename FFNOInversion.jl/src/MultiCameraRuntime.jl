@@ -190,7 +190,7 @@ end
 _rebind_opacity(model,rebind)=model
 function _rebind_opacity(m::MuspelLineOpacityModel,rebind)
     MuspelLineOpacityModel(m.line,m.continuum,m.voigt,rebind(m.hydrogen_populations),m.lower_level,m.upper_level,
-        m.include_continuum,m.neutral_hydrogen,m.center_nm,m.total_per_rho,m.no_inversion)
+        m.include_continuum,m.neutral_hydrogen,m.center_nm,m.total_per_rho,m.no_inversion,m.lower_fraction,m.upper_fraction)
 end
 _rebind_synthesizer(model::MockIntensitySynthesizer,old,new)=model
 _rebind_synthesizer(setups::AbstractVector{<:RegionSynthesisSetup},old,new)=

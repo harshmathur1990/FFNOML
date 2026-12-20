@@ -29,6 +29,7 @@ include("ContinuumOpacity.jl")
 include("PopulationModels.jl")
 include("PopulationMesh.jl")
 include("Barklem.jl")
+include("Zeeman.jl")
 include("LinePhysics.jl")
 include("AnalyticScalars.jl")
 include("NativeEOSDerivatives.jl")
@@ -133,6 +134,7 @@ export LBFGSSolverOptions, LBFGSIterationRecord, LBFGSSolverState, LBFGSInversio
 export lbfgs_invert!, write_lbfgs_diagnostics, curvature_diagonal, regularization_curvature, probe_signs
 export AtmosphereInputConfig, ObservedDataConfig, WeightInputConfig, OutputConfig, SynthesisGridConfig, SpectralSourceConfig, SpectralRegionConfig, wavelengths, RunConfig
 export ControlMapConfig, build_control_layout
+export ZeemanPattern, ls_term, lande_ls, effective_lande, zeeman_strength, zeeman_pattern, LARMOR_COEFFICIENT
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line
 export load_config, dry_run_summary
 export checkpoint!, restore_checkpoint

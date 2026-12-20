@@ -86,6 +86,24 @@ partition functions. Per region, the sources share one formal solution, so blend
 - **Resonance lines** (Lyman, Ca II H and K) need partial redistribution, which is not implemented: their cores are
   not reliable. Only Hα and Ca II 8542 have been compared with RH and MULTI3D.
 
+## Zeeman patterns and the hydrogen fine-structure atom
+
+Groundwork for full-Stokes synthesis (the polarized opacities and solver are not in yet; synthesis is Stokes I).
+
+- **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
+  (`2PO` in "CA II 3P6 4P 2PO 3/2", J from g); for Kurucz lines the list's Landé columns (145–154, × 1000), else LS from
+  the labels. `zeeman_pattern(line)` gives the π and σ components (strengths, shifts g_u M_u − g_l M_l in units of the
+  Larmor shift) in the weak-field Zeeman regime; Paschen–Back is not modelled.
+- **Hydrogen** has no LS terms on its n levels. `inputs/atoms/atom.h_fs_tiago2.yaml` splits every n ≤ 5 level of
+  `atom.h6_tiago2.yaml` (the FFNO's atom) into its n l j sublevels: energies the parent's plus the NIST fine-structure
+  offset, each line's f shared out by the exact hydrogenic component strengths (so Σ g f is the parent's), broadening,
+  profiles and wavelengths the parent line's. `FFNOInversion.jl/scripts/build_hydrogen_fine_structure_atom.jl` builds it.
+- **Populations:** a sublevel holds g / 2n² of its parent n level's FFNO population (`parent` of each level,
+  `parent_atom` of the file), in the opacity, its tangent and its adjoint, before the population limits. Its reference
+  centre is the parent line's plus the component's own offset, so `line_center` keeps the fine-structure splitting.
+  With every component at the parent's centre the components add up to the parent line. Use the file as the H atom
+  of a run (`atom_files`) to synthesize the components.
+
 ## Population limits
 
 Far outside its training data the network can predict impossible populations, e.g. far more hydrogen than ρ holds
