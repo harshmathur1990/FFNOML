@@ -157,6 +157,11 @@ class PairedDerivativePaths(unittest.TestCase):
             for free, path in ((vjp_need, 'stream'), (2 * vjp_need, 'resident')):
                 with mock.patch.object(service_model, 'free_device_memory', lambda device, free=free: free):
                     self.assertEqual({model._fits(op, z)[0] for op in ('JVP', 'VJP')}, {path == 'resident'})
+            # a derivative counts the kept core outputs as free (at other inputs it releases them); a forward pass not
+            with mock.patch.object(service_model, 'free_device_memory', lambda device: vjp_need), \
+                    mock.patch.object(model.resident, 'linearisation_bytes', lambda: vjp_need):
+                self.assertEqual([model._fits(op, z)[0] for op in ('JVP', 'VJP')], [True, True])
+                self.assertEqual(model._fits('PREDICT', z)[2], vjp_need)
             # and the path of a linearisation is kept while the free memory changes: decided by its first derivative,
             # kept for later ones at the same inputs, decided afresh at new inputs; forward passes keep nothing
             features = self.x.numpy()

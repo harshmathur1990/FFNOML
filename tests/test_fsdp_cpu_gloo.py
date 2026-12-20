@@ -111,6 +111,48 @@ def _run(rank, world, port, output, tall, streamed=False, changed=False):
         dist.destroy_process_group()
 
 
+def _run_products(rank, world, port, output, keep):
+    """A CG-like sequence at one atmosphere (JVP, JVP, VJP, VJP with fixed heights), then a change in rank 0's rows
+    only and a JVP and a VJP there, with the kept linearisation on or off (keep)."""
+    import torch.distributed as dist
+    from ffno.distributed_inference import partition_range
+    from ffno.service.fsdp_runtime import DistributedFSDPBackend
+
+    os.environ.update(FFNO_FSDP_DEVICE="cpu", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world),
+                      FFNO_LINEARISATION=keep)
+    torch.set_num_threads(2)
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+                            timeout=timedelta(minutes=5))
+    try:
+        backend = DistributedFSDPBackend(CHECKPOINT, "ffno.model_factory", "create_ffno3d", LEVELS,
+                                         factory_kwargs={"atoms": ["H"]}, require_multi_gpu=False)
+        features, z = _atmosphere()
+        rng = np.random.default_rng(2)
+        x0, x1 = partition_range(z.shape[1], rank, world)
+        tangents = [rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3), keepdims=True)
+                    for _ in range(3)]
+        seeds = [rng.standard_normal(z.shape + (len(LEVELS),)).astype(np.float32) for _ in range(3)]
+        moved = features.copy()
+        moved[0, :, :2] *= 1.02
+        out = {}
+        for name, f, index in (("jvp0", features, 0), ("jvp1", features, 1), ("vjp0", features, 0),
+                               ("vjp1", features, 1), ("jvp2", moved, 2), ("vjp2", moved, 2)):
+            local = (f[:, :, x0:x1], z[:, x0:x1], DX, DY)
+            out[name] = (backend.jvp_local(*local, tangents[index][:, :, x0:x1]) if name.startswith("jvp") else
+                         backend.vjp_local(*local, seeds[index][:, x0:x1], fixed_heights=True)["features"])
+        held = backend._linearisation
+        out["kept"] = np.array(0 if held is None else sum(len(block) for block in held["cores"]))
+        np.savez(f"{output}/rank{rank}.npz", **out)
+    finally:
+        dist.destroy_process_group()
+
+
+def _spawn_products(world, output, keep):
+    mp.start_processes(_run_products, args=(world, _free_port(), output, keep), nprocs=world, join=True,
+                       start_method="spawn")
+    return [dict(np.load(f"{output}/rank{rank}.npz")) for rank in range(world)]
+
+
 def _spawn(world, output, tall=False, streamed=False, changed=False):
     mp.start_processes(_run, args=(world, _free_port(), output, tall, streamed, changed), nprocs=world, join=True,
                        start_method="spawn")
@@ -143,6 +185,18 @@ class CPUGlooServiceTest(unittest.TestCase):
             single = _spawn(1, one, changed=True)
             split = _spawn(2, two, streamed=True, changed=True)
         self.check_split(single, split)
+
+    def test_products_at_a_kept_linearisation_equal_products_without(self):
+        """Two resident ranks: the products that use the kept core outputs equal those that do not, exactly, and one
+        rank's changed rows make every rank build a new linearisation."""
+        with tempfile.TemporaryDirectory() as on, tempfile.TemporaryDirectory() as off:
+            kept = _spawn_products(2, on, "1")
+            plain = _spawn_products(2, off, "0")
+        for rank, (k, p) in enumerate(zip(kept, plain)):
+            self.assertEqual(int(k["kept"]), 8, rank)          # 4 blocks x (spectral, vertical)
+            self.assertEqual(int(p["kept"]), 0, rank)
+            for name in ("jvp0", "jvp1", "vjp0", "vjp1", "jvp2", "vjp2"):
+                np.testing.assert_array_equal(k[name], p[name], err_msg=f"rank {rank} {name}")
 
     def check_split(self, single, split):
         self.assertEqual(single["device"] | split["device"], {"cpu"})

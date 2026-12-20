@@ -32,7 +32,7 @@ from ffno.service.fsdp_runtime import (LOG10_POPULATION_LIMIT, PRECISIONS, Z_MET
 from ffno.distributed_inference import DistributedSpectralConv2dFull
 from ffno.models.ffno_model import depth_weights
 from ffno.service import ffno_passes as passes
-from ffno.service.ffno_passes import plane_sums, spectral_by_frequency_rows  # noqa: F401  (re-exported)
+from ffno.service.ffno_passes import plane_sums, spectral_by_frequency_rows, spectral_core_by_frequency_rows  # noqa: F401  (re-exported)
 from ffno.train_utils import get_checkpoint_io_metadata, get_checkpoint_normalization, load_checkpoint
 
 
@@ -269,8 +269,8 @@ class BatchedFFNOBackend:
         self.distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
         if self.distributed and len(self.devices) != 1:
             raise RuntimeError("a rank of the distributed FFNO service streams through one device")
-        self.spectral = (lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec)(x, dx, dy)) if self.distributed \
-            else spectral_by_frequency_rows
+        self.spectral_core = (lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec).core(x, dx, dy)) \
+            if self.distributed else spectral_core_by_frequency_rows
 
     def on_every_rank(self, flag):
         """Whether `flag` holds on every rank (one all_reduce); `flag` on one rank."""

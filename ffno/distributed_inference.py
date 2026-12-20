@@ -434,15 +434,22 @@ class DistributedSpectralConv2dFull(nn.Module):
         debug_progress(self.progress_label, message)
 
     def forward(self, x, dx, dy):
+        return self._spans(x, dx, dy, core_only=False)
+
+    def core(self, x, dx, dy):
+        """The source's core (SpectralConv2dFull.core) on the gated slab x, the transposes over the ranks."""
+        return self._spans(x, dx, dy, core_only=True)
+
+    def _spans(self, x, dx, dy, core_only):
         if not is_dist():
-            return self.source(x, dx, dy)
+            return self.source.core(x, dx, dy) if core_only else self.source(x, dx, dy)
         h_chunks, chunk = self._layout(x)
         # each level is transformed and mixed on its own: the batched mode runs the transposes a few levels at a time
         spans = depth_spans(x.shape[2], chunk)
         if len(spans) == 1:
-            return self._levels(x, dx, dy, h_chunks)
+            return self._levels(x, dx, dy, h_chunks, core_only)
         self._progress(f"{x.shape[2]} levels in {len(spans)} passes")
-        return torch.cat([self._levels(x[:, :, a:z], dx, dy, h_chunks) for a, z in spans], dim=2)
+        return torch.cat([self._levels(x[:, :, a:z], dx, dy, h_chunks, core_only) for a, z in spans], dim=2)
 
     @staticmethod
     def _layout(x):
@@ -454,7 +461,7 @@ class DistributedSpectralConv2dFull(nn.Module):
         layout = torch.stack(gathered).tolist()
         return [h for h, _ in layout], min(levels for _, levels in layout)
 
-    def _levels(self, x, dx, dy, h_chunks):
+    def _levels(self, x, dx, dy, h_chunks, core_only=False):
         b, c, d, h_local, w = x.shape
         rank = get_rank()
         world_size = get_world_size()
@@ -468,9 +475,9 @@ class DistributedSpectralConv2dFull(nn.Module):
         if torch.cuda.is_available() and x.is_cuda:
             _ = float32_mlp(self.source.freq_mlp, torch.zeros(1, 4, device=x.device, dtype=torch.float32))
 
-        self._progress("input gate")
-        g = self.source.input_gate(x)
-        x = x * g
+        if not core_only:
+            self._progress("input gate")
+            x = self.source.gated(x)
 
         self._progress("rfft over W")
         dtype = x.dtype                                     # no bfloat16 FFT: the spectra are complex64
@@ -526,8 +533,9 @@ class DistributedSpectralConv2dFull(nn.Module):
         self._progress("irfft over W")
         y = torch.fft.irfft(out_w, n=w, dim=-1).to(dtype)
         del out_w
-        self._progress("post mix")
-        y = self.source.post(y)
+        if not core_only:
+            self._progress("post mix")
+            y = self.source.post(y)
         self._progress("done")
         return y
 

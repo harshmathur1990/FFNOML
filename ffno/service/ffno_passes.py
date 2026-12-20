@@ -21,7 +21,12 @@ forward-mode AD apply directly. `run` provides:
     template            a model instance (constants: groups, eps, residual weights)
     width, levels       hidden and output channels
     std_y, mean_y       the output normalization, (levels, 1, 1, 1)
-    spectral(module, x, dx, dy), vertical(replica, index, x, z)    the two global operators on a batch
+    spectral_core(module, x, dx, dy), vertical_core(replica, index, x, z)    the cores of the two global operators
+                                                                            on a batch
+
+Both global operators are post(core(gated(x))): the gate and post are pointwise, the core is linear and non-local
+(SpectralConv2dFull.core, HeightSpectralConv.core). The passes apply the gate and post themselves and leave the core to
+the executor.
 
 `function(replica, fields, smalls)` receives batches [1, C, D, H, W] of the fields (the weights and heights [1, 1, ...])
 and the smalls on the batch's device; `replica` is the model on that device.
@@ -147,25 +152,47 @@ def lift(run, x, weights):
     return x
 
 
-def block(run, x, z, weights, dx, dy, index):
-    """Block `index` in six passes (see the module docstring)."""
+def block(run, x, z, weights, dx, dy, index, *, kept=None, keep=None):
+    """Block `index` in six passes (see the module docstring). kept: the block's core outputs at this point,
+    {'spectral': u_s, 'vertical': u_v} fields of the run (a linearisation): the cores then act on tangents only
+    (kept_core). keep: a dict that receives those fields from this run."""
     template = run.template.blocks[index]
     layer = lambda r: r.blocks[index]
     width = (run.width,)
     groups = lambda name: getattr(template, name).num_groups
     norm = lambda name, sums: _norm(run, getattr(template, name), sums)
     alpha = {name: float(getattr(template, name).item()) for name in ('res_fused', 'res_pw', 'res_mlp')}
+    kept = kept or {}
+    channels = width * 2 if keep is not None else width
+
+    def outputs(y, u):
+        return (y, u) if keep is not None else (y,)
 
     def spectral(r, f, _):
-        y = run.spectral(layer(r).spec, f[0], dx, dy)
-        return (y,), moments(y, f[1], groups('norm_spec'))
-    (spec,), sums = run.segment(spectral, (x, weights), channels=width, collective=True)
+        spec = layer(r).spec
+        core = lambda g: run.spectral_core(spec, g, dx, dy)
+        g = spec.gated(f[0])
+        u = core(g) if len(f) == 2 else kept_core(f[2], g, core)
+        y = spec.post(u)
+        return outputs(y, u), moments(y, f[1], groups('norm_spec'))
+    fields = (x, weights) + ((kept['spectral'],) if 'spectral' in kept else ())
+    (spec, *u), sums = run.segment(spectral, fields, channels=channels, collective=True)
+    if keep is not None:
+        keep['spectral'] = u[0]
     spec_statistics = norm('norm_spec', sums)
 
     def vertical(r, f, _):
-        y = run.vertical(r, index, f[0], f[1])
-        return (y,), moments(y, f[2], groups('norm_vert'))
-    (vert,), sums = run.segment(vertical, (x, z, weights), channels=width, axis=2)
+        operator = layer(r).vertical
+        core = lambda g: run.vertical_core(r, index, g, f[1])
+        g = operator.gated(f[0], f[1][:, 0])
+        u = core(g) if len(f) == 3 else kept_core(f[3], g, core)
+        y = operator.post(u)
+        return outputs(y, u), moments(y, f[2], groups('norm_vert'))
+    fields = (x, z, weights) + ((kept['vertical'],) if 'vertical' in kept else ())
+    (vert, *u), sums = run.segment(vertical, fields, channels=channels, axis=2)
+    if keep is not None:
+        keep['vertical'] = u[0]
+    del u
     vert_statistics = norm('norm_vert', sums)
 
     def fusion(r, f, c):
@@ -215,24 +242,59 @@ def head(run, x, features, *, linear=True):
     return y
 
 
-def network(run, features, z, weights, dx, dy, *, linear=True, after_block=None, run_block=None):
+def kept_core(kept, gated, core):
+    """A core's output at a kept linearisation point (the heights constant): the kept primal output; for a JVP, the core
+    (linear) applied to the gated input's tangent alone; for a VJP, the core's adjoint applied to the output's
+    cotangent in the backward pass (_KeptCore)."""
+    if torch.is_grad_enabled() and gated.requires_grad:
+        return _KeptCore.apply(gated, kept, core)
+    _, tangent = _dual(gated)
+    return kept if tangent is None else fwAD.make_dual(kept, core(tangent))
+
+
+class _KeptCore(torch.autograd.Function):
+    """kept, with the gradient of core(gated): the core is linear, so its adjoint is autograd's backward through the
+    core at any input; it runs at zeros of the gated input's shape, in the backward pass only."""
+
+    @staticmethod
+    def forward(ctx, gated, kept, core):
+        ctx.core, ctx.like = core, torch.empty_like(gated, device="meta")
+        return kept.view_as(kept)
+
+    @staticmethod
+    def backward(ctx, cotangent):
+        with torch.enable_grad():
+            zeros = torch.zeros_like(ctx.like, device=cotangent.device).requires_grad_(True)
+            (gradient,) = torch.autograd.grad(ctx.core(zeros), zeros, cotangent)
+        return gradient, None, None
+
+
+def network(run, features, z, weights, dx, dy, *, linear=True, after_block=None, run_block=None, kept=None, keep=None):
     """The whole FFNO3D: lift, blocks and head; after_block(index, x) after each block (logging, checkpoints);
-    run_block, with block's arguments, in place of block (activation checkpointing)."""
+    run_block, with block's arguments, in place of block (activation checkpointing). kept: each block's kept core
+    outputs (block's kept); keep: a list that receives each block's (block's keep)."""
     x = lift(run, features, weights)
     for index in range(len(run.template.blocks)):
-        x = (run_block or block)(run, x, z, weights, dx, dy, index)
+        found = {} if keep is not None else None
+        x = (run_block or block)(run, x, z, weights, dx, dy, index, kept=kept[index] if kept else None, keep=found)
+        if keep is not None:
+            keep.append(found)
         if after_block is not None:
             after_block(index, x)
     return head(run, x, features, linear=linear)
 
 
 def spectral_by_frequency_rows(spec, x, dx, dy, weight_bytes=2 ** 30):
-    """SpectralConv2dFull.forward with mix_spectrum over blocks of k_y rows: each frequency's channel mixing depends on
+    """SpectralConv2dFull.forward with its core as spectral_core_by_frequency_rows."""
+    return spec.post(spectral_core_by_frequency_rows(spec, spec.gated(x), dx, dy, weight_bytes))
+
+
+def spectral_core_by_frequency_rows(spec, x, dx, dy, weight_bytes=2 ** 30):
+    """SpectralConv2dFull.core with mix_spectrum over blocks of k_y rows: each frequency's channel mixing depends on
     that frequency alone, so this is the same operator, without the C x C x H x Wf weights of the whole plane at once
     (4.7 GB each at 504 x 504 and C = 96, more than a 16 GB GPU holds with their temporaries)."""
     _, channels, _, height, width = x.shape
     dx, dy = _to_spacing_value(dx, x), _to_spacing_value(dy, x)
-    x = x * spec.input_gate(x)
     x_ft = torch.fft.rfft2(x, dim=(-2, -1))
     k_feat = spec.k_features(*spectral_wavenumbers(height, width, dx, dy, x.device))
     rows = max(1, int(weight_bytes // (4 * channels * channels * x_ft.shape[-1])))
@@ -240,23 +302,23 @@ def spectral_by_frequency_rows(spec, x, dx, dy, weight_bytes=2 ** 30):
     for y0 in range(0, height, rows):
         out[..., y0:y0 + rows, :] = spec.mix_spectrum(x_ft[..., y0:y0 + rows, :], k_feat[y0:y0 + rows])
     del x_ft
-    return spec.post(torch.fft.irfft2(out, s=(height, width), dim=(-2, -1)))
+    return torch.fft.irfft2(out, s=(height, width), dim=(-2, -1))
 
 
 class Eager:
     """The passes on whole tensors of one process: autograd and forward-mode AD go through it as through FFNO3D.forward.
     `model` is the network (frozen) and `z` the heights [1, 1, D, H, W]. Options for a slab of a map split over ranks:
-    reduce (a differentiable sum of a pass's moment sums over the ranks, the tuple at once), spectral (the distributed 2D operator), span (the tallest
+    reduce (a differentiable sum of a pass's moment sums over the ranks, the tuple at once), spectral_core (the distributed 2D operator's core), span (the tallest
     column's height span over every rank) and chunk(axis, fields), the levels (axis 1) or rows (axis 2) a pass takes
     at a time, None for all; a pass with a collective must take the same on every rank."""
 
-    def __init__(self, model, z, std_y, mean_y, *, reduce=None, spectral=None, span=None, shared=None, chunk=None):
+    def __init__(self, model, z, std_y, mean_y, *, reduce=None, spectral_core=None, span=None, shared=None, chunk=None):
         self.model = self.template = model
         self.width = model.lift[0].out_channels
         self.levels = sum(model.species_levels)
         self.std_y, self.mean_y = std_y, mean_y
         self.reduce, self.chunk = reduce, chunk
-        self.spectral = spectral or spectral_by_frequency_rows
+        self.spectral_core = spectral_core or spectral_core_by_frequency_rows
         heights = z[:, 0].detach()
         if span is None:
             span = float((heights.amax(dim=1) - heights.amin(dim=1)).max())
@@ -266,8 +328,8 @@ class Eager:
         self.boxes = [b.vertical.box_for_span(span) for b in model.blocks]
         self.shared = shared
 
-    def vertical(self, replica, index, x, z):
-        return replica.blocks[index].vertical(x, z[:, 0], box=self.boxes[index], shared=self.shared)
+    def vertical_core(self, replica, index, x, z):
+        return replica.blocks[index].vertical.core(x, z[:, 0], box=self.boxes[index], shared=self.shared)
 
     def segment(self, function, fields, smalls=(), channels=(), axis=1, collective=False):
         smalls = tuple(s.float() for s in smalls)    # the statistics in float32, as the streamed executor sends them
