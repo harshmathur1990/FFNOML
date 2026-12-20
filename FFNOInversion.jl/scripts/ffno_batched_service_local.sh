@@ -1,20 +1,16 @@
 #!/bin/bash
-# Batched FFNO forward/JVP/VJP service on this host, without Slurm: pass it as FFNO_FSDP_LAUNCHER.
-# One process and no torchrun. CUDA_VISIBLE_DEVICES picks the GPUs and FFNO_FSDP_PYTHON a Python with CUDA torch; see
-# ../../ffno/service/batched_service.py for the options.
+# The FFNO service on this host as one process with every visible GPU (ffno_fsdp_service_local.sh, FFNO_FSDP_NPROC=1),
+# under the settings of the former batched service: FFNO_BATCHED_MODE (auto, full = resident, stream) and
+# FFNO_BATCHED_DEVICES=cpu for the CPU.
+
 set -o errexit
 set -o nounset
 set -o pipefail
 
-manifest=$(realpath "${1:?usage: ffno_batched_service_local.sh MANIFEST.toml}")
-repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-python=${FFNO_FSDP_PYTHON:-python3}
-echo "Launching batched FFNO service on $(hostname), CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-all}"
-# GPU-service CPU pools are independent of the Julia worker threads.
-export OMP_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
-export OPENBLAS_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
-export MKL_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
-export NUMEXPR_NUM_THREADS="${FFNO_BATCHED_CPU_THREADS:-1}"
-cd "${repository}"
-export PYTHONPATH="${repository}${PYTHONPATH:+:${PYTHONPATH}}"        # the ffno package
-exec "${python}" "${repository}/ffno/service/batched_service.py" "${manifest}"
+case "${FFNO_BATCHED_MODE:-}" in
+    full) export FFNO_SERVICE_MODE=resident ;;
+    auto|stream) export FFNO_SERVICE_MODE=${FFNO_BATCHED_MODE} ;;
+esac
+[[ "${FFNO_BATCHED_DEVICES:-}" == cpu ]] && export FFNO_FSDP_DEVICE=cpu
+export FFNO_FSDP_NPROC=1
+exec "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ffno_fsdp_service_local.sh" "$@"

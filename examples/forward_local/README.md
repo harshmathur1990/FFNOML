@@ -32,6 +32,6 @@ Edit the top of `run_local.sh` (`REPO`, Julia, the Python, the threads, which GP
 bash run_local.sh > run.log 2>&1
 ```
 
-The outputs are those of [`../forward`](../forward/README.md#4-outputs). The batched service keeps the network's
-hidden states in host memory and passes them through the GPUs in batches, so a cube larger than the GPU memory still
-runs, more slowly.
+The outputs are those of [`../forward`](../forward/README.md#4-outputs). A cube larger than the GPU memory
+still runs: the service then keeps the network's hidden states in host memory and passes them through the GPUs in
+batches, more slowly.

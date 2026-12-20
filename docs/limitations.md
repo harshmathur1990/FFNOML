@@ -21,7 +21,8 @@
 * Hα alone does not determine the atmosphere: on FAL-C, Hα-only fits reached χ² 0.13–3 with T off by 1–3 kK; Hα with
   Ca II 8542 recovered log τ₅₀₀ −5 … 0 to about 250 K.
 * bf16 in the services is for forward runs only; its derivatives are not validated for inversions.
-* The FSDP service needs NVIDIA GPUs and at least two ranks; the batched service runs on one GPU or on the CPU.
+* A service of several ranks streams a map that does not fit its GPUs more slowly than one process with the same GPUs:
+  its ranks exchange the 2D FFTs' transposes. On one machine, run it as one process (the default).
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

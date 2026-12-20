@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Persistent socket service for multi-GPU FSDP FFNO prediction, VJPs and JVPs."""
+"""The persistent FFNO socket service: predictions, VJPs and JVPs for the Julia client, from CPUs, small GPUs or large ones.
+
+Started by torchrun (any number of ranks, one GPU or CPU domain each, across nodes) or as one plain process (one rank
+with every visible GPU). Rank 0 talks to the client and scatters each request's x-slabs to the ranks; each checkpoint
+runs resident or streamed per request (service_model.ServiceModel).
+"""
 
 import argparse
+from contextlib import contextmanager
 from datetime import timedelta
 import faulthandler
 import os
@@ -18,7 +24,8 @@ import torch.distributed as dist
 
 from ffno.distributed_inference import partition_range
 from ffno.service.fsdp_diagnostics import RankDiagnostics
-from ffno.service.fsdp_runtime import DistributedFSDPBackend, service_device_type
+from ffno.service.fsdp_runtime import service_device_type
+from ffno.service.service_model import ServiceModel
 
 
 PROTOCOL_VERSION = 2
@@ -59,98 +66,113 @@ def broadcast_command(command, command_group):
 
 
 def run_p2p(operations):
-    """Run one matched P2P batch without serializing the NCCL process group."""
+    """Run one matched P2P batch without serializing the NCCL process group (none on a service of one rank)."""
+    if not operations:
+        return
     for request in dist.batch_isend_irecv(operations):
         request.wait()
 
 
+@contextmanager
+def _copy_threads():
+    """torch's CPU threads for rank 0's rearranging of whole requests and replies (FFNO_SERVICE_COPY_THREADS, default 8),
+    while the client waits for them; the service's own count otherwise."""
+    previous = torch.get_num_threads()
+    torch.set_num_threads(max(previous, int(os.environ.get("FFNO_SERVICE_COPY_THREADS", "8"))))
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def scatter_h(global_value, global_shape, h_axis, device):
+    """This rank's slab along h_axis of rank 0's array (Fortran order, as received), C-contiguous, on the host on every
+    rank: rank 0 cuts every destination's slab on the host and sends them one at a time, so no device holds more than a
+    slab (a whole request is gigabytes on a large map), and none after the call, so that requests judged by the free
+    device memory see all of it."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
     h0, h1 = partition_range(h_global, rank, world)
-    local_shape = list(global_shape)
-    local_shape[h_axis] = h1 - h0
-    if rank == 0:
-        local = None
-        operations = []
-        send_buffers = []
-        # the array arrives in Fortran order: it goes to the device in one copy (its transpose is contiguous), and the
-        # slabs are cut and made contiguous there, not by a single-threaded NumPy transpose per slab
-        reverse = tuple(reversed(range(len(global_shape))))
-        whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).to(device).permute(reverse)
+    if rank != 0:
+        local_shape = list(global_shape)
+        local_shape[h_axis] = h1 - h0
+        local = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
+        run_p2p([dist.P2POp(dist.irecv, local, 0)])
+        return local.cpu()
+    # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
+    reverse = tuple(reversed(range(len(global_shape))))
+    whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).permute(reverse)
+    local = None
+    with _copy_threads():
         for destination in range(world):
             d0, d1 = partition_range(h_global, destination, world)
             part = whole.narrow(h_axis, d0, d1 - d0).contiguous()
             if destination == 0:
                 local = part
             else:
-                send_buffers.append(part)
-                operations.append(dist.P2POp(dist.isend, part, destination))
-        run_p2p(operations)
-        return local
-    local = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
-    run_p2p([dist.P2POp(dist.irecv, local, 0)])
+                part = part.to(device)
+                run_p2p([dist.P2POp(dist.isend, part, destination)])
+                del part
     return local
 
 
 def gather_h(local_value, global_shape, h_axis, device):
+    """Every rank's slab along h_axis assembled on rank 0 in Fortran order, on the host (None on the other ranks); the
+    slabs arrive one at a time, so no device holds more than one."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
-    local = torch.from_numpy(
-        np.ascontiguousarray(local_value, dtype=np.float32)
-    ).to(device)
     if rank != 0:
+        local = torch.from_numpy(np.ascontiguousarray(local_value, dtype=np.float32)).to(device)
         run_p2p([dist.P2POp(dist.isend, local, 0)])
         return None
-    # assembled on the device in Fortran order (the transpose of a C-ordered tensor), then one copy to the host
     reverse = tuple(reversed(range(len(global_shape))))
-    whole = torch.empty(tuple(reversed(global_shape)), dtype=torch.float32, device=device)
-    parts = {}
-    operations = []
-    for source in range(world):
-        h0, h1 = partition_range(h_global, source, world)
-        local_shape = list(global_shape)
-        local_shape[h_axis] = h1 - h0
-        part = local if source == 0 else torch.empty(
-            tuple(local_shape), dtype=torch.float32, device=device
-        )
-        parts[source] = part
-        if source != 0:
-            operations.append(dist.P2POp(dist.irecv, part, source))
-    run_p2p(operations)
-    for source in range(world):
-        h0, h1 = partition_range(h_global, source, world)
-        whole.permute(reverse).narrow(h_axis, h0, h1 - h0).copy_(parts[source])
-    return whole.cpu().numpy().T
+    buffer = np.empty(tuple(reversed(global_shape)), dtype=np.float32)      # C order of the transpose: Fortran order
+    whole = torch.from_numpy(buffer).permute(reverse)
+    with _copy_threads():
+        for source in range(world):
+            h0, h1 = partition_range(h_global, source, world)
+            if source == 0:
+                part = torch.from_numpy(np.asarray(local_value, dtype=np.float32))
+            else:
+                local_shape = list(global_shape)
+                local_shape[h_axis] = h1 - h0
+                part = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
+                run_p2p([dist.P2POp(dist.irecv, part, source)])
+                part = part.cpu()
+            whole.narrow(h_axis, h0, h1 - h0).copy_(part)
+            del part
+    return buffer.T
 
 
-def build_backends(configuration, diagnostics):
-    backends = {}
-    for model in sorted(configuration["models"], key=lambda item: item["name"]):
-        name = str(model["name"])
-        backends[name] = DistributedFSDPBackend(
-            checkpoint_path=model["checkpoint_path"],
-            factory_module=model.get("factory_module", "ffno.model_factory"),
-            factory_name=model.get("factory_name", "create_ffno3d"),
-            level_names=model["level_names"],
-            factory_kwargs=model.get("factory_kwargs", {}),
-            require_multi_gpu=True,
-            diagnostics=diagnostics,
-            name=name,
-            precision=os.environ.get("FFNO_FSDP_PRECISION", "float32"),
-        )
-    return backends
+def build_backends(configuration, diagnostics, command_group):
+    log = lambda message: print(message, flush=True)    # noqa: E731
+    return {str(model["name"]): ServiceModel(model, group=command_group, diagnostics=diagnostics, log=log,
+                                             precision=os.environ.get("FFNO_FSDP_PRECISION", "float32"))
+            for model in sorted(configuration["models"], key=lambda item: item["name"])}
 
 
 def _service_device(local_rank):
     return torch.device("cpu") if service_device_type() == "cpu" else torch.device("cuda", local_rank)
 
 
-def _memory_entry(device, peak_allocated):
-    """This rank's GPU memory for a MEMORY reply: (host, local rank, peak allocated, reserved, total), in bytes. On
+def _memory_entries(device, peak_allocated):
+    """This rank's lines of a MEMORY reply: (host, local rank or, on a service of one rank, GPU index, peak allocated,
+    reserved, total), in bytes, for its GPU, or every visible GPU on a service of one rank (it streams through all). On
     CPU ranks: the process's peak and current resident memory and the host's RAM."""
+    if dist.get_world_size() == 1 and device.type == "cuda" and torch.cuda.is_initialized():
+        entries = []
+        for index in range(torch.cuda.device_count()):
+            _, total = torch.cuda.mem_get_info(index)
+            peak = max(peak_allocated, torch.cuda.max_memory_allocated(index)) if index == device.index \
+                else torch.cuda.max_memory_allocated(index)
+            entries.append((socket.gethostname(), index, peak, torch.cuda.memory_reserved(index), total))
+        return entries
+    return [_memory_entry(device, peak_allocated)]
+
+
+def _memory_entry(device, peak_allocated):
     local_rank = int(os.environ.get("LOCAL_RANK", dist.get_rank()))
     if device.type == "cpu" and service_device_type() == "cpu":
         page = os.sysconf("SC_PAGE_SIZE")
@@ -191,10 +213,7 @@ def serve(configuration, backends, command_group, diagnostics):
         hello = reader.readline().decode("utf-8").strip().split()
         if len(hello) != 2 or hello[0] != "HELLO" or hello[1] != service["token"]:
             raise RuntimeError("invalid FSDP service handshake")
-        stream.sendall(
-            f"READY {PROTOCOL_VERSION} {world} {len(backends)} "
-            "FULL_SHARD_H_SLAB\n".encode("utf-8")
-        )
+        stream.sendall(f"READY {PROTOCOL_VERSION} {world} {len(backends)} FFNO_PASSES\n".encode("utf-8"))
         print(f"FFNO_FSDP_SERVICE_CLIENT_CONNECTED address={address}", flush=True)
 
     command_count = 0
@@ -221,14 +240,16 @@ def serve(configuration, backends, command_group, diagnostics):
             # every rank's peak since the last MEMORY: host, local rank, peak allocated, reserved, total (bytes)
             gathered = [None] * world
             dist.all_gather_object(
-                gathered, _memory_entry(device, peak_allocated), group=command_group
+                gathered, _memory_entries(device, peak_allocated), group=command_group
             )
             peak_allocated = 0
             if device.type == "cuda" and torch.cuda.is_initialized():
-                torch.cuda.reset_peak_memory_stats(device)
+                for index in (range(torch.cuda.device_count()) if world == 1 else [device.index]):
+                    torch.cuda.reset_peak_memory_stats(index)
             if rank == 0:
-                lines = "".join(" ".join(str(v) for v in entry) + "\n" for entry in gathered)
-                stream.sendall(f"OK MEMORY {world}\n{lines}".encode())
+                entries = [entry for part in gathered for entry in part]
+                lines = "".join(" ".join(str(v) for v in entry) + "\n" for entry in entries)
+                stream.sendall(f"OK MEMORY {len(entries)}\n{lines}".encode())
             continue
         # Flags after the eighth field. FIXED_HEIGHTS (VJP): heights are constants (the population mesh), so no height
         # cotangent is computed, gathered or sent. SAME_INPUTS: the features and heights are those of this model's last
@@ -283,21 +304,15 @@ def serve(configuration, backends, command_group, diagnostics):
         if same_inputs:
             _, features_local, z_local = held_inputs[name]
         else:
-            features_tensor = scatter_h(
-                features_global, (6, nz, nx, ny), 2, device
-            )
-            z_tensor = scatter_h(z_global, (nz, nx, ny), 1, device)
-            features_local = features_tensor.cpu().numpy()
-            z_local = z_tensor.cpu().numpy()
+            features_local = scatter_h(features_global, (6, nz, nx, ny), 2, device).numpy()
+            z_local = scatter_h(z_global, (nz, nx, ny), 1, device).numpy()
             held_inputs[name] = ((nz, nx, ny), features_local, z_local)
         diagnostics.record("scatter_end")
         diagnostics.record_array("features_local", features_local)
         diagnostics.record_array("z_local", z_local)
         if operation == "PREDICT":
             diagnostics.record("predict_begin", model=name)
-            populations_local = backend.predict_local(
-                features_local, z_local, dx, dy
-            )
+            populations_local = backend.predict(features_local, z_local, dx, dy)
             diagnostics.record("predict_end", model=name)
             diagnostics.record_array("populations_local", populations_local)
             diagnostics.record("gather_begin")
@@ -311,11 +326,9 @@ def serve(configuration, backends, command_group, diagnostics):
         elif operation == "JVP":
             feature_tangent_local = scatter_h(
                 feature_tangent_global, (6, nz, nx, ny), 2, device
-            ).cpu().numpy()
+            ).numpy()
             diagnostics.record("jvp_begin", model=name)
-            population_tangent_local = backend.jvp_local(
-                features_local, z_local, dx, dy, feature_tangent_local
-            )
+            population_tangent_local = backend.jvp(features_local, z_local, dx, dy, feature_tangent_local)
             diagnostics.record("jvp_end", model=name)
             diagnostics.record("gather_begin")
             population_tangent_global = gather_h(
@@ -326,16 +339,16 @@ def serve(configuration, backends, command_group, diagnostics):
                 stream.sendall(f"OK JVP {nz} {nx} {ny} {levels}\n".encode())
                 write_array(stream, population_tangent_global)
         else:
-            population_bar_tensor = scatter_h(
+            population_bar_local = scatter_h(
                 population_bar_global, (nz, nx, ny, levels), 1, device
-            )
+            ).numpy()
             diagnostics.record("vjp_begin", model=name)
-            result = backend.vjp_local(
+            result = backend.vjp(
                 features_local,
                 z_local,
                 dx,
                 dy,
-                population_bar_tensor.cpu().numpy(),
+                population_bar_local,
                 fixed_heights=fixed_heights,
             )
             diagnostics.record("vjp_end", model=name)
@@ -386,6 +399,13 @@ def main():
     for model in configuration["models"]:
         model["checkpoint_path"] = str(Path(model["checkpoint_path"]).resolve())
 
+    if "RANK" not in os.environ:
+        # one plain process (no torchrun): a service of one rank, which streams through every visible GPU
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        os.environ.update(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
+                          MASTER_PORT=str(port))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if service_device_type() == "cpu":
         # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
@@ -398,6 +418,16 @@ def main():
             )
         except TypeError:
             dist.init_process_group("nccl")
+    # torch's CPU threads: next to GPUs, its own CPU work beside the client's threads on the same host (default 1); on the
+    # CPU, the network's (default OMP_NUM_THREADS, which ffno_fsdp_cpu_rank.sh sets per CPU rank)
+    raw = os.environ.get("FFNO_BATCHED_CPU_THREADS", "1" if service_device_type() != "cpu" else "")
+    if raw:
+        threads = int(raw)
+        if threads < 1:
+            raise ValueError("FFNO_BATCHED_CPU_THREADS must be positive")
+        torch.set_num_threads(threads)
+    if dist.get_rank() == 0:
+        print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()}", flush=True)
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)
     diagnostics.enable_core_dumps()
     diagnostics.record_versions(_service_device(local_rank))
@@ -413,7 +443,7 @@ def main():
     command_group = None
     try:
         command_group = dist.new_group(backend="gloo", timeout=COMMAND_TIMEOUT)
-        backends = build_backends(configuration, diagnostics)
+        backends = build_backends(configuration, diagnostics, command_group)
         diagnostics.record_libraries("after_model_setup")
         serve(configuration, backends, command_group, diagnostics)
     except BaseException:
