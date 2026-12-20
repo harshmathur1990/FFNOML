@@ -26,10 +26,9 @@ end
 # time in GC per residual JVP on a 21 x 21 crop.
 @inline function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
     u=abs(v); f=model.voigt
-    if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
-        value=_voigt_table(f,a.value,u.value)
-        gradient=_voigt_table_gradient(f,a.value,u.value)
-        return DScalar{N}(value,ntuple(i->gradient[1]*a.partials[i]+gradient[2]*u.partials[i],Val(N)))
+    if _in_table(f,a.value,u.value)
+        value,_,ga,gv,_,_=_voigt_interpolant(f,a.value,u.value)
+        return DScalar{N}(value,ntuple(i->ga*a.partials[i]+gv*u.partials[i],Val(N)))
     end
     z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
     DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],Val(N)))

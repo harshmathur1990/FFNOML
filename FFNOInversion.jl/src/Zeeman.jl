@@ -60,6 +60,9 @@ function ZeemanPattern(lower_j,lower_lande,upper_j,upper_lande)
     ZeemanPattern(Float64(lower_j),Float64(upper_j),Float64(lower_lande),Float64(upper_lande),
         groups[1]...,groups[2]...,groups[3]...)
 end
+"""The pattern of a line that does not split: one component of strength 1 at the centre in each group, so that the
+line has η_I alone (a line without Landé factors, or a J pair the dipole rules do not connect)."""
+unsplit_pattern(lower_j,upper_j)=ZeemanPattern(Float64(lower_j),Float64(upper_j),0.0,0.0,[1.0],[0.0],[1.0],[0.0],[1.0],[0.0])
 effective_lande(p::ZeemanPattern)=effective_lande(p.lower_j,p.lower_lande,p.upper_j,p.upper_lande)
 
 """e / (4π mₑ c) [m⁻¹ T⁻¹]: the Larmor shift Δλ_B = this λ₀² B, with λ₀ in m and B in T."""

@@ -80,6 +80,9 @@ partition functions. Per region, the sources share one formal solution, so blend
 - **Line centres:** `line_center = "reference"` puts Hα at 6562.80 Å and Ca II 8542 at 8542.09 Å (air);
   `"atom"` uses the atom file's level energies (+0.16 Å and −0.03 Å from those). Air converts to vacuum with RH's
   formula; synthesis runs in vacuum.
+- **Voigt profile:** H and the Faraday-Voigt F (Re and Im of erfcx(a − iv)) from one shared table, cubic Hermite in v and a
+  with the exact slopes at its nodes: 5 × 10⁻⁵ accurate, smooth gradients (the linear table before was up to 1 % off in
+  line cores and 23 % in the profile's slope, which a weak-field Stokes V follows). Outside the table, the exact value.
 - **Broadening:** Doppler widths include vturb in quadrature (vturb is not a network input). Van der Waals
   broadening of Kurucz lines follows RH: ABO with σ and α from the list or the Barklem tables, the list's γ, then
   Unsöld.
@@ -88,7 +91,8 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Groundwork for full-Stokes synthesis (the polarized opacities and solver are not in yet; synthesis is Stokes I).
+Groundwork for full-Stokes synthesis (the field geometry along rays and the polarized solver are not in yet; synthesis is
+Stokes I).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
   (`2PO` in "CA II 3P6 4P 2PO 3/2", J from g); for Kurucz lines the list's Landé columns (145–154, × 1000), else LS from
@@ -103,6 +107,11 @@ Groundwork for full-Stokes synthesis (the polarized opacities and solver are not
   centre is the parent line's plus the component's own offset, so `line_center` keeps the fine-structure splitting.
   With every component at the parent's centre the components add up to the parent line. Use the file as the H atom
   of a run (`atom_files`) to synthesize the components.
+- **Polarized opacity** (`add_polarized_opacity!`, `zeeman_line`): for FFNO lines and Kurucz LTE lines, the propagation
+  matrix terms η_I, η_Q, η_U, η_V, ρ_Q, ρ_U, ρ_V and the emissivities ε_I, ε_Q, ε_U, ε_V, from each component's Voigt and
+  Faraday-Voigt profiles and the field's strength, inclination to the ray and azimuth in the Q/U frame (`RayField`,
+  Landi Degl'Innocenti & Landolfi 2004, Muspel's convention: V = (φ_r − φ_b) cos γ / 2). At B = 0 η_I and ε_I are the
+  scalar χ and η. The continuum stays scalar. A Kurucz line without Landé factors is not split.
 
 ## Population limits
 

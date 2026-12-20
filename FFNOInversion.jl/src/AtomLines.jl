@@ -102,6 +102,9 @@ ffno_atom_lines(atom_files::AbstractDict)=sort!(reduce(vcat,[ffno_atom_lines(Sym
 """The Zeeman pattern of a line; an error when a level's Landé factor is unknown."""
 zeeman_pattern(line::FFNOLine)=ZeemanPattern(line.lower_j,line.lower_lande,line.upper_j,line.upper_lande)
 zeeman_pattern(line::KuruczLine)=ZeemanPattern((line.lower_g-1)/2,line.lower_lande,(line.upper_g-1)/2,line.upper_lande)
+"""Whether a Kurucz line splits: both Landé factors known and its J pair a dipole one."""
+splits(line::KuruczLine)=isfinite(line.lower_lande) && isfinite(line.upper_lande) && abs(line.upper_g-line.lower_g)<=2 &&
+    !(line.lower_g==line.upper_g==1)
 
 """Vacuum centre of the line's profile [nm] under `[physics] line_center`."""
 ffno_line_center_nm(line::FFNOLine,line_center::Symbol=:reference)=

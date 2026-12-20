@@ -125,58 +125,94 @@ function FFNOInversion.given_chi500(temperature,ne,neutral,protons)
         for k in 1:nz,x in 1:nx,y in 1:ny]
 end
 
-"""The real part of Muspel's Voigt table, Re erfcx(a - iv), with the exact value outside its (a, v) range.
+"""The Voigt and Faraday-Voigt functions H(a, v) + i F(a, v) = erfcx(a - iv) on a table, with the exact values outside
+its (a, v) range.
 
-`Muspel.create_voigt_itp` extrapolates linearly (`Line()`), which goes negative for damping above the table
-(a > 10): van der Waals broadening in an HSE-collapsed column (n_H ~ 1e25 m^-3) then made the Ca 8542 line
-opacity about -1e3 m^-1 and the formal solution grow without bound.
+`Muspel.create_voigt_itp` interpolates linearly, and extrapolates linearly too, which goes negative for damping above
+the table (a > 10): van der Waals broadening in an HSE-collapsed column (n_H ~ 1e25 m^-3) then made the Ca 8542 line
+opacity about -1e3 m^-1 and the formal solution grow without bound. Linear in v, on its 0.2 Doppler-width steps, the
+profile was also up to 1 % off in line cores and its slope, which a weak-field Stokes V follows, up to 23 %.
 
-Inside the range it is Muspel's table and its linear interpolation bit for bit (`_voigt_table`,
-`_voigt_table_gradient`), on the real part only (all synthesis reads) and stored with v fastest (a line's wavelengths
-step through v at one damping): half the memory of the complex table and faster to read.
-"""
+Here both parts are cubic Hermite in v, with the exact slopes at the nodes from w' = -2z w + 2i/√π (z = v + ia), and
+linear in a; the tables keep v fastest (a line's wavelengths step through v at one damping)."""
 struct BoundedVoigt{R,T}
     a::R                  # the table's damping and v grids (ranges)
     v::R
-    re::Matrix{T}         # Re erfcx(a - iv) at (v, a)
+    re::Matrix{T}         # H = Re erfcx(a - iv) at (v, a)
+    im::Matrix{T}         # F = Im erfcx(a - iv)
     a_min::T
     a_max::T
     v_max::T
 end
-"""The table on the ranges `a` and `v`: each entry as `Muspel.create_voigt_itp` computes it."""
+"""The tables on the ranges `a` and `v`."""
 function BoundedVoigt(a::AbstractRange{T},v::AbstractRange{T}) where T
-    re=Matrix{T}(undef,length(v),length(a))
+    re=Matrix{T}(undef,length(v),length(a)); fi=similar(re)
     Threads.@threads for ia in eachindex(a)
-        for iv in eachindex(v); re[iv,ia]=real(Muspel.erfcx(a[ia]-v[iv]*im)); end
+        for iv in eachindex(v); w=Muspel.erfcx(a[ia]-v[iv]*im); re[iv,ia]=real(w); fi[iv,ia]=imag(w); end
     end
-    BoundedVoigt(a,v,re,first(a),last(a),last(v))
+    BoundedVoigt(a,v,re,fi,first(a),last(a),last(v))
 end
-@inline (f::BoundedVoigt)(a,v)=(f.a_min<=a<=f.a_max && abs(v)<=f.v_max) ? _voigt_table(f,a,abs(v)) :
+@inline _in_table(f::BoundedVoigt,a,u)=f.a_min<=a<=f.a_max && u<=f.v_max
+@inline (f::BoundedVoigt)(a,v)=_in_table(f,a,abs(v)) ? _voigt_table(f,a,abs(v)) :
     real(Muspel.erfcx(complex(Float64(a),-Float64(abs(v)))))
 
-# Interpolations' linear B-spline on a range, written out in its own order of operations: the cell of x and the
-# offset in it (the index scaled from the range, clamped to the axis, the last cell closed), then the weights.
+# The cell of x on a range and the offset in it: the index scaled from the range, clamped to the axis, the last cell closed.
 @inline function _voigt_cell(r,x)
     n=length(r); t=clamp((x-first(r))/step(r)+one(eltype(r)),1,n)
     f=floor(t); f=ifelse(t==n,f-oneunit(f),f)
     unsafe_trunc(Int,f),t-f
 end
-"""Re of `linear_interpolation((a, v), table)(a, v)` inside the table, as Interpolations evaluates it."""
-@inline function _voigt_table(f::BoundedVoigt,a,v)
-    i,da=_voigt_cell(f.a,a); j,dv=_voigt_cell(f.v,v); R=f.re
-    wa1,wa2=1-da,da; wv1,wv2=1-dv,dv
-    @inbounds wa2*(wv2*R[j+1,i+1]+wv1*R[j,i+1])+wa1*(wv2*R[j+1,i]+wv1*R[j,i])
-end
-"""Re of `Interpolations.gradient` of the same interpolation: (∂/∂a, ∂/∂v)."""
-@inline function _voigt_table_gradient(f::BoundedVoigt,a,v)
-    i,da=_voigt_cell(f.a,a); j,dv=_voigt_cell(f.v,v); R=f.re
-    wa1,wa2=1-da,da; wv1,wv2=1-dv,dv; ga1,ga2=-oneunit(da),oneunit(da); gv1,gv2=-oneunit(dv),oneunit(dv)
+const _TWO_OVER_SQRTPI=2/sqrt(pi)
+"""H, F and their first and second v-derivatives on the table's damping row i (a = a_i), cubic Hermite in v on cell j at
+offset t ∈ [0, 1]."""
+@inline function _voigt_row(f::BoundedVoigt,i,j,t)
     @inbounds begin
-        g1=ga2*(wv2*R[j+1,i+1]+wv1*R[j,i+1])+ga1*(wv2*R[j+1,i]+wv1*R[j,i])
-        g2=wa2*(gv2*R[j+1,i+1]+gv1*R[j,i+1])+wa1*(gv2*R[j+1,i]+gv1*R[j,i])
+        a=f.a[i]; h=step(f.v); v0=f.v[j]; v1=f.v[j+1]
+        H0=f.re[j,i]; H1=f.re[j+1,i]; F0=f.im[j,i]; F1=f.im[j+1,i]
     end
-    g1/step(f.a),g2/step(f.v)
+    # the node slopes in v: dw/dv = -2 z w + 2i/√π with z = v + ia
+    dH0=-2*(v0*H0-a*F0); dH1=-2*(v1*H1-a*F1)
+    dF0=_TWO_OVER_SQRTPI-2*(v0*F0+a*H0); dF1=_TWO_OVER_SQRTPI-2*(v1*F1+a*H1)
+    t2=t*t; t3=t2*t
+    p0=2t3-3t2+1; m0=(t3-2t2+t)*h; p1=3t2-2t3; m1=(t3-t2)*h            # Hermite basis (slopes per unit v)
+    q0=(6t2-6t)/h; n0=3t2-4t+1; n1=3t2-2t                                # first derivatives in v
+    r0=(12t-6)/h^2; o0=(6t-4)/h; o1=(6t-2)/h                             # second derivatives in v
+    (p0*H0+m0*dH0+p1*H1+m1*dH1,p0*F0+m0*dF0+p1*F1+m1*dF1,
+     q0*(H0-H1)+n0*dH0+n1*dH1,q0*(F0-F1)+n0*dF0+n1*dF1,
+     r0*(H0-H1)+o0*dH0+o1*dH1,r0*(F0-F1)+o0*dF0+o1*dF1)
 end
+"""(H, F, ∂H/∂a, ∂H/∂v, ∂F/∂a, ∂F/∂v) of the interpolant inside the table, at u >= 0: cubic Hermite in v on two damping
+rows, and between them cubic Hermite in a with the slopes w being analytic gives, ∂H/∂a = -∂F/∂v and ∂F/∂a = ∂H/∂v
+(Cauchy-Riemann). The surface is smooth (C¹) in both, so its gradient has no jumps at the cells."""
+@inline function _voigt_interpolant(f::BoundedVoigt,a,u)
+    i,s=_voigt_cell(f.a,a); j,t=_voigt_cell(f.v,u); ha=step(f.a)
+    Ha,Fa,Hva,Fva,Hvva,Fvva=_voigt_row(f,i,j,t); Hb,Fb,Hvb,Fvb,Hvvb,Fvvb=_voigt_row(f,i+1,j,t)
+    s2=s*s; s3=s2*s
+    p0=2s3-3s2+1; m0=(s3-2s2+s)*ha; p1=3s2-2s3; m1=(s3-s2)*ha
+    q0=(6s2-6s)/ha; n0=3s2-4s+1; n1=3s2-2s
+    H=p0*Ha-m0*Fva+p1*Hb-m1*Fvb; F=p0*Fa+m0*Hva+p1*Fb+m1*Hvb
+    H,F,q0*(Ha-Hb)-n0*Fva-n1*Fvb,p0*Hva-m0*Fvva+p1*Hvb-m1*Fvvb,q0*(Fa-Fb)+n0*Hva+n1*Hvb,p0*Fva+m0*Hvva+p1*Fvb+m1*Hvvb
+end
+"""H inside the table, at v >= 0."""
+@inline _voigt_table(f::BoundedVoigt,a,v)=first(_voigt_interpolant(f,a,v))
+"""(∂H/∂a, ∂H/∂v) of the interpolant inside the table, at v >= 0."""
+@inline function _voigt_table_gradient(f::BoundedVoigt,a,v)
+    _,_,Ha,Hv,_,_=_voigt_interpolant(f,a,v); Ha,Hv
+end
+"""(H(a, v), F(a, v)): Re and Im of erfcx(a - iv), F odd in v; the table inside its range, the exact values outside it."""
+@inline function _voigt_faraday(f::BoundedVoigt{R,T},a,v) where {R,T}
+    S=promote_type(T,typeof(a),typeof(v)); u=abs(v)       # one type from both branches: nothing is boxed
+    if _in_table(f,a,u)
+        H,F,_,_,_,_=_voigt_interpolant(f,a,u)
+        return S(H),copysign(S(F),v)
+    end
+    w=Muspel.erfcx(complex(Float64(a),-Float64(u)))
+    S(real(w)),copysign(S(imag(w)),v)
+end
+
+"""The table's grid: Hermite in v and a, the v step (0.2 Doppler widths) sets the error (5e-5 in H and F); 2000 damping
+points keep both tables at 40 MB (the linear table had 20000, 200 MB)."""
+const DEFAULT_VOIGT=(a_min=1f-4,a_max=1f1,a_n=2000,v_min=0f0,v_max=5f2,v_n=2500)
 
 # Read-only tables that line models share: a sublevel atom gives a region several lines from one file (7 for Hα), and
 # each line read the whole atom and built its own Voigt table (200 MB at the default resolution) before
@@ -195,7 +231,7 @@ end
 
 function FFNOInversion.build_muspel_line_model(atmosphere,hydrogen_populations,atom_file::AbstractString,line_index::Integer,
                                                 lower_level::Integer,upper_level::Integer;
-                                                voigt=(a_min=1f-4,a_max=1f1,a_n=20000,v_min=0f0,v_max=5f2,v_n=2500),
+                                                voigt=DEFAULT_VOIGT,
                                                 include_continuum=true,neutral_hydrogen=nothing,center_nm=nothing,
                                                 population_limit=0.0,no_inversion=false,lower_fraction=1.0,upper_fraction=1.0)
     atom=_shared_atom(atom_file); line=atom.lines[line_index]
@@ -256,6 +292,100 @@ function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityM
             chi[k,l]+=alpha; eta[k,l]+=emiss
         end
     end
+end
+
+FFNOInversion.zeeman_line(model::MuspelLineOpacityModel,pattern::ZeemanPattern)=ZeemanLine(model,pattern)
+FFNOInversion._uses_column_work(m::ZeemanLine)=FFNOInversion._uses_column_work(m.model)
+
+"""The polarized terms of a Muspel line: its opacity and emissivity exactly as `add_opacity_emissivity!` computes them
+(broadening, Doppler width, levels and their limits, centre and line-of-sight shift), split into the Zeeman components
+of the line's pattern with Δλ_B = e λ₀² B / (4π mₑ c). The line's own continuum is not included: it is the region's."""
+function FFNOInversion.add_polarized_opacity!(P,zl::ZeemanLine{<:MuspelLineOpacityModel},wavelength,atmosphere,x,y,populations,field;work=nothing)
+    populations===nothing && throw(ArgumentError("Muspel FFNO line populations are required"))
+    model=zl.model; model.include_continuum && throw(ArgumentError("a polarized line takes the region's continuum, not its own"))
+    size(P,1)==length(FFNOInversion.POLARIZED_TERMS) && size(P,2)==size(atmosphere.temperature,1) && size(P,3)>=length(wavelength) ||
+        throw(DimensionMismatch("polarized opacity buffer is not terms × levels × wavelengths"))
+    hp=model.hydrogen_populations; line=model.line; given=atmosphere.h_neutral!==nothing
+    neutral=given ? @view(atmosphere.h_neutral[:,x,y]) : model.neutral_hydrogen===nothing ? nothing :
+        _line_neutral_hydrogen(model.neutral_hydrogen,atmosphere,x,y,work)
+    _polarized_column!(P,zl,model,line,hp,neutral,wavelength,atmosphere,x,y,populations,field)
+end
+# a function barrier: `neutral` is a view, a vector or nothing; inside, every level is concrete
+function _polarized_column!(P,zl,model,line,hp,neutral,wavelength,atmosphere,x,y,populations,field)
+    profile=let h=model.voigt; (a,v)->_voigt_faraday(h,a,v) end
+    larmor=Float32(FFNOInversion.LARMOR_COEFFICIENT*(line.λ0*1e-9)^2*1e9)     # Δλ_B [nm] per tesla
+    @inbounds for k in axes(P,2)
+        temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
+        hi=neutral===nothing ? Float32(sum(@view hp[k,x,y,1:5])) : Float32(neutral[k])
+        gamma=Muspel.calc_broadening(line.γ,temp,ne,hi)
+        dwidth=hypot(Muspel.doppler_width(line.λ0,line.mass,temp),Float32(line.λ0*atmosphere.vturb[k,x,y]/299792458.0))
+        nl,nu,_,_=_limited_levels(model,populations,atmosphere,k,x,y)
+        gamma_energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
+        vlos=FFNOInversion.los_velocity(atmosphere,k,x,y)
+        g=field[k]; shift_D=larmor*Float32(g.B)/dwidth
+        norm=1/(sqrt(pi)*dwidth)
+        absorb=gamma_energy*norm*(nl*line.Blu-nu*line.Bul)*1e9; emit=gamma_energy*norm*nu*line.Aul*1e-3
+        for l in eachindex(wavelength)
+            lambda_nm=wavelength[l]*1e9
+            a=Muspel.damping(gamma,lambda_nm,dwidth)
+            v=(lambda_nm-model.center_nm+line.λ0*vlos/299792458.0)/dwidth
+            FFNOInversion._add_polarized_terms!(P,k,l,absorb,emit,FFNOInversion.zeeman_profiles(profile,zl.pattern,a,v,shift_D,g))
+        end
+    end
+    nothing
+end
+
+"""The Kurucz lines of `model` with their Zeeman patterns; a line that does not split (`splits`) has η_I alone."""
+function FFNOInversion.zeeman_line(model::KuruczLTEModel)
+    unsplit=[round(l.wavelength0_m*1e9;digits=4) for l in model.lines if !FFNOInversion.splits(l)]
+    isempty(unsplit) || @warn "Kurucz lines without Landé factors or a dipole J pair: unpolarized" wavelengths_nm=unsplit
+    ZeemanLine(model,[FFNOInversion.splits(l) ? zeeman_pattern(l) : FFNOInversion.unsplit_pattern((l.lower_g-1)/2,(l.upper_g-1)/2)
+        for l in model.lines])
+end
+
+"""(H, F) of a Kurucz line: H as its scalar opacity computes it (Armstrong), F = Im erfcx(a - iv), odd in v."""
+@inline _kurucz_profile(a,v)=(FFNOInversion._voigt_armstrong(a,v),imag(Muspel.erfcx(complex(Float64(a),-Float64(v)))))
+
+"""The polarized terms of Kurucz LTE lines: their opacity as `_add_wittmann_kurucz_work!` computes it (lower level from
+the Wittmann backend, upper by Boltzmann, source function B_λ(T)), split into each line's Zeeman components."""
+function FFNOInversion.add_polarized_opacity!(P,zl::ZeemanLine{<:KuruczLTEModel},wavelength,atmosphere,x,y,populations,field;work=nothing)
+    F=FFNOInversion; model=zl.model
+    model.eos===nothing && throw(ArgumentError("polarized Kurucz lines need the Wittmann EOS"))
+    model.include_continuum && throw(ArgumentError("a polarized line takes the region's continuum, not its own"))
+    work===nothing && throw(ArgumentError("polarized Kurucz lines need the column workspace"))
+    (atmosphere.ne===nothing || atmosphere.pgas===nothing) && throw(ArgumentError("Kurucz synthesis needs nₑ and the gas pressure"))
+    nz=size(atmosphere.temperature,1)
+    size(P,1)==length(F.POLARIZED_TERMS) && size(P,2)==nz && size(P,3)>=length(wavelength) ||
+        throw(DimensionMismatch("polarized opacity buffer is not terms × levels × wavelengths"))
+    temp=work.temp; pgas=work.pgas; lower=work.lower; nh=work.neutral; ne=work.ne
+    state,fn,fn_ne,nlte=F._kurucz_column_state!(model,atmosphere,x,y,work)
+    for (line,pattern) in zip(model.lines,zl.pattern)
+        F._kurucz_line_lower!(lower,nh,state,fn,fn_ne,nlte,temp,pgas,ne,line,nz)
+        atmosphere.h_neutral===nothing || (@views nh.=atmosphere.h_neutral[:,x,y])
+        _kurucz_polarized_line!(P,line,pattern,wavelength,atmosphere,x,y,field,temp,lower,nh)
+    end
+    nothing
+end
+function _kurucz_polarized_line!(P,line,pattern,wavelength,atmosphere,x,y,field,temp,lower,nh)
+    F=FFNOInversion; c=299792458.0; h=6.62607015e-34; kb=1.380649e-23
+    λ0=line.wavelength0_m; Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
+    Bji=λ0^3/(2*h*c)*Aji; Bij=line.upper_g/line.lower_g*Bji
+    larmor=F.LARMOR_COEFFICIENT*λ0*c                     # Δλ_B / Δλ_D = this B / v_b
+    @inbounds for k in axes(P,2)
+        vb=sqrt(2*kb*temp[k]/line.atomic_mass_kg+atmosphere.vturb[k,x,y]^2)
+        vlos=F.los_velocity(atmosphere,k,x,y)
+        gamma=line.grad_s+line.gstark_m3_s*atmosphere.ne[k,x,y]+(line.gvdwaals_m3_s+line.vdw_coefficient*temp[k]^line.vdw_exponent)*nh[k]
+        adamp=gamma*λ0/(4pi*vb)
+        nu=line.upper_g/line.lower_g*lower[k]*exp(-(h*c/λ0)/(kb*temp[k]))
+        absorb=h*c/(4pi)*Bij*line.lower_g*(lower[k]/line.lower_g-nu/line.upper_g)/(sqrt(pi)*vb)
+        g=field[k]; shift_D=larmor*g.B/vb
+        for l in eachindex(wavelength)
+            v=(wavelength[l]/λ0-1)*c/vb+vlos/vb
+            F._add_polarized_terms!(P,k,l,absorb,absorb*F.source_planck(wavelength[l],temp[k]),
+                F.zeeman_profiles(_kurucz_profile,pattern,adamp,v,shift_D,g))
+        end
+    end
+    nothing
 end
 
 function _cell_pairing(model,wavelength,chi_bar,eta_bar,temp,ne,vz,hi,proton,nu,nl,vturb)

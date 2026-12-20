@@ -483,24 +483,46 @@ function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes
     nothing
 end
 
+"""The lower level of a Kurucz line [m⁻³] in a column from the Wittmann backend, into `lower`; neutral H into `nh` (LTE EOS),
+or the nₑ-given populations with the NLTE EOS (`nlte`, `fn_ne`)."""
+function _kurucz_line_lower!(lower,nh,state,fn,fn_ne,nlte,temp,pgas,ne,line,nz)
+    line.atomic_number>0 || throw(ArgumentError("production Kurucz synthesis requires K94 species metadata"))
+    status=nlte ? ccall(fn_ne,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Csize_t),
+            state.backend,temp,pgas,ne,line.atomic_number,line.ion_stage,line.lower_energy_j,line.lower_g,lower,nz) :
+        ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Ptr{Cdouble},Csize_t),
+            state.backend,temp,pgas,line.atomic_number,line.ion_stage,
+            line.lower_energy_j,line.lower_g,lower,nh,nz)
+    status==0 || throw(ErrorException("Wittmann Kurucz state calculation failed"))
+    nothing
+end
+
+"""Column (x, y)'s (T, P), and nₑ and neutral H with the NLTE EOS, into the workspace; the Wittmann backend and its entry
+points for the lines' lower levels."""
+function _kurucz_column_state!(model,atmosphere,x,y,work)
+    temp=work.temp; pgas=work.pgas; nh=work.neutral
+    @views temp.=atmosphere.temperature[:,x,y]; @views pgas.=atmosphere.pgas[:,x,y]
+    fill!(work.lower,0.0); fill!(nh,0.0)
+    nlte=model.eos isa NLTEKuruczState
+    state=nlte ? model.eos.wittmann : model.eos isa WittmannKuruczState ? model.eos : WittmannKuruczState(model.eos)
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+    fn_ne::Ptr{Cvoid}=C_NULL       # typed: the returned tuple stays concrete (no box per column)
+    if nlte
+        model.include_continuum && throw(ArgumentError("Kurucz lines with the NLTE EOS take no Wittmann continuum"))
+        atmosphere.ne===nothing && throw(ArgumentError("Kurucz lines with the NLTE EOS need the electron density"))
+        given_ne=Libdl.dlsym(state.library_handle,:witt_kurucz_populations_given_ne;throw_error=false)
+        given_ne===nothing && throw(ArgumentError("the Wittmann library predates witt_kurucz_populations_given_ne; rebuild it (scripts/build_wittmann_backend.jl)"))
+        fn_ne=given_ne
+        @views work.ne.=atmosphere.ne[:,x,y]; eos_neutral_hydrogen!(nh,model.eos.hydrogen,temp,pgas)
+    end
+    state,fn,fn_ne,nlte
+end
+
 """`_add_wittmann_kurucz!` of a whole column through the workspace: the same arithmetic, no column arrays. The
 continuum is computed level by level as `continuum_extinction_m` does it."""
 function _add_wittmann_kurucz_work!(χ,η,model,wavelength,atmosphere,x,y,work)
     nz=size(atmosphere.temperature,1)
-    temp=work.temp; pgas=work.pgas; lower=work.lower; nh=work.neutral
-    @views temp.=atmosphere.temperature[:,x,y]; @views pgas.=atmosphere.pgas[:,x,y]
-    fill!(lower,0.0); fill!(nh,0.0)
-    nlte=model.eos isa NLTEKuruczState
-    state=nlte ? model.eos.wittmann : model.eos isa WittmannKuruczState ? model.eos : WittmannKuruczState(model.eos)
-    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
-    ne=work.ne;fn_ne=C_NULL
-    if nlte
-        model.include_continuum && throw(ArgumentError("Kurucz lines with the NLTE EOS take no Wittmann continuum"))
-        atmosphere.ne===nothing && throw(ArgumentError("Kurucz lines with the NLTE EOS need the electron density"))
-        fn_ne=Libdl.dlsym(state.library_handle,:witt_kurucz_populations_given_ne;throw_error=false)
-        fn_ne===nothing && throw(ArgumentError("the Wittmann library predates witt_kurucz_populations_given_ne; rebuild it (scripts/build_wittmann_backend.jl)"))
-        @views ne.=atmosphere.ne[:,x,y]; eos_neutral_hydrogen!(nh,model.eos.hydrogen,temp,pgas)
-    end
+    temp=work.temp; pgas=work.pgas; lower=work.lower; nh=work.neutral; ne=work.ne
+    state,fn,fn_ne,nlte=_kurucz_column_state!(model,atmosphere,x,y,work)
     if model.include_continuum
         continuum_state!(work.rho,work.xna,work.xne,work.partials,state,temp,pgas)
         @inbounds for l in eachindex(wavelength)
@@ -512,13 +534,7 @@ function _add_wittmann_kurucz_work!(χ,η,model,wavelength,atmosphere,x,y,work)
         end
     end
     for line in model.lines
-        line.atomic_number>0 || throw(ArgumentError("production Kurucz synthesis requires K94 species metadata"))
-        status=nlte ? ccall(fn_ne,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Csize_t),
-                state.backend,temp,pgas,ne,line.atomic_number,line.ion_stage,line.lower_energy_j,line.lower_g,lower,nz) :
-            ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Ptr{Cdouble},Csize_t),
-                state.backend,temp,pgas,line.atomic_number,line.ion_stage,
-                line.lower_energy_j,line.lower_g,lower,nh,nz)
-        status==0 || throw(ErrorException("Wittmann Kurucz state calculation failed"))
+        _kurucz_line_lower!(lower,nh,state,fn,fn_ne,nlte,temp,pgas,ne,line,nz)
         atmosphere.h_neutral===nothing || (@views nh.=atmosphere.h_neutral[:,x,y])
         λ0=line.wavelength0_m; Aji=6.670e13/(λ0*1e9)^2*10^line.loggf/line.upper_g
         Bji=λ0^3/(2*_H*_C)*Aji; Bij=line.upper_g/line.lower_g*Bji

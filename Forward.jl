@@ -232,7 +232,7 @@ function base_voigt_config()
     return (
         a_min = 1f-4,
         a_max = 1f1,
-        a_n   = 20000,
+        a_n   = 2000,
         v_min = 0f0,
         v_max = 5f2,
         v_n   = 2500
@@ -473,25 +473,65 @@ end
 #   - sub-steps across jumps: where ln χ or ln η change by more than 1 within a step (a transition region on a coarse
 #     grid, where χ can rise 1e8 and S fall 1e5 in one optically thick step, so that the hot end's S would set the
 #     emergent intensity), the step is split into up to 256 sub-steps with χ and η log-linear in height;
-#   - the Voigt function from Muspel's table inside its (a, v) range and exact (Faddeeva) outside it, where the table's
-#     linear extrapolation goes negative for large damping and with it the line opacity.
+#   - the Voigt function from a table inside its (a, v) range, cubic Hermite in v and a with the exact node slopes
+#     (FFNOInversion's BoundedVoigt: Muspel's linear table was up to 1 % off in line cores), and exact (Faddeeva)
+#     outside it, where Muspel's linear extrapolation goes negative for large damping and with it the line opacity.
 # Steps without such jumps give exactly Muspel's piecewise_1D_linear!.
 const MAX_LOG_JUMP = 1.0
 const MAX_SUBSTEPS = 256
 
-struct BoundedVoigt{I,T}
-    table::I
+struct BoundedVoigt{R,T}
+    a::R; v::R
+    re::Matrix{T}         # H = Re erfcx(a - iv) at (v, a)
+    im::Matrix{T}         # F = Im erfcx(a - iv)
     a_min::T
     a_max::T
     v_max::T
 end
-@inline (f::BoundedVoigt)(a, v) = (f.a_min <= a <= f.a_max && abs(v) <= f.v_max) ? real(f.table(a, abs(v))) :
+@inline (f::BoundedVoigt)(a, v) = (f.a_min <= a <= f.a_max && abs(v) <= f.v_max) ? first(voigt_interpolant(f, a, abs(v))) :
     real(Muspel.erfcx(complex(Float64(a), -Float64(abs(v)))))
 
 function bounded_voigt(voigt_cfg)
     a = LinRange(Float32(voigt_cfg.a_min), Float32(voigt_cfg.a_max), voigt_cfg.a_n)
     v = LinRange(Float32(voigt_cfg.v_min), Float32(voigt_cfg.v_max), voigt_cfg.v_n)
-    return BoundedVoigt(create_voigt_itp(a, v), Float32(voigt_cfg.a_min), Float32(voigt_cfg.a_max), Float32(voigt_cfg.v_max))
+    re = Matrix{Float32}(undef, length(v), length(a)); fi = similar(re)
+    Threads.@threads for ia in eachindex(a)
+        for iv in eachindex(v); w = Muspel.erfcx(a[ia] - v[iv] * im); re[iv, ia] = real(w); fi[iv, ia] = imag(w); end
+    end
+    return BoundedVoigt(a, v, re, fi, first(a), last(a), last(v))
+end
+
+# FFNOInversion.jl/ext/FFNOInversionMuspelExt.jl: _voigt_cell, _voigt_row, _voigt_interpolant, the same arithmetic
+@inline function voigt_cell(r, x)
+    n = length(r); t = clamp((x - first(r)) / step(r) + one(eltype(r)), 1, n)
+    f = floor(t); f = ifelse(t == n, f - oneunit(f), f)
+    unsafe_trunc(Int, f), t - f
+end
+const TWO_OVER_SQRTPI = 2 / sqrt(pi)
+@inline function voigt_row(f::BoundedVoigt, i, j, t)
+    @inbounds begin
+        a = f.a[i]; h = step(f.v); v0 = f.v[j]; v1 = f.v[j+1]
+        H0 = f.re[j, i]; H1 = f.re[j+1, i]; F0 = f.im[j, i]; F1 = f.im[j+1, i]
+    end
+    dH0 = -2 * (v0 * H0 - a * F0); dH1 = -2 * (v1 * H1 - a * F1)
+    dF0 = TWO_OVER_SQRTPI - 2 * (v0 * F0 + a * H0); dF1 = TWO_OVER_SQRTPI - 2 * (v1 * F1 + a * H1)
+    t2 = t * t; t3 = t2 * t
+    p0 = 2t3 - 3t2 + 1; m0 = (t3 - 2t2 + t) * h; p1 = 3t2 - 2t3; m1 = (t3 - t2) * h
+    q0 = (6t2 - 6t) / h; n0 = 3t2 - 4t + 1; n1 = 3t2 - 2t
+    r0 = (12t - 6) / h^2; o0 = (6t - 4) / h; o1 = (6t - 2) / h
+    (p0 * H0 + m0 * dH0 + p1 * H1 + m1 * dH1, p0 * F0 + m0 * dF0 + p1 * F1 + m1 * dF1,
+     q0 * (H0 - H1) + n0 * dH0 + n1 * dH1, q0 * (F0 - F1) + n0 * dF0 + n1 * dF1,
+     r0 * (H0 - H1) + o0 * dH0 + o1 * dH1, r0 * (F0 - F1) + o0 * dF0 + o1 * dF1)
+end
+@inline function voigt_interpolant(f::BoundedVoigt, a, u)
+    i, s = voigt_cell(f.a, a); j, t = voigt_cell(f.v, u); ha = step(f.a)
+    Ha, Fa, Hva, Fva, Hvva, Fvva = voigt_row(f, i, j, t); Hb, Fb, Hvb, Fvb, Hvvb, Fvvb = voigt_row(f, i + 1, j, t)
+    s2 = s * s; s3 = s2 * s
+    p0 = 2s3 - 3s2 + 1; m0 = (s3 - 2s2 + s) * ha; p1 = 3s2 - 2s3; m1 = (s3 - s2) * ha
+    q0 = (6s2 - 6s) / ha; n0 = 3s2 - 4s + 1; n1 = 3s2 - 2s
+    H = p0 * Ha - m0 * Fva + p1 * Hb - m1 * Fvb; F = p0 * Fa + m0 * Hva + p1 * Fb + m1 * Hvb
+    H, F, q0 * (Ha - Hb) - n0 * Fva - n1 * Fvb, p0 * Hva - m0 * Fvva + p1 * Hvb - m1 * Fvvb,
+        q0 * (Fa - Fb) + n0 * Hva + n1 * Hvb, p0 * Fva + m0 * Hvva + p1 * Fvb + m1 * Hvvb
 end
 
 """Sub-steps for a step whose ends have opacities χa, χb and emissivities ηa, ηb: one unless ln χ or ln η jumps."""
@@ -819,7 +859,7 @@ function calc_multi3d_hα(mesh_file, atmos_file, pops_file, atom_file)
     atom_files = [joinpath(AtomicData.get_atom_dir(), a) for a in bckgr_atoms]
     σ_itp = get_σ_itp(atmos, my_line.λ0, atom_files)
 
-    voigt = bounded_voigt((a_min=1f-4, a_max=1.5f1, a_n=20000, v_min=0f2, v_max=5f2, v_n=2500))
+    voigt = bounded_voigt((a_min=1f-4, a_max=1.5f1, a_n=2000, v_min=0f2, v_max=5f2, v_n=2500))
 
     intensity = Array{Float32, 3}(undef, my_line.nλ, atmos.ny, atmos.nx)
     p = ProgressMeter.Progress(atmos.nx)
