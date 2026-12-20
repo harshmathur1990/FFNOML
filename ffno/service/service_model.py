@@ -26,11 +26,7 @@ import torch.distributed as dist
 
 from ffno.distributed_inference import DEVICE_MEMORY_FRACTION, free_device_memory
 from ffno.service.batched_backend import BatchedFFNOBackend, _is_out_of_memory
-from ffno.service.fsdp_runtime import DistributedFSDPBackend
-
-# Peak device memory of a resident request in hidden fields of the rank's slab (4 bytes x width x levels x rows x
-# columns), measured on T4s and MI100s (JVP 48-52, VJP 71-76 with checkpointed blocks), with a margin
-RESIDENT_FIELDS = {"PREDICT": 32, "JVP": 60, "VJP": 86}
+from ffno.service.fsdp_runtime import RESIDENT_FIELDS, DistributedFSDPBackend  # noqa: F401  (re-exported)
 
 
 class ServiceModel:
@@ -104,6 +100,9 @@ class ServiceModel:
         elif derivative and held is not None and held[0] is features and held[1] is z_local:
             path, need, free = held[2], None, None          # every rank holds the same inputs: no agreement needed
         else:
+            if derivative:
+                # kept core outputs at other inputs are released before the request is sized; at these inputs they stay
+                self.resident.release_linearisation_unless(features, z_local)
             fits, need, free = self._fits(operation, z_local)
             path = "resident" if fits else "stream"
         if derivative:
@@ -115,6 +114,7 @@ class ServiceModel:
                 if self.mode != "auto" or self.world > 1 or not _is_out_of_memory(error):
                     raise
                 del error
+                self.resident.forget_linearisation("out of memory")
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

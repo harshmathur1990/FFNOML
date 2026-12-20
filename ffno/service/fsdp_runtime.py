@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import os
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
@@ -83,6 +84,24 @@ def _model_inputs(x, z):
         dim=1,
     )
     return features, z / Z_METRES_PER_MODEL_UNIT
+
+
+# Peak device memory of a resident request in hidden fields of the rank's slab (4 bytes x width x levels x rows x
+# columns), measured on T4s and MI100s (JVP 48-52, VJP 71-76 with checkpointed blocks), with a margin
+RESIDENT_FIELDS = {"PREDICT": 32, "JVP": 60, "VJP": 86}
+
+
+def linearisation_enabled():
+    """FFNO_LINEARISATION: the resident backend keeps the linearisation (default 1; 0 turns it off)."""
+    return os.environ.get("FFNO_LINEARISATION", "1") != "0"
+
+
+def linearisation_log_ranks():
+    """FFNO_LINEARISATION_LOG: the ranks that print the linearisation's events, rank0 (the default), all or none."""
+    ranks = os.environ.get("FFNO_LINEARISATION_LOG", "rank0")
+    if ranks not in ("rank0", "all", "none"):
+        raise ValueError(f"FFNO_LINEARISATION_LOG must be rank0, all or none, got {ranks!r}")
+    return ranks
 
 
 def _sum_over_ranks(values):
@@ -233,6 +252,7 @@ class DistributedFSDPBackend:
         self.checkpoint_hash = startup[0]["checkpoint_hash"]
         self.load_count = 1
         self.call_count = 0
+        self._linearisation = None
         dist.barrier()
 
     def describe(self):
@@ -277,28 +297,117 @@ class DistributedFSDPBackend:
         z.requires_grad_(requires_grad)
         return x, z
 
-    def _forward_linear(self, x, z, dx, dy):
+    def _forward_linear(self, x, z, dx, dy, kept=None, keep=None):
         """Linear populations [1, levels, D, H_local, W] of this rank's slab: the passes of ffno_passes on the whole slab
-        (Eager), with the normalization moments summed over the ranks and the 2D spectral operator's transposes."""
+        (Eager), with the normalization moments summed over the ranks and the 2D spectral operator's transposes. kept,
+        keep: the blocks' core outputs (ffno_passes.network)."""
         # x and z stay the autograd leaves in SI, so VJP gradients are per K, per m/s and per metre
         features, z_model = _model_inputs(x, z)
         z_model = z_model[:, None]
         span, shared = _height_layout(z_model)
         run = passes.Eager(self.model, z_model, self.std_y[0], self.mean_y[0],
                            reduce=_sum_over_ranks if self.world_size > 1 else None,
-                           spectral=lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec)(x, dx, dy),
+                           spectral_core=lambda spec, x, dx, dy: DistributedSpectralConv2dFull(spec).core(x, dx, dy),
                            span=span, shared=shared, chunk=self._chunks(z_model))
         return passes.network(run, (features - self.mean_x) / self.std_x, z_model, depth_weights(z_model),
-                              float(dx), float(dy), run_block=self._run_block)
+                              float(dx), float(dy), run_block=self._run_block, kept=kept, keep=keep)
 
-    def _run_block(self, run, x, z, weights, dx, dy, index):
+    def _held_cores(self, features, z_scale, dx, dy):
+        """The blocks' kept core outputs if every rank holds them at these inputs, else None (and released). Every rank
+        decides together: a slab's hidden fields depend on every rank's inputs (the 2D Fourier operator and the
+        normalisation statistics), and the cores' collectives run on tangents alone with them."""
+        held = self._linearisation
+        same = (held is not None and held["spacing"] == (float(dx), float(dy))
+                and np.array_equal(held["features"], features) and np.array_equal(held["z"], z_scale))
+        if self._on_every_rank(same):
+            self._log_linearisation("HIT")
+            return held["cores"]
+        self.forget_linearisation("inputs changed on another rank" if same else "inputs changed")
+        return None
+
+    def _room_for_cores(self, z_scale):
+        """Whether every rank's free memory holds the cores' 2 n_blocks hidden fields of its slab next to a resident
+        VJP's peak (RESIDENT_FIELDS)."""
+        free = free_device_memory(self.device)
+        field = 4 * self.model.lift[0].out_channels * np.asarray(z_scale).size
+        need = (2 * len(self.model.blocks) + RESIDENT_FIELDS["VJP"]) * field
+        room = self._on_every_rank(free is None or need <= DEVICE_MEMORY_FRACTION * free)
+        if not room:
+            self._log_linearisation("SKIP", reason="insufficient memory", need_gib=f"{need / 2 ** 30:.2f}",
+                                    usable_gib=f"{DEVICE_MEMORY_FRACTION * free / 2 ** 30:.2f}" if free else "n/a")
+        return room
+
+    def _keep_cores(self, features, z_scale, dx, dy, found):
+        self._linearisation = {
+            "features": np.array(features, dtype=np.float32), "z": np.array(z_scale, dtype=np.float32),
+            "spacing": (float(dx), float(dy)),
+            "cores": found}
+        self._log_linearisation("BUILD", seconds=f"{time.perf_counter() - self._building:.1f}")
+
+    def forget_linearisation(self, reason="released"):
+        """Release the kept core outputs."""
+        if self._linearisation is not None:
+            retained = self.linearisation_bytes()
+            self._linearisation = None
+            self._log_linearisation("EVICT", reason=reason, released_gib=f"{retained / 2 ** 30:.3f}")
+
+    def _log_linearisation(self, event, **fields):
+        """One FFNO_LINEARISATION_<event> line for this model with the memory retained after it, on the ranks
+        FFNO_LINEARISATION_LOG names. BUILD: kept by the product that just ran (its seconds); HIT: a product uses it;
+        EVICT: released (reason); SKIP: not kept, too little memory."""
+        ranks = linearisation_log_ranks()
+        if ranks == "all" or (ranks == "rank0" and self.rank == 0):
+            text = "".join(f" {key}={value!r}" if key == "reason" else f" {key}={value}" for key, value in fields.items())
+            print(f"FFNO_LINEARISATION_{event} model={self.name} rank={self.rank}{text} "
+                  f"retained_gib={self.linearisation_bytes() / 2 ** 30:.3f}", flush=True)
+
+    def release_linearisation_unless(self, features, z_scale):
+        """Release the kept core outputs unless this rank's are at these inputs (no collective): before a derivative is
+        sized, so that the free memory it is judged by is what it will have. Where the inputs match they stay, and
+        count as used; a rank whose neighbours' inputs changed releases its own in the request (_held_cores)."""
+        held = self._linearisation
+        if held is not None and not (np.array_equal(held["features"], features) and np.array_equal(held["z"], z_scale)):
+            self.forget_linearisation("inputs changed")
+
+    def linearisation_bytes(self):
+        held = self._linearisation
+        return 0 if held is None else sum(u.numel() * u.element_size() for block in held["cores"] for u in block.values())
+
+    def _on_every_rank(self, flag):
+        value = torch.tensor([1.0 if flag else 0.0], device=self.device)
+        if self.world_size > 1:
+            dist.all_reduce(value, op=dist.ReduceOp.MIN)
+        return bool(value.item())
+
+    def _cores(self, features, z_scale, dx, dy):
+        """(kept, keep) for _forward_linear: the held core outputs at these inputs, or a list to keep this request's in
+        (FFNO_LINEARISATION=1, the default, and room for them), or neither."""
+        if not linearisation_enabled():
+            self.forget_linearisation("FFNO_LINEARISATION=0")
+            return None, None
+        kept = self._held_cores(features, z_scale, dx, dy)
+        if kept is not None:
+            return kept, None
+        self._building = time.perf_counter()
+        return None, ([] if self._room_for_cores(z_scale) else None)
+
+    def _run_block(self, run, x, z, weights, dx, dy, index, kept=None, keep=None):
         stage = f"blocks.{index}"
         if self.diagnostics is not None:
             self.diagnostics.record("stage_begin", model=self.name, stage=stage)
         if index < self.checkpointed and torch.is_grad_enabled():
-            x = checkpoint(lambda x, z, w: passes.block(run, x, z, w, dx, dy, index), x, z, weights, use_reentrant=False)
+            # the core outputs are kept from the forward, not from the recomputation in the backward
+            once = [keep]
+
+            def forward(x, z, w):
+                found, once[0] = once[0], None
+                return passes.block(run, x, z, w, dx, dy, index, kept=kept, keep=found)
+            x = checkpoint(forward, x, z, weights, use_reentrant=False)
         else:
-            x = passes.block(run, x, z, weights, dx, dy, index)
+            x = passes.block(run, x, z, weights, dx, dy, index, kept=kept, keep=keep)
+        if keep is not None:
+            # the primal alone, released from the JVP's tangent and the VJP's graph as soon as the block is done
+            keep.update({name: fwAD.unpack_dual(u).primal.detach() for name, u in keep.items()})
         if self.diagnostics is not None:
             self.diagnostics.record("stage_end", model=self.name, stage=stage)
         return x
@@ -362,7 +471,9 @@ class DistributedFSDPBackend:
             )
         if not np.isfinite(population_cotangent).all():
             raise ValueError("FSDP FFNO VJP cotangent contains NaN or Inf")
-        populations = self._forward_linear(x, z, dx, dy)
+        # the cores are linear in their gated input only for constant heights
+        kept, keep = self._cores(features, z_scale, dx, dy) if fixed_heights else (None, None)
+        populations = self._forward_linear(x, z, dx, dy, kept=kept, keep=keep)
         cotangent = torch.as_tensor(
             population_cotangent, device=self.device
         ).permute(3, 0, 1, 2)[None]
@@ -377,6 +488,8 @@ class DistributedFSDPBackend:
             or not torch.isfinite(z_gradient).all()
         ):
             raise RuntimeError("FSDP FFNO VJP returned NaN or Inf")
+        if keep is not None:
+            self._keep_cores(features, z_scale, dx, dy, keep)
         synchronize(self.device)
         feature_gradient = feature_gradient[0].float().detach().cpu().numpy()
         z_gradient = z_gradient[0].float().detach().cpu().numpy()
@@ -398,10 +511,13 @@ class DistributedFSDPBackend:
         if not np.isfinite(feature_tangent).all():
             raise ValueError("FSDP FFNO JVP tangent contains NaN or Inf")
         tangent = torch.as_tensor(feature_tangent, device=self.device)[None]
+        kept, keep = self._cores(features, z_scale, dx, dy)
         # no_grad does not affect forward-mode AD; it only stops a reverse graph from being recorded.
-        with torch.no_grad(), fwAD.dual_level():
-            populations = self._forward_linear(fwAD.make_dual(x, tangent), z, dx, dy)
+        with torch.no_grad(), fwAD.dual_level(), passes.split_dual_products():
+            populations = self._forward_linear(fwAD.make_dual(x, tangent), z, dx, dy, kept=kept, keep=keep)
             population_tangent = fwAD.unpack_dual(populations).tangent
+            if keep is not None:
+                self._keep_cores(features, z_scale, dx, dy, keep)
         if population_tangent is None:
             raise RuntimeError("FSDP FFNO JVP produced no population tangent")
         if not torch.isfinite(population_tangent).all():

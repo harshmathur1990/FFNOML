@@ -1,5 +1,6 @@
 """The passes of ffno_passes, run eagerly on whole tensors, are FFNO3D: values, forward-mode and reverse-mode derivatives,
 and every output level (the small ones too) within float32 of FFNO3D in float64, whose GroupNorm takes two passes."""
+import contextlib
 import copy
 import os
 import sys
@@ -43,6 +44,27 @@ class PassesEqualForward(unittest.TestCase):
         expected_bar, = torch.autograd.grad(whole(leaf), leaf, seed)
         got_bar, = torch.autograd.grad(self.run_passes(leaf, z), leaf, seed)
         self.assertLess(relative(got_bar, expected_bar), 1e-5)
+
+    def test_split_dual_products(self):
+        # the JVP with each product applied to primal and tangent separately equals PyTorch's own rule, with two
+        # convolutions and matrix products per layer instead of its three
+        from torch.profiler import profile, ProfilerActivity
+        self.model.requires_grad_(False)
+        z = self.z.clone()
+        z[:, 6:] *= 1.6
+        x, direction = self.x, torch.randn_like(self.x)
+
+        def jvp(split):
+            with torch.no_grad(), fwAD.dual_level(), (passes.split_dual_products() if split else contextlib.nullcontext()):
+                with profile(activities=[ProfilerActivity.CPU]) as prof:
+                    y, t = fwAD.unpack_dual(self.run_passes(fwAD.make_dual(x, direction), z))
+            calls = {e.key: e.count for e in prof.key_averages()}
+            return y, t, sum(calls.get(k, 0) for k in ('aten::convolution', 'aten::mm', 'aten::bmm'))
+        y0, t0, products0 = jvp(False)
+        y1, t1, products1 = jvp(True)
+        torch.testing.assert_close(y1, y0, rtol=1e-6, atol=0)
+        torch.testing.assert_close(t1, t0, rtol=1e-5, atol=1e-6 * float(t0.abs().max()))
+        self.assertLess(products1, 0.7 * products0)          # 2/3, plus the few products without a tangent
 
     def test_every_level_against_float64(self):
         self.model.requires_grad_(False)

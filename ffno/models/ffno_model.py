@@ -302,12 +302,22 @@ class HeightSpectralConv(nn.Module):
     def forward(self, x, z_scale, *, box=None, shared=None):
         """box: self.box(z_scale), when the caller has it. shared: whether every column has the same heights relative to
         its lowest level, when the caller has it (each check waits for the device)."""
+        return self.post(self.core(self.gated(x, z_scale), z_scale, box=box, shared=shared))
+
+    def gated(self, x, z_scale):
+        """The core's input: x times its pointwise gate, plus the heights' pointwise projection."""
+        if z_scale.ndim == 4:
+            z_scale = z_scale.unsqueeze(1)
+        return x * self.input_gate(x) + F.conv3d(z_scale, at_least_float32(self.z_proj.weight)).to(x.dtype)
+
+    def core(self, x, z_scale, *, box=None, shared=None):
+        """The operator between `gated` and `post`: analysis over each column's heights, channel mixing per mode,
+        synthesis. Linear in x; non-local along the column."""
         if z_scale.ndim == 4:
             z_scale = z_scale.unsqueeze(1)
         length, k, mode_factor = self.box(z_scale) if box is None else box
         modes = k.numel()
         dtype = x.dtype       # the model's (float32 or bfloat16); heights, phases and quadrature are formed in float32
-        x = x * self.input_gate(x) + F.conv3d(z_scale, at_least_float32(self.z_proj.weight)).to(dtype)
         z = z_scale - z_scale.amin(dim=2, keepdim=True)              # a shift of z changes nothing but rounding
         # Sharing quadrature through one column is valid for fixed heights,
         # but would concentrate independent height cotangents in that column.
@@ -319,7 +329,7 @@ class HeightSpectralConv(nn.Module):
             shared = shared and bool((z == z[:1]).all())
         shared = shared and not height_ad
         if shared:
-            return self.post(self._shared_columns(x, z[0, 0, :, 0, 0], k, mode_factor, length))
+            return self._shared_columns(x, z[0, 0, :, 0, 0], k, mode_factor, length)
         columns = z[:, 0].permute(0, 2, 3, 1)                        # [B, H, W, D]
         q_re, q_im = height_fourier_weights(columns, k)              # [B, H, W, D, M]
         phase = z[:, 0, ..., None] * k                               # [B, D, H, W, M]
@@ -347,7 +357,7 @@ class HeightSpectralConv(nn.Module):
         y_re, y_im = y_re * f, y_im * f
         y = torch.einsum("b o m h w, b d h w m -> b o d h w", y_re, cos) - \
             torch.einsum("b o m h w, b d h w m -> b o d h w", y_im, sin)
-        return self.post(y / length)
+        return y / length
 
     def _shared_columns(self, x, column, k, mode_factor, length):
         """The operator before `post` when every column has the heights `column` above its lowest level, as matrix
@@ -496,22 +506,22 @@ class SpectralConv2dFull(nn.Module):
         return out
 
     def forward(self, x, dx, dy):
-        B, C, D, H, W = x.shape
+        return self.post(self.core(self.gated(x), dx, dy))
 
+    def gated(self, x):
+        """The core's input: x times its pointwise gate."""
+        return x * self.input_gate(x)
+
+    def core(self, x, dx, dy):
+        """The operator between `gated` and `post`: rfft2, channel mixing per frequency, irfft2 over (H, W) at each
+        level. Linear in x; non-local over the plane."""
+        _, _, _, H, W = x.shape
         dx = _to_spacing_value(dx, x)
         dy = _to_spacing_value(dy, x)
-
-        # [B, C, D, H, Wf]
-
-        g = self.input_gate(x)
-        x = x * g
         x_ft = torch.fft.rfft2(at_least_float32(x), dim=(-2, -1))
-
         k_h, k_w = spectral_wavenumbers(H, W, dx, dy, x.device)
         out = self.mix_spectrum(x_ft, self.k_features(k_h, k_w))  # k features [H, Wf, 4]
-        y = torch.fft.irfft2(out, s=(H, W), dim=(-2, -1)).to(x.dtype)
-        y = self.post(y)
-        return y
+        return torch.fft.irfft2(out, s=(H, W), dim=(-2, -1)).to(x.dtype)
 
 
 # ============================================================

@@ -4,6 +4,7 @@ GPU graphs exist for one depth/column batch only. Reverse mode checkpoints block
 inputs in host RAM (or a configured scratch directory) and rematerializes one block.
 Volume normalization includes derivatives of its global, height-weighted moments.
 """
+import contextlib
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -51,10 +52,10 @@ class _Stream:
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
         self.template = next(iter(backend.pool.replicas.values()))
         self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
-        self.spectral = backend.spectral
+        self.spectral_core = backend.spectral_core
 
-    def vertical(self, replica, index, x, z):
-        return replica.blocks[index].vertical(x, z[:, 0], box=self.backend.vertical_boxes[id(replica)][index],
+    def vertical_core(self, replica, index, x, z):
+        return replica.blocks[index].vertical.core(x, z[:, 0], box=self.backend.vertical_boxes[id(replica)][index],
                                               shared=self.backend.vertical_shared)
 
     def segment(self, function, fields, smalls=(), channels=(), axis=1, collective=False):
@@ -96,7 +97,8 @@ class _Stream:
                       for x, f in zip(xs, fields)]
                 # the per-device constants are shared by the threads: duals of private copies
                 cs = [fwAD.make_dual(c.clone(), d, level=self.level) for c, d in zip(cs[:len(smalls)], cs[len(smalls):])]
-            ys, rs = function(replica, xs, cs)
+            with passes.split_dual_products() if jvp else contextlib.nullcontext():
+                ys, rs = function(replica, xs, cs)
             pairs, sums = [], []
             for out, y in zip(outputs, ys):
                 if jvp:
