@@ -117,25 +117,40 @@ def _run(rank, world, port, output, tall, streamed=False, changed=False):
 # The products of an LM iteration and their edge cases, in order: (name, operation, atmosphere, dx factor, fixed heights).
 # A VJP first (the gradient, which builds the linearisation); a JVP at the same point; a forward pass at a trial
 # atmosphere and the original re-sent (a rejected step); a VJP that differentiates the heights (which does not use
-# it); a changed dx and a change in rank 0's rows only (each builds a new one on every rank); and products repeated
-# there (memory and the held linearisation stay the same).
+# it); a changed dx, then, at that dx, a change in rank 0's rows only (each builds a new one on every rank, rank 1 as
+# well although its own inputs are unchanged); and products repeated there (memory and the held linearisation stay the
+# same).
 PRODUCTS = (("vjp0", "VJP", "original", 1.0, True), ("jvp0", "JVP", "original", 1.0, True),
             ("trial", "PREDICT", "moved", 1.0, True), ("jvp1", "JVP", "original", 1.0, True),
             ("vjp_z", "VJP", "original", 1.0, False), ("vjp1", "VJP", "original", 1.0, True),
-            ("jvp_dx", "JVP", "original", 1.5, True), ("jvp2", "JVP", "moved", 1.0, True),
-            ("vjp2", "VJP", "moved", 1.0, True), ("jvp3", "JVP", "moved", 1.0, True), ("vjp3", "VJP", "moved", 1.0, True))
+            ("jvp_dx", "JVP", "original", 1.5, True), ("jvp2", "JVP", "moved", 1.5, True),
+            ("vjp2", "VJP", "moved", 1.5, True), ("jvp3", "JVP", "moved", 1.5, True), ("vjp3", "VJP", "moved", 1.5, True))
 BUILDS = ("vjp0", "jvp_dx", "jvp2")           # the products that build a linearisation
+
+
+def _expected_events(name, rank):
+    """The FFNO_LINEARISATION events a kept-linearisation product of PRODUCTS logs on `rank`, with eviction reasons."""
+    if name in ("vjp0",):
+        return ["BUILD"]
+    if name == "jvp_dx":
+        return ["EVICT inputs changed", "BUILD"]
+    if name == "jvp2":
+        return ["EVICT " + ("inputs changed" if rank == 0 else "inputs changed on another rank"), "BUILD"]
+    return [] if name == "vjp_z" else ["HIT"]
 
 
 def _run_products(rank, world, port, output, keep, backend_name):
     """PRODUCTS with the H and CA models side by side (both linearisations held at once) and the kept linearisation on
-    or off (keep), on CPU ranks over gloo or on GPUs over NCCL."""
+    or off (keep), on CPU ranks over gloo or on GPUs over NCCL; each product's builds and logged events per model."""
+    import contextlib
+    import io
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_runtime import DistributedFSDPBackend
     from ffno.train_utils import get_checkpoint_io_metadata, load_checkpoint
 
-    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world), FFNO_LINEARISATION=keep)
+    os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world), FFNO_LINEARISATION=keep,
+                      FFNO_LINEARISATION_LOG="all")
     if backend_name == "gloo":
         os.environ["FFNO_FSDP_DEVICE"] = "cpu"
     else:
@@ -163,7 +178,7 @@ def _run_products(rank, world, port, output, keep, backend_name):
             moved[0, :, :2] *= 1.02           # rank 0's rows only (2 ranks: rows 0-5): every rank must build anew
         x0, x1 = partition_range(z.shape[1], rank, world)
         rng = np.random.default_rng(2)
-        out, held_bytes = {}, {}
+        out, held_bytes, product_builds, events = {}, {}, {}, {}
         for name, operation, atmosphere, factor, fixed in PRODUCTS:
             f = (features if atmosphere == "original" else moved)[:, :, x0:x1]
             local = (f, z[:, x0:x1], DX * factor, DY)
@@ -171,21 +186,28 @@ def _run_products(rank, world, port, output, keep, backend_name):
                 if operation == "PREDICT":
                     model.predict_local(*local)
                     continue
-                if operation == "JVP":
-                    tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3),
-                                                                                                    keepdims=True)
-                    out[f"{atom}_{name}"] = model.jvp_local(*local, tangent[:, :, x0:x1])
-                else:
-                    seed = rng.standard_normal(z.shape + (len(model.level_names),)).astype(np.float32)
-                    vjp = model.vjp_local(*local, seed[:, x0:x1], fixed_heights=fixed)
-                    out[f"{atom}_{name}"] = vjp["features"]
-                    if not fixed:
-                        out[f"{atom}_{name}_z"] = vjp["z_scale"]
+                before, log = builds[atom], io.StringIO()
+                with contextlib.redirect_stdout(log):
+                    if operation == "JVP":
+                        tangent = rng.standard_normal(features.shape).astype(np.float32) * features.std(axis=(1, 2, 3),
+                                                                                                        keepdims=True)
+                        out[f"{atom}_{name}"] = model.jvp_local(*local, tangent[:, :, x0:x1])
+                    else:
+                        seed = rng.standard_normal(z.shape + (len(model.level_names),)).astype(np.float32)
+                        vjp = model.vjp_local(*local, seed[:, x0:x1], fixed_heights=fixed)
+                        out[f"{atom}_{name}"] = vjp["features"]
+                        if not fixed:
+                            out[f"{atom}_{name}_z"] = vjp["z_scale"]
                 held_bytes[f"{atom}_{name}"] = model.linearisation_bytes()
+                product_builds[f"{atom}_{name}"] = builds[atom] - before
+                events[f"{atom}_{name}"] = "\n".join(line for line in log.getvalue().splitlines()
+                                                     if line.startswith("FFNO_LINEARISATION_"))
         for atom in models:
             out[f"{atom}_builds"] = np.array(builds[atom])
-            out[f"{atom}_held_bytes"] = np.array([held_bytes[f"{atom}_{name}"] for name, operation, *_ in PRODUCTS
-                                                  if operation != "PREDICT"])
+            products = [name for name, operation, *_ in PRODUCTS if operation != "PREDICT"]
+            out[f"{atom}_held_bytes"] = np.array([held_bytes[f"{atom}_{name}"] for name in products])
+            out[f"{atom}_product_builds"] = np.array([product_builds[f"{atom}_{name}"] for name in products])
+            out[f"{atom}_events"] = np.array([events[f"{atom}_{name}"] for name in products])
         if backend_name == "nccl":
             out["device_bytes"] = np.array(torch.cuda.memory_allocated())
         np.savez(f"{output}/rank{rank}.npz", **out)
@@ -245,11 +267,23 @@ class CPUGlooServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as on, tempfile.TemporaryDirectory() as off:
             kept = _spawn_products(2, on, "1", backend_name)
             plain = _spawn_products(2, off, "0", backend_name)
-        names = [key for key in plain[0] if key.split("_", 1)[1] not in ("builds", "held_bytes") and key != "device_bytes"]
+        counts = ("builds", "held_bytes", "product_builds", "events")
+        names = [key for key in plain[0] if key.split("_", 1)[1] not in counts and key != "device_bytes"]
+        products = [name for name, operation, *_ in PRODUCTS if operation != "PREDICT"]
         for rank, (k, p) in enumerate(zip(kept, plain)):
             for atom in ("H", "CA"):
                 self.assertEqual(int(k[f"{atom}_builds"]), len(BUILDS), f"rank {rank} {atom}")
                 self.assertEqual(int(p[f"{atom}_builds"]), 0, f"rank {rank} {atom}")
+                # each build on every rank, once, in the product after its change (rank 1 at jvp2 as well)
+                self.assertEqual(k[f"{atom}_product_builds"].tolist(), [int(n in BUILDS) for n in products],
+                                 f"rank {rank} {atom}")
+                for name, text in zip(products, k[f"{atom}_events"]):
+                    lines = str(text).splitlines()
+                    found = [line.split()[0].removeprefix("FFNO_LINEARISATION_")
+                             + ("" if "reason=" not in line else " " + line.split("reason='")[1].split("'")[0])
+                             for line in lines]
+                    self.assertEqual(found, _expected_events(name, rank), f"rank {rank} {atom} {name}: {lines}")
+                self.assertTrue(all(str(text) == "" for text in p[f"{atom}_events"]), f"rank {rank} {atom}")
                 held = k[f"{atom}_held_bytes"]
                 # every product holds one linearisation of one size (8 fields of the slab: 4 blocks x 2 cores)
                 self.assertTrue(np.all(held == held[0]) and held[0] > 0, f"rank {rank} {atom} {held}")

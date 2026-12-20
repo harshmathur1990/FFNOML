@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import os
 from pathlib import Path
+import time
 
 import numpy as np
 import torch
@@ -93,6 +94,14 @@ RESIDENT_FIELDS = {"PREDICT": 32, "JVP": 60, "VJP": 86}
 def linearisation_enabled():
     """FFNO_LINEARISATION: the resident backend keeps the linearisation (default 1; 0 turns it off)."""
     return os.environ.get("FFNO_LINEARISATION", "1") != "0"
+
+
+def linearisation_log_ranks():
+    """FFNO_LINEARISATION_LOG: the ranks that print the linearisation's events, rank0 (the default), all or none."""
+    ranks = os.environ.get("FFNO_LINEARISATION_LOG", "rank0")
+    if ranks not in ("rank0", "all", "none"):
+        raise ValueError(f"FFNO_LINEARISATION_LOG must be rank0, all or none, got {ranks!r}")
+    return ranks
 
 
 def _sum_over_ranks(values):
@@ -311,8 +320,9 @@ class DistributedFSDPBackend:
         same = (held is not None and held["spacing"] == (float(dx), float(dy))
                 and np.array_equal(held["features"], features) and np.array_equal(held["z"], z_scale))
         if self._on_every_rank(same):
+            self._log_linearisation("HIT")
             return held["cores"]
-        self.forget_linearisation()
+        self.forget_linearisation("inputs changed on another rank" if same else "inputs changed")
         return None
 
     def _room_for_cores(self, z_scale):
@@ -321,17 +331,35 @@ class DistributedFSDPBackend:
         free = free_device_memory(self.device)
         field = 4 * self.model.lift[0].out_channels * np.asarray(z_scale).size
         need = (2 * len(self.model.blocks) + RESIDENT_FIELDS["VJP"]) * field
-        return self._on_every_rank(free is None or need <= DEVICE_MEMORY_FRACTION * free)
+        room = self._on_every_rank(free is None or need <= DEVICE_MEMORY_FRACTION * free)
+        if not room:
+            self._log_linearisation("SKIP", reason="insufficient memory", need_gib=f"{need / 2 ** 30:.2f}",
+                                    usable_gib=f"{DEVICE_MEMORY_FRACTION * free / 2 ** 30:.2f}" if free else "n/a")
+        return room
 
     def _keep_cores(self, features, z_scale, dx, dy, found):
         self._linearisation = {
             "features": np.array(features, dtype=np.float32), "z": np.array(z_scale, dtype=np.float32),
             "spacing": (float(dx), float(dy)),
             "cores": found}
+        self._log_linearisation("BUILD", seconds=f"{time.perf_counter() - self._building:.1f}")
 
-    def forget_linearisation(self):
+    def forget_linearisation(self, reason="released"):
         """Release the kept core outputs."""
-        self._linearisation = None
+        if self._linearisation is not None:
+            retained = self.linearisation_bytes()
+            self._linearisation = None
+            self._log_linearisation("EVICT", reason=reason, released_gib=f"{retained / 2 ** 30:.3f}")
+
+    def _log_linearisation(self, event, **fields):
+        """One FFNO_LINEARISATION_<event> line for this model with the memory retained after it, on the ranks
+        FFNO_LINEARISATION_LOG names. BUILD: kept by the product that just ran (its seconds); HIT: a product uses it;
+        EVICT: released (reason); SKIP: not kept, too little memory."""
+        ranks = linearisation_log_ranks()
+        if ranks == "all" or (ranks == "rank0" and self.rank == 0):
+            text = "".join(f" {key}={value!r}" if key == "reason" else f" {key}={value}" for key, value in fields.items())
+            print(f"FFNO_LINEARISATION_{event} model={self.name} rank={self.rank}{text} "
+                  f"retained_gib={self.linearisation_bytes() / 2 ** 30:.3f}", flush=True)
 
     def release_linearisation_unless(self, features, z_scale):
         """Release the kept core outputs unless this rank's are at these inputs (no collective): before a derivative is
@@ -339,7 +367,7 @@ class DistributedFSDPBackend:
         count as used; a rank whose neighbours' inputs changed releases its own in the request (_held_cores)."""
         held = self._linearisation
         if held is not None and not (np.array_equal(held["features"], features) and np.array_equal(held["z"], z_scale)):
-            self.forget_linearisation()
+            self.forget_linearisation("inputs changed")
 
     def linearisation_bytes(self):
         held = self._linearisation
@@ -355,11 +383,12 @@ class DistributedFSDPBackend:
         """(kept, keep) for _forward_linear: the held core outputs at these inputs, or a list to keep this request's in
         (FFNO_LINEARISATION=1, the default, and room for them), or neither."""
         if not linearisation_enabled():
-            self.forget_linearisation()
+            self.forget_linearisation("FFNO_LINEARISATION=0")
             return None, None
         kept = self._held_cores(features, z_scale, dx, dy)
         if kept is not None:
             return kept, None
+        self._building = time.perf_counter()
         return None, ([] if self._room_for_cores(z_scale) else None)
 
     def _run_block(self, run, x, z, weights, dx, dy, index, kept=None, keep=None):

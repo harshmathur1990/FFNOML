@@ -73,6 +73,10 @@ kernels differ. Every rank decides together whether to reuse it. A product at ot
 pass at a trial atmosphere leaves it in place, so the original atmosphere re-sent after a rejected step finds it again.
 It costs two hidden fields of the slab per block and model in device memory, and is kept only when they fit next to
 a VJP's working set. A VJP that differentiates the heights does not use it. `FFNO_LINEARISATION=0` turns it off.
+Each model logs its linearisation's events on rank 0, one line each with the memory it retains (`retained_gib`):
+`FFNO_LINEARISATION_BUILD` (`seconds`: the product that kept it), `_HIT` (a product used it), `_EVICT` (`reason`:
+inputs changed here or on another rank, out of memory, turned off) and `_SKIP` (too little memory: `need_gib`,
+`usable_gib`). `FFNO_LINEARISATION_LOG=all` logs on every rank, `none` on none.
 The streamed way does not keep the linearisation: its passes are bound by host-device transfers, so kept fields would
 add transfers without saving time.
 
@@ -237,6 +241,7 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_BATCHED_CHECKPOINT_DIR` | host memory | scratch directory for the derivative checkpoints |
 | `FFNO_BATCHED_VJP_CACHE` | 1 | keep the forward pass of the last VJP for the next one at the same inputs; 0 frees it |
 | `FFNO_LINEARISATION` | 1 | resident: keep the non-local operators' outputs of the first product at an atmosphere for the next ones there (when they fit); 0 frees them |
+| `FFNO_LINEARISATION_LOG` | rank0 | the ranks that log the linearisation's builds, hits, evictions and skips: rank0, all or none |
 | `FFNO_FSDP_DIAGNOSTICS` | 0 | 1 or 2: per-rank logs of inputs, memory and progress through every block (slow) |
 | `FFNO_FSDP_CORE_DUMPS` | 0 | 1: core files, one directory per rank |
 | `FFNO_FSDP_COMMAND_TIMEOUT_SECONDS` | 7 days | how long service ranks wait for the next request |

@@ -114,7 +114,7 @@ class ServiceModel:
                 if self.mode != "auto" or self.world > 1 or not _is_out_of_memory(error):
                     raise
                 del error
-                self.resident.forget_linearisation()
+                self.resident.forget_linearisation("out of memory")
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
