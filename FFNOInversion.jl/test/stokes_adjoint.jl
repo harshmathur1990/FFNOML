@@ -1,6 +1,6 @@
 using Test, FFNOInversion, LinearAlgebra, Random
 
-# Derivatives of the Stokes synthesis (Stokes phase 5): the DELO-linear pullback against the solver in dual numbers
+# Derivatives of the Stokes synthesis (Stokes phase 5): the DELO-linear and DELO-Bezier pullbacks against the solver in dual numbers
 # (a dot-product test) and finite differences, then the polarized line terms' tangents and pullbacks of FFNO (Muspel)
 # and Kurucz lines, and the column synthesis's JVP and VJP, also at B = 0, with the native-axis weight and in views.
 const _F=FFNOInversion
@@ -22,14 +22,14 @@ function _adjoint_column(rng,nz,v,field;pattern=ZeemanPattern(1.0,2.5,0.0,0.0),s
     χ,η,P
 end
 
-@testset "Stokes solver pullback" begin
+@testset "Stokes solver pullback: $name" for (name,solver) in (("DELO-linear",DELOLinearSolver()),("DELO-Bezier",DELOBezierSolver()))
     rng=MersenneTwister(11); D=_F.Differential{1}; s=_F.StokesColumnWork(Float64)
     nz=12; v=collect(range(-3,3;length=9)); nλ=length(v); z=collect(range(1.2e6,0.0;length=nz)).+1e3rand(rng,nz)
     field=[ray_field(0.3sin(k),0.2cos(2k),0.4cos(k)) for k in 1:nz]
     χ,η,P=_adjoint_column(rng,nz,v,field)
     @test _F._substeps(χ[5,1]+P[1,5,1],χ[4,1]+P[1,4,1],η[5,1]+P[8,5,1],η[4,1]+P[8,4,1])>1
     _F._stokes_work!(s,nz,nλ)
-    solve(χ,η,P,z;incident=nothing)=formal_solve_stokes!(zeros(eltype(χ),nλ,4),DELOLinearSolver(),χ,η,P,z;incident)
+    solve(χ,η,P,z;incident=nothing)=formal_solve_stokes!(zeros(eltype(χ),nλ,4),solver,χ,η,P,z;incident)
     for incident in (nothing,1234.5)
         # a direction (relative in χ, η, P; absolute in z) and a cotangent
         dχ=χ.*randn(rng,nz,nλ); dη=η.*randn(rng,nz,nλ); dP=P.*randn(rng,size(P)...); dz=1e3randn(rng,nz)
@@ -39,7 +39,7 @@ end
         @test map(o->o.value,out)==solve(χ,η,P,z;incident)            # duals: the same values
         jvp=map(o->o.partials[1],out)
         cb=zeros(nz,nλ); eb=zeros(nz,nλ); Pb=zeros(size(P)); zb=zeros(nz)
-        _F._formal_solve_stokes_vjp!(cb,eb,Pb,zb,DELOLinearSolver(),χ,η,P,z,ybar,s;incident)
+        _F._formal_solve_stokes_vjp!(cb,eb,Pb,zb,solver,χ,η,P,z,ybar,s;incident)
         lhs=dot(ybar,jvp); rhs=dot(cb,dχ)+dot(eb,dη)+dot(Pb,dP)+dot(zb,dz)
         @test lhs≈rhs rtol=1e-11
         # and the tangent against central differences
@@ -54,7 +54,8 @@ end
     end
     # nothing allocated
     cb=zeros(nz,nλ); eb=zeros(nz,nλ); Pb=zeros(size(P)); zb=zeros(nz); ybar=randn(rng,nλ,4)
-    @test _bytes(_F._formal_solve_stokes_vjp!,cb,eb,Pb,zb,DELOLinearSolver(),χ,η,P,z,ybar,s)==0
+    @test _bytes(_F._formal_solve_stokes_vjp!,cb,eb,Pb,zb,solver,χ,η,P,z,ybar,s)==0
+    @test _bytes(formal_solve_stokes!,zeros(nλ,4),solver,χ,η,P,z)==0
 end
 
 # ---------------------------------------------------------------------------
@@ -169,18 +170,20 @@ end
         end
 
         continuum(nλ)=OpacityContributor(TabulatedOpacityModel(fill(2e-6,nz,nλ),fill(2e-6*3e13,nz,nλ)))
-        synthesizer(c)=MixedIntensitySynthesizer([continuum(length(c.λ)),OpacityContributor(c.line,c.p)],DELOLinearSolver())
+        synthesizer(c,solver=DELOLinearSolver())=MixedIntensitySynthesizer([continuum(length(c.λ)),OpacityContributor(c.line,c.p)],solver)
+        solvers=((name="DELO-linear",solver=DELOLinearSolver()),(name="DELO-Bezier",solver=DELOBezierSolver()))
         settings=((name="vertical",kw=(;),stokes=(:I,:Q,:U,:V)),(name="B = 0",kw=(B=field((k,x,y)->(0.0,0.0,0.0)),),stokes=(:I,:Q,:U,:V)),
             (name="inclined view",kw=(view=ViewGeometry(0.6,35.0,:plane_parallel),),stokes=(:I,:Q,:U,:V)),
             (name="τ axis",kw=(axis=:log10tau500,),stokes=(:I,:Q,:U,:V)),(name="I and V",kw=(;),stokes=(:I,:V)))
-        @testset "column synthesis: $(c.name), $(v.name)" for c in cases, v in settings
-            a=atmosphere(;v.kw...); m=synthesizer(c); nλ=length(c.λ); ns=length(v.stokes)
+        @testset "column synthesis: $(c.name), $(v.name), $(sv.name)" for c in cases, v in settings, sv in solvers
+            a=atmosphere(;v.kw...); m=synthesizer(c,sv.solver); nλ=length(c.λ); ns=length(v.stokes)
             synth(a,p)=synthesize!(SpectralCube(zeros(nλ,ns,nx,ny),c.λ,StokesSet(v.stokes)),m,NonPRD(),a,p).data
             d,pd=_direction(rng,a,populations)
             out=zeros(nλ,ns,nx,ny); _F.synthesis_jvp!(out,m,a,populations,d,pd,c.λ;stokes=v.stokes)
             # the FFNO line's opacity is computed in Float32 (noise ~1e-4 at this step) and its strong line sub-steps
-            # (a step of 1e-3 already changes sub-step counts): its tangent agrees to 1e-3
-            h=1e-4
+            # (a step of 1e-3 already changes sub-step counts): its tangent agrees to 1e-3. DELO-Bezier's Steffen derivatives
+            # switch branch where a slope crosses another, a kink a step of 1e-4 can straddle: 1e-6 for the Kurucz line
+            h=sv.name=="DELO-Bezier" && c.p===nothing ? 1e-6 : 1e-4
             # the contributors hold the population arrays: moved in place
             moved(h)=(pH.+=h.*pd[:H]; pC.+=h.*pd[:CA]; S=synth(_moved(a,d,h),populations); pH.-=h.*pd[:H]; pC.-=h.*pd[:CA]; S)
             fd=(moved(h)-moved(-h))/2h
@@ -191,7 +194,14 @@ end
                     continue
                 end
                 e=_rel(out[:,i,:,:],fd[:,i,:,:])
-                println("$(c.name), $(v.name): $q tangent against differences $e")
+                println("$(c.name), $(v.name), $(sv.name): $q tangent against differences $e")
+                if v.name=="B = 0" && q===:V && sv.name=="DELO-Bezier"
+                    # at B = 0 every polarized term is zero at every point, and Steffen's derivative of a zero sequence is a
+                    # kink: the change of V is not linear in the field there. The tangent takes the branch of zero
+                    # derivatives (as the pullback does), a few per cent from the directional derivative
+                    @test 0<e<0.1
+                    continue
+                end
                 @test e<(c.p===nothing ? 2e-5 : 1e-3)
             end
             # the pullback: ⟨ȳ, J (ȧ, ṗ)⟩ = ⟨J^T ȳ, (ȧ, ṗ)⟩, the magnetic field included
@@ -207,8 +217,8 @@ end
             end
         end
 
-        @testset "bytes per column: $(c.name)" for c in cases
-            a=atmosphere(); m=synthesizer(c); nλ=length(c.λ); contributors=Tuple(m.contributors); x,y=2,1
+        @testset "bytes per column: $(c.name), $(sv.name)" for c in cases, sv in solvers
+            a=atmosphere(); m=synthesizer(c,sv.solver); nλ=length(c.λ); contributors=Tuple(m.contributors); x,y=2,1
             work=_F.ColumnWorkspace(Float64,nz,nλ); s=_F._stokes_work!(work.stokes,nz,nλ)
             d,pd=_direction(rng,a,populations); lookup=_PopulationLookup(populations,pd)
             abar=_F.AtmosphereCotangent(a); pbar=_F._population_bar(populations); bar_lookup=_PopulationLookup(populations,pbar)
@@ -217,11 +227,11 @@ end
             # the scalar column pullback of the same contributors, for comparison
             scalar=_bytes(_F._mixed_synthesis_column_vjp!,abar,pbar,bar_lookup,work.chi,work.eta,work.chi_bar,work.eta_bar,
                 work.z_bar,MixedIntensitySynthesizer(m.contributors),a,populations,c.λ,randn(rng,nλ,1,nx,ny),x,y,work)
-            println("$(c.name): bytes per column, Stokes JVP $jvp, VJP $vjp; scalar VJP $scalar")
+            println("$(c.name), $(sv.name): bytes per column, Stokes JVP $jvp, VJP $vjp; scalar VJP $scalar")
             @test jvp==0 && vjp==0
         end
 
-        @testset "spherical rays" begin
+        @testset "spherical rays: $(sv.name)" for sv in solvers
             # Fe I 6302 and the Kurucz continuum on a mesh with a field: the ray's samples, frames and field
             zm=collect(range(-2e5,1.2e6;length=16)); nm=length(zm); box=_F.SphericalBox(0.0,0.0;dx_m=5e5,dy_m=5e5,nx=6,ny=6)
             g(f)=[f(zm[k],i,j) for k in 1:nm, i in 1:6, j in 1:6]
@@ -232,7 +242,7 @@ end
                 g((z,i,j)->1000.0),Pm,ρm,nem;magnetic=B)
             λ=λfe; nλ=length(λ)
             model=MixedIntensitySynthesizer([OpacityContributor(KuruczLTEModel(typeof(fe)[],eos;include_continuum=true)),
-                OpacityContributor(zfe)],DELOLinearSolver())
+                OpacityContributor(zfe)],sv.solver)
             r=_F.SolarRay(_F.SolarObserver(lon_deg=0.0,lat_deg=0.0),4e-6,-2e-6); rw=_F.RayColumnWorkspace()
             for (name,B) in (("field",Bm),("B = 0",map(zero,Bm)))
                 m=mesh(B); incident=_F.ray_trace!(rw,box,r,m.z;max_step_m=box.dx_m)
@@ -245,10 +255,14 @@ end
                 moved(h)=_F.ray_forward!(zeros(nλ,4),rw,model,_F.SphericalMeshAtmosphere(zm,Tm.*exp.(h.*t.log_temperature),
                     m.vx.+h.*t.vx,m.vy.+h.*t.vy,m.vz.+h.*t.vz,m.vturb.+h.*t.vturb,Pm.*exp.(h.*t.log_pgas),ρm,nem.*exp.(h.*t.log_ne);
                     magnetic=map((b,d)->b.+h.*d,B,t.magnetic)),λ,incident)
-                h=1e-5; fd=(moved(h)-moved(-h))/2h
+                h=sv.name=="DELO-Bezier" ? 1e-6 : 1e-5; fd=(moved(h)-moved(-h))/2h   # Bezier: Steffen's kinks, as above
                 for i in (name=="B = 0" ? (1,4) : (1,2,3,4))
-                    println("spherical ray, $name: Stokes $i tangent against differences ",_rel(out[:,i],fd[:,i]))
-                    @test _rel(out[:,i],fd[:,i])<2e-5
+                    println("spherical ray, $name, $(sv.name): Stokes $i tangent against differences ",_rel(out[:,i],fd[:,i]))
+                    if name=="B = 0" && i==4 && sv.name=="DELO-Bezier"
+                        @test 0<_rel(out[:,i],fd[:,i])<0.1        # the kink at B = 0, as for the columns
+                    else
+                        @test _rel(out[:,i],fd[:,i])<2e-5
+                    end
                 end
                 name=="B = 0" && @test all(iszero,out[:,2:3])
                 seed=randn(rng,nλ,4); bar=_F.SphericalMeshDual(m); _F.ray_vjp!(bar,rw,model,m,seed,λ,incident)

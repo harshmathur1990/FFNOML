@@ -1,9 +1,10 @@
 using Test, FFNOInversion, LinearAlgebra, Random
 
-# The polarized formal solver (Stokes phase 4): without polarization it is the scalar solver bit for bit; it agrees with
-# Muspel's DELO-linear (`stokes` branch, ported here with dense matrices), keeps an LTE medium of constant source function
-# unpolarized, turns Q/U with the frame, gives the weak-field V, and runs on duals. Then the synthesis of columns, views,
-# cameras and spherical rays with a Zeeman line.
+# The polarized formal solvers (Stokes phase 4): DELO-linear is the scalar solver bit for bit without polarization and
+# agrees with Muspel's DELO-linear (`stokes` branch, ported here with dense matrices); DELO-Bezier converges at fourth
+# order to the same solution. Both keep an LTE medium of constant source function unpolarized, turn Q/U with the frame
+# (DELO-Bezier up to its element-wise limiter), give the weak-field V, and run on duals. Then the synthesis of columns,
+# views, cameras and spherical rays with a Zeeman line.
 const _F=FFNOInversion
 
 """A gray test continuum: χ = κρ and S = T."""
@@ -76,6 +77,7 @@ end
 
     @testset "names" begin
         @test stokes_solver("DELO-linear") isa DELOLinearSolver
+        @test stokes_solver(" delo-bezier") isa DELOBezierSolver
         @test_throws ArgumentError stokes_solver("bezier")
     end
 
@@ -116,37 +118,40 @@ end
         @test all(maximum(abs,out[:,s])>1e-3*maximum(out[:,1]) for s in 2:4)     # all of Q, U, V are there
     end
 
-    @testset "LTE with a constant source function: unpolarized" begin
+    @testset "LTE with a constant source function: unpolarized ($(typeof(solver)))" for solver in (DELOLinearSolver(),DELOBezierSolver())
         nz=50; z=collect(range(1e6,0.0;length=nz)); v=collect(range(-3,3;length=13)); B=5000.0
         field=[ray_field(0.1sin(k),0.07,0.2cos(k)) for k in 1:nz]
         χ,η,P=_line_column(rng,nz,v,field;shift=0.8)
         η.=B.*χ; P[8,:,:].=B.*P[1,:,:]; P[9:11,:,:].=B.*P[2:4,:,:]           # ε = K (B, 0, 0, 0)
-        out=formal_solve_stokes!(zeros(length(v),4),DELOLinearSolver(),χ,η,P,z)
+        out=formal_solve_stokes!(zeros(length(v),4),solver,χ,η,P,z)
         @test all(abs.(out[:,1].-B).<1e-10B) && maximum(abs,out[:,2:4])<1e-10B
     end
 
-    @testset "a turn of the frame turns the emergent Q/U by twice its angle" begin
+    # DELO-Bezier limits the derivative of every term on its own, which a turn of the frame mixes: exact up to that
+    @testset "a turn of the frame turns the emergent Q/U by twice its angle ($(typeof(solver)))" for (solver,tol) in
+            ((DELOLinearSolver(),1e-10),(DELOBezierSolver(),1e-3))
         nz=40; z=collect(range(1.5e6,0.0;length=nz)); v=collect(range(-4,4;length=17))
         b=[(0.08+0.001k,-0.05,0.1) for k in 1:nz]
         function out(f)
             χ,η,P=_line_column(MersenneTwister(1),nz,v,[project_field(f,bk...) for bk in b];shift=0.6)
-            formal_solve_stokes!(zeros(length(v),4),DELOLinearSolver(),χ,η,P,z)
+            formal_solve_stokes!(zeros(length(v),4),solver,χ,η,P,z)
         end
-        f=stokes_frame(ViewGeometry()); o=out(f)
+        f=stokes_frame(ViewGeometry()); o=out(f); scale=maximum(abs,o[:,2:3])
         for α in (0.4,-1.2)
             c,s=cos(α),sin(α); g=StokesFrame(c.*f.e1.+s.*f.e2,-s.*f.e1.+c.*f.e2,f.n); og=out(g)
-            @test og[:,1]≈o[:,1] && og[:,4]≈o[:,4]
-            @test og[:,2]≈o[:,2].*cos(2α).+o[:,3].*sin(2α) rtol=1e-10
-            @test og[:,3]≈-o[:,2].*sin(2α).+o[:,3].*cos(2α) rtol=1e-10
+            @test og[:,1]≈o[:,1] rtol=tol
+            @test og[:,4]≈o[:,4] rtol=tol
+            @test maximum(abs,og[:,2].-(o[:,2].*cos(2α).+o[:,3].*sin(2α)))<=tol*scale
+            @test maximum(abs,og[:,3].-(-o[:,2].*sin(2α).+o[:,3].*cos(2α)))<=tol*scale
         end
     end
 
-    @testset "weak field: V = -g_eff Δλ_B cos γ ∂I/∂λ" begin
+    @testset "weak field: V = -g_eff Δλ_B cos γ ∂I/∂λ ($(typeof(solver)))" for solver in (DELOLinearSolver(),DELOBezierSolver())
         nz=60; z=collect(range(1.5e6,0.0;length=nz)); v=collect(range(-3,3;length=25)); δ=1e-4
         B=0.005; shift=1.0; γ=0.6; field=[ray_field(B*sin(γ),0.0,B*cos(γ)) for _ in 1:nz]
         function solve(f,vv)
             χ,η,P=_line_column(MersenneTwister(2),nz,vv,f;shift)
-            formal_solve_stokes!(zeros(length(vv),4),DELOLinearSolver(),χ,η,P,z)
+            formal_solve_stokes!(zeros(length(vv),4),solver,χ,η,P,z)
         end
         out=solve(field,v); zero_field=[ray_field(0.0,0.0,0.0) for _ in 1:nz]
         dIdv=(solve(zero_field,v.+δ)[:,1].-solve(zero_field,v.-δ)[:,1])./2δ
@@ -154,17 +159,17 @@ end
         @test norm(out[:,4].-wfa)<1e-3norm(wfa)
     end
 
-    @testset "duals: value unchanged, the JVP against differences" begin
+    @testset "duals: value unchanged, the JVP against differences ($(typeof(solver)))" for solver in (DELOLinearSolver(),DELOBezierSolver())
         nz=30; z=collect(range(1e6,0.0;length=nz)); v=collect(range(-3,3;length=9))
         field=[ray_field(0.06,0.03,0.09) for _ in 1:nz]
         χ,η,P=_line_column(rng,nz,v,field;shift=0.7); χ[8,:].*=3e3      # with sub-steps
         χd=χ.*randn(rng,size(χ)).*0.1; ηd=η.*randn(rng,size(η)).*0.1; Pd=P.*randn(rng,size(P)).*0.1; zd=1e3 .*randn(rng,nz)
         D=_F.Differential{1}
         for incident in (nothing,0.0)
-            dual=formal_solve_stokes!(Matrix{D}(undef,length(v),4),DELOLinearSolver(),D.(χ,tuple.(χd)),D.(η,tuple.(ηd)),
+            dual=formal_solve_stokes!(Matrix{D}(undef,length(v),4),solver,D.(χ,tuple.(χd)),D.(η,tuple.(ηd)),
                 D.(P,tuple.(Pd)),D.(z,tuple.(zd));incident)
-            @test [d.value for d in dual]==formal_solve_stokes!(zeros(length(v),4),DELOLinearSolver(),χ,η,P,z;incident)
-            ε=1e-6; s(t)=formal_solve_stokes!(zeros(length(v),4),DELOLinearSolver(),χ.+t.*χd,η.+t.*ηd,P.+t.*Pd,z.+t.*zd;incident)
+            @test [d.value for d in dual]==formal_solve_stokes!(zeros(length(v),4),solver,χ,η,P,z;incident)
+            ε=1e-6; s(t)=formal_solve_stokes!(zeros(length(v),4),solver,χ.+t.*χd,η.+t.*ηd,P.+t.*Pd,z.+t.*zd;incident)
             jvp=[d.partials[1] for d in dual]
             @test maximum(abs,(s(ε).-s(-ε))./2ε.-jvp)<=1e-6maximum(abs,jvp)
         end
@@ -181,6 +186,37 @@ end
         scalar=_F.formal_column!(zeros(nλ),ScalarFormalSolver(),copy(χ),copy(η),a,1,1,work)
         out=_F.formal_column_stokes!(zeros(nλ,4),DELOLinearSolver(),copy(χ),copy(η),polarized_opacity(Float64,nz,nλ),a,1,1,work)
         @test out[:,1]==scalar && all(iszero,out[:,2:4])
+        bez=_F.formal_column_stokes!(zeros(nλ,4),DELOBezierSolver(),copy(χ),copy(η),polarized_opacity(Float64,nz,nλ),a,1,1,work)
+        @test bez[:,1]≈scalar rtol=1e-2
+        @test all(iszero,bez[:,2:4])
+    end
+
+    @testset "DELO-Bezier: fourth order, to DELO-linear's limit" begin
+        # a smooth polarized column on z: χ_I exponential in depth, S quadratic, the terms varying smoothly
+        function column(nz)
+            z=collect(range(2e6,-1e5;length=nz)); nλ=2; χ=zeros(nz,nλ); η=zeros(nz,nλ); P=polarized_opacity(Float64,nz,nλ)
+            for l in 1:nλ, k in 1:nz
+                t=(2e6-z[k])/2.1e6; c=1e-9exp(25t)*(1+0.3l); S=1+3t+2t^2
+                χ[k,l]=0.4c; η[k,l]=0.4c*S; P[1,k,l]=0.6c; P[8,k,l]=0.6c*S
+                P[2:7,k,l].=0.6c.*(0.2sin(3t+l),0.1cos(2t),0.3(1-t),0.15t,-0.1,0.4cos(t+l))
+                P[9:11,k,l].=0.6c*S.*(0.05t,-0.02,0.1(1-t))
+            end
+            χ,η,P,z
+        end
+        solve(solver,n)=formal_solve_stokes!(zeros(2,4),solver,column(n)...)
+        ref=solve(DELOBezierSolver(),12801)
+        @test maximum(abs,ref.-solve(DELOLinearSolver(),12801))<1e-6maximum(abs,ref)
+        e=[maximum(abs,solve(DELOBezierSolver(),n).-ref) for n in (51,101,201)]
+        @test e[1]/e[2]>12 && e[2]/e[3]>12
+        el=[maximum(abs,solve(DELOLinearSolver(),n).-ref) for n in (101,201)]
+        @test e[2]<0.1el[1]
+        # no polarization: Q, U, V exactly zero, I the unpolarized Bezier solution
+        χ,η,P,z=column(201); P[2:7,:,:].=0; P[9:11,:,:].=0
+        out=formal_solve_stokes!(zeros(2,4),DELOBezierSolver(),χ,η,P,z)
+        @test all(iszero,out[:,2:4])
+        @test out[:,1]≈formal_solve!(zeros(2),ScalarFormalSolver(),χ.+P[1,:,:],η.+P[8,:,:],z) rtol=1e-3
+        @test (formal_solve_stokes!(zeros(2,4),DELOBezierSolver(),χ,η,P,z); @allocated formal_solve_stokes!(zeros(2,4),DELOBezierSolver(),χ,η,P,z))<=
+            @allocated zeros(2,4)
     end
 end
 
@@ -269,5 +305,34 @@ _ray_stokes_bytes(out,rw,model,m,λ,inc)=(_F.ray_forward!(out,rw,model,m,λ,inc)
         # the planar reference ray: the same, sampled along a straight line
         P=_F.synthesize_planar_ray!(zeros(length(λ),4),stokes,m,box,_F.planar_ray(box,r),λ;max_step_m=box.dx_m,workspace=rw)
         @test P≈S rtol=1e-2
+    end
+
+    @testset "DELO-Bezier: columns, views and rays" begin
+        bezier=MixedIntensitySynthesizer(contributors,DELOBezierSolver())
+        I0=synth(scalar,atmosphere(),(:I,)); S=synth(bezier,atmosphere())
+        @test S[:,1:1,:,:]≈I0 rtol=1e-3
+        @test all(iszero,S[:,2:4,:,:])
+        Sp=synth(bezier,atmosphere(B=field((k,x,y)->(0.0,0.0,0.05+1e-3k)))); Sm=synth(bezier,atmosphere(B=field((k,x,y)->(0.0,0.0,-0.05-1e-3k))))
+        @test Sp[:,1,:,:]≈Sm[:,1,:,:] && Sp[:,4,:,:]≈-Sm[:,4,:,:] && maximum(abs,Sp[:,4,:,:])>1e-2maximum(Sp[:,1,:,:])
+        @test all(iszero,Sp[:,2:3,:,:])
+        # with a field, DELO-Bezier and DELO-linear on this 40-point column: the same profiles to their accuracy
+        Bf=field((k,x,y)->(0.04+1e-3x,-0.03,0.05+5e-4k)); Sb=synth(bezier,atmosphere(B=Bf)); Sl=synth(stokes,atmosphere(B=Bf))
+        @test maximum(abs,Sb.-Sl)<1e-2maximum(Sl[:,1,:,:])
+        v=ViewGeometry(0.7,30.0,:inclined); a=atmosphere(v;B=field((k,x,y)->(0.04,0.02*y,-0.06)))
+        @test all(isfinite,synth(bezier,a))
+        work=_F._stokes_buffers!(_F.SynthesisCache(Float64,nz,length(λ)),nz,length(λ)); nλ=length(λ)
+        @test _column_stokes_bytes(@view(work.stokes[1:nλ,:]),bezier.solver,Tuple(bezier.contributors),
+            @view(work.extinction[:,1:nλ]),@view(work.emissivity[:,1:nλ]),
+            @view(work.polarized[:,:,1:nλ]),work.field,λ,a,2,1,nothing,work.column)==0
+        z=collect(range(-1e6,4e6;length=26)); box=_F.SphericalBox(0.0,0.0;dx_m=5e5,dy_m=5e5,nx=8,ny=8)
+        g(f)=[f(z[k]) for k in eachindex(z), _ in 1:8, _ in 1:8]
+        m=_F.SphericalMeshAtmosphere(z,g(zz->6500.0-2e-4zz),zeros(26,8,8),zeros(26,8,8),zeros(26,8,8),
+            zeros(26,8,8),g(zz->1e5exp(-zz/1.5e5)),g(zz->1e-4exp(-zz/1.5e5)),fill(1e17,26,8,8);magnetic=Tuple(fill(c,26,8,8) for c in (0.03,-0.02,0.06)))
+        r=_F.SolarRay(_F.SolarObserver(lon_deg=0.0,lat_deg=0.0),5e-6,-3e-6); rw=_F.RayColumnWorkspace(); out=zeros(length(λ),4)
+        Sb=_F.synthesize_ray!(out,bezier,m,box,r,λ;max_step_m=box.dx_m,workspace=rw)
+        Sl=_F.synthesize_ray!(zeros(length(λ),4),stokes,m,box,r,λ;max_step_m=box.dx_m,workspace=rw)
+        @test maximum(abs,Sb.-Sl)<1e-2maximum(Sl[:,1])
+        _F.synthesize_ray!(out,bezier,m,box,r,λ;max_step_m=box.dx_m,workspace=rw)
+        @test _ray_stokes_bytes(out,rw,bezier,m,λ,_F._ray_incident(:deep))==0
     end
 end

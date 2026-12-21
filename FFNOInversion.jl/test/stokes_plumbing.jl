@@ -30,6 +30,10 @@ const _P6=FFNOInversion
     @test occursin("formal_solver=scalar",dry_run_summary(load(["I"])))
     @test _P6._synthesis_capabilities(full)==["stokes=I,Q,U,V","formal_solver=delo-linear"]
     @test _P6._synthesis_capabilities(load(["I"]))==["intensity"]
+    bezier=load(["I","Q","U","V"];solver="delo-bezier")
+    @test bezier.formal_solver isa DELOBezierSolver && load(["I"];solver="DELO-Bezier").formal_solver isa DELOBezierSolver
+    @test occursin("formal_solver=delo-bezier",dry_run_summary(bezier))
+    @test _P6._synthesis_capabilities(bezier)==["stokes=I,Q,U,V","formal_solver=delo-bezier"]
 end
 
 @testset "Region setups with a Stokes solver" begin
