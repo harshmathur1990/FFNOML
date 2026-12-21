@@ -213,7 +213,7 @@ end
 end
 
 # a synthetic ray with impact parameter b, travelling along +z toward the observer
-_ray(b) = SG.SolarRay((b, 0.0, 0.0), (0.0, 0.0, 1.0), b, 0.0, 0.0)
+_ray(b) = SG.SolarRay((b, 0.0, 0.0), (0.0, 0.0, 1.0), b, 0.0, 0.0, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
 
 @testset "solar geometry: ray samples (round-off)" begin
     R = SG.SOLAR_RADIUS_M

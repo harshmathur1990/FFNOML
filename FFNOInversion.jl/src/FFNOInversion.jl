@@ -21,6 +21,7 @@ include("Types.jl")
 include("ViewAngle.jl")
 include("SolarGeometry.jl")
 include("SphericalRays.jl")
+include("FieldGeometry.jl")
 include("Parallel.jl")
 include("Diagnostics.jl")
 include("Nodes.jl")
@@ -135,7 +136,8 @@ export LBFGSSolverOptions, LBFGSIterationRecord, LBFGSSolverState, LBFGSInversio
 export lbfgs_invert!, write_lbfgs_diagnostics, curvature_diagonal, regularization_curvature, probe_signs
 export AtmosphereInputConfig, ObservedDataConfig, WeightInputConfig, OutputConfig, SynthesisGridConfig, SpectralSourceConfig, SpectralRegionConfig, wavelengths, RunConfig
 export ControlMapConfig, build_control_layout
-export POLARIZED_TERMS, polarized_opacity, RayField, ray_field, ZeemanLine, zeeman_line, add_polarized_opacity!, zeeman_profiles
+export POLARIZED_TERMS, polarized_opacity, RayField, ray_field, StokesFrame, stokes_frame, project_field, ray_field!,
+    sample_ray_field!, camera_stokes!, camera_stokes_adjoint!, ZeemanLine, zeeman_line, add_polarized_opacity!, zeeman_profiles
 export ZeemanPattern, ls_term, lande_ls, effective_lande, zeeman_strength, zeeman_pattern, LARMOR_COEFFICIENT
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line
 export load_config, dry_run_summary

@@ -91,8 +91,8 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Groundwork for full-Stokes synthesis (the field geometry along rays and the polarized solver are not in yet; synthesis is
-Stokes I).
+Groundwork for full-Stokes synthesis (the polarized solver is not in yet; synthesis is Stokes I). The Q/U frames of the
+views are in [Views](views.md#polarization-reference-frames).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
   (`2PO` in "CA II 3P6 4P 2PO 3/2", J from g); for Kurucz lines the list's Landé columns (145–154, × 1000), else LS from

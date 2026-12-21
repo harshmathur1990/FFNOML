@@ -14,15 +14,6 @@ _polarized_bytes(P,m,w,a,p,f,work)=(add_polarized_opacity!(P,m,w,a,1,1,p,f;work)
     field(nz,b...)=[ray_field(b...) for _ in 1:nz]
     rel(x,y)=norm(x-y)/norm(y)
 
-    @testset "ray field" begin
-        @test ray_field(0.0,0.0,0.0)==RayField(0.0,1.0,0.0,1.0,0.0)
-        r=ray_field(0.0,0.0,-2.0); @test (r.B,r.cosγ,r.sin2γ)==(2.0,-1.0,0.0)
-        r=ray_field(3.0,0.0,0.0); @test (r.B,r.cosγ,r.sin2γ,r.cos2χ,r.sin2χ)==(3.0,0.0,1.0,1.0,0.0)
-        r=ray_field(0.0,3.0,0.0); @test (r.cos2χ,r.sin2χ)==(-1.0,0.0)
-        b=(0.3,-0.5,0.7); r=ray_field(b...); γ=acos(b[3]/norm(b)); χ=atan(b[2],b[1])
-        @test all(isapprox.((r.cosγ,r.sin2γ,r.cos2χ,r.sin2χ),(cos(γ),sin(γ)^2,cos(2χ),sin(2χ))))
-    end
-
     @testset "Voigt and Faraday-Voigt table" begin
         h=ext._shared_voigt(ext.DEFAULT_VOIGT)
         exact(a,v)=Muspel.erfcx(complex(a,-v))
