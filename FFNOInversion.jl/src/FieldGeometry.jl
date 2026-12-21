@@ -18,10 +18,13 @@ struct RayField{T<:Real}
     B::T; cosγ::T; sin2γ::T; q::T; u::T
 end
 """`RayField` of a field with components (b1, b2) along the Q/U frame's axes and b3 along the ray (towards the
-observer), without trigonometric functions. B = 0 has cos γ = 1 and no transverse terms."""
+observer), without trigonometric functions. B = 0 has cos γ = 1 and no transverse terms, and B is b3 there (zero, of
+either sign): the profiles are smooth in (b1, b2, b3) at B = 0, V linear in b3 and Q, U and I quadratic, and with B = b3,
+cos γ = 1 their first derivatives in dual numbers are those (∂V/∂b3 alone), so that an inversion starting from B = 0 has
+a gradient in B∥. The values are unchanged: a shift of ±0 is no shift."""
 @inline function ray_field(b1::T,b2::T,b3::T) where T<:Real
     B2=b1^2+b2^2+b3^2
-    iszero(B2) && return RayField(zero(T),one(T),zero(T),zero(T),zero(T))
+    iszero(B2) && return RayField(b3,one(T),zero(T),zero(T),zero(T))
     B=sqrt(B2)
     RayField(B,b3/B,(b1^2+b2^2)/B2,(b1^2-b2^2)/B2,2b1*b2/B2)
 end

@@ -395,7 +395,7 @@ end
 
 """Neutral hydrogen [m⁻³] from the EOS at (T, P), one value per element. `lower` is scratch of the same length."""
 function eos_neutral_hydrogen!(nh,state::WittmannKuruczState,temp,pgas;lower=similar(nh))
-    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)::Ptr{Cvoid}   # typed: dlsym infers a Union with nothing
     status=ccall(fn,Cint,(Ptr{Cvoid},Ptr{Cdouble},Ptr{Cdouble},Cint,Cint,Cdouble,Cdouble,Ptr{Cdouble},Ptr{Cdouble},Csize_t),
         state.backend,temp,pgas,26,0,0.0,1.0,lower,nh,length(nh))
     status==0 || throw(ErrorException("Wittmann neutral hydrogen calculation failed"))
@@ -432,7 +432,7 @@ function _add_wittmann_kurucz!(χ,η,model,wavelength,atmosphere,x,y;levels=axes
     continuum=zeros(Float64,nz); lower=zeros(Float64,nz); nh=zeros(Float64,nz)
     nlte=model.eos isa NLTEKuruczState
     state=nlte ? model.eos.wittmann : model.eos isa WittmannKuruczState ? model.eos : WittmannKuruczState(model.eos)
-    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)::Ptr{Cvoid}   # typed: dlsym infers a Union with nothing
     if nlte
         model.include_continuum && throw(ArgumentError("Kurucz lines with the NLTE EOS take no Wittmann continuum"))
         atmosphere.ne===nothing && throw(ArgumentError("Kurucz lines with the NLTE EOS need the electron density"))
@@ -504,7 +504,7 @@ function _kurucz_column_state!(model,atmosphere,x,y,work)
     fill!(work.lower,0.0); fill!(nh,0.0)
     nlte=model.eos isa NLTEKuruczState
     state=nlte ? model.eos.wittmann : model.eos isa WittmannKuruczState ? model.eos : WittmannKuruczState(model.eos)
-    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)
+    fn=Libdl.dlsym(state.library_handle,:witt_kurucz_populations)::Ptr{Cvoid}   # typed: dlsym infers a Union with nothing
     fn_ne::Ptr{Cvoid}=C_NULL       # typed: the returned tuple stays concrete (no box per column)
     if nlte
         model.include_continuum && throw(ArgumentError("Kurucz lines with the NLTE EOS take no Wittmann continuum"))

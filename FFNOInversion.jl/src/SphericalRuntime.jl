@@ -562,6 +562,7 @@ end
 """`a .+= b` for two `SphericalMeshDual`s of one mesh."""
 function _add_dual!(a::SphericalMeshDual, b::SphericalMeshDual)
     for f in _DUAL_ROWS; getfield(a, f) .+= getfield(b, f); end
+    a.magnetic === nothing || foreach((x, y) -> x .+= y, a.magnetic, b.magnetic)
     if a.log_populations isa AbstractDict
         for (k, v) in a.log_populations; v .+= b.log_populations[k]; end
     elseif a.log_populations !== nothing

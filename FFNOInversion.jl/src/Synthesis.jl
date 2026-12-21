@@ -24,10 +24,49 @@ struct MixedIntensitySynthesizer{S<:AbstractFormalSolver} <: AbstractSynthesizer
 end
 MixedIntensitySynthesizer(contributors)=MixedIntensitySynthesizer(OpacityContributor[contributors...],ScalarFormalSolver())
 MixedIntensitySynthesizer(contributors,solver::AbstractFormalSolver)=MixedIntensitySynthesizer(OpacityContributor[contributors...],solver)
+"""The Stokes buffers of a column or ray of `n` points and `nλ` wavelengths (`_stokes_work!`; empty until the first
+Stokes use): the polarized line terms `P`, their native-axis weighted copy and their tangent or cotangent `Pd`, the JVP's
+duals, the emergent (I, Q, U, V) or its cotangent (nλ × 4), the field on the column (`field`, and its components `b`
+along the Q/U frame's axes and the ray, 3 × n, with their tangent or cotangent `bd`), and the Stokes pullback's states:
+the Stokes vector entering each step and a step's sub-points. The arrays wrap backing vectors, which keep their
+capacity: a new size re-wraps them and allocates only once the largest has been seen."""
+mutable struct StokesColumnWork{T<:AbstractFloat}
+    n::Int
+    nλ::Int
+    P::Array{T,3}; Pw::Array{T,3}; Pd::Array{T,3}; Pj::Array{Differential{1},3}
+    out::Matrix{T}; oj::Matrix{Differential{1}}
+    field::Vector{RayField{T}}; b::Matrix{T}; bd::Matrix{T}
+    before::Vector{NTuple{4,T}}
+    c::Vector{T}; e::Vector{T}; I::Vector{NTuple{4,T}}; K::Vector{NTuple{6,T}}; E::Vector{NTuple{3,T}}
+    cbar::Vector{T}; ebar::Vector{T}; Kbar::Vector{NTuple{6,T}}; Sbar::Vector{NTuple{4,T}}
+    backing::NTuple{6,Vector{T}}                     # P, Pw, Pd, out, b, bd
+    dual_backing::NTuple{2,Vector{Differential{1}}}  # Pj, oj
+end
+function StokesColumnWork(::Type{T}) where T<:AbstractFloat
+    D=Differential{1}; n=_MAX_SUBSTEPS+1; v()=T[]; d()=D[]; backing=(v(),v(),v(),v(),v(),v()); dual=(d(),d())
+    StokesColumnWork{T}(0,0,zeros(T,length(POLARIZED_TERMS),0,0),zeros(T,length(POLARIZED_TERMS),0,0),
+        zeros(T,length(POLARIZED_TERMS),0,0),Array{D,3}(undef,length(POLARIZED_TERMS),0,0),zeros(T,0,4),
+        Matrix{D}(undef,0,4),RayField{T}[],zeros(T,3,0),zeros(T,3,0),NTuple{4,T}[],zeros(T,n),zeros(T,n),
+        Vector{NTuple{4,T}}(undef,n),Vector{NTuple{6,T}}(undef,n),Vector{NTuple{3,T}}(undef,n),zeros(T,n),zeros(T,n),
+        Vector{NTuple{6,T}}(undef,n),Vector{NTuple{4,T}}(undef,n),backing,dual)
+end
+"""The Stokes buffers `s` sized for `n` points and `nλ` wavelengths."""
+function _stokes_work!(s::StokesColumnWork,n::Int,nλ::Int)
+    s.n==n && s.nλ==nλ && return s
+    m=length(POLARIZED_TERMS); vP,vPw,vPd,vout,vb,vbd=s.backing; vPj,voj=s.dual_backing
+    s.P=reshape(resize!(vP,m*n*nλ),m,n,nλ); s.Pw=reshape(resize!(vPw,m*n*nλ),m,n,nλ)
+    s.Pd=reshape(resize!(vPd,m*n*nλ),m,n,nλ); s.Pj=reshape(resize!(vPj,m*n*nλ),m,n,nλ)
+    s.out=reshape(resize!(vout,4nλ),nλ,4); s.oj=reshape(resize!(voj,4nλ),nλ,4)
+    s.b=reshape(resize!(vb,3n),3,n); s.bd=reshape(resize!(vbd,3n),3,n)
+    resize!(s.field,n); resize!(s.before,n)
+    s.n=n; s.nλ=nλ
+    s
+end
+
 """Every buffer one column needs in synthesis, its tangent (JVP) and its pullback (VJP): opacity matrices and their
 derivatives (sized for the widest region; used through views), the native-axis weight and coordinate, the formal
-solver's sub-steps, and Float64 column copies for the EOS. One per task, reused across columns and calls, so the
-column loops allocate nothing."""
+solver's sub-steps, Float64 column copies for the EOS, and the Stokes buffers. One per task, reused across columns and
+calls, so the column loops allocate nothing."""
 mutable struct ColumnWorkspace{T<:AbstractFloat}
     nz::Int
     nλ::Int
@@ -41,13 +80,14 @@ mutable struct ColumnWorkspace{T<:AbstractFloat}
     temp::Vector{Float64}; pgas::Vector{Float64}; ne::Vector{Float64}                          # EOS column scratch
     neutral::Vector{Float64}; protons::Vector{Float64}; lower::Vector{Float64}
     rho::Vector{Float64}; xna::Vector{Float64}; xne::Vector{Float64}; partials::Matrix{Float64}
+    stokes::StokesColumnWork{T}
 end
 function ColumnWorkspace(::Type{T},nz::Int,nλ::Int) where T<:AbstractFloat
     m()=zeros(T,nz,nλ);v()=zeros(T,nz);f()=zeros(nz);n=_MAX_SUBSTEPS+1;D=Differential{1}
     ColumnWorkspace{T}(nz,nλ,m(),m(),m(),m(),m(),m(),Matrix{D}(undef,nz,nλ),Matrix{D}(undef,nz,nλ),
         Vector{D}(undef,nz),Vector{D}(undef,nλ),v(),v(),v(),v(),v(),v(),v(),
         zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),
-        f(),f(),f(),f(),f(),f(),f(),f(),f(),zeros(17,nz))
+        f(),f(),f(),f(),f(),f(),f(),f(),f(),zeros(17,nz),StokesColumnWork(T))
 end
 _workspace_bytes(w::ColumnWorkspace)=sum(sizeof(getfield(w,f)) for f in fieldnames(ColumnWorkspace) if getfield(w,f) isa AbstractArray)
 
@@ -321,7 +361,8 @@ _axis_weight!(out,atmosphere,x,y)=_mass_integration(atmosphere) ?
     (out.=exp10.(@view(atmosphere.logtau500[:,x,y])) ./ @view(atmosphere.chi500[:,x,y]))
 function _geometric_path!(out,atmosphere,x,y)
     z=@view(atmosphere.z[:,x,y]); v=atmosphere.grid.view
-    is_vertical(v) ? z : (out.=z.*eltype(z)(path_factor(v)))
+    # `out` in both cases: returning the view or `out` boxed the view (64 bytes per column)
+    is_vertical(v) ? (out.=z) : (out.=z.*eltype(z)(path_factor(v)))
 end
 _axis_coordinate(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_coordinate(atmosphere) : _log_tau_coordinate(atmosphere,x,y)
 _axis_weight(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_weight(atmosphere,x,y) : _log_tau_weight(atmosphere,x,y)

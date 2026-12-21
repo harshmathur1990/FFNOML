@@ -91,8 +91,8 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Full-Stokes synthesis: the line data, the polarized opacity and the solver are in; configuration, outputs and the
-derivatives for inversions are not yet (synthesis from a run is Stokes I). The Q/U frames of the views are in
+Full-Stokes synthesis: the line data, the polarized opacity, the solver and its derivatives are in; configuration and
+outputs are not yet (synthesis from a run is Stokes I). The Q/U frames of the views are in
 [Views](views.md#polarization-reference-frames).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
@@ -122,6 +122,16 @@ derivatives for inversions are not yet (synthesis from a run is Stokes I). The Q
   synthesizes columns, views and spherical rays (whose mesh carries B as `magnetic`); Zeeman lines (`zeeman_line`)
   are polarized where the atmosphere has a field. Cameras turn the result to their axes with `camera_stokes!`. Nothing
   is allocated per column or ray.
+- **Derivatives of the Stokes synthesis** (`synthesis_jvp!`, `synthesis_vjp!`, `ray_jvp!`, `ray_vjp!` with a Stokes
+  solver). The tangent runs the polarized solver in dual numbers; the pullback is a hand-written adjoint of DELO-linear:
+  a forward pass keeps the Stokes vector entering each step, the reverse pass recomputes each step's sub-points and
+  solves the transposed 4 × 4 systems (1 + w₃K′)ᵀ. The polarized line terms of FFNO and Kurucz lines are differentiated
+  in dual numbers, as their scalar opacities are, with the field's components along the ray's Q/U frame and the ray
+  among the variables; their cotangent goes to (Bx, By, Bz) of the columns, or of the spherical mesh (scattered from the
+  samples). The tangents agree with finite differences (to 10⁻⁹ for Kurucz lines on rays; FFNO lines are computed in
+  Float32, 10⁻⁴), and ⟨ȳ, J v⟩ = ⟨Jᵀȳ, v⟩ to 10⁻¹⁰. At B = 0 the profiles are smooth in the field's components (V
+  linear in B∥, Q, U and the change of I quadratic), and the derivatives there are those limits: V has a gradient in
+  B∥, so an inversion can start without a field. Nothing is allocated per column or ray.
 
 ## Population limits
 

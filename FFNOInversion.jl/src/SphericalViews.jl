@@ -417,7 +417,7 @@ _population_arrays(p::AbstractDict) = Tuple(p[k] for k in sort!(collect(keys(p))
 _mesh_arrays(m) = (m.log_temperature, m.vx, m.vy, m.vz, m.vturb, m.log_pgas, m.log_rho, m.log_ne,
     (m.log_h_neutral === nothing ? () : (m.log_h_neutral, m.log_h_proton))..., _population_arrays(m.log_populations)...)
 _dual_arrays(d::SphericalMeshDual) = (d.log_temperature, d.vx, d.vy, d.vz, d.vturb, d.log_pgas, d.log_rho, d.log_ne,
-    _population_arrays(d.log_populations)...)
+    _population_arrays(d.log_populations)..., (d.magnetic === nothing ? () : d.magnetic)...)
 
 _levels_of(a::AbstractArray{<:Any,4}) = size(a, 4)
 _levels_of(a::AbstractArray{<:Any,3}) = 1
