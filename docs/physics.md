@@ -80,11 +80,58 @@ partition functions. Per region, the sources share one formal solution, so blend
 - **Line centres:** `line_center = "reference"` puts Hα at 6562.80 Å and Ca II 8542 at 8542.09 Å (air);
   `"atom"` uses the atom file's level energies (+0.16 Å and −0.03 Å from those). Air converts to vacuum with RH's
   formula; synthesis runs in vacuum.
+- **Voigt profile:** H and the Faraday-Voigt F (Re and Im of erfcx(a − iv)) from one shared table, cubic Hermite in v and a
+  with the exact slopes at its nodes: 5 × 10⁻⁵ accurate, smooth gradients (the linear table before was up to 1 % off in
+  line cores and 23 % in the profile's slope, which a weak-field Stokes V follows). Outside the table, the exact value.
 - **Broadening:** Doppler widths include vturb in quadrature (vturb is not a network input). Van der Waals
   broadening of Kurucz lines follows RH: ABO with σ and α from the list or the Barklem tables, the list's γ, then
   Unsöld.
 - **Resonance lines** (Lyman, Ca II H and K) need partial redistribution, which is not implemented: their cores are
   not reliable. Only Hα and Ca II 8542 have been compared with RH and MULTI3D.
+
+## Zeeman patterns and the hydrogen fine-structure atom
+
+Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] formal_solver`
+([Configuration](configuration.md#physics)); columns, inclined views, camera datasets and spherical views. The Q/U frames of the views are in
+[Views](views.md#polarization-reference-frames).
+
+- **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
+  (`2PO` in "CA II 3P6 4P 2PO 3/2", J from g); for Kurucz lines the list's Landé columns (145–154, × 1000), else LS from
+  the labels. `zeeman_pattern(line)` gives the π and σ components (strengths, shifts g_u M_u − g_l M_l in units of the
+  Larmor shift) in the weak-field Zeeman regime; Paschen–Back is not modelled.
+- **Hydrogen** has no LS terms on its n levels. `inputs/atoms/atom.h_fs_tiago2.yaml` splits every n ≤ 5 level of
+  `atom.h6_tiago2.yaml` (the FFNO's atom) into its n l j sublevels: energies the parent's plus the NIST fine-structure
+  offset, each line's f shared out by the exact hydrogenic component strengths (so Σ g f is the parent's), broadening,
+  profiles and wavelengths the parent line's. `FFNOInversion.jl/scripts/build_hydrogen_fine_structure_atom.jl` builds it.
+- **Populations:** a sublevel holds g / 2n² of its parent n level's FFNO population (`parent` of each level,
+  `parent_atom` of the file), in the opacity, its tangent and its adjoint, before the population limits. Its reference
+  centre is the parent line's plus the component's own offset, so `line_center` keeps the fine-structure splitting.
+  With every component at the parent's centre the components add up to the parent line. Use the file as the H atom
+  of a run (`atom_files`) to synthesize the components.
+- **Polarized opacity** (`add_polarized_opacity!`, `zeeman_line`): for FFNO lines and Kurucz LTE lines, the propagation
+  matrix terms η_I, η_Q, η_U, η_V, ρ_Q, ρ_U, ρ_V and the emissivities ε_I, ε_Q, ε_U, ε_V, from each component's Voigt and
+  Faraday-Voigt profiles and the field's strength, inclination to the ray and azimuth in the Q/U frame (`RayField`,
+  Landi Degl'Innocenti & Landolfi 2004, Muspel's convention: V = (φ_r − φ_b) cos γ / 2). At B = 0 η_I and ε_I are the
+  scalar χ and η. The continuum stays scalar. A Kurucz line without Landé factors is not split.
+- **Polarized formal solution** (`formal_solve_stokes!`, `DELOLinearSolver`, by name `stokes_solver("delo-linear")`):
+  DELO-linear (Rees, Murphy & Durrant 1989), the effective source function S − K′I linear in τ, with the scalar
+  solver's weights and sub-steps (χ_I and ε_I log-linear, the reduced terms K/χ_I and ε/χ_I linear in between). The
+  bottom point enters with the solution for an infinitely deep medium, (1 + K′)⁻¹ ε/χ_I. Without polarization every
+  step is the scalar one operation for operation, so Stokes I is the scalar solver's bit for bit; a run without a
+  magnetic field gives today's Stokes I exactly and Q = U = V = 0. A `MixedIntensitySynthesizer` with this solver
+  synthesizes columns, views and spherical rays (whose mesh carries B as `magnetic`); Zeeman lines (`zeeman_line`)
+  are polarized where the atmosphere has a field. Cameras turn the result to their axes with `camera_stokes!`. Nothing
+  is allocated per column or ray.
+- **Derivatives of the Stokes synthesis** (`synthesis_jvp!`, `synthesis_vjp!`, `ray_jvp!`, `ray_vjp!` with a Stokes
+  solver). The tangent runs the polarized solver in dual numbers; the pullback is a hand-written adjoint of DELO-linear:
+  a forward pass keeps the Stokes vector entering each step, the reverse pass recomputes each step's sub-points and
+  solves the transposed 4 × 4 systems (1 + w₃K′)ᵀ. The polarized line terms of FFNO and Kurucz lines are differentiated
+  in dual numbers, as their scalar opacities are, with the field's components along the ray's Q/U frame and the ray
+  among the variables; their cotangent goes to (Bx, By, Bz) of the columns, or of the spherical mesh (scattered from the
+  samples). The tangents agree with finite differences (to 10⁻⁹ for Kurucz lines on rays; FFNO lines are computed in
+  Float32, 10⁻⁴), and ⟨ȳ, J v⟩ = ⟨Jᵀȳ, v⟩ to 10⁻¹⁰. At B = 0 the profiles are smooth in the field's components (V
+  linear in B∥, Q, U and the change of I quadratic), and the derivatives there are those limits: V has a gradient in
+  B∥, so an inversion can start without a field. Nothing is allocated per column or ray.
 
 ## Population limits
 

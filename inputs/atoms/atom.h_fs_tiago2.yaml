@@ -1,0 +1,710 @@
+%YAML 1.1
+---
+# Hydrogen fine-structure atom, n <= 5, built from atom.h6_tiago2.yaml by FFNOInversion.jl/scripts/build_hydrogen_fine_structure_atom.jl (see there):
+# sublevel energies = parent energy + NIST offset, f = parent f x hydrogenic component strengths, broadening and wavelengths the parent line's.
+# A sublevel holds g / g_parent of its parent level's population. For line synthesis only.
+
+element:
+  symbol: H
+  abundance: 12.0
+  atomic_mass: {value: 1.008, unit: u}
+
+parent_atom: atom.h6_tiago2.yaml
+
+atomic_levels:
+  lev1s1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 1, label: H I 1S 2SE 1/2, parent: lev1}
+  lev2s1: {energy: {value: 82257.0155204, unit: cm^-1}, g: 2, stage: 1, label: H I 2S 2SE 1/2, parent: lev2}
+  lev2p1: {energy: {value: 82256.9802345, unit: cm^-1}, g: 2, stage: 1, label: H I 2P 2PO 1/2, parent: lev2}
+  lev2p3: {energy: {value: 82257.3461226, unit: cm^-1}, g: 4, stage: 1, label: H I 2P 2PO 3/2, parent: lev2}
+  lev3s1: {energy: {value: 97489.9050691, unit: cm^-1}, g: 2, stage: 1, label: H I 3S 2SE 1/2, parent: lev3}
+  lev3p1: {energy: {value: 97489.8945681, unit: cm^-1}, g: 2, stage: 1, label: H I 3P 2PO 1/2, parent: lev3}
+  lev3p3: {energy: {value: 97490.0029791, unit: cm^-1}, g: 4, stage: 1, label: H I 3P 2PO 3/2, parent: lev3}
+  lev3d3: {energy: {value: 97490.0028011, unit: cm^-1}, g: 4, stage: 1, label: H I 3D 2DE 3/2, parent: lev3}
+  lev3d5: {energy: {value: 97490.0389341, unit: cm^-1}, g: 6, stage: 1, label: H I 3D 2DE 5/2, parent: lev3}
+  lev4s1: {energy: {value: 102821.171769, unit: cm^-1}, g: 2, stage: 1, label: H I 4S 2SE 1/2, parent: lev4}
+  lev4p1: {energy: {value: 102821.1673304, unit: cm^-1}, g: 2, stage: 1, label: H I 4P 2PO 1/2, parent: lev4}
+  lev4p3: {energy: {value: 102821.2130654, unit: cm^-1}, g: 4, stage: 1, label: H I 4P 2PO 3/2, parent: lev4}
+  lev4d3: {energy: {value: 102821.2129979, unit: cm^-1}, g: 4, stage: 1, label: H I 4D 2DE 3/2, parent: lev4}
+  lev4d5: {energy: {value: 102821.228235, unit: cm^-1}, g: 6, stage: 1, label: H I 4D 2DE 5/2, parent: lev4}
+  lev4f5: {energy: {value: 102821.2282379, unit: cm^-1}, g: 6, stage: 1, label: H I 4F 2FO 5/2, parent: lev4}
+  lev4f7: {energy: {value: 102821.2358389, unit: cm^-1}, g: 8, stage: 1, label: H I 4F 2FO 7/2, parent: lev4}
+  lev5s1: {energy: {value: 105288.83127, unit: cm^-1}, g: 2, stage: 1, label: H I 5S 2SE 1/2, parent: lev5}
+  lev5p1: {energy: {value: 105288.829, unit: cm^-1}, g: 2, stage: 1, label: H I 5P 2PO 1/2, parent: lev5}
+  lev5p3: {energy: {value: 105288.85242, unit: cm^-1}, g: 4, stage: 1, label: H I 5P 2PO 3/2, parent: lev5}
+  lev5d3: {energy: {value: 105288.852323, unit: cm^-1}, g: 4, stage: 1, label: H I 5D 2DE 3/2, parent: lev5}
+  lev5d5: {energy: {value: 105288.860126, unit: cm^-1}, g: 6, stage: 1, label: H I 5D 2DE 5/2, parent: lev5}
+  lev5f5: {energy: {value: 105288.8601649, unit: cm^-1}, g: 6, stage: 1, label: H I 5F 2FO 5/2, parent: lev5}
+  lev5f7: {energy: {value: 105288.86403, unit: cm^-1}, g: 8, stage: 1, label: H I 5F 2FO 7/2, parent: lev5}
+  lev5g7: {energy: {value: 105288.8640603, unit: cm^-1}, g: 8, stage: 1, label: H I 5G 2GE 7/2, parent: lev5}
+  lev5g9: {energy: {value: 105288.866402, unit: cm^-1}, g: 10, stage: 1, label: H I 5G 2GE 9/2, parent: lev5}
+  lev1_ion1: {energy: {value: 109754.578, unit: cm^-1}, g: 1, stage: 2, label: H CONT, parent: lev1_ion1}
+
+radiative_bound_bound:
+  - transition: [lev2p1, lev1s1]
+    f_value: 0.1388
+    profile_type: Doppler
+    broadening:
+      - {type: Natural, value: 470200000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 2, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 151, qmax: 3600.0, q0: 13.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev2p3, lev1s1]
+    f_value: 0.2776
+    profile_type: Doppler
+    broadening:
+      - {type: Natural, value: 470200000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 2, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 151, qmax: 3600.0, q0: 13.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3p1, lev1s1]
+    f_value: 0.026373333333333332
+    profile_type: Doppler
+    broadening:
+      - {type: Natural, value: 99910000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 51, qmax: 100.0, q0: 10.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3p3, lev1s1]
+    f_value: 0.052746666666666664
+    profile_type: Doppler
+    broadening:
+      - {type: Natural, value: 99910000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 51, qmax: 100.0, q0: 10.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p1, lev1s1]
+    f_value: 0.00967
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 30210000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p3, lev1s1]
+    f_value: 0.01934
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 30210000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev1s1]
+    f_value: 0.0046500000000000005
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 11560000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev1s1]
+    f_value: 0.009300000000000001
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 11560000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 1, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 16.0, q0: 6.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3s1, lev2p1]
+    f_value: 0.013597030752916225
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3s1, lev2p3]
+    f_value: 0.013597030752916225
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3p1, lev2s1]
+    f_value: 0.14503499469777306
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3p3, lev2s1]
+    f_value: 0.2900699893955461
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3d3, lev2p1]
+    f_value: 0.6961679745493107
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3d3, lev2p3]
+    f_value: 0.06961679745493107
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev3d5, lev2p3]
+    f_value: 0.6265511770943797
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4s1, lev2p1]
+    f_value: 0.0030468899521531104
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4s1, lev2p3]
+    f_value: 0.0030468899521531104
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p1, lev2s1]
+    f_value: 0.03427751196172249
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p3, lev2s1]
+    f_value: 0.06855502392344498
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d3, lev2p1]
+    f_value: 0.12187559808612441
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d3, lev2p3]
+    f_value: 0.012187559808612441
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d5, lev2p3]
+    f_value: 0.10968803827751197
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 500400000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev2p1]
+    f_value: 0.0012137896248011486
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev2p3]
+    f_value: 0.0012137896248011486
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev2s1]
+    f_value: 0.01398285647770923
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev2s1]
+    f_value: 0.02796571295541846
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev2p1]
+    f_value: 0.044390020564156286
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev2p3]
+    f_value: 0.004439002056415629
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d5, lev2p3]
+    f_value: 0.03995101850774066
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 481800000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 31, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4s1, lev3p1]
+    f_value: 0.032265461468559936
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4s1, lev3p3]
+    f_value: 0.032265461468559936
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p1, lev3s1]
+    f_value: 0.1616479930961161
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p1, lev3d3]
+    f_value: 0.009164154736632409
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p3, lev3s1]
+    f_value: 0.3232959861922322
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p3, lev3d3]
+    f_value: 0.0018328309473264817
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4p3, lev3d5]
+    f_value: 0.01099698568395889
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d3, lev3p1]
+    f_value: 0.6185804447226876
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d3, lev3p3]
+    f_value: 0.06185804447226876
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4d5, lev3p3]
+    f_value: 0.5567224002504189
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4f5, lev3d3]
+    f_value: 1.018006674743623
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4f5, lev3d5]
+    f_value: 0.048476508321124906
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev4f7, lev3d5]
+    f_value: 0.9695301664224981
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 130100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 4, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 250.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev3p1]
+    f_value: 0.0074340161606388155
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev3p3]
+    f_value: 0.0074340161606388155
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev3s1]
+    f_value: 0.040372237185776684
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev3d3]
+    f_value: 0.0018431445026377228
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev3s1]
+    f_value: 0.08074447437155337
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev3d3]
+    f_value: 0.0003686289005275446
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev3d5]
+    f_value: 0.0022117734031652674
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev3p1]
+    f_value: 0.13934172439941184
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev3p3]
+    f_value: 0.013934172439941184
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d5, lev3p3]
+    f_value: 0.12540755195947068
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f5, lev3d3]
+    f_value: 0.15675943994933833
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f5, lev3d5]
+    f_value: 0.007464735235682777
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f7, lev3d5]
+    f_value: 0.14929470471365555
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 111500000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 3, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev4p1]
+    f_value: 0.05291983079782587
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5s1, lev4p3]
+    f_value: 0.05291983079782587
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev4s1]
+    f_value: 0.18142952226350184
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p1, lev4d3]
+    f_value: 0.023190829243117543
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev4s1]
+    f_value: 0.3628590445270037
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev4d3]
+    f_value: 0.004638165848623509
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5p3, lev4d5]
+    f_value: 0.02782899509174105
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev4p1]
+    f_value: 0.609446192963282
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev4p3]
+    f_value: 0.0609446192963282
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d3, lev4f5]
+    f_value: 0.008281925503153143
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d5, lev4p3]
+    f_value: 0.5485015736669537
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d5, lev4f5]
+    f_value: 0.0005915661073680817
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5d5, lev4f7]
+    f_value: 0.008873491610521225
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f5, lev4d3]
+    f_value: 0.890472630099026
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f5, lev4d5]
+    f_value: 0.042403458576144096
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5f7, lev4d5]
+    f_value: 0.8480691715228819
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5g7, lev4f5]
+    f_value: 1.3461415420998126
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5g7, lev4f7]
+    f_value: 0.03739282061388368
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+  - transition: [lev5g9, lev4f7]
+    f_value: 1.3087487214859288
+    profile_type: Voigt
+    broadening:
+      - {type: Natural, value: 41770000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 5, n_lower: 4, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 21, qmax: 50.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+
+radiative_bound_free: []

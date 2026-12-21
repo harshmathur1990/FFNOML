@@ -128,9 +128,10 @@ const _KD=Differential{5}       # (T, Pgas, ne, vturb, vlos)
 @inline _kd(value,dt,dp,dne=0.0)=_KD(value,(dt,dp,dne,0.0,0.0))
 @inline _kd3(s,i)=_kd(s[3i+1],s[3i+2],s[3i+3])        # the i-th (0-based) quantity of a continuum state
 
-# What a level's opacity and emissivity differentials go to, one wavelength at a time. Sinks are immutable: the VJP
-# carries its running gradient as a tuple, so the per-level loop allocates nothing.
-mutable struct _KuruczJVPSink{A}     # one per column; the tangent is set level by level (no per-level allocation)
+# What a level's opacity and emissivity differentials go to, one wavelength at a time. Sinks are immutable, one per
+# level: the VJP's `_consume` returns the next with its running gradient, so nothing is allocated (mutable, one per
+# column, they were heap-allocated at every column).
+struct _KuruczJVPSink{A}
     cd::A
     ed::A
     tangent::NTuple{5,Float64}
@@ -141,15 +142,14 @@ end
     end
     s
 end
-mutable struct _KuruczVJPSink{A}     # one per column; the gradient is reset per level and accumulated in place
+struct _KuruczVJPSink{A}
     cb::A
     eb::A
     gradient::NTuple{5,Float64}
 end
 @inline function _consume(s::_KuruczVJPSink,k,l,chi::_KD,eta::_KD)
     c=@inbounds s.cb[k,l];e=@inbounds s.eb[k,l]
-    s.gradient=ntuple(q->s.gradient[q]+c*chi.partials[q]+e*eta.partials[q],Val(5))
-    s
+    _KuruczVJPSink(s.cb,s.eb,ntuple(q->s.gradient[q]+c*chi.partials[q]+e*eta.partials[q],Val(5)))
 end
 struct _KuruczValueSink{A}          # the differentials themselves (tests)
     chi::A
@@ -214,21 +214,19 @@ function _kurucz_column_differentials(model,wavelength,a,x,y)
 end
 function _analytic_wittmann_jvp!(cd,ed,model,wavelength,a,d,x,y)
     _kurucz_check(model);context=_kurucz_ad_context(model.eos);n=view_direction(a.grid.view)
-    sink=_KuruczJVPSink(cd,ed,ntuple(_->0.0,Val(5)));lines=model.lines;continuum=model.include_continuum;eos=model.eos
+    lines=model.lines;continuum=model.include_continuum;eos=model.eos
     for k in axes(cd,1)
         tangent=(d.temperature[k,x,y],d.pgas[k,x,y],d.ne[k,x,y],d.vturb[k,x,y],
             n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y])
-        sink.tangent=Float64.(tangent)
-        _kurucz_level(sink,context,lines,continuum,eos,wavelength,a,k,x,y)
+        _kurucz_level(_KuruczJVPSink(cd,ed,Float64.(tangent)),context,lines,continuum,eos,wavelength,a,k,x,y)
     end
     nothing
 end
 function _analytic_wittmann_vjp!(bar,cb,eb,model,wavelength,a,x,y)
     _kurucz_check(model);context=_kurucz_ad_context(model.eos)
-    sink=_KuruczVJPSink(cb,eb,ntuple(_->0.0,Val(5)));lines=model.lines;continuum=model.include_continuum;eos=model.eos
+    lines=model.lines;continuum=model.include_continuum;eos=model.eos
     for k in axes(cb,1)
-        sink.gradient=ntuple(_->0.0,Val(5))
-        g=_kurucz_level(sink,context,lines,continuum,eos,wavelength,a,k,x,y).gradient
+        g=_kurucz_level(_KuruczVJPSink(cb,eb,ntuple(_->0.0,Val(5))),context,lines,continuum,eos,wavelength,a,k,x,y).gradient
         bar.temperature[k,x,y]+=g[1];bar.pgas[k,x,y]+=g[2];bar.ne[k,x,y]+=g[3];bar.vturb[k,x,y]+=g[4]
         add_los_cotangent!(bar,a,k,x,y,g[5])
     end

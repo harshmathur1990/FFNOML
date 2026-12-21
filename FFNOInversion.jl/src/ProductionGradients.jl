@@ -478,7 +478,7 @@ function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,model::MixedIntensit
     redistribution isa NonPRD || throw(ArgumentError("mixed synthesis VJP supports non-PRD only"))
     _zero_populations!(population_bar)
     _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model,atmosphere,populations,
-        intrinsic.wavelength_m,intrinsic_bar)
+        intrinsic.wavelength_m,intrinsic_bar;stokes=intrinsic.stokes.components)
     population_bar
 end
 
@@ -490,7 +490,7 @@ function synthesis_vjp!(atmosphere_bar::AtmosphereCotangent,setups::AbstractVect
     _zero_populations!(population_bar)
     for (setup,range) in zip(setups,_region_ranges(intrinsic.wavelength_m,setups))
         _mixed_synthesis_vjp!(atmosphere_bar,population_bar,setup.synthesizer,atmosphere,populations,
-            setup.wavelength_vacuum_m,@view(intrinsic_bar[range,:,:,:]))
+            setup.wavelength_vacuum_m,@view(intrinsic_bar[range,:,:,:]);stokes=intrinsic.stokes.components)
     end
     population_bar
 end
@@ -499,7 +499,7 @@ end
 own atmosphere cells, and the opacity kernels are those the forward synthesis already runs on every thread, so the
 columns run in parallel (`threaded=false`: in order on this task; the result is the same to the bit)."""
 function _mixed_synthesis_vjp!(atmosphere_bar,population_bar,model::MixedIntensitySynthesizer,atmosphere,
-        populations,wavelength,intrinsic_bar;threaded::Bool=true)
+        populations,wavelength,intrinsic_bar;threaded::Bool=true,stokes=nothing)
     model.solver isa ScalarFormalSolver || throw(ArgumentError(
         "production synthesis VJP requires ScalarFormalSolver"))
     lookup(source)=_population_lookup(populations,population_bar,source)

@@ -132,3 +132,32 @@ camera_apply(map::CameraMap,input::AbstractArray{T,4}) where T=
     camera_apply!(zeros(T,size(input,1),size(input,2),map.output_shape...),map,input)
 camera_adjoint(map::CameraMap,seed::AbstractArray{T,4}) where T=
     camera_adjoint!(zeros(T,size(seed,1),size(seed,2),map.input_shape...),map,seed)
+
+# Q/U of the detector image. Synthesis gives Q and U in the view's sky frame (`stokes_frame`), the axes of the camera
+# map before roll and flip; the detector axes are f1 = cos ρ e1 − sin ρ e2, f2 = sin ρ e1 + cos ρ e2 (roll ρ), and a
+# flip negates one of them. The roll is the same for every pixel, so it commutes with the camera map.
+"""The matrix taking (Q, U) in the view's sky frame to the detector's axes: a turn by 2ρ, and U negated by a flip
+(the mirrored frame measures angles the other way). I and V are unchanged."""
+function camera_stokes_matrix(c::CameraGeometry)
+    s,co=sincosd(2c.roll_deg); f=c.flip===:none ? 1.0 : -1.0
+    (co,-s,f*s,f*co)
+end
+function _turn_stokes!(data::AbstractArray{<:Real,4},stokes::StokesSet,(m11,m12,m21,m22))
+    iq=findfirst(==(:Q),stokes.components); iu=findfirst(==(:U),stokes.components)
+    iq===nothing && iu===nothing && return data
+    if iq===nothing || iu===nothing
+        (iq===nothing ? m12==0 && m22==1 : m21==0 && m11==1) || throw(ArgumentError(
+            "a camera roll or flip that mixes Q and U needs both in the Stokes set"))
+        return data
+    end
+    @inbounds for j in axes(data,4),i in axes(data,3),l in axes(data,1)
+        q=data[l,iq,i,j]; u=data[l,iu,i,j]
+        data[l,iq,i,j]=m11*q+m12*u; data[l,iu,i,j]=m21*q+m22*u
+    end
+    data
+end
+"""Turn the Q and U of a detector image (λ, Stokes, x, y) from the view's sky frame to camera `c`'s axes, in place."""
+camera_stokes!(data::AbstractArray{<:Real,4},stokes::StokesSet,c::CameraGeometry)=_turn_stokes!(data,stokes,camera_stokes_matrix(c))
+"""The adjoint (transpose) of `camera_stokes!`, in place on a detector cotangent."""
+camera_stokes_adjoint!(seed::AbstractArray{<:Real,4},stokes::StokesSet,c::CameraGeometry)=
+    ((m11,m12,m21,m22)=camera_stokes_matrix(c); _turn_stokes!(seed,stokes,(m11,m21,m12,m22)))

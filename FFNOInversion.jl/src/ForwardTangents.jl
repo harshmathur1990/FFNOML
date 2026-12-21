@@ -179,7 +179,7 @@ function _mixed_synthesis_column_jvp!(out,model,wavelength,a,p,d,pd,lookup,x,y,c
     for l in 1:nl;out[l]=ij[l].partials[1];end
     out
 end
-function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd)
+function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,d,pd;stokes=nothing)
     model.solver isa ScalarFormalSolver || throw(ArgumentError("matrix-free LM requires the scalar formal-solver tangent"))
     nz,nx,ny=size(a.temperature);nl=length(wavelength);ncolumns=nx*ny
     # columns, not x rows, on the threads: an x slab (16 x columns on a rank) still fills every thread. One task
@@ -205,19 +205,21 @@ function _synthesis_jvp!(output,wavelength,model::MixedIntensitySynthesizer,a,p,
     end
     output
 end
-function synthesis_jvp!(output,model::MixedIntensitySynthesizer,a,p,d,pd,wavelength)
-    _synthesis_jvp!(output,wavelength,model,a,p,d,pd)
+"""Tangent `output` (nλ × components × nx × ny) of the synthesis for the atmosphere and population tangents `d`, `pd`.
+`stokes` names the components of a Stokes synthesis (by default all four, or I for one)."""
+function synthesis_jvp!(output,model::MixedIntensitySynthesizer,a,p,d,pd,wavelength;stokes=nothing)
+    _synthesis_jvp!(output,wavelength,model,a,p,d,pd;stokes)
 end
-function synthesis_jvp!(output,model::MockIntensitySynthesizer,a,p,d,pd,wavelength)
+function synthesis_jvp!(output,model::MockIntensitySynthesizer,a,p,d,pd,wavelength;stokes=nothing)
     for x in axes(output,3),y in axes(output,4),l in axes(output,1)
         profile=exp(-((wavelength[l]-model.line_center_m)/model.width_m)^2)
         output[l,1,x,y]=profile*sum(@view(pd[:,x,y,1]))
     end
     output
 end
-function synthesis_jvp!(output,setups::AbstractVector{<:RegionSynthesisSetup},a,p,d,pd,wavelength)
+function synthesis_jvp!(output,setups::AbstractVector{<:RegionSynthesisSetup},a,p,d,pd,wavelength;stokes=nothing)
     for (setup,range) in zip(setups,_region_ranges(wavelength,setups))
-        _synthesis_jvp!(@view(output[range,:,:,:]),setup.wavelength_vacuum_m,setup.synthesizer,a,p,d,pd)
+        _synthesis_jvp!(@view(output[range,:,:,:]),setup.wavelength_vacuum_m,setup.synthesizer,a,p,d,pd;stokes)
     end
     output
 end

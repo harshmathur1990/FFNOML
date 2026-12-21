@@ -388,9 +388,10 @@ end
 
 """
 The mesh columns a work unit's rays read, as they sample them (§6.1): the logs of the positive fields, the velocities
-and vturb, each (nz, ncells, 1) in the order of the unit's cells (populations (nz, ncells, 1, levels), per species).
+and vturb, each (nz, ncells, 1) in the order of the unit's cells (populations (nz, ncells, 1, levels), per species), and
+the magnetic field (Bx, By, Bz) when the mesh has one (else `nothing`).
 """
-struct RayMesh{H,P}
+struct RayMesh{H,P,M}
     log_temperature::Array{Float64,3}
     vx::Array{Float64,3}
     vy::Array{Float64,3}
@@ -402,12 +403,13 @@ struct RayMesh{H,P}
     log_h_neutral::H
     log_h_proton::H
     log_populations::P
+    magnetic::M
 end
-function RayMesh(nz::Integer, ncells::Integer, levels, hydrogen::Bool)
+function RayMesh(nz::Integer, ncells::Integer, levels, hydrogen::Bool; magnetic::Bool=false)
     f() = zeros(nz, ncells, 1); hy() = hydrogen ? f() : nothing
     pops = levels === nothing ? nothing : levels isa Integer ? zeros(nz, ncells, 1, levels) :
         Dict(k => zeros(nz, ncells, 1, L) for (k, L) in levels)
-    RayMesh(f(), f(), f(), f(), f(), f(), f(), f(), hy(), hy(), pops)
+    RayMesh(f(), f(), f(), f(), f(), f(), f(), f(), hy(), hy(), pops, magnetic ? (f(), f(), f()) : nothing)
 end
 
 # The arrays of a mesh (or of a unit's), and of a dual, in one fixed order (packing, copying, folding).
@@ -415,9 +417,10 @@ _population_arrays(::Nothing) = ()
 _population_arrays(p::AbstractArray) = (p,)
 _population_arrays(p::AbstractDict) = Tuple(p[k] for k in sort!(collect(keys(p))))
 _mesh_arrays(m) = (m.log_temperature, m.vx, m.vy, m.vz, m.vturb, m.log_pgas, m.log_rho, m.log_ne,
-    (m.log_h_neutral === nothing ? () : (m.log_h_neutral, m.log_h_proton))..., _population_arrays(m.log_populations)...)
+    (m.log_h_neutral === nothing ? () : (m.log_h_neutral, m.log_h_proton))..., _population_arrays(m.log_populations)...,
+    (_mesh_magnetic(m) === nothing ? () : _mesh_magnetic(m))...)
 _dual_arrays(d::SphericalMeshDual) = (d.log_temperature, d.vx, d.vy, d.vz, d.vturb, d.log_pgas, d.log_rho, d.log_ne,
-    _population_arrays(d.log_populations)...)
+    _population_arrays(d.log_populations)..., (d.magnetic === nothing ? () : d.magnetic)...)
 
 _levels_of(a::AbstractArray{<:Any,4}) = size(a, 4)
 _levels_of(a::AbstractArray{<:Any,3}) = 1
@@ -465,25 +468,31 @@ end
 
 """
 What a spherical dataset's rays synthesise: the synthesizer of its spectral window (`MixedIntensitySynthesizer`), the
-window's vacuum wavelengths, the spectral response (measured × intrinsic) and the intensity scale of the output units.
-A ray's measured spectrum is response × (scale .* intensity), so only the measured samples are kept (§6 step 5).
+window's vacuum wavelengths, the spectral response (measured × intrinsic), the intensity scale of the output units and
+the positions in (I, Q, U, V) of its Stokes components (`[1]`: Stokes I). A ray's measured spectrum is response ×
+(scale .* intensity) of each component, the components one after the other, so only the measured samples are kept (§6
+step 5).
 """
 struct SphericalRayDataset
     model::MixedIntensitySynthesizer
     wavelength_vacuum_m::Vector{Float64}
     response::Matrix{Float64}
     scale::Vector{Float64}
+    stokes::Vector{Int}
 end
-measured_length(d::SphericalRayDataset) = size(d.response, 1)
+SphericalRayDataset(model, wavelength, response, scale) = SphericalRayDataset(model, wavelength, response, scale, [1])
+measured_length(d::SphericalRayDataset) = size(d.response, 1) * length(d.stokes)
 
-"""One task's buffers: the ray workspace, the unit lookup (box column → unit column) and the intrinsic spectrum."""
-struct _RayTask
+"""One task's buffers: the ray workspace, the unit lookup (box column → unit column), the intrinsic spectrum and, for a
+Stokes solver, the intrinsic (I, Q, U, V) (nλ × 4, re-wrapped only when nλ changes)."""
+mutable struct _RayTask
     ray::RayColumnWorkspace
     lookup::Matrix{Int32}
     intensity::Vector{Float64}
     measured::Vector{Float64}
+    stokes::Matrix{Float64}
 end
-_RayTask(nx, ny) = _RayTask(RayColumnWorkspace(), zeros(Int32, nx, ny), Float64[], Float64[])
+_RayTask(nx, ny) = _RayTask(RayColumnWorkspace(), zeros(Int32, nx, ny), Float64[], Float64[], zeros(0, 4))
 
 """
 The streamed synthesis of a spherical view on this rank: the view, its decomposition, one `SphericalRayDataset` per
@@ -528,10 +537,12 @@ Traces every ray and decomposes them (on the root, broadcast to the ranks), then
 neutral hydrogen and protons.
 """
 function SphericalViewEngine(v::SphericalView, datasets::AbstractVector{SphericalRayDataset}, ctx::ParallelContext;
-                             levels, hydrogen::Bool, derivatives::Bool=false, size_cells::Integer=32, table=nothing)
+                             levels, hydrogen::Bool, derivatives::Bool=false, size_cells::Integer=32, table=nothing,
+                             magnetic::Bool=false)
     length(datasets) == length(v.detectors) || throw(DimensionMismatch("one dataset per detector"))
     root = isroot(ctx); measured = [measured_length(d) for d in datasets]
-    L = levels === nothing ? 0 : levels isa Integer ? levels : sum(values(levels))
+    # the field's three components count as three more per-level fields of the mesh columns and their cotangent
+    L = (levels === nothing ? 0 : levels isa Integer ? levels : sum(values(levels))) + (magnetic ? 3 : 0)
     nλ = maximum(length(d.wavelength_vacuum_m) for d in datasets)
     if root
         table = table === nothing ? trace_rays(v) : table
@@ -543,7 +554,7 @@ function SphericalViewEngine(v::SphericalView, datasets::AbstractVector{Spherica
     end
     decomposition = mpi_broadcast(decomposition, ctx)
     units = rank_units(decomposition, ctx.rank); pieces = rank_pieces(decomposition, ctx.rank); nz = length(v.z)
-    meshes = RayMesh[RayMesh(nz, length(decomposition.units[u].cells), levels, hydrogen) for u in units]
+    meshes = RayMesh[RayMesh(nz, length(decomposition.units[u].cells), levels, hydrogen; magnetic) for u in units]
     starts = [_ray_starts(v, datasets, decomposition.units[u].rays[j]) for (u, j) in decomposition.pieces[pieces]]
     measuredbuf = [zeros(s[end] - 1) for s in starts]
     tasks = [_RayTask(v.box.nx, v.box.ny) for _ in 1:Threads.nthreads()]
@@ -624,9 +635,10 @@ function LocalColumns(a::Atmosphere3D, populations, tile::Tile2D)
         "local columns need a native height grid shared by every column"))
     z = native_depth(a.grid); up = issorted(z)
     hydrogen = a.h_neutral === nothing ? () : ((a.h_neutral, true), (a.h_proton, true))
+    B = a.magnetic_field; magnetic = B === nothing ? () : ((B.Bx, false), (B.By, false), (B.Bz, false))
     fields = Tuple{Array{Float64},Bool}[(a.temperature, true), (a.vx, false), (a.vy, false), (a.vz, false),
         (a.vturb, false), (a.pgas, true), (a.rho, true), (a.ne, true), hydrogen...,
-        ((p, true) for p in _population_arrays(populations))...]
+        ((p, true) for p in _population_arrays(populations))..., magnetic...]
     LocalColumns(fields, up, length(z), tile)
 end
 """Values per column of `cols` (levels × layers)."""
@@ -805,6 +817,66 @@ function _task_buffers!(task::_RayTask, ds::SphericalRayDataset)
     resize!(task.intensity, length(ds.wavelength_vacuum_m)); resize!(task.measured, measured_length(ds))
     task.intensity, task.measured
 end
+"""The task's intrinsic (I, Q, U, V) buffer for `nλ` wavelengths."""
+_task_stokes!(task::_RayTask, nλ) = size(task.stokes, 1) == nλ ? task.stokes : (task.stokes = zeros(nλ, 4))
+
+# A ray's measured spectrum (response × scaled intrinsic spectrum) and its tangent and pullback: Stokes I of the scalar
+# solver, or each of the dataset's components of the Stokes solver, one after the other
+function _ray_measured!(M, task, ds::SphericalRayDataset, m, incident, populations)
+    _ray_measured!(M, task, ds, ds.model.solver, m, incident, populations)
+end
+function _ray_measured!(M, task, ds, ::ScalarFormalSolver, m, incident, populations)
+    I = task.intensity; ray_forward!(I, task.ray, ds.model, m, ds.wavelength_vacuum_m, incident; populations)
+    I .*= ds.scale; mul!(M, ds.response, I)
+end
+function _ray_measured!(M, task, ds, ::AbstractStokesSolver, m, incident, populations)
+    S = _task_stokes!(task, length(ds.wavelength_vacuum_m))
+    ray_forward!(S, task.ray, ds.model, m, ds.wavelength_vacuum_m, incident; populations)
+    _stokes_response!(M, ds, S)
+end
+function _ray_measured_jvp!(M, task, ds::SphericalRayDataset, m, t, incident, populations)
+    _ray_measured_jvp!(M, task, ds, ds.model.solver, m, t, incident, populations)
+end
+function _ray_measured_jvp!(M, task, ds, ::ScalarFormalSolver, m, t, incident, populations)
+    I = task.intensity; ray_jvp!(I, task.ray, ds.model, m, t, ds.wavelength_vacuum_m, incident; populations)
+    I .*= ds.scale; mul!(M, ds.response, I)
+end
+function _ray_measured_jvp!(M, task, ds, ::AbstractStokesSolver, m, t, incident, populations)
+    S = _task_stokes!(task, length(ds.wavelength_vacuum_m))
+    ray_jvp!(S, task.ray, ds.model, m, t, ds.wavelength_vacuum_m, incident; populations)
+    _stokes_response!(M, ds, S)
+end
+"""M = response × (scale .* S[:, c]) for each of the dataset's components c, one after the other (S is scaled in place)."""
+function _stokes_response!(M, ds, S)
+    n = size(ds.response, 1)
+    for (k, c) in enumerate(ds.stokes)
+        column = view(S, :, c); column .*= ds.scale; mul!(view(M, (k-1)*n+1:k*n), ds.response, column)
+    end
+    M
+end
+"""The intrinsic cotangent of a ray's measured cotangent `M`: Stokes I's into `task.intensity`, or each component's
+into its column of the task's (I, Q, U, V) buffer (the others zero); then the ray's pullback into `b`. False, and
+nothing done, when the cotangent is zero."""
+function _ray_measured_vjp!(b, task, ds::SphericalRayDataset, M, v, g, m, populations)
+    _ray_measured_vjp!(b, task, ds, ds.model.solver, M, v, g, m, populations)
+end
+function _ray_measured_vjp!(b, task, ds, ::ScalarFormalSolver, M, v, g, m, populations)
+    I = task.intensity; mul!(I, transpose(ds.response), M); I .*= ds.scale
+    all(iszero, I) && return false          # a ray without cotangent adds only zeros (a dense LM row seeds one pixel)
+    incident = _unit_ray!(task, v, g)
+    ray_vjp!(b, task.ray, ds.model, m, I, ds.wavelength_vacuum_m, incident; populations)
+    true
+end
+function _ray_measured_vjp!(b, task, ds, ::AbstractStokesSolver, M, v, g, m, populations)
+    S = _task_stokes!(task, length(ds.wavelength_vacuum_m)); fill!(S, 0.0); n = size(ds.response, 1)
+    for (k, c) in enumerate(ds.stokes)
+        column = view(S, :, c); mul!(column, transpose(ds.response), view(M, (k-1)*n+1:k*n)); column .*= ds.scale
+    end
+    all(iszero, S) && return false
+    incident = _unit_ray!(task, v, g)
+    ray_vjp!(b, task.ray, ds.model, m, S, ds.wavelength_vacuum_m, incident; populations)
+    true
+end
 
 """
     spherical_forward!(out, e, mesh, populations) -> out
@@ -824,9 +896,8 @@ function spherical_forward!(out, e::SphericalViewEngine, mesh, populations)
     e.timing[:rays] = @elapsed _each_item(e, _ray_items(e)) do task, k, unit, rays, l
         m = e.meshes[k]; spectra = e.measured[l]
         for j in rays
-            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
-            ray_forward!(I, task.ray, ds.model, m, ds.wavelength_vacuum_m, incident; populations)
-            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); _, M = _task_buffers!(task, ds)
+            _ray_measured!(M, task, ds, m, incident, populations); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
@@ -879,9 +950,8 @@ function spherical_jvp!(out, e::SphericalViewEngine, mesh, tangent, populations)
     _each_item(e, _ray_items(e)) do task, k, unit, rays, l
         m = e.meshes[k]; t = duals[k]; spectra = e.tangent[l]
         for j in rays
-            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); I, M = _task_buffers!(task, ds)
-            ray_jvp!(I, task.ray, ds.model, m, t, ds.wavelength_vacuum_m, incident; populations)
-            I .*= ds.scale; mul!(M, ds.response, I); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
+            g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]; incident = _unit_ray!(task, v, g); _, M = _task_buffers!(task, ds)
+            _ray_measured_jvp!(M, task, ds, m, t, incident, populations); copyto!(spectra, _piece_start(e, l, j), M, 1, length(M))
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
@@ -908,11 +978,9 @@ function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
         m = e.meshes[k]; b = lanes[l]; fill!(b, 0.0)
         for j in rays
             g = unit.rays[j]; ds = e.datasets[ray_detector(v, g)]
-            I, M = _task_buffers!(task, ds)
-            copyto!(M, 1, seed, _piece_start(e, l, j), length(M)); mul!(I, transpose(ds.response), M); I .*= ds.scale
-            all(iszero, I) && continue          # a ray without cotangent adds only zeros (a dense LM row seeds one pixel)
-            incident = _unit_ray!(task, v, g)
-            ray_vjp!(b, task.ray, ds.model, m, I, ds.wavelength_vacuum_m, incident; populations)
+            _, M = _task_buffers!(task, ds)
+            copyto!(M, 1, seed, _piece_start(e, l, j), length(M))
+            _ray_measured_vjp!(b, task, ds, M, v, g, m, populations)
         end
     end
     # each unit's cotangent, its pieces summed in piece order along the ranks holding them, then folded into the global

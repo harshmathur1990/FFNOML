@@ -21,6 +21,7 @@ include("Types.jl")
 include("ViewAngle.jl")
 include("SolarGeometry.jl")
 include("SphericalRays.jl")
+include("FieldGeometry.jl")
 include("Parallel.jl")
 include("Diagnostics.jl")
 include("Nodes.jl")
@@ -29,11 +30,14 @@ include("ContinuumOpacity.jl")
 include("PopulationModels.jl")
 include("PopulationMesh.jl")
 include("Barklem.jl")
+include("Zeeman.jl")
 include("LinePhysics.jl")
+include("PolarizedOpacity.jl")
 include("AnalyticScalars.jl")
 include("NativeEOSDerivatives.jl")
 include("AtomLines.jl")
 include("Synthesis.jl")
+include("StokesSynthesis.jl")
 include("Observations.jl")
 include("Camera.jl")
 include("CameraDatasets.jl")
@@ -52,6 +56,7 @@ include("AnalyticJacobian.jl")
 include("ForwardTangents.jl")
 include("RankMeshDerivatives.jl")
 include("KuruczDerivatives.jl")
+include("StokesDerivatives.jl")
 include("MeshTangents.jl")
 include("SphericalMesh.jl")
 include("LevenbergMarquardt.jl")
@@ -133,6 +138,11 @@ export LBFGSSolverOptions, LBFGSIterationRecord, LBFGSSolverState, LBFGSInversio
 export lbfgs_invert!, write_lbfgs_diagnostics, curvature_diagonal, regularization_curvature, probe_signs
 export AtmosphereInputConfig, ObservedDataConfig, WeightInputConfig, OutputConfig, SynthesisGridConfig, SpectralSourceConfig, SpectralRegionConfig, wavelengths, RunConfig
 export ControlMapConfig, build_control_layout
+export POLARIZED_TERMS, polarized_opacity, RayField, ray_field, StokesFrame, stokes_frame, project_field, ray_field!,
+    sample_ray_field!, camera_stokes!, camera_stokes_adjoint!, ZeemanLine, zeeman_line, add_polarized_opacity!, zeeman_profiles
+export AbstractStokesSolver, DELOLinearSolver, STOKES_SOLVERS, stokes_solver, formal_solve_stokes!
+export add_polarized_opacity_jvp!, add_polarized_opacity_vjp!
+export ZeemanPattern, ls_term, lande_ls, effective_lande, zeeman_strength, zeeman_pattern, LARMOR_COEFFICIENT
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line
 export load_config, dry_run_summary
 export checkpoint!, restore_checkpoint

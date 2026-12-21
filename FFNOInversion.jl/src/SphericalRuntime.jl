@@ -343,9 +343,9 @@ mutable struct SphericalViewsSynthesizer{S} <: AbstractSynthesizer
     distributed::Any
     context::ParallelContext
     measured::Vector{Vector{Matrix{Float64}}}   # root: per engine, per detector
-    packed::Array{Float64,4}                    # root: the global packed planes (P, 1, nx, ny)
+    packed::Array{Float64,4}                    # root: the global packed planes (P, Stokes, nx, ny)
     local_packed::Array{Float64,4}              # this rank's tile of them
-    local_fields::Array{Float64,4}              # (8, nmesh, lx, ly): T, vx, vy, vz, log10 nₑ, log10 ρ, vturb, P
+    local_fields::Array{Float64,4}              # (8, nmesh, lx, ly): T, vx, vy, vz, log10 nₑ, log10 ρ, vturb, P; and B (11)
     global_fields::Array{Float64,4}             # root: the same on the whole box
     scratch::Vector{Float64}
     inner_cube::Any
@@ -360,9 +360,9 @@ end
 supports_analytic_derivatives(m::SphericalViewsSynthesizer) = m.mesh_model !== nothing &&
     supports_analytic_derivatives(m.inner) && all(supports_analytic_derivatives(ds.model) for e in m.engines for ds in e.datasets)
 
-"""Plane, x and y of value q (1-based) of packed planes (P, 1, nx, ny), column-major."""
-@inline function _packed_index(q, P, nx)
-    i = q - 1; (i % P + 1, (i ÷ P) % nx + 1, i ÷ (P * nx) + 1)
+"""Plane, Stokes position, x and y of value q (1-based) of packed planes (P, S, nx, ny), column-major."""
+@inline function _packed_index(q, P, S, nx)
+    i = q - 1; (i % P + 1, (i ÷ P) % S + 1, (i ÷ (P * S)) % nx + 1, i ÷ (P * S * nx) + 1)
 end
 
 function synthesize!(cube::SpectralCube, m::SphericalViewsSynthesizer, redistribution, a, p, cache=nothing)
@@ -394,11 +394,11 @@ end
 function _write_packed!(out, m::SphericalViewsSynthesizer, spectra; tag::Int)
     root = isroot(m.context)
     if root
-        P = size(m.packed, 1); nx = size(m.packed, 3); fill!(m.packed, 0.0)
+        P, S, nx = size(m.packed, 1), size(m.packed, 2), size(m.packed, 3); fill!(m.packed, 0.0)
         for (k, s) in enumerate(spectra), (d, x) in enumerate(s)
             o = m.offsets[k][d]
             Threads.@threads for j in eachindex(x)
-                l, i, jj = _packed_index(o + j, P, nx); @inbounds m.packed[l, 1, i, jj] = x[j]
+                l, c, i, jj = _packed_index(o + j, P, S, nx); @inbounds m.packed[l, c, i, jj] = x[j]
             end
         end
     end
@@ -412,10 +412,10 @@ function _read_packed!(spectra, m::SphericalViewsSynthesizer, seed; tag::Int)
     root = isroot(m.context); m.local_packed .= seed
     gather_field!(root ? m.packed : m.local_packed, m.local_packed, m.distributed.tile, m.context, m.scratch; tag)
     root || return spectra
-    P = size(m.packed, 1); nx = size(m.packed, 3)
+    P, S, nx = size(m.packed, 1), size(m.packed, 2), size(m.packed, 3)
     for (k, s) in enumerate(spectra), (d, x) in enumerate(s)
         o = m.offsets[k][d]
-        for j in eachindex(x); l, i, jj = _packed_index(o + j, P, nx); x[j] = m.packed[l, 1, i, jj]; end
+        for j in eachindex(x); l, c, i, jj = _packed_index(o + j, P, S, nx); x[j] = m.packed[l, c, i, jj]; end
     end
     spectra
 end
@@ -463,6 +463,10 @@ function _spherical_mesh_tangent!(m::SphericalViewsSynthesizer, a, d)
         x, y = Tuple(I); zd = Float64.(@view d.z[:, x, y]); fm = zeros(6, nm)
         _mesh_column_geometry_jvp!(fm, model, a, x, y, @view(f[:, :, x, y]), @view(fd[:, :, x, y]), zd)
         v = _held_column_variables(a, x, y); vd = zeros(size(v)); vd[1, :] .= @view d.vturb[:, x, y]
+        if size(v, 1) == 4      # held B: its tangent (none when the direction has no field component)
+            B = d.magnetic_field
+            B === nothing || (vd[2, :] .= @view(B.Bx[:, x, y]); vd[3, :] .= @view(B.By[:, x, y]); vd[4, :] .= @view(B.Bz[:, x, y]))
+        end
         held = zeros(size(v, 1), nm); _mesh_column_held_jvp!(held, model, Float64.(@view a.z[:, x, y]), v, vd, zd)
         for k in 1:nm
             _, pT, pr = _mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)
@@ -470,12 +474,14 @@ function _spherical_mesh_tangent!(m::SphericalViewsSynthesizer, a, d)
             out[1, k, x, y] = lnT; out[2, k, x, y] = fm[2, k]; out[3, k, x, y] = fm[3, k]; out[4, k, x, y] = fm[4, k]
             out[5, k, x, y] = _LN10 * fm[5, k]; out[6, k, x, y] = lnrho; out[7, k, x, y] = held[1, k]
             out[8, k, x, y] = pT * lnT + pr * lnrho
+            for i in 2:size(held, 1); out[7+i, k, x, y] = held[i, k]; end         # rows 9-11: B
         end
     end
     gather_field!(m.global_fields, out, m.distributed.tile, ctx, m.scratch; tag=2203)
     root || return nothing
     t = first(_derivative_buffers!(m)); g = m.global_fields
     for (c, name) in enumerate(_DUAL_ROWS); getfield(t, name) .= reverse(view(g, c, :, :, :); dims=1); end
+    t.magnetic === nothing || for i in 1:3; t.magnetic[i] .= reverse(view(g, 8 + i, :, :, :); dims=1); end
     for (species, b) in _population_backends(m.populations)
         rm = b.root_model
         rm.mesh_tangent_count > get(m.tangent_count, species, 0) || throw(ArgumentError("spherical views: the mesh " *
@@ -504,12 +510,13 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
         end
         g = m.global_fields
         for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end
+        bar.magnetic === nothing || for i in 1:3; g[8+i, :, :, :] .= reverse(bar.magnetic[i]; dims=1); end
     end
     distribute_field!(m.local_fields, root ? m.global_fields : nothing, m.distributed.tile, ctx, m.scratch; tag=2205)
     r = m.local_fields; f = m.features; nm = length(model.mesh)                                   # (`_state_mesh!` first)
     feature_bar = zeros(6, size(a.temperature)...); z_bar = zeros(size(a.temperature)); vturb_bar = zero(z_bar)
     nz, lx, ly = size(a.temperature); C = a.magnetic_field === nothing ? 1 : 4     # held: vturb (and B)
-    # one scratch per task, reused across its columns (the held cotangent's rows other than vturb stay zero)
+    # one scratch per task, reused across its columns: the held cotangent, vturb's and B's
     _each_index(lx * ly, () -> (col=ColumnVJPScratch(model, nz), fb=zeros(6, nm), v=zeros(C, nz), hb=zeros(C, nm),
                                 vb=zeros(C, nz), zc=zeros(nz)); chunk=1) do s, i
         x = mod1(i, lx); y = cld(i, lx); fb = s.fb
@@ -522,17 +529,22 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
         _mesh_column_vjp!(@view(feature_bar[:, :, x, y]), @view(z_bar[:, x, y]), model, a, x, y, @view(f[:, :, x, y]), fb,
             s.col)
         v = _held_column_variables!(s.v, a, x, y); hb = s.hb; hb[1, :] .= @view r[7, :, x, y]
+        for i in 2:C; hb[i, :] .= @view r[7+i, :, x, y]; end
         vb = fill!(s.vb, 0.0); zc = s.zc; zc .= @view a.z[:, x, y]
         _mesh_column_held_vjp!(vb, @view(z_bar[:, x, y]), model, zc, v, hb)
         vturb_bar[:, x, y] .= @view vb[1, :]
+        if C == 4       # each column its own cells of the field's cotangent
+            cb.magnetic_field.Bx[:, x, y] .+= @view vb[2, :]; cb.magnetic_field.By[:, x, y] .+= @view vb[3, :]
+            cb.magnetic_field.Bz[:, x, y] .+= @view vb[4, :]
+        end
     end
     _features_to_atmosphere_vjp!(cb, feature_bar, z_bar, a); cb.vturb .+= vturb_bar
     cb
 end
 
-function synthesis_jvp!(output, m::SphericalViewsSynthesizer, a, p, d, pd, wavelength)
+function synthesis_jvp!(output, m::SphericalViewsSynthesizer, a, p, d, pd, wavelength; stokes=nothing)
     P = m.planes
-    synthesis_jvp!(view(output, 1:P, :, :, :), m.inner, a, p, d, pd, wavelength[1:P])
+    synthesis_jvp!(view(output, 1:P, :, :, :), m.inner, a, p, d, pd, wavelength[1:P]; stokes)
     mesh = _state_mesh!(m, a, p); t = _spherical_mesh_tangent!(m, a, d)
     spectra = isroot(m.context) ? m.spectra_dot : [Matrix{Float64}[] for _ in m.engines]
     for (k, e) in enumerate(m.engines); spherical_jvp!(spectra[k], e, mesh, t, p); end
@@ -562,6 +574,7 @@ end
 """`a .+= b` for two `SphericalMeshDual`s of one mesh."""
 function _add_dual!(a::SphericalMeshDual, b::SphericalMeshDual)
     for f in _DUAL_ROWS; getfield(a, f) .+= getfield(b, f); end
+    a.magnetic === nothing || foreach((x, y) -> x .+= y, a.magnetic, b.magnetic)
     if a.log_populations isa AbstractDict
         for (k, v) in a.log_populations; v .+= b.log_populations[k]; end
     elseif a.log_populations !== nothing
@@ -592,7 +605,8 @@ struct SphericalCameraDataset <: AbstractCameraDataset
     detector::Int
     table::RayTable
 end
-_dataset_shape(d::SphericalCameraDataset) = (length(d.measured_m), 1, d.op.detector.nx, d.op.detector.ny)
+_dataset_shape(d::SphericalCameraDataset) = (length(d.measured_m), size(d.op.image, 1) ÷ length(d.measured_m),
+    d.op.detector.nx, d.op.detector.ny)
 _detector_coverage(d::SphericalCameraDataset) = d.op.validity
 _dataset_valid(d::SphericalCameraDataset) = .!d.op.mask
 _dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image)
@@ -610,17 +624,19 @@ end
 _dataset_shape(d::SphericalDatasetShape) = d.shape
 _dataset_bytes(d::SphericalDatasetShape) = 0
 
+# the detector image holds every Stokes component's measured samples one after the other along its first axis, as the
+# rays' spectra do: (measured × S, 1, nx, ny) is the image (measured, S, nx, ny) in memory
 function _dataset_forward!(d::SphericalCameraDataset, input)
-    nx = size(input, 3); s = d.spectra
+    S = size(input, 2); nx = size(input, 3); s = d.spectra
     @inbounds for q in eachindex(s)
-        l, i, j = _packed_index(d.offset + q, d.planes, nx); s[q] = input[d.first_plane-1+l, 1, i, j]
+        l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); s[q] = input[d.first_plane-1+l, c, i, j]
     end
     detector_image!(d.op, s)
 end
 function _dataset_adjoint!(out, d::SphericalCameraDataset, seed)
-    nx = size(out, 3); s = detector_image_adjoint!(d.spectra, d.op, seed)
+    S = size(out, 2); nx = size(out, 3); s = detector_image_adjoint!(d.spectra, d.op, reshape(seed, size(d.op.image)))
     @inbounds for q in eachindex(s)
-        l, i, j = _packed_index(d.offset + q, d.planes, nx); out[d.first_plane-1+l, 1, i, j] += s[q]
+        l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); out[d.first_plane-1+l, c, i, j] += s[q]
     end
     out
 end
@@ -670,7 +686,7 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             "grid need [population.mesh] (the fixed population mesh)"))
         sort(Float64.(native_depth(grid)))
     end : reverse(Float64.(mesh_model.mesh))
-    starts = cumsum(vcat(0, [r.count for r in config.regions]))
+    starts = cumsum(vcat(0, [r.count for r in config.regions])); S = length(config.stokes.components)
     # per spherical view: its datasets, their pointing headers and the observer
     names = mc.view_names[ncart+1:end]; byview = [Int[] for _ in names]
     for (i, raw) in enumerate(mc.datasets)
@@ -704,13 +720,15 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             wanted = ob === nothing ? Float64.(_required(raw, "wavelength_angstrom")) .* 1e-10 : ob.wavelength
             R, scale = _dataset_response(config, raw, range, wanted)
             setup = setups[li]; push!(measured, wanted)
-            push!(rays, SphericalRayDataset(setup.synthesizer, setup.wavelength_vacuum_m, R, scale))
+            push!(rays, SphericalRayDataset(setup.synthesizer, setup.wavelength_vacuum_m, R, scale,
+                [findfirst(==(c), VALID_STOKES) for c in config.stokes.components]))
         end
         view = SphericalView(observer, box, zmesh, detectors; max_step_m=step, periodic)
         if levels === nothing
             levels = _population_levels_of(model, distributed, mesh_model)
         end
-        e = SphericalViewEngine(view, rays, context; levels, hydrogen, derivatives=false, size_cells=s.work_unit_cells)
+        e = SphericalViewEngine(view, rays, context; levels, hydrogen, derivatives=false, size_cells=s.work_unit_cells,
+            magnetic=distributed.local_atmosphere.magnetic_field !== nothing)
         peak = mpi_broadcast(root ? peak_bytes(e.decomposition.models[e.decomposition.kind]) : nothing, context)
         peak <= s.max_ray_memory_gib * 2^30 || throw(ArgumentError("spherical view $name needs " *
             "$(round(peak / 2^30; sigdigits=4)) GiB on its largest rank, above [spherical] max_ray_memory_gib = " *
@@ -724,31 +742,31 @@ function _prepare_spherical_views(config, model, distributed, context, observati
         end
         push!(engines, e); o = Int[]
         for (d, i) in enumerate(byview[v])
-            push!(o, total); n = length(rays[d].response[:, 1]) * prod(fine_shape(detectors[d]))
+            push!(o, total); n = measured_length(rays[d]) * prod(fine_shape(detectors[d]))
             prepared[i] = (engine=length(engines), detector=d, offset=total, kernel=kernels[d], measured=measured[d],
-                shape=(length(measured[d]), 1, detectors[d].nx, detectors[d].ny))
+                shape=(length(measured[d]), S, detectors[d].nx, detectors[d].ny))
             total += n
         end
         push!(offsets, o)
     end
-    P = cld(max(total, 1), nx * ny)
+    P = cld(max(total, 1), S * nx * ny)
     # the camera operator's spherical datasets, on the root (where the operator runs)
     datasets = Dict{Int,Any}()
     if root
         for (i, q) in prepared
             e = engines[q.engine]; v = e.view; t = e.table; det = v.detectors[q.detector]
             valid = t.valid[v.offsets[q.detector]+1:v.offsets[q.detector+1]]
-            op = SphericalDetectorImage(det, q.kernel, valid, length(q.measured))
+            op = SphericalDetectorImage(det, q.kernel, valid, length(q.measured) * S)
             datasets[i] = SphericalCameraDataset(String(mc.datasets[i]["name"]),
                 only(findall(==(mc.datasets[i]["view"]), mc.view_names)), nλ_planes + 1, P, q.offset, op, q.measured,
-                zeros(length(q.measured), prod(fine_shape(det))), v, q.detector, t)
+                zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t)
             _log_line(context, "SPHERICAL dataset=$(mc.datasets[i]["name"]) detector=$(det.nx)x$(det.ny) subpixels=" *
                 "$(det.integration) rays=$(prod(fine_shape(det))) solved=$(count(valid)) masked_pixels=$(count(op.mask)) " *
                 "psf_lost_weight=0 (normalised on the subpixel grid)")
         end
     end
     (engines=engines, offsets=offsets, total=total, planes=P, datasets=datasets, mesh_model=mesh_model,
-     shapes=Dict(i => q.shape for (i, q) in prepared))
+     shapes=Dict(i => q.shape for (i, q) in prepared), stokes=S)
 end
 
 """The synthesizer of a run with spherical views around `inner` (the first `planes` intrinsic planes), with its
@@ -756,15 +774,17 @@ buffers allocated once: the mesh fields of this rank's columns and, on the root,
 function _spherical_synthesizer(inner, planes, spherical, populations, distributed, context)
     root = isroot(context); grid = distributed.global_grid; nx, ny = length(grid.x), length(grid.y)
     tile = distributed.tile; lx, ly = length(tile.xrange), length(tile.yrange); P = spherical.planes
+    S = get(spherical, :stokes, 1)          # the packed planes' Stokes axis (Stokes I unless the setup gives it)
+    F = distributed.local_atmosphere.magnetic_field === nothing ? 8 : 11                         # mesh-field rows
     nm = spherical.mesh_model === nothing ? 0 : length(spherical.mesh_model.mesh)
     tilemax = maximum(length(t.xrange) * length(t.yrange) for t in (tile_for_rank(nx, ny, r, context.size;
         grid=tile.process_grid) for r in 0:context.size-1))
     measured = root ? [[zeros(measured_length(ds), prod(fine_shape(d))) for (ds, d) in zip(e.datasets, e.view.detectors)]
         for e in spherical.engines] : [Matrix{Float64}[] for _ in spherical.engines]
     m = SphericalViewsSynthesizer(inner, planes, spherical.engines, spherical.offsets, spherical.total, populations,
-        spherical.mesh_model, distributed, context, measured, root ? zeros(P, 1, nx, ny) : zeros(0, 0, 0, 0),
-        zeros(P, 1, lx, ly), zeros(8, nm, lx, ly), root ? zeros(8, nm, nx, ny) : zeros(0, 0, 0, 0),
-        zeros(max(8nm, P) * tilemax), nothing, nothing, NaN, nothing, nothing, nothing, Dict{Any,Int}())
+        spherical.mesh_model, distributed, context, measured, root ? zeros(P, S, nx, ny) : zeros(0, 0, 0, 0),
+        zeros(P, S, lx, ly), zeros(F, nm, lx, ly), root ? zeros(F, nm, nx, ny) : zeros(0, 0, 0, 0),
+        zeros(max(F * nm, P * S) * tilemax), nothing, nothing, NaN, nothing, nothing, nothing, Dict{Any,Int}())
     if root           # the population JVP keeps its mesh-population tangent for the views (`_spherical_mesh_tangent!`)
         for (_, b) in _population_backends(populations)
             b isa RootDistributedPopulationModel && b.root_model isa MeshPopulationModel && (b.root_model.keep_mesh_tangent = true)

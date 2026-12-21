@@ -96,7 +96,8 @@ end
 """
 A straight ray from the observer, written about its closest approach to Sun centre:
 P(s) = pca + s n̂, where n̂ points toward the observer (n̂ = −d̂) and s is the distance from the closest approach toward
-the observer. b = |pca| is the impact parameter. μ(s) = n̂·r̂ = s/|P(s)|. All vectors are HGS Cartesian.
+the observer. b = |pca| is the impact parameter. μ(s) = n̂·r̂ = s/|P(s)|. All vectors are HGS Cartesian. `e1`, `e2`
+are the ray's Q/U reference axes, the observer's +Tx and +Ty at the ray (e1 × e2 = n̂).
 """
 struct SolarRay
     pca::Vec3
@@ -104,6 +105,8 @@ struct SolarRay
     b::Float64
     tx::Float64
     ty::Float64
+    e1::Vec3
+    e2::Vec3
 end
 
 """The ray of HPC (Tx, Ty) [rad]. The closest approach is formed without cancellation, so that D ≫ R loses no
@@ -112,7 +115,9 @@ function SolarRay(o::SolarObserver, tx::Real, ty::Real)
     d = hpc_direction(tx, ty); D = o.distance_m; c = D * cos(ty) * cos(tx)
     pca = (c * d[1], c * d[2], D * (sin(ty)^2 + cos(ty)^2 * sin(tx)^2))
     p = hcc_to_hgs(o, pca); n = hcc_to_hgs(o, _scale(-1.0, d))
-    SolarRay(p, n, _norm(p), Float64(tx), Float64(ty))
+    # ∂d/∂Tx and ∂d/∂Ty, normalised: the sky axes at the ray
+    sx, cx = sincos(tx); sy, cy = sincos(ty)
+    SolarRay(p, n, _norm(p), Float64(tx), Float64(ty), hcc_to_hgs(o, (cx, 0.0, sx)), hcc_to_hgs(o, (-sy * sx, cy, sy * cx)))
 end
 
 @inline ray_point(r::SolarRay, s) = _add(r.pca, _scale(s, r.n))

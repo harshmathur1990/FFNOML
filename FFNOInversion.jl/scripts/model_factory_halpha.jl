@@ -87,7 +87,7 @@ function build_production_model(config, distributed, workspace, context)
             synthesizer,
             config.observation_model,
             equilibrium,
-            CapabilityManifest(),
+            CapabilityManifest(stokes=config.stokes.components),
             prepared_equilibrium=outcome,
         )
     catch exception

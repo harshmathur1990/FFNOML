@@ -9,6 +9,12 @@ const _JUMP_HIGH=exp(_MAX_LOG_JUMP)*(1-1e-4); const _JUMP_LOW=exp(-_MAX_LOG_JUMP
 const SYNTHESIS_PROGRESS=Base.ScopedValues.ScopedValue(false)
 
 struct ScalarFormalSolver <: AbstractFormalSolver end
+"""A formal solver of the polarized transfer equation, for Stokes I, Q, U and V (`formal_solve_stokes!`,
+StokesSynthesis.jl). A `MixedIntensitySynthesizer` with one synthesizes any of the four."""
+abstract type AbstractStokesSolver <: AbstractFormalSolver end
+"""DELO-linear (Rees, Murphy & Durrant 1989): `ScalarFormalSolver`'s scheme for the 4 x 4 equation, which it reduces to
+operation for operation without polarization."""
+struct DELOLinearSolver <: AbstractStokesSolver end
 struct OpacityContributor{M<:AbstractLineOpacityModel,P}
     model::M; populations::P
 end
@@ -18,10 +24,49 @@ struct MixedIntensitySynthesizer{S<:AbstractFormalSolver} <: AbstractSynthesizer
 end
 MixedIntensitySynthesizer(contributors)=MixedIntensitySynthesizer(OpacityContributor[contributors...],ScalarFormalSolver())
 MixedIntensitySynthesizer(contributors,solver::AbstractFormalSolver)=MixedIntensitySynthesizer(OpacityContributor[contributors...],solver)
+"""The Stokes buffers of a column or ray of `n` points and `nλ` wavelengths (`_stokes_work!`; empty until the first
+Stokes use): the polarized line terms `P`, their native-axis weighted copy and their tangent or cotangent `Pd`, the JVP's
+duals, the emergent (I, Q, U, V) or its cotangent (nλ × 4), the field on the column (`field`, and its components `b`
+along the Q/U frame's axes and the ray, 3 × n, with their tangent or cotangent `bd`), and the Stokes pullback's states:
+the Stokes vector entering each step and a step's sub-points. The arrays wrap backing vectors, which keep their
+capacity: a new size re-wraps them and allocates only once the largest has been seen."""
+mutable struct StokesColumnWork{T<:AbstractFloat}
+    n::Int
+    nλ::Int
+    P::Array{T,3}; Pw::Array{T,3}; Pd::Array{T,3}; Pj::Array{Differential{1},3}
+    out::Matrix{T}; oj::Matrix{Differential{1}}
+    field::Vector{RayField{T}}; b::Matrix{T}; bd::Matrix{T}
+    before::Vector{NTuple{4,T}}
+    c::Vector{T}; e::Vector{T}; I::Vector{NTuple{4,T}}; K::Vector{NTuple{6,T}}; E::Vector{NTuple{3,T}}
+    cbar::Vector{T}; ebar::Vector{T}; Kbar::Vector{NTuple{6,T}}; Sbar::Vector{NTuple{4,T}}
+    backing::NTuple{6,Vector{T}}                     # P, Pw, Pd, out, b, bd
+    dual_backing::NTuple{2,Vector{Differential{1}}}  # Pj, oj
+end
+function StokesColumnWork(::Type{T}) where T<:AbstractFloat
+    D=Differential{1}; n=_MAX_SUBSTEPS+1; v()=T[]; d()=D[]; backing=(v(),v(),v(),v(),v(),v()); dual=(d(),d())
+    StokesColumnWork{T}(0,0,zeros(T,length(POLARIZED_TERMS),0,0),zeros(T,length(POLARIZED_TERMS),0,0),
+        zeros(T,length(POLARIZED_TERMS),0,0),Array{D,3}(undef,length(POLARIZED_TERMS),0,0),zeros(T,0,4),
+        Matrix{D}(undef,0,4),RayField{T}[],zeros(T,3,0),zeros(T,3,0),NTuple{4,T}[],zeros(T,n),zeros(T,n),
+        Vector{NTuple{4,T}}(undef,n),Vector{NTuple{6,T}}(undef,n),Vector{NTuple{3,T}}(undef,n),zeros(T,n),zeros(T,n),
+        Vector{NTuple{6,T}}(undef,n),Vector{NTuple{4,T}}(undef,n),backing,dual)
+end
+"""The Stokes buffers `s` sized for `n` points and `nλ` wavelengths."""
+function _stokes_work!(s::StokesColumnWork,n::Int,nλ::Int)
+    s.n==n && s.nλ==nλ && return s
+    m=length(POLARIZED_TERMS); vP,vPw,vPd,vout,vb,vbd=s.backing; vPj,voj=s.dual_backing
+    s.P=reshape(resize!(vP,m*n*nλ),m,n,nλ); s.Pw=reshape(resize!(vPw,m*n*nλ),m,n,nλ)
+    s.Pd=reshape(resize!(vPd,m*n*nλ),m,n,nλ); s.Pj=reshape(resize!(vPj,m*n*nλ),m,n,nλ)
+    s.out=reshape(resize!(vout,4nλ),nλ,4); s.oj=reshape(resize!(voj,4nλ),nλ,4)
+    s.b=reshape(resize!(vb,3n),3,n); s.bd=reshape(resize!(vbd,3n),3,n)
+    resize!(s.field,n); resize!(s.before,n)
+    s.n=n; s.nλ=nλ
+    s
+end
+
 """Every buffer one column needs in synthesis, its tangent (JVP) and its pullback (VJP): opacity matrices and their
 derivatives (sized for the widest region; used through views), the native-axis weight and coordinate, the formal
-solver's sub-steps, and Float64 column copies for the EOS. One per task, reused across columns and calls, so the
-column loops allocate nothing."""
+solver's sub-steps, Float64 column copies for the EOS, and the Stokes buffers. One per task, reused across columns and
+calls, so the column loops allocate nothing."""
 mutable struct ColumnWorkspace{T<:AbstractFloat}
     nz::Int
     nλ::Int
@@ -35,13 +80,14 @@ mutable struct ColumnWorkspace{T<:AbstractFloat}
     temp::Vector{Float64}; pgas::Vector{Float64}; ne::Vector{Float64}                          # EOS column scratch
     neutral::Vector{Float64}; protons::Vector{Float64}; lower::Vector{Float64}
     rho::Vector{Float64}; xna::Vector{Float64}; xne::Vector{Float64}; partials::Matrix{Float64}
+    stokes::StokesColumnWork{T}
 end
 function ColumnWorkspace(::Type{T},nz::Int,nλ::Int) where T<:AbstractFloat
     m()=zeros(T,nz,nλ);v()=zeros(T,nz);f()=zeros(nz);n=_MAX_SUBSTEPS+1;D=Differential{1}
     ColumnWorkspace{T}(nz,nλ,m(),m(),m(),m(),m(),m(),Matrix{D}(undef,nz,nλ),Matrix{D}(undef,nz,nλ),
         Vector{D}(undef,nz),Vector{D}(undef,nλ),v(),v(),v(),v(),v(),v(),v(),
         zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),zeros(T,n),
-        f(),f(),f(),f(),f(),f(),f(),f(),f(),zeros(17,nz))
+        f(),f(),f(),f(),f(),f(),f(),f(),f(),zeros(17,nz),StokesColumnWork(T))
 end
 _workspace_bytes(w::ColumnWorkspace)=sum(sizeof(getfield(w,f)) for f in fieldnames(ColumnWorkspace) if getfield(w,f) isa AbstractArray)
 
@@ -94,7 +140,12 @@ function add_opacity_emissivity_jvp! end
 mutable struct SynthesisCache{T<:AbstractFloat}
     extinction::Matrix{T}; emissivity::Matrix{T}
     column::ColumnWorkspace{T}
+    # Stokes synthesis only (`_stokes_buffers!`, sized on its first call): the polarized line terms, the field on the
+    # column and the emergent (I, Q, U, V)
+    polarized::Array{T,3}; field::Vector{RayField{T}}; stokes::Matrix{T}
 end
+SynthesisCache(extinction::Matrix{T},emissivity::Matrix{T},column::ColumnWorkspace{T}) where T=
+    SynthesisCache(extinction,emissivity,column,zeros(T,length(POLARIZED_TERMS),0,0),RayField{T}[],zeros(T,0,4))
 SynthesisCache(extinction::Matrix{T},emissivity::Matrix{T}) where T=SynthesisCache(extinction,emissivity,ColumnWorkspace(T,size(extinction)...))
 struct ThreadedSynthesisCache{T<:AbstractFloat}
     workspaces::Vector{SynthesisCache{T}}
@@ -162,6 +213,9 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
     # given populations ([population.given]) are used as they are: the FFNO limits are not theirs
     given_species=hasproperty(config,:given_populations) && config.given_populations!==nothing ? keys(config.given_populations.files) : ()
     atom_lines=any(source.mode==:ffno for region in config.regions for source in region.sources) ? ffno_atom_lines(atom_files) : FFNOLine[]
+    # a Stokes solver (`[physics] formal_solver`) takes the lines with their Zeeman patterns
+    solver=hasproperty(config,:formal_solver) ? config.formal_solver : ScalarFormalSolver()
+    polarized=solver isa AbstractStokesSolver; unsplit=String[]
     for region in config.regions
         air=wavelengths(region); vacuum=eltype(air).(_air_to_vacuum_nm.(air.*1e9).*1e-9)
         isempty(region.sources) && throw(ArgumentError("every region needs at least one opacity source"))
@@ -178,8 +232,15 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
             model=build_muspel_line_model(atmosphere,populations[:H],atom_files[species],line.line_index,line.lower_level,line.upper_level;
                 include_continuum=false,neutral_hydrogen=hydrogen_state(),
                 center_nm=line_center===:reference ? line.reference_vacuum_nm : nothing,
-                population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species))
-            push!(contributors,OpacityContributor(model,populations[species]))
+                population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species),
+                lower_fraction=line.lower_fraction,upper_fraction=line.upper_fraction)
+            if polarized
+                splits(line) || push!(unsplit,describe_ffno_line(line,line_center))
+                push!(contributors,OpacityContributor(zeeman_line(model,splits(line) ? zeeman_pattern(line) :
+                    unsplit_pattern(line.lower_j,line.upper_j)),populations[species]))
+            else
+                push!(contributors,OpacityContributor(model,populations[species]))
+            end
         end
         for source in region.sources
             if source.mode==:kurucz_lte
@@ -188,12 +249,14 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
                 isempty(selected) && throw(ArgumentError("no Kurucz lines overlap configured region: $(source.linelist_file)"))
                 selected=_without_ffno_transitions(selected,ffno_lines)
                 isempty(selected) && (@warn "every Kurucz line in the region is an FFNO transition; source skipped" source.linelist_file; continue)
-                push!(contributors,OpacityContributor(nlte_hydrogen===nothing ? KuruczLTEModel(selected,eos;include_continuum=false) :
-                    KuruczLTEModel(selected,eos,nlte_hydrogen;include_continuum=false)))
+                kurucz=nlte_hydrogen===nothing ? KuruczLTEModel(selected,eos;include_continuum=false) :
+                    KuruczLTEModel(selected,eos,nlte_hydrogen;include_continuum=false)
+                push!(contributors,OpacityContributor(polarized ? zeeman_line(kurucz) : kurucz))
             end
         end
-        push!(setups,RegionSynthesisSetup(collect(air),collect(vacuum),MixedIntensitySynthesizer(contributors)))
+        push!(setups,RegionSynthesisSetup(collect(air),collect(vacuum),MixedIntensitySynthesizer(contributors,solver)))
     end
+    isempty(unsplit) || @warn "FFNO lines without Landé factors (or a dipole J pair): unpolarized" lines=unique(unsplit)
     setups
 end
 SynthesisCache(::Type{T},nz,nλ) where T<:AbstractFloat=SynthesisCache(zeros(T,nz,nλ),zeros(T,nz,nλ))
@@ -309,7 +372,8 @@ _axis_weight!(out,atmosphere,x,y)=_mass_integration(atmosphere) ?
     (out.=exp10.(@view(atmosphere.logtau500[:,x,y])) ./ @view(atmosphere.chi500[:,x,y]))
 function _geometric_path!(out,atmosphere,x,y)
     z=@view(atmosphere.z[:,x,y]); v=atmosphere.grid.view
-    is_vertical(v) ? z : (out.=z.*eltype(z)(path_factor(v)))
+    # `out` in both cases: returning the view or `out` boxed the view (64 bytes per column)
+    is_vertical(v) ? (out.=z) : (out.=z.*eltype(z)(path_factor(v)))
 end
 _axis_coordinate(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_coordinate(atmosphere) : _log_tau_coordinate(atmosphere,x,y)
 _axis_weight(atmosphere,x,y)=_mass_integration(atmosphere) ? _log_mass_weight(atmosphere,x,y) : _log_tau_weight(atmosphere,x,y)
@@ -325,8 +389,8 @@ _log_tau_weight(atmosphere,x,y)=exp10.(@view(atmosphere.logtau500[:,x,y])) ./ @v
 
 function synthesize!(cube::SpectralCube{T},model::MixedIntensitySynthesizer,redistribution::AbstractRedistributionModel,
                      atmosphere::Atmosphere3D,populations=nothing,cache=nothing) where T
-    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache)
-    _synthesize_mixed!(cube.data,cube.wavelength_m,model,atmosphere,populations,threaded)
+    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache,_stokes_capable(model))
+    _synthesize_mixed!(cube.data,cube.wavelength_m,model,atmosphere,populations,threaded;stokes=cube.stokes.components)
     cube
 end
 
@@ -339,10 +403,11 @@ Kurucz line lists are vacuum wavelengths. `[outputs] wavelength_frame` only labe
 function synthesize!(cube::SpectralCube{T},setups::AbstractVector{<:RegionSynthesisSetup},
                      redistribution::AbstractRedistributionModel,atmosphere::Atmosphere3D,
                      populations=nothing,cache=nothing) where T
-    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache)
+    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache,all(s->_stokes_capable(s.synthesizer),setups))
     for (i,(setup,range)) in enumerate(zip(setups,_region_ranges(cube.wavelength_m,setups)))
         _synthesize_mixed!(@view(cube.data[range,:,:,:]),setup.wavelength_vacuum_m,setup.synthesizer,
-                           atmosphere,populations,threaded;label="region=$i/$(length(setups)) wavelengths=$(length(range))")
+                           atmosphere,populations,threaded;label="region=$i/$(length(setups)) wavelengths=$(length(range))",
+                           stokes=cube.stokes.components)
     end
     cube
 end
@@ -362,9 +427,14 @@ function _region_ranges(wavelength_m,setups)
 end
 
 
-function _mixed_synthesis_cache(cube::SpectralCube{T},redistribution,atmosphere,cache) where T
+"""True for a synthesizer that gives Q, U and V: one with a Stokes solver."""
+_stokes_capable(model)=false
+_stokes_capable(model::MixedIntensitySynthesizer)=model.solver isa AbstractStokesSolver
+
+function _mixed_synthesis_cache(cube::SpectralCube{T},redistribution,atmosphere,cache,stokes=false) where T
     redistribution isa NonPRD || throw(ArgumentError("mixed intensity synthesis currently supports non-PRD only"))
-    cube.stokes.components==(:I,) || throw(ArgumentError("mixed synthesizer supports only Stokes I"))
+    stokes || cube.stokes.components==(:I,) ||
+        throw(ArgumentError("Stokes Q, U and V need a Stokes formal solver (DELOLinearSolver)"))
     _axis_integration(atmosphere) || atmosphere.z!==nothing ||
         throw(ArgumentError("formal synthesis requires geometrical z, or chi500 on a log-tau grid, or rho on a log-m grid"))
     nz,nx,ny=size(atmosphere.temperature); nλ=length(cube.wavelength_m)
@@ -378,7 +448,7 @@ end
 
 """Opacity, emissivity and formal solution for every column; `data` is (λ, Stokes, x, y) on `wavelength`."""
 function _synthesize_mixed!(data,wavelength,model::MixedIntensitySynthesizer,atmosphere,populations,threaded;
-                            label="wavelengths=$(length(wavelength))")
+                            label="wavelengths=$(length(wavelength))",stokes=(:I,))
     nx,ny=size(data,3),size(data,4); nλ=length(wavelength); ncolumns=nx*ny
     size(data,1)==nλ || throw(DimensionMismatch("spectral slice and wavelength grid differ"))
     # Rank-0 progress bar (as in Forward.jl); updates at most every 10 s to keep Slurm logs small.

@@ -16,7 +16,7 @@ import Muspel
     @test muspel_atmos.z isa AbstractArray{T,3}
     atom_dir=get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms"))
     atom_path=joinpath(atom_dir,"atom.h6_tiago2.yaml")
-    cfg=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=500)
+    cfg=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=2500)
     model=build_muspel_line_model(atmos,hp,atom_path,5,2,3;voigt=cfg)
     wave=T.(model.line.λ).*T(1e-9)
     cube=SpectralCube(zeros(T,length(wave),1,1,1),wave,StokesSet(:I))
@@ -26,7 +26,8 @@ import Muspel
     ma=Muspel.Atmosphere3D(1,1,nz,T[0],T[0],vec(z),temp,zeros(T,shape),zeros(T,shape),zeros(T,shape),ne,hi,Array(@view(hp[:,:,:,6])))
     col=ma[:,1,1]; buf=Muspel.RTBuffer(nz,length(wave),T)
     Muspel.calc_line_prep!(model.line,buf,col,model.continuum)
-    itp=Muspel.create_voigt_itp(LinRange(cfg.a_min,cfg.a_max,cfg.a_n),LinRange(cfg.v_min,cfg.v_max,cfg.v_n))
+    # Muspel's linear table on a fine grid (0.02 Doppler widths, 1e-4 accurate): the reference for our Hermite table
+    itp=Muspel.create_voigt_itp(LinRange(cfg.a_min,cfg.a_max,2000),LinRange(0f0,100f0,5001))
     Muspel.calc_line_1D!(model.line,buf,model.line.λ,col,vec(hp[:,:,:,3]),vec(hp[:,:,:,2]),itp)
     @test isapprox(cube.data[:,1,1,1],buf.intensity;rtol=5e-4,atol=2e-6)
 
@@ -40,14 +41,14 @@ import Muspel
     end
     @test real(itp(40f0,1f0))<0   # the extrapolation this replaces (exact: +0.0141)
 
-    # Inside the table: Muspel's interpolation, value and gradient, bit for bit (real part, v-fastest copy)
+    # Inside the table: the table's values at its nodes, and the interpolant's gradient its own (finite differences)
     ext=Base.get_extension(FFNOInversion,:FFNOInversionMuspelExt); f=model.voigt; rng=MersenneTwister(3)
-    nodes=[(f.a[i],f.v[j]) for i in (1,2,150,cfg.a_n-1,cfg.a_n) for j in (1,2,250,cfg.v_n-1,cfg.v_n)]
-    inside=[(cfg.a_min+rand(rng)*(cfg.a_max-cfg.a_min),rand(rng)*cfg.v_max) for _ in 1:20000]
-    same=true
-    for (a,v) in [nodes;inside], conv in (Float32,Float64)
-        x,y=conv(a),conv(v); g=Muspel.Interpolations.gradient(itp,x,y)
-        same&=f(x,y)===real(itp(x,y)) && ext._voigt_table_gradient(f,x,y)===(real(g[1]),real(g[2]))
+    @test all(isapprox(f(f.a[i],f.v[j]),real(Muspel.erfcx(complex(Float64(f.a[i]),-Float64(f.v[j]))));rtol=1e-6)    # Float32 tables
+        for i in (1,2,150,cfg.a_n-1,cfg.a_n) for j in (1,2,250,cfg.v_n-1))
+    for _ in 1:200
+        x=cfg.a_min+0.01+rand(rng)*(cfg.a_max-cfg.a_min-0.02); y=0.01+rand(rng)*(cfg.v_max-0.02)
+        ga,gv=ext._voigt_table_gradient(f,x,y); h=1e-6
+        @test ga≈(f(x+h,y)-f(x-h,y))/2h rtol=1e-3 atol=1e-9
+        @test gv≈(f(x,y+h)-f(x,y-h))/2h rtol=1e-3 atol=1e-9
     end
-    @test same
 end

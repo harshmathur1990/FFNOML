@@ -274,7 +274,8 @@ function _residual_jvp(linear,direction,buffers::DerivativeBuffers)
     predict_distributed_populations_jvp!(pd,problem.model.populations,problem.distributed,d,context;
         exchange=_population_exchange(buffers))
     intrinsic=buffers.intrinsic
-    synthesis_jvp!(intrinsic,problem.model.synthesizer,a,problem.workspace.populations,d,pd,problem.workspace.intrinsic.wavelength_m)
+    synthesis_jvp!(intrinsic,problem.model.synthesizer,a,problem.workspace.populations,d,pd,problem.workspace.intrinsic.wavelength_m;
+        stokes=problem.workspace.intrinsic.stokes.components)
     cube=SpectralCube(intrinsic,problem.workspace.intrinsic.wavelength_m,problem.workspace.intrinsic.stokes)
     output=SpectralCube(fill!(buffers.output,0),problem.workspace.output.wavelength_m,problem.workspace.output.stokes)
     _distributed_observation!(output,cube,problem.model.observation,problem.distributed,context)

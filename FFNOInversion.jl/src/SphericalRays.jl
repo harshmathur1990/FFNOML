@@ -13,7 +13,7 @@ axis (nz, nx, ny, levels).
 One ray's samples and their interpolation weights, reused across rays (`empty!` keeps the capacity, so no allocation
 once the longest ray has been seen). For sample i: the four columns `ix[i][c]`, `iy[i][c]` (wrapped into the box) with
 weights `wh[i][c]`, the lower shell `k[i]` and vertical weight `wz[i]` toward shell k + 1, and `n[i]` = n̂ in the local
-box basis (x̂, ŷ, r̂) at the sample (unwrapped). `wrapped` is set when any sample's columns lie outside the box.
+box basis (x̂, ŷ, r̂) at the sample (unwrapped), with the ray's Q/U axes `e1[i]`, `e2[i]` in the same basis. `wrapped` is set when any sample's columns lie outside the box.
 """
 mutable struct RayWorkspace
     samples::RaySamples
@@ -23,10 +23,12 @@ mutable struct RayWorkspace
     k::Vector{Int}
     wz::Vector{Float64}
     n::Vector{Vec3}
+    e1::Vector{Vec3}
+    e2::Vector{Vec3}
     wrapped::Bool
 end
 RayWorkspace() = RayWorkspace(RaySamples(), NTuple{4,Int}[], NTuple{4,Int}[], NTuple{4,Float64}[], Int[], Float64[],
-    Vec3[], false)
+    Vec3[], Vec3[], Vec3[], false)
 Base.length(w::RayWorkspace) = length(w.samples)
 
 """
@@ -43,6 +45,7 @@ function ray_geometry!(w::RayWorkspace, box::SphericalBox, r::SolarRay, z::Abstr
         x, y, zs = box_coordinates(box, ray_point(r, w.samples.s[i]))
         xh, yh, rh = box_basis(box, x, y)
         _sample_weights!(w, i, box, z, x, y, zs, (_dot(r.n, xh), _dot(r.n, yh), _dot(r.n, rh)))
+        w.e1[i] = (_dot(r.e1, xh), _dot(r.e1, yh), _dot(r.e1, rh)); w.e2[i] = (_dot(r.e2, xh), _dot(r.e2, yh), _dot(r.e2, rh))
     end
     w
 end
@@ -50,6 +53,7 @@ end
 function _fit_weights!(w::RayWorkspace)
     n = length(w.samples)
     resize!(w.ix, n); resize!(w.iy, n); resize!(w.wh, n); resize!(w.k, n); resize!(w.wz, n); resize!(w.n, n)
+    resize!(w.e1, n); resize!(w.e2, n)
     w.wrapped = false
     w
 end
@@ -83,17 +87,25 @@ end
 """
 A straight ray of the planar reference geometry: the box is flat (box coordinates are Cartesian, z the height) and
 the ray crosses z = 0 at box coordinates (x0, y0) along the fixed direction `n` toward the observer (n_z > 0), as the
-rays of a Cartesian view do. P(s) = (x0, y0, 0) + s n, so s is the path length above z = 0.
+rays of a Cartesian view do. P(s) = (x0, y0, 0) + s n, so s is the path length above z = 0. Its Q/U axes `e1`, `e2`
+are those of a Cartesian view along n (e2 horizontal, `stokes_frame(::ViewGeometry)`) unless given.
 """
 struct PlanarRay
     x0::Float64
     y0::Float64
     n::Vec3
-    function PlanarRay(x0::Real, y0::Real, n)
+    e1::Vec3
+    e2::Vec3
+    function PlanarRay(x0::Real, y0::Real, n, e1, e2)
         m = hypot(n[1], n[2], n[3]); u = (n[1] / m, n[2] / m, n[3] / m)
         u[3] > 0 || throw(ArgumentError("a planar ray must rise toward the observer (n_z > 0)"))
-        new(Float64(x0), Float64(y0), u)
+        new(Float64(x0), Float64(y0), u, Float64.(e1), Float64.(e2))
     end
+end
+function PlanarRay(x0::Real, y0::Real, n)
+    m = hypot(n[1], n[2], n[3]); u = (n[1] / m, n[2] / m, n[3] / m); h = hypot(u[1], u[2])
+    e2 = iszero(h) ? (0.0, 1.0, 0.0) : (-u[2] / h, u[1] / h, 0.0)
+    PlanarRay(x0, y0, u, _cross(e2, u), e2)
 end
 
 """
@@ -101,12 +113,14 @@ end
 
 The planar counterpart of the spherical `ray`: through the point where it first crosses the photosphere (box
 coordinates there), along its direction in the box frame at the box centre (n̂·x̂_c, n̂·ŷ_c, n̂·ĉ), the direction every
-ray of a Cartesian view of this box would share. Only on-disc rays (b < R) have one.
+ray of a Cartesian view of this box would share, with the spherical ray's Q/U axes in the same basis. Only on-disc
+rays (b < R) have one.
 """
 function planar_ray(box::SphericalBox, r::SolarRay)
     r.b < box.rsun_m || throw(ArgumentError("the ray does not reach the photosphere"))
     x0, y0, _ = box_coordinates(box, ray_point(r, chord_half_length(box.rsun_m, r.b)))
-    PlanarRay(x0, y0, (_dot(r.n, box.xc), _dot(r.n, box.yc), _dot(r.n, box.c)))
+    basis(v) = (_dot(v, box.xc), _dot(v, box.yc), _dot(v, box.c))
+    PlanarRay(x0, y0, basis(r.n), basis(r.e1), basis(r.e2))
 end
 
 """
@@ -133,7 +147,7 @@ end
     planar_ray_geometry!(w, box, ray::PlanarRay, z; max_step_m) -> w
 
 `ray_geometry!` for a planar ray: the samples and their weights on the same box columns and mesh shells, and the fixed
-direction as the local line of sight.
+direction and Q/U axes as the local ones.
 """
 function planar_ray_geometry!(w::RayWorkspace, box::SphericalBox, p::PlanarRay, z::AbstractVector; max_step_m::Real)
     planar_ray_samples!(w.samples, p, z; max_step_m)
@@ -141,6 +155,7 @@ function planar_ray_geometry!(w::RayWorkspace, box::SphericalBox, p::PlanarRay, 
     @inbounds for i in 1:length(w)
         s = w.samples.s[i]
         _sample_weights!(w, i, box, z, p.x0 + s * p.n[1], p.y0 + s * p.n[2], s * p.n[3], p.n)
+        w.e1[i] = p.e1; w.e2[i] = p.e2
     end
     w
 end

@@ -87,3 +87,17 @@ rays that miss or leave above the limb are masked. The atmosphere is read on one
 input, or the fixed population mesh), so the mesh must be fixed. The spectra and their derivatives do not depend on
 the number of ranks or threads. Tools: `FFNOInversion.jl/tools/plan_spherical_box.jl` (the smallest box for a
 detector), `map_to_box.jl` (an initial atmosphere in the box), `observer.py`.
+
+## Polarization reference frames
+
+Q, U and V of a ray (`[observation] stokes`, `[physics] formal_solver`) are defined against a
+right-handed frame (e1, e2, n̂), n̂ toward the observer: positive Q along e1, positive U at 45° from e1 toward e2. The
+field (`Bx`, `By`, `Bz` in the atmosphere's own basis, as the velocity) enters the line opacity as its strength, cos γ
+and sin²γ of its inclination to n̂, and sin²γ cos 2χ, sin²γ sin 2χ of its azimuth χ from e1 (`project_field`,
+`ray_field!`, `sample_ray_field!`).
+
+| Geometry | e1, e2 |
+|---|---|
+| columns and inclined views | the view's sky axes, the camera map's before roll and flip: e1 = (μ cos φ, μ sin φ, −sin θ), e2 = (−sin φ, cos φ, 0); x̂ and ŷ in the vertical view |
+| camera datasets | the detector axes: a roll ρ turns (Q, U) by 2ρ, a flip negates U (`camera_stokes!`, after the camera map; I and V are unchanged) |
+| spherical views | the observer's helioprojective axes at each ray, +Tx (solar west) and +Ty (solar north), carried into each sample's local box basis; the planar reference ray keeps them. A spherical dataset's Q and U stay on these axes, whatever the rotation of its detector's WCS |

@@ -10,8 +10,11 @@ supports_analytic_derivatives(::TabulatedOpacityModel)=true
 supports_analytic_derivatives(::FFNOTransition)=true
 supports_analytic_derivatives(model::KuruczLTEModel)=_kurucz_supported_eos(model.eos)
 supports_analytic_derivatives(::MockIntensitySynthesizer)=true
-supports_analytic_derivatives(model::MixedIntensitySynthesizer)=model.solver isa ScalarFormalSolver &&
+supports_analytic_derivatives(model::MixedIntensitySynthesizer)=model.solver isa Union{ScalarFormalSolver,DELOLinearSolver} &&
     all(c->supports_analytic_derivatives(c.model),model.contributors)
+# a Zeeman line: its polarized terms have tangents and pullbacks for the Muspel lines and the Wittmann Kurucz lines
+supports_analytic_derivatives(m::ZeemanLine)=supports_analytic_derivatives(m.model)
+supports_analytic_derivatives(m::ZeemanLine{<:KuruczLTEModel})=m.model.eos!==nothing && supports_analytic_derivatives(m.model)
 supports_analytic_derivatives(model::AbstractVector{<:RegionSynthesisSetup})=all(s->supports_analytic_derivatives(s.synthesizer),model)
 
 function require_analytic_jacobian(problem)

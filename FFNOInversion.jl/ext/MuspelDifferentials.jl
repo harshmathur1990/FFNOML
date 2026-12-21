@@ -26,10 +26,9 @@ end
 # time in GC per residual JVP on a 21 x 21 crop.
 @inline function _voigt_real_differential(model,a::DScalar{N},v::DScalar{N}) where N
     u=abs(v); f=model.voigt
-    if f.a_min<=a.value<=f.a_max && u.value<=f.v_max
-        value=_voigt_table(f,a.value,u.value)
-        gradient=_voigt_table_gradient(f,a.value,u.value)
-        return DScalar{N}(value,ntuple(i->gradient[1]*a.partials[i]+gradient[2]*u.partials[i],Val(N)))
+    if _in_table(f,a.value,u.value)
+        value,_,ga,gv,_,_=_voigt_interpolant(f,a.value,u.value)
+        return DScalar{N}(value,ntuple(i->ga*a.partials[i]+gv*u.partials[i],Val(N)))
     end
     z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
     DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],Val(N)))
@@ -126,9 +125,9 @@ function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,
         proton=Float32(hp[k,x,y,6]);protond=hpd[k,x,y,6]
         nl,nu,scale,capped=_limited_levels(model,p,a,k,x,y)
         sd=scale<1 ? scale*(d.rho[k,x,y]/a.rho[k,x,y]-sum(@view pd[k,x,y,:])/sum(@view p[k,x,y,:])) : 0.0
-        nld=scale*pd[k,x,y,model.lower_level]+sd*p[k,x,y,model.lower_level]
+        nld=model.lower_fraction*(scale*pd[k,x,y,model.lower_level]+sd*p[k,x,y,model.lower_level])
         nud=capped ? model.line.Blu/model.line.Bul*nld :
-            scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level]
+            model.upper_fraction*(scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level])
         values=(t,ne,v,hi,proton,Float32(nu),Float32(nl),Float32(a.vturb[k,x,y]))
         dots=(d.temperature[k,x,y],d.ne[k,x,y],vd,hid,protond,nud,nld,d.vturb[k,x,y])
         _add_cell_tangent!(cd,ed,k,model,wavelength,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),8))
