@@ -213,6 +213,9 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
     # given populations ([population.given]) are used as they are: the FFNO limits are not theirs
     given_species=hasproperty(config,:given_populations) && config.given_populations!==nothing ? keys(config.given_populations.files) : ()
     atom_lines=any(source.mode==:ffno for region in config.regions for source in region.sources) ? ffno_atom_lines(atom_files) : FFNOLine[]
+    # a Stokes solver (`[physics] formal_solver`) takes the lines with their Zeeman patterns
+    solver=hasproperty(config,:formal_solver) ? config.formal_solver : ScalarFormalSolver()
+    polarized=solver isa AbstractStokesSolver; unsplit=String[]
     for region in config.regions
         air=wavelengths(region); vacuum=eltype(air).(_air_to_vacuum_nm.(air.*1e9).*1e-9)
         isempty(region.sources) && throw(ArgumentError("every region needs at least one opacity source"))
@@ -231,7 +234,13 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
                 center_nm=line_center===:reference ? line.reference_vacuum_nm : nothing,
                 population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species),
                 lower_fraction=line.lower_fraction,upper_fraction=line.upper_fraction)
-            push!(contributors,OpacityContributor(model,populations[species]))
+            if polarized
+                splits(line) || push!(unsplit,describe_ffno_line(line,line_center))
+                push!(contributors,OpacityContributor(zeeman_line(model,splits(line) ? zeeman_pattern(line) :
+                    unsplit_pattern(line.lower_j,line.upper_j)),populations[species]))
+            else
+                push!(contributors,OpacityContributor(model,populations[species]))
+            end
         end
         for source in region.sources
             if source.mode==:kurucz_lte
@@ -240,12 +249,14 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
                 isempty(selected) && throw(ArgumentError("no Kurucz lines overlap configured region: $(source.linelist_file)"))
                 selected=_without_ffno_transitions(selected,ffno_lines)
                 isempty(selected) && (@warn "every Kurucz line in the region is an FFNO transition; source skipped" source.linelist_file; continue)
-                push!(contributors,OpacityContributor(nlte_hydrogen===nothing ? KuruczLTEModel(selected,eos;include_continuum=false) :
-                    KuruczLTEModel(selected,eos,nlte_hydrogen;include_continuum=false)))
+                kurucz=nlte_hydrogen===nothing ? KuruczLTEModel(selected,eos;include_continuum=false) :
+                    KuruczLTEModel(selected,eos,nlte_hydrogen;include_continuum=false)
+                push!(contributors,OpacityContributor(polarized ? zeeman_line(kurucz) : kurucz))
             end
         end
-        push!(setups,RegionSynthesisSetup(collect(air),collect(vacuum),MixedIntensitySynthesizer(contributors)))
+        push!(setups,RegionSynthesisSetup(collect(air),collect(vacuum),MixedIntensitySynthesizer(contributors,solver)))
     end
+    isempty(unsplit) || @warn "FFNO lines without Landé factors (or a dipole J pair): unpolarized" lines=unique(unsplit)
     setups
 end
 SynthesisCache(::Type{T},nz,nλ) where T<:AbstractFloat=SynthesisCache(zeros(T,nz,nλ),zeros(T,nz,nλ))

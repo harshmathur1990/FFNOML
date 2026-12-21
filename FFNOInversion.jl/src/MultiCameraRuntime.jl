@@ -175,19 +175,21 @@ mutable struct MultiViewSynthesizer{S,D,C} <: AbstractSynthesizer
     dy::Float64
     data_signature::String
     active::Vector{Bool}          # views whose spectra enter the fit; the derivatives skip the others
+    stokes::StokesSet             # the Stokes components of every view's spectra
     cache::Union{Nothing,MultiViewCache}
 end
 """Spectra of `views` (`views[1]` may be the normal view, synthesized on the source columns themselves; the others are
 sampled along rays onto the height mesh `zaxis`), stacked view after view."""
 MultiViewSynthesizer(base,distributed,context,views,wavelength,zaxis,dx,dy,signature::AbstractString="";
-        active=fill(true,length(views)))=
-    MultiViewSynthesizer(base,distributed,context,views,wavelength,zaxis,dx,dy,String(signature),collect(Bool,active),nothing)
+        active=fill(true,length(views)),stokes=StokesSet(:I))=
+    MultiViewSynthesizer(base,distributed,context,views,wavelength,zaxis,dx,dy,String(signature),collect(Bool,active),stokes,nothing)
 supports_analytic_derivatives(m::MultiViewSynthesizer)=supports_analytic_derivatives(m.base)
 function _rebind_synthesizer(model::MixedIntensitySynthesizer,old,new)
     rebind(p)=p===nothing ? nothing : old isa AbstractDict ? new[only(k for k in keys(old) if old[k]===p)] : (p===old ? new : throw(ArgumentError("unknown synthesis population reference")))
     MixedIntensitySynthesizer([OpacityContributor(_rebind_opacity(c.model,rebind),rebind(c.populations)) for c in model.contributors],model.solver)
 end
 _rebind_opacity(model,rebind)=model
+_rebind_opacity(m::ZeemanLine,rebind)=ZeemanLine(_rebind_opacity(m.model,rebind),m.pattern)
 function _rebind_opacity(m::MuspelLineOpacityModel,rebind)
     MuspelLineOpacityModel(m.line,m.continuum,m.voigt,rebind(m.hydrogen_populations),m.lower_level,m.upper_level,
         m.include_continuum,m.neutral_hydrogen,m.center_nm,m.total_per_rho,m.no_inversion,m.lower_fraction,m.upper_fraction)
@@ -228,7 +230,7 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
         push!(synths,_rebind_synthesizer(m.base,p,_ray_local_pop(pops,p)))
     end
     n=length(m.wavelength)
-    cube=SpectralCube(zeros(n,1,lx,ly),m.wavelength,StokesSet(:I))
+    cube=SpectralCube(zeros(n,length(m.stokes.components),lx,ly),m.wavelength,m.stokes)
     synthcache=ThreadedSynthesisCache(Float64,nr,n)
     raytangent=isempty(rayatmos) ? nothing : AtmosphereCotangent(first(rayatmos).local_atmosphere)
     normal=any(==(0),slots)
@@ -337,7 +339,7 @@ function synthesize!(cube::SpectralCube,m::MultiViewSynthesizer,redistribution,a
     cube
 end
 
-function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
+function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength;stokes=m.stokes.components)
     c=_rays_at!(m,a,p);ctx=m.context;tile=m.distributed.tile;root=isroot(ctx);n=length(m.wavelength)
     for (i,name) in enumerate(c.dnames)
         gather_field!(c.dsource[name],_bar_field(d,name),tile,ctx,c.scratch;tag=1700+i)
@@ -349,7 +351,7 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
     for vi in eachindex(m.views)
         out=@view(output[(vi-1)*n+1:vi*n,:,:,:]);r=c.slots[vi]
         m.active[vi] || (fill!(out,0); continue)        # no dataset sees this view
-        r==0 && (synthesis_jvp!(out,m.base,a,p,d,pd,m.wavelength); continue)
+        r==0 && (synthesis_jvp!(out,m.base,a,p,d,pd,m.wavelength;stokes); continue)
         if root
             plan=c.plans[r]
             for name in c.dnames
@@ -372,7 +374,7 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength)
             distribute_field!(@view(P[:,:,:,l]),root ? @view(c.draypop[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=1790+l)
         end
         synthesis_jvp!(out,c.synths[r],c.rayatmos[r].local_atmosphere,
-            _ray_local_pop(c.localpop[r],p),rt,_ray_local_pop(rpt,pd),m.wavelength)
+            _ray_local_pop(c.localpop[r],p),rt,_ray_local_pop(rpt,pd),m.wavelength;stokes)
     end
     output
 end
@@ -510,7 +512,10 @@ function _multi_camera_config!(cfg,base;forward_only::Bool=false)
         end
         ls=get(d,"lines",[get(d,"line","")]);length(ls)==1 && only(ls) in names || throw(ArgumentError("each dataset names one line; use separate datasets for different spectral windows"))
         d["lines"]=ls
-        get(d,"stokes",["I"])==["I"] || throw(ArgumentError("camera route supports Stokes I only"))
+        # one Stokes set for the run: a dataset measures the components of [observation] stokes
+        run_stokes=get(get(cfg,"observation",Dict()),"stokes",["I"])
+        get(d,"stokes",run_stokes)==run_stokes || throw(ArgumentError("dataset $(d["name"]) stokes = $(d["stokes"]) differs "*
+            "from [observation] stokes = $run_stokes"))
         w=Float64(get(d,"weight",1.0));isfinite(w) && w>=0 || throw(ArgumentError("dataset weight must be finite and nonnegative"))
         for section in (d,get(d,"spatial",Dict()),get(d,"spectral_response",Dict()))
             for key in ("file","psf_file","wcs_fits")
@@ -551,7 +556,8 @@ function _read_camera_observations(config)
         storage=Symbol(get(d,"storage_order","python"));storage in (:python,:julia) || throw(ArgumentError("dataset storage_order must be python or julia"))
         readcube(key)=Float64.(_slyx_to_lsxy(_time_slice(_from_atmosphere_storage(read(f[key]),storage),config.time_index,4,key)))
         intensity=readcube(get(d,"intensity_dataset","intensity"));sigma=readcube(get(d,"sigma_dataset","sigma"))
-        size(intensity)==size(sigma) && size(intensity,2)==1 || throw(DimensionMismatch("camera dataset intensity/sigma shapes differ or Stokes is not I"))
+        size(intensity)==size(sigma) && size(intensity,2)==length(config.stokes.components) || throw(DimensionMismatch(
+            "camera dataset intensity/sigma shapes differ or their Stokes axis is not $(join(config.stokes.components,","))"))
         wave=vec(Float64.(read(f[get(d,"wavelength_dataset","wavelength_m")])))
         length(wave)==size(intensity,1) && all(isfinite,wave) || throw(DimensionMismatch("measured wavelength count differs"))
         frame=Symbol(get(d,"wavelength_frame","air"));frame in (:air,:vacuum) || throw(ArgumentError("dataset wavelength_frame must be air or vacuum"))
@@ -613,9 +619,10 @@ function _build_camera_operator(config,grid,observations=nothing;spherical=nothi
         R=spectral_response(wave,measured;type=typ,fwhm_m=Float64(get(response,"fwhm_angstrom",0.0))*1e-10,transmission,
             finesse=Float64(get(response,"finesse",0.0)),free_spectral_range_m=Float64(get(response,"free_spectral_range_angstrom",0.0))*1e-10)
         scale=output_intensity_scale(config.regions,config.outputs.intensity_units)[range]
-        push!(ds,CameraDataset(String(raw["name"]),vi,collect(range).+(vi-1)*nλ,R,camera,kernel,k,measured,scale,halo))
+        push!(ds,CameraDataset(String(raw["name"]),vi,collect(range).+(vi-1)*nλ,R,camera,kernel,k,measured,scale,halo;
+            stokes=config.stokes))
     end
-    CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),1,nx,ny))
+    CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),length(config.stokes.components),nx,ny))
 end
 function _pack_camera_observations(model,observations,config)
     data=zeros(model.packed_shape);sigma=ones(model.packed_shape);weights=zeros(model.packed_shape)
@@ -626,7 +633,7 @@ function _pack_camera_observations(model,observations,config)
         data[r].=vec(ob.intensity);sigma[r].=vec(ob.sigma)
         weights[r].=vec(ob.mask.*reshape(valid,1,1,size(valid)...).*sqrt(Float64(get(raw,"weight",1.0))))
     end
-    ObservationCube(SpectralCube(data,collect(Float64,1:size(data,1)),StokesSet(:I)),sigma,weights)
+    ObservationCube(SpectralCube(data,collect(Float64,1:size(data,1)),config.stokes),sigma,weights)
 end
 """The observation of the normal view alone (the observation file on the model grid, with its Gaussian PSF) when other
 views are only computed: `inner` applied to the first `n` spectra of the stacked views."""
@@ -671,7 +678,7 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
             for i in eachindex(mc.views)]
         signature=mpi_broadcast(isroot(context) ? _camera_data_signature(mc,obs) : nothing,context)
         synthesizer=MultiViewSynthesizer(model.synthesizer,distributed,context,mc.views,config.synthesis.wavelength_m,
-            Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature;active)
+            Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature;active,stokes=config.stokes)
         nv=length(mc.views)
     end
     if spherical!==nothing
@@ -685,12 +692,13 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
     end
     P=spherical===nothing ? 0 : spherical.planes
     # the spherical views' packed planes follow the Cartesian views' spectra; their "wavelengths" are plane numbers
-    intrinsic=SpectralCube(zeros(nλ*nv+P,1,nx,ny),[repeat(config.synthesis.wavelength_m,nv);collect(1.0:P)],config.stokes)
+    S=length(config.stokes.components)
+    intrinsic=SpectralCube(zeros(nλ*nv+P,S,nx,ny),[repeat(config.synthesis.wavelength_m,nv);collect(1.0:P)],config.stokes)
     observation,output=if operator!==nothing
-        operator,SpectralCube(zeros(operator.packed_shape[1],1,nx,ny),collect(Float64,1:operator.packed_shape[1]),config.stokes)
+        operator,SpectralCube(zeros(operator.packed_shape[1],S,nx,ny),collect(Float64,1:operator.packed_shape[1]),config.stokes)
     else
-        NormalViewObservation(model.observation,nλ,SpectralCube(zeros(nλ,1,nx,ny),config.synthesis.wavelength_m,config.stokes),
-            zeros(nλ,1,nx,ny)),workspace.output
+        NormalViewObservation(model.observation,nλ,SpectralCube(zeros(nλ,S,nx,ny),config.synthesis.wavelength_m,config.stokes),
+            zeros(nλ,S,nx,ny)),workspace.output
     end
     work=HybridForwardWorkspace(workspace.populations,intrinsic,output,workspace.synthesis_cache)
     wrapped=HybridForwardModel(model.populations,model.redistribution,synthesizer,observation,model.equilibrium,model.capabilities;

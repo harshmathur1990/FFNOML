@@ -92,7 +92,7 @@ regularization is added to it. `total = data + regularization` in the log.
 | `normalization` | the divisor per wavelength |
 | `objective_total`, `objective_data`, `objective_regularization` | inversions |
 | `views/<name>/`, `datasets/<name>/` | inclined views and camera datasets |
-| `execution_mode`, `axis_order`, `wavelength_frame`, `views`, `normal_view_written`, `provenance_toml` | attributes |
+| `execution_mode`, `axis_order`, `stokes` (the Stokes axis, e.g. `I,Q,U,V`), `formal_solver`, `wavelength_frame`, `views`, `normal_view_written`, `provenance_toml` | attributes |
 
 ## The atmosphere file
 

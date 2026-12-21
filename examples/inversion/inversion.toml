@@ -203,7 +203,7 @@ line_center = "atom"                   # "reference": laboratory wavelengths (H-
 # continuum_populations = "eos"        # the only one
 
 [observation]
-stokes = ["I"]                         # Stokes I only
+stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
 
 [observation.datasets]
 intensity = "intensity"                # (time, Stokes, wavelength, y, x) or without time

@@ -219,6 +219,11 @@ function _output_view_attributes(config,view,columns)
     attrs
 end
 
+"""The synthesis's provenance capabilities: "intensity" for the scalar Stokes I, else the Stokes components and the
+formal solver."""
+_synthesis_capabilities(config)=config.stokes.components==(:I,) && config.formal_solver isa ScalarFormalSolver ?
+    ["intensity"] : ["stokes="*join(config.stokes.components,","),"formal_solver="*_formal_solver_name(config.formal_solver)]
+
 """Write exactly the configured synthesis and atmosphere products on rank 0, with `vz` in the input's sign. The normal
 view (the vertical columns) is at the root of both files when it is written (`MultiCameraConfig.normal_output`); each
 inclined view is in `views/<name>`, each camera dataset in `datasets/<name>` of the synthesis file."""
@@ -254,6 +259,8 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
         attributes(file)["axis_order"]="time,stokes,wavelength,y,x"
+        attributes(file)["stokes"]=join(config.stokes.components,",")          # the Stokes axis, in order
+        attributes(file)["formal_solver"]=_formal_solver_name(config.formal_solver)
         attributes(file)["wavelength_frame"]=string(config.outputs.wavelength_frame)
         attributes(file)["ffno_population_limit"]=config.ffno_population_limit
         attributes(file)["ffno_no_inversion"]=Int(config.ffno_no_inversion)
@@ -405,7 +412,7 @@ function run_inversion!(config::RunConfig,root_inputs,
             result.valid || throw(ArgumentError(result.reason===:nonfinite_features ?
                 "the FFNO input of this atmosphere holds NaN or Inf" :
                 "equilibrium reconstruction failed: $(result.equilibrium.reason); "*join(result.equilibrium.messages,"; ")))
-            provenance=parallel_provenance(context,distributed.tile;capabilities=["intensity","non_prd","forward","fsdp_distributed_h_slab"])
+            provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(_synthesis_capabilities(config),["non_prd","forward","fsdp_distributed_h_slab"]))
             _equilibrium_provenance!(provenance,model,result.equilibrium)
             _population_service_provenance!(provenance,model.populations)
             given===nothing || provenance===nothing || (provenance["given_populations"]=given.provenance)
@@ -457,7 +464,7 @@ function run_inversion!(config::RunConfig,root_inputs,
                 _gather_populations(workspace.populations,distributed,context)
         end
         solver_capabilities=config.solver isa LMSolverOptions ? ["analytic_jacobian","lm"] : ["matrix_free_vjp","lbfgs"]
-        provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(["intensity","non_prd",
+        provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(_synthesis_capabilities(config),["non_prd",
             "fsdp_distributed_h_slab"],solver_capabilities))
         _equilibrium_provenance!(provenance,model,objective.equilibrium)
         _population_service_provenance!(provenance,model.populations)

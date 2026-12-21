@@ -99,11 +99,12 @@ _sky_psf(input,kernel;transpose=false)=_sky_psf!(zeros(eltype(input),size(input)
 
 """A dataset's work arrays and PSF normalisation, allocated once with the dataset."""
 struct CameraDatasetWork
-    source::Array{Float64,4}      # the selected intrinsic wavelengths, scaled (nλ, 1, nx, ny)
-    spectral::Array{Float64,4}    # after the spectral response (measured, 1, nx, ny)
+    source::Array{Float64,4}      # the selected intrinsic wavelengths, scaled (nλ, Stokes, nx, ny)
+    spectral::Array{Float64,4}    # after the spectral response (measured, Stokes, nx, ny)
     sky::Array{Float64,4}         # on the (fine) sky grid
     psf::Array{Float64,4}
     image::Array{Float64,4}       # the dataset's detector image
+    seed::Array{Float64,4}        # the adjoint's detector cotangent, turned back from the camera's Q/U axes
     norm::Matrix{Float64}         # PSF edge normalisation on the sky grid
 end
 """A dataset of the camera operator: a Cartesian camera (`CameraDataset`) or a spherical view's detector
@@ -120,22 +121,27 @@ struct CameraDataset <: AbstractCameraDataset
     measured_m::Vector{Float64}
     scale::Vector{Float64}
     halo::Tuple{Int,Int}
+    stokes::StokesSet             # the Stokes axis of the intrinsic cube and of the image
     work::CameraDatasetWork
 end
-CameraDataset(args::Vararg{Any,9})=CameraDataset(args...,(0,0))
-function CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo::Tuple{Int,Int})
-    nx,ny=camera.input_shape;sx,sy=camera.output_shape;m=size(response,1);k=integration
-    shape=(m,1,(sx-2halo[1])÷k,(sy-2halo[2])÷k)
-    work=CameraDatasetWork(zeros(length(wavelength_indices),1,nx,ny),zeros(m,1,nx,ny),zeros(m,1,sx,sy),zeros(m,1,sx,sy),
-        zeros(shape),_psf_norm(kernel,sx,sy))
-    CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo,work)
+CameraDataset(args::Vararg{Any,9};stokes=StokesSet(:I))=CameraDataset(args...,(0,0);stokes)
+function CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo::Tuple{Int,Int};
+        stokes=StokesSet(:I))
+    nx,ny=camera.input_shape;sx,sy=camera.output_shape;m=size(response,1);k=integration;S=length(stokes.components)
+    shape=(m,S,(sx-2halo[1])÷k,(sy-2halo[2])÷k)
+    work=CameraDatasetWork(zeros(length(wavelength_indices),S,nx,ny),zeros(m,S,nx,ny),zeros(m,S,sx,sy),zeros(m,S,sx,sy),
+        zeros(shape),zeros(shape),_psf_norm(kernel,sx,sy))
+    CameraDataset(name,view_index,wavelength_indices,response,camera,kernel,integration,measured_m,scale,halo,stokes,work)
 end
-_dataset_shape(d::CameraDataset)=(length(d.measured_m),1,(d.camera.output_shape[1]-2d.halo[1])÷d.integration,(d.camera.output_shape[2]-2d.halo[2])÷d.integration)
-"""The dataset's detector image of the intrinsic cube `input`, into `d.work.image` (returned)."""
+_dataset_shape(d::CameraDataset)=(length(d.measured_m),length(d.stokes.components),
+    (d.camera.output_shape[1]-2d.halo[1])÷d.integration,(d.camera.output_shape[2]-2d.halo[2])÷d.integration)
+"""The dataset's detector image of the intrinsic cube `input`, into `d.work.image` (returned): every Stokes parameter
+through the same spectral response, camera map, PSF and pixel integration, then Q and U turned to the camera's axes
+(roll and flip, `camera_stokes!`; they commute with the rest, which acts on each parameter alone)."""
 function _dataset_forward!(d,input)
     w=d.work;k=d.integration
-    @inbounds for j in axes(w.source,4),i in axes(w.source,3),(q,index) in enumerate(d.wavelength_indices)
-        w.source[q,1,i,j]=input[index,1,i,j]*d.scale[q]
+    @inbounds for j in axes(w.source,4),i in axes(w.source,3),s in axes(w.source,2),(q,index) in enumerate(d.wavelength_indices)
+        w.source[q,s,i,j]=input[index,s,i,j]*d.scale[q]
     end
     mul!(reshape(w.spectral,size(d.response,1),:),d.response,reshape(w.source,size(w.source,1),:))
     camera_apply!(w.sky,d.camera,w.spectral);_sky_psf!(w.psf,w.sky,d.kernel,w.norm)
@@ -145,19 +151,20 @@ function _dataset_forward!(d,input)
         for b in d.halo[2]+(j-1)*k+1:d.halo[2]+j*k,a in d.halo[1]+(i-1)*k+1:d.halo[1]+i*k;acc+=w.psf[l,s,a,b];end
         out[l,s,i,j]=acc/k^2
     end
-    out
+    camera_stokes!(out,d.stokes,d.camera.geometry)
 end
 """out += the transpose of the dataset's operator applied to its detector cotangent `seed`."""
 function _dataset_adjoint!(out,d,seed)
     w=d.work;k=d.integration;fill!(w.psf,0)
+    seed=camera_stokes_adjoint!(copyto!(w.seed,seed),d.stokes,d.camera.geometry)
     @inbounds for j in axes(seed,4),i in axes(seed,3),s in axes(seed,2),l in axes(seed,1)
         v=seed[l,s,i,j]/k^2
         for b in d.halo[2]+(j-1)*k+1:d.halo[2]+j*k,a in d.halo[1]+(i-1)*k+1:d.halo[1]+i*k;w.psf[l,s,a,b]=v;end
     end
     _sky_psf!(w.sky,w.psf,d.kernel,w.norm;transpose=true);camera_adjoint!(w.spectral,d.camera,w.sky)
     mul!(reshape(w.source,size(w.source,1),:),transpose(d.response),reshape(w.spectral,size(d.response,1),:))
-    @inbounds for j in axes(w.source,4),i in axes(w.source,3),(q,index) in enumerate(d.wavelength_indices)
-        out[index,1,i,j]+=w.source[q,1,i,j]*d.scale[q]
+    @inbounds for j in axes(w.source,4),i in axes(w.source,3),s in axes(w.source,2),(q,index) in enumerate(d.wavelength_indices)
+        out[index,s,i,j]+=w.source[q,s,i,j]*d.scale[q]
     end
     out
 end
@@ -204,7 +211,9 @@ function CameraObservation(datasets,input_shape)
         n=prod(_dataset_shape(d));push!(ranges,offset+1:offset+n);offset+=n
     end
     nx,ny=input_shape[3:4];empty4()=zeros(0,0,0,0)
-    CameraObservation(datasets,ranges,(cld(offset,nx*ny),1,nx,ny),input_shape,
+    # the packed cube is a transport layout: its Stokes axis is the input's so that it carries the run's Stokes set
+    S=input_shape[2]
+    CameraObservation(datasets,ranges,(cld(offset,S*nx*ny),S,nx,ny),input_shape,
         CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]))
 end
 function _camera_forward!(out,model::CameraObservation,input)

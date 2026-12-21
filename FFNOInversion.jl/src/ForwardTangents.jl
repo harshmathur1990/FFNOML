@@ -210,7 +210,7 @@ end
 function synthesis_jvp!(output,model::MixedIntensitySynthesizer,a,p,d,pd,wavelength;stokes=nothing)
     _synthesis_jvp!(output,wavelength,model,a,p,d,pd;stokes)
 end
-function synthesis_jvp!(output,model::MockIntensitySynthesizer,a,p,d,pd,wavelength)
+function synthesis_jvp!(output,model::MockIntensitySynthesizer,a,p,d,pd,wavelength;stokes=nothing)
     for x in axes(output,3),y in axes(output,4),l in axes(output,1)
         profile=exp(-((wavelength[l]-model.line_center_m)/model.width_m)^2)
         output[l,1,x,y]=profile*sum(@view(pd[:,x,y,1]))

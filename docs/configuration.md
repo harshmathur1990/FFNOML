@@ -192,9 +192,21 @@ holds. Synthesis then scales all its levels down to this multiple of what ρ hol
 **`continuum_populations`** (`"eos"`): the continuum takes hydrogen from the EOS, never from the network; the only
 choice.
 
+**`formal_solver`**: `"scalar"` (Stokes I, without polarization) or `"delo-linear"` (the 4 × 4 polarized solver, the
+scalar one's scheme: [Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). By default
+`"delo-linear"` when `stokes` asks for Q, U or V, `"scalar"` for Stokes I alone, so a run without them gives the same
+Stokes I as before. `"delo-linear"` with Stokes I alone gives the Zeeman-split Stokes I of the atmosphere's field (to fit
+B from Stokes I). `"scalar"` with Q, U or V is refused. With `"delo-linear"` the lines are split by their Zeeman
+patterns (Landé factors from the atom file or the Kurucz list); a line without Landé factors is unpolarized, with a
+warning naming it.
+
 ## `[observation]`
 
-**`stokes`** (`["I"]`): Stokes I only.
+**`stokes`** (`["I"]`): the Stokes components synthesized, observed and written, in I, Q, U, V order: any of them, e.g.
+`["I", "Q", "U", "V"]` or `["I", "V"]`. The observation file's Stokes axis holds them in this order, and so do camera
+datasets (a dataset's own `stokes`, if given, must be the same). Q and U are in the view's frame
+([Views](views.md#polarization-reference-frames)); the field (`Bx`, `By`, `Bz` in `[atmosphere.datasets]`) is in the
+atmosphere's basis, in tesla.
 
 **`[observation.datasets]`**: the names of `intensity`, `sigma`, `wavelength_weights` and `spatial_weights` in the
 observation file. σ sets each point's weight in χ²; the weights (0 excludes a wavelength or a pixel) multiply it.

@@ -219,7 +219,7 @@ line_center = "atom"                   # "reference": laboratory wavelengths (H-
 # continuum_populations = "eos"        # the only one
 
 [observation]
-stokes = ["I"]                         # Stokes I only
+stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
 
 [observation.gaussian_psf]             # spatial and spectral blur of the written spectra; 0 disables a direction
 spatial_fwhm_x_m = 0.0

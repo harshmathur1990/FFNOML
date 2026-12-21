@@ -91,8 +91,8 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Full-Stokes synthesis: the line data, the polarized opacity, the solver and its derivatives are in; configuration and
-outputs are not yet (synthesis from a run is Stokes I). The Q/U frames of the views are in
+Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] formal_solver`
+([Configuration](configuration.md#physics)); columns, inclined views, camera datasets and spherical views. The Q/U frames of the views are in
 [Views](views.md#polarization-reference-frames).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label

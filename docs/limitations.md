@@ -9,7 +9,8 @@
 
 ## Synthesis and inversion
 
-* Stokes I and non-PRD synthesis only.
+* Non-PRD synthesis only. Full Stokes covers the Zeeman effect of the lines in LS coupling, with field-free populations:
+  no Hanle effect, atomic polarization or Paschen-Back effect.
 * The equilibrium is HSEMHS column hydrostatic equilibrium; the MHS modes are not yet available in the inversion.
 * An inversion runs the networks on the fixed population mesh, never on the columns' own heights. Those heights move
   with the equilibrium at every trial, and the adjoint would then need the network's derivative with respect to height,
