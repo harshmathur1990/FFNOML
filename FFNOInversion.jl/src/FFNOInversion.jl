@@ -37,6 +37,7 @@ include("AnalyticScalars.jl")
 include("NativeEOSDerivatives.jl")
 include("AtomLines.jl")
 include("Synthesis.jl")
+include("StokesSynthesis.jl")
 include("Observations.jl")
 include("Camera.jl")
 include("CameraDatasets.jl")
@@ -138,6 +139,7 @@ export AtmosphereInputConfig, ObservedDataConfig, WeightInputConfig, OutputConfi
 export ControlMapConfig, build_control_layout
 export POLARIZED_TERMS, polarized_opacity, RayField, ray_field, StokesFrame, stokes_frame, project_field, ray_field!,
     sample_ray_field!, camera_stokes!, camera_stokes_adjoint!, ZeemanLine, zeeman_line, add_polarized_opacity!, zeeman_profiles
+export AbstractStokesSolver, DELOLinearSolver, STOKES_SOLVERS, stokes_solver, formal_solve_stokes!
 export ZeemanPattern, ls_term, lande_ls, effective_lande, zeeman_strength, zeeman_pattern, LARMOR_COEFFICIENT
 export FFNOLine, ffno_atom_lines, ffno_region_lines, ffno_line_center_nm, describe_ffno_line
 export load_config, dry_run_summary

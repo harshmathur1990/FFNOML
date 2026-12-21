@@ -295,7 +295,6 @@ function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityM
 end
 
 FFNOInversion.zeeman_line(model::MuspelLineOpacityModel,pattern::ZeemanPattern)=ZeemanLine(model,pattern)
-FFNOInversion._uses_column_work(m::ZeemanLine)=FFNOInversion._uses_column_work(m.model)
 
 """The polarized terms of a Muspel line: its opacity and emissivity exactly as `add_opacity_emissivity!` computes them
 (broadening, Doppler width, levels and their limits, centre and line-of-sight shift), split into the Zeeman components

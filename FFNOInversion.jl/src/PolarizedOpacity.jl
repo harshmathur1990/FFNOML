@@ -28,6 +28,7 @@ end
 """`zeeman_line(model, pattern)`: the line `model` with Zeeman `pattern` (`zeeman_pattern(line)`), for
 `add_polarized_opacity!`. Defined for Muspel line models (the FFNO lines) by the Muspel extension."""
 function zeeman_line end
+_uses_column_work(m::ZeemanLine)=_uses_column_work(m.model)
 
 """`add_polarized_opacity!(P, model, wavelength, atmosphere, x, y, populations, field; work)`: add the polarized terms
 of line `model` in column (x, y) to `P` (`polarized_opacity`, terms × levels × wavelengths), with `field[k]` the

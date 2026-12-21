@@ -93,6 +93,11 @@ mutable struct RayColumnWorkspace
     model_old::Any
     bound::Any
     bound_to::Any
+    polarized::Array{Float64,3}                      # Stokes rays only (`_fit_stokes!`): the polarized line terms,
+    field::Vector{RayField{Float64}}                 # the field at the samples and the emergent (I, Q, U, V)
+    stokes::Matrix{Float64}
+    contributors::Any                                # the bound synthesizer's contributors as a tuple, and it
+    contributors_of::Any
 end
 const _RAY_COLUMN_FIELDS = (:temperature, :vx, :vy, :vz, :vturb, :pgas, :rho, :ne, :z, :h_neutral, :h_proton)
 const _RAY_BAR_FIELDS = (:temperature, :vx, :vy, :vz, :vturb, :pgas, :rho, :ne, :z, :chi500)
@@ -100,7 +105,8 @@ function RayColumnWorkspace()
     D = Differential{1}; e = zeros(0, 0)
     RayColumnWorkspace(RayWorkspace(), 0, 0, Dict{Symbol,Vector{Float64}}(), Dict{Symbol,Vector{Float64}}(),
         [D[] for _ in 1:4], ColumnWorkspace(Float64, 2, 0), nothing, nothing, nothing, nothing, nothing, false, (e, e, e, e),
-        (Matrix{D}(undef, 0, 0), Matrix{D}(undef, 0, 0), D[], D[]), zeros(0, 1, 1, 1), nothing, nothing, nothing, nothing)
+        (Matrix{D}(undef, 0, 0), Matrix{D}(undef, 0, 0), D[], D[]), zeros(0, 1, 1, 1), nothing, nothing, nothing, nothing,
+        zeros(length(POLARIZED_TERMS), 0, 0), RayField{Float64}[], zeros(0, 4), (), nothing)
 end
 
 _vector!(store, key, n) = resize!(get!(() -> Float64[], store, key), n)
@@ -282,15 +288,15 @@ end
 """
     synthesize_ray!(out, model, mesh, box, ray, wavelength; max_step_m, populations=nothing, workspace=RayColumnWorkspace())
 
-Stokes I of `ray` into `out`. `model` is a `MixedIntensitySynthesizer` (then `wavelength` [m] is in vacuum) or the
+Stokes I of `ray` into `out`, or (I, Q, U, V) into an nλ x 4 `out` for a Stokes solver (`ray_forward!`). `model` is a `MixedIntensitySynthesizer` (then `wavelength` [m] is in vacuum) or the
 region setups of `build_synthesis_setup` (then it is the cube's grid, which each region's vacuum grid replaces, as in
 `synthesize!`); `populations` is the population reference its contributors were built with (the
 mesh's), re-bound to the ray's. Masked rays give NaN.
 """
-function synthesize_ray!(out::AbstractVector, model, m::SphericalMeshAtmosphere, box::SphericalBox, r::SolarRay,
+function synthesize_ray!(out::AbstractVecOrMat, model, m::SphericalMeshAtmosphere, box::SphericalBox, r::SolarRay,
                          wavelength::AbstractVector; max_step_m::Real, populations=nothing,
                          workspace::RayColumnWorkspace=RayColumnWorkspace())
-    length(out) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
+    size(out, 1) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
     incident = ray_trace!(workspace, box, r, m.z; max_step_m)
     incident === :masked && return fill!(out, NaN)
     _synthesize_ray_regions!(out, model, workspace, m, wavelength, incident, populations)
@@ -303,10 +309,10 @@ end
 `synthesize_ray!` in the planar reference geometry (Phase 6, §12): the same mesh, sampler and solver along the straight
 `ray`, which enters with I = S at the bottom, as columns do.
 """
-function synthesize_planar_ray!(out::AbstractVector, model, m::SphericalMeshAtmosphere, box::SphericalBox,
+function synthesize_planar_ray!(out::AbstractVecOrMat, model, m::SphericalMeshAtmosphere, box::SphericalBox,
                                 p::PlanarRay, wavelength::AbstractVector; max_step_m::Real, populations=nothing,
                                 workspace::RayColumnWorkspace=RayColumnWorkspace())
-    length(out) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
+    size(out, 1) == length(wavelength) || throw(DimensionMismatch("output and wavelength lengths differ"))
     planar_ray_geometry!(workspace.geometry, box, p, m.z; max_step_m)
     _synthesize_ray_regions!(out, model, workspace, m, wavelength, nothing, populations)
 end
@@ -335,7 +341,56 @@ _synthesize_ray_regions!(out, model::MixedIntensitySynthesizer, rw, m, wavelengt
     ray_forward!(out, rw, model, m, wavelength, incident; populations=old)
 function _synthesize_ray_regions!(out, setups::AbstractVector{<:RegionSynthesisSetup}, rw, m, wavelength, incident, old)
     for (setup, range) in zip(setups, _region_ranges(wavelength, setups))
-        ray_forward!(@view(out[range]), rw, setup.synthesizer, m, setup.wavelength_vacuum_m, incident; populations=old)
+        ray_forward!(_region_rows(out, range), rw, setup.synthesizer, m, setup.wavelength_vacuum_m, incident;
+            populations=old)
     end
     out
+end
+_region_rows(out::AbstractVector, range) = @view(out[range])
+_region_rows(out::AbstractMatrix, range) = @view(out[range, :])
+
+# Stokes rays: the polarized line terms on the ray's samples, with the field sampled linearly in the frame of each
+# sample (`sample_ray_field!`), and `formal_solve_stokes!`.
+
+"""The mesh's magnetic field (Bx, By, Bz) in the local box basis, or `nothing`."""
+_mesh_magnetic(m) = hasproperty(m, :magnetic) ? m.magnetic : nothing
+
+"""The Stokes buffers of the ray's `n` samples and `nλ` wavelengths, from the workspace's backing vectors."""
+function _fit_stokes!(rw::RayColumnWorkspace)
+    n, nλ = rw.n, rw.nλ
+    size(rw.polarized) == (length(POLARIZED_TERMS), n, nλ) ||
+        (rw.polarized = reshape(_vector!(rw.store, :polarized, length(POLARIZED_TERMS) * n * nλ), length(POLARIZED_TERMS),
+            n, nλ))
+    length(rw.field) == n || resize!(rw.field, n)
+    rw
+end
+
+"""
+    ray_forward!(out::AbstractMatrix, rw, model, mesh, wavelength, incident; populations=nothing)
+
+(I, Q, U, V) of the ray traced into `rw` into `out` (nλ x 4), for a `MixedIntensitySynthesizer` with a Stokes solver.
+The Zeeman lines are polarized where the mesh has a magnetic field (`magnetic`, in the local box basis), field-free
+otherwise; Q and U are in the ray's frame (the observer's +Tx, +Ty; `stokes_frame`). Allocates nothing for a ray of the
+last ray's length.
+"""
+function ray_forward!(out::AbstractMatrix, rw::RayColumnWorkspace, model::MixedIntensitySynthesizer{<:AbstractStokesSolver},
+                      m, wavelength, incident; populations=nothing)
+    size(out, 1) == length(wavelength) && size(out, 2) == 4 || throw(DimensionMismatch("Stokes output is not nλ × 4"))
+    _fit!(rw, length(rw.geometry), length(wavelength), m)
+    _sample_ray!(rw, m)
+    _fit_stokes!(rw)
+    B = _mesh_magnetic(m)
+    B === nothing || sample_ray_field!(rw.field, B[1], B[2], B[3], rw.geometry)
+    _ray_stokes!(out, rw, _bound_model(rw, model, populations), wavelength, incident, B !== nothing)
+end
+function _ray_stokes!(out, rw::RayColumnWorkspace, model, wavelength, incident, magnetic)
+    # the contributors as a tuple (`_stokes_column!`), made once per bound synthesizer
+    rw.contributors_of === model || (rw.contributors = Tuple(model.contributors); rw.contributors_of = model)
+    _ray_stokes!(out, rw, model.solver, rw.contributors, rw.matrices[1], rw.matrices[2], rw.polarized, rw.atmosphere,
+        rw.populations, wavelength, incident, magnetic)
+end
+function _ray_stokes!(out, rw, solver, contributors::Tuple, χ, η, P, a, populations, wavelength, incident, magnetic)
+    fill!(χ, 0.0); fill!(η, 0.0); fill!(P, 0.0)
+    _add_stokes_opacities!(χ, η, P, contributors, magnetic, wavelength, a, 1, 1, populations, rw.field, rw.column)
+    formal_solve_stokes!(out, solver, χ, η, P, rw.store[:z]; incident)
 end

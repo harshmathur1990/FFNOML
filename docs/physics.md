@@ -91,8 +91,9 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Groundwork for full-Stokes synthesis (the polarized solver is not in yet; synthesis is Stokes I). The Q/U frames of the
-views are in [Views](views.md#polarization-reference-frames).
+Full-Stokes synthesis: the line data, the polarized opacity and the solver are in; configuration, outputs and the
+derivatives for inversions are not yet (synthesis from a run is Stokes I). The Q/U frames of the views are in
+[Views](views.md#polarization-reference-frames).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
   (`2PO` in "CA II 3P6 4P 2PO 3/2", J from g); for Kurucz lines the list's Landé columns (145–154, × 1000), else LS from
@@ -112,6 +113,15 @@ views are in [Views](views.md#polarization-reference-frames).
   Faraday-Voigt profiles and the field's strength, inclination to the ray and azimuth in the Q/U frame (`RayField`,
   Landi Degl'Innocenti & Landolfi 2004, Muspel's convention: V = (φ_r − φ_b) cos γ / 2). At B = 0 η_I and ε_I are the
   scalar χ and η. The continuum stays scalar. A Kurucz line without Landé factors is not split.
+- **Polarized formal solution** (`formal_solve_stokes!`, `DELOLinearSolver`, by name `stokes_solver("delo-linear")`):
+  DELO-linear (Rees, Murphy & Durrant 1989), the effective source function S − K′I linear in τ, with the scalar
+  solver's weights and sub-steps (χ_I and ε_I log-linear, the reduced terms K/χ_I and ε/χ_I linear in between). The
+  bottom point enters with the solution for an infinitely deep medium, (1 + K′)⁻¹ ε/χ_I. Without polarization every
+  step is the scalar one operation for operation, so Stokes I is the scalar solver's bit for bit; a run without a
+  magnetic field gives today's Stokes I exactly and Q = U = V = 0. A `MixedIntensitySynthesizer` with this solver
+  synthesizes columns, views and spherical rays (whose mesh carries B as `magnetic`); Zeeman lines (`zeeman_line`)
+  are polarized where the atmosphere has a field. Cameras turn the result to their axes with `camera_stokes!`. Nothing
+  is allocated per column or ray.
 
 ## Population limits
 

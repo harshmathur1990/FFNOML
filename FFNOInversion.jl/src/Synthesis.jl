@@ -9,6 +9,12 @@ const _JUMP_HIGH=exp(_MAX_LOG_JUMP)*(1-1e-4); const _JUMP_LOW=exp(-_MAX_LOG_JUMP
 const SYNTHESIS_PROGRESS=Base.ScopedValues.ScopedValue(false)
 
 struct ScalarFormalSolver <: AbstractFormalSolver end
+"""A formal solver of the polarized transfer equation, for Stokes I, Q, U and V (`formal_solve_stokes!`,
+StokesSynthesis.jl). A `MixedIntensitySynthesizer` with one synthesizes any of the four."""
+abstract type AbstractStokesSolver <: AbstractFormalSolver end
+"""DELO-linear (Rees, Murphy & Durrant 1989): `ScalarFormalSolver`'s scheme for the 4 x 4 equation, which it reduces to
+operation for operation without polarization."""
+struct DELOLinearSolver <: AbstractStokesSolver end
 struct OpacityContributor{M<:AbstractLineOpacityModel,P}
     model::M; populations::P
 end
@@ -94,7 +100,12 @@ function add_opacity_emissivity_jvp! end
 mutable struct SynthesisCache{T<:AbstractFloat}
     extinction::Matrix{T}; emissivity::Matrix{T}
     column::ColumnWorkspace{T}
+    # Stokes synthesis only (`_stokes_buffers!`, sized on its first call): the polarized line terms, the field on the
+    # column and the emergent (I, Q, U, V)
+    polarized::Array{T,3}; field::Vector{RayField{T}}; stokes::Matrix{T}
 end
+SynthesisCache(extinction::Matrix{T},emissivity::Matrix{T},column::ColumnWorkspace{T}) where T=
+    SynthesisCache(extinction,emissivity,column,zeros(T,length(POLARIZED_TERMS),0,0),RayField{T}[],zeros(T,0,4))
 SynthesisCache(extinction::Matrix{T},emissivity::Matrix{T}) where T=SynthesisCache(extinction,emissivity,ColumnWorkspace(T,size(extinction)...))
 struct ThreadedSynthesisCache{T<:AbstractFloat}
     workspaces::Vector{SynthesisCache{T}}
@@ -326,8 +337,8 @@ _log_tau_weight(atmosphere,x,y)=exp10.(@view(atmosphere.logtau500[:,x,y])) ./ @v
 
 function synthesize!(cube::SpectralCube{T},model::MixedIntensitySynthesizer,redistribution::AbstractRedistributionModel,
                      atmosphere::Atmosphere3D,populations=nothing,cache=nothing) where T
-    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache)
-    _synthesize_mixed!(cube.data,cube.wavelength_m,model,atmosphere,populations,threaded)
+    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache,_stokes_capable(model))
+    _synthesize_mixed!(cube.data,cube.wavelength_m,model,atmosphere,populations,threaded;stokes=cube.stokes.components)
     cube
 end
 
@@ -340,10 +351,11 @@ Kurucz line lists are vacuum wavelengths. `[outputs] wavelength_frame` only labe
 function synthesize!(cube::SpectralCube{T},setups::AbstractVector{<:RegionSynthesisSetup},
                      redistribution::AbstractRedistributionModel,atmosphere::Atmosphere3D,
                      populations=nothing,cache=nothing) where T
-    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache)
+    threaded=_mixed_synthesis_cache(cube,redistribution,atmosphere,cache,all(s->_stokes_capable(s.synthesizer),setups))
     for (i,(setup,range)) in enumerate(zip(setups,_region_ranges(cube.wavelength_m,setups)))
         _synthesize_mixed!(@view(cube.data[range,:,:,:]),setup.wavelength_vacuum_m,setup.synthesizer,
-                           atmosphere,populations,threaded;label="region=$i/$(length(setups)) wavelengths=$(length(range))")
+                           atmosphere,populations,threaded;label="region=$i/$(length(setups)) wavelengths=$(length(range))",
+                           stokes=cube.stokes.components)
     end
     cube
 end
@@ -363,9 +375,14 @@ function _region_ranges(wavelength_m,setups)
 end
 
 
-function _mixed_synthesis_cache(cube::SpectralCube{T},redistribution,atmosphere,cache) where T
+"""True for a synthesizer that gives Q, U and V: one with a Stokes solver."""
+_stokes_capable(model)=false
+_stokes_capable(model::MixedIntensitySynthesizer)=model.solver isa AbstractStokesSolver
+
+function _mixed_synthesis_cache(cube::SpectralCube{T},redistribution,atmosphere,cache,stokes=false) where T
     redistribution isa NonPRD || throw(ArgumentError("mixed intensity synthesis currently supports non-PRD only"))
-    cube.stokes.components==(:I,) || throw(ArgumentError("mixed synthesizer supports only Stokes I"))
+    stokes || cube.stokes.components==(:I,) ||
+        throw(ArgumentError("Stokes Q, U and V need a Stokes formal solver (DELOLinearSolver)"))
     _axis_integration(atmosphere) || atmosphere.z!==nothing ||
         throw(ArgumentError("formal synthesis requires geometrical z, or chi500 on a log-tau grid, or rho on a log-m grid"))
     nz,nx,ny=size(atmosphere.temperature); nλ=length(cube.wavelength_m)
@@ -379,7 +396,7 @@ end
 
 """Opacity, emissivity and formal solution for every column; `data` is (λ, Stokes, x, y) on `wavelength`."""
 function _synthesize_mixed!(data,wavelength,model::MixedIntensitySynthesizer,atmosphere,populations,threaded;
-                            label="wavelengths=$(length(wavelength))")
+                            label="wavelengths=$(length(wavelength))",stokes=(:I,))
     nx,ny=size(data,3),size(data,4); nλ=length(wavelength); ncolumns=nx*ny
     size(data,1)==nλ || throw(DimensionMismatch("spectral slice and wavelength grid differ"))
     # Rank-0 progress bar (as in Forward.jl); updates at most every 10 s to keep Slurm logs small.

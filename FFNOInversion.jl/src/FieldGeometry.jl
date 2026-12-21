@@ -26,6 +26,7 @@ observer), without trigonometric functions. B = 0 has cos γ = 1 and no transver
     RayField(B,b3/B,(b1^2+b2^2)/B2,(b1^2-b2^2)/B2,2b1*b2/B2)
 end
 ray_field(b1,b2,b3)=ray_field(promote(float(b1),float(b2),float(b3))...)
+Base.convert(::Type{RayField{T}},r::RayField) where T<:Real=RayField{T}(r.B,r.cosγ,r.sin2γ,r.q,r.u)
 
 """A ray's Q/U reference frame: `e1`, `e2` across the ray and `n` towards the observer, right-handed."""
 struct StokesFrame
