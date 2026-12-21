@@ -124,6 +124,15 @@ Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] forma
   synthesizes columns, views and spherical rays (whose mesh carries B as `magnetic`); Zeeman lines (`zeeman_line`)
   are polarized where the atmosphere has a field. Cameras turn the result to their axes with `camera_stokes!`. Nothing
   is allocated per column or ray.
+- **DELO-Bezier** (`DELOBezierSolver`, `stokes_solver("delo-bezier")`; de la Cruz Rodríguez & Piskunov 2013, as RH and
+  STiC): S − K′I a cubic Bezier in τ over each step, its control points from the derivative at each end, dI/dτ there
+  from the transfer equation itself, so that each step solves one 4 × 4 system. The derivatives of K′ and S in τ, and of
+  χ_I along the path (whose cubic Bezier gives Δτ), are Steffen's (1990) monotone ones at interior points and one-sided
+  at the two ends; there are no sub-steps. The bottom point enters as for DELO-linear. On smooth columns it converges at
+  fourth order to the same solution as DELO-linear (second order). Each control point takes its own end's derivative:
+  RH's code (bezier_1D.c) pairs the source derivatives with the other end and flips the sign of K̇′₀, which makes it
+  first order where K′ varies. Steffen's limiter acts on every term of K′ and S on its own, so a turn of the Q/U frame
+  turns the emergent Q/U exactly only up to the limiter (10⁻³ of Q and U in the tests).
 - **Derivatives of the Stokes synthesis** (`synthesis_jvp!`, `synthesis_vjp!`, `ray_jvp!`, `ray_vjp!` with a Stokes
   solver). The tangent runs the polarized solver in dual numbers; the pullback is a hand-written adjoint of DELO-linear:
   a forward pass keeps the Stokes vector entering each step, the reverse pass recomputes each step's sub-points and
@@ -134,6 +143,14 @@ Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] forma
   Float32, 10⁻⁴), and ⟨ȳ, J v⟩ = ⟨Jᵀȳ, v⟩ to 10⁻¹⁰. At B = 0 the profiles are smooth in the field's components (V
   linear in B∥, Q, U and the change of I quadratic), and the derivatives there are those limits: V has a gradient in
   B∥, so an inversion can start without a field. Nothing is allocated per column or ray.
+  DELO-Bezier has its own hand-written pullback: a forward pass keeps each point's χ_I, its path derivative, Δτ and the
+  derivatives of K′ and S, and the reverse pass goes back through the steps, then Steffen's derivatives (on the branch
+  the forward took), the Δτ's and the path lengths. Steffen's derivative switches branch where one slope crosses
+  another, so the synthesis has kinks there: its derivatives are exact between them (finite differences that do not
+  straddle one agree to 10⁻⁹), and an inversion meets them as it meets any piecewise-smooth objective. At B = 0 every
+  polarized term is zero at every point, a kink of the limiter: V is not linear in the field there. Its tangent and
+  pullback take the branch of zero derivatives, a few per cent from the directional derivative; V still has a gradient
+  in B∥, and away from B = 0 it is exact. DELO-linear has neither kink.
 - **Checked against RH** (the 1.5D Stokes of Mathur et al. 2025, ApJL 987, L39, on a Bifrost enhanced-network
   snapshot): from the same atmosphere, populations and atomic data, Hα and Ca II 8542 I agree to 0.6 % and 2 % (rms)
   and their V amplitudes to 2 % and 1 %. With the default data the Hα wings differ by a few per cent (the linear Stark

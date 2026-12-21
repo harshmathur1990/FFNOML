@@ -192,13 +192,13 @@ holds. Synthesis then scales all its levels down to this multiple of what ρ hol
 **`continuum_populations`** (`"eos"`): the continuum takes hydrogen from the EOS, never from the network; the only
 choice.
 
-**`formal_solver`**: `"scalar"` (Stokes I, without polarization) or `"delo-linear"` (the 4 × 4 polarized solver, the
-scalar one's scheme: [Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). By default
-`"delo-linear"` when `stokes` asks for Q, U or V, `"scalar"` for Stokes I alone, so a run without them gives the same
-Stokes I as before. `"delo-linear"` with Stokes I alone gives the Zeeman-split Stokes I of the atmosphere's field (to fit
-B from Stokes I). `"scalar"` with Q, U or V is refused. With `"delo-linear"` the lines are split by their Zeeman
-patterns (Landé factors from the atom file or the Kurucz list); a line without Landé factors is unpolarized, with a
-warning naming it.
+**`formal_solver`**: `"scalar"` (Stokes I, without polarization), `"delo-linear"` (the 4 × 4 polarized solver, the
+scalar one's scheme) or `"delo-bezier"` (cubic DELO-Bezier, as RH and STiC: more accurate on a given grid, without
+sub-steps; [Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). By default `"delo-linear"` when
+`stokes` asks for Q, U or V, `"scalar"` for Stokes I alone, so a run without them gives the same Stokes I as before. A
+Stokes solver with Stokes I alone gives the Zeeman-split Stokes I of the atmosphere's field (to fit B from Stokes I).
+`"scalar"` with Q, U or V is refused. With a Stokes solver the lines are split by their Zeeman patterns (Landé factors
+from the atom file or the Kurucz list); a line without Landé factors is unpolarized, with a warning naming it.
 
 ## `[observation]`
 

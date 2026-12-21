@@ -144,15 +144,190 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOLinearSolver
             S=_propagation_solve(one(T),_transposed(Kn),Ibar)
             _add_point_bar!(Pbar,nz,l,one(T),-S[1]*(en/cn)/cn,S[1]/cn,map(g->-g,_reduced_outer(S,I0)),(S[2],S[3],S[4]))
         end
-        # the points' (χ_I, ε_I, K/χ_I, ε/χ_I) cotangents to χ, η and the terms
-        for k in 1:nz
-            cn=χ[k,l]+P[1,k,l]; acc=zero(T)
-            for j in (2,3,4,5,6,7,9,10,11)
-                g=Pbar[j,k,l]; acc+=g*P[j,k,l]; Pbar[j,k,l]=g/cn
-            end
-            cb=Pbar[1,k,l]-acc/cn^2; eb=Pbar[8,k,l]
-            chi_bar[k,l]=cb; Pbar[1,k,l]=cb; eta_bar[k,l]=eb
+        _point_bars_to_terms!(chi_bar,eta_bar,Pbar,χ,P,nz,l)
+    end
+    chi_bar,eta_bar,Pbar,z_bar
+end
+
+"""The points' (χ_I, ε_I, K/χ_I, ε/χ_I) cotangents, kept in `Pbar` (`_add_point_bar!`), to χ, η and the terms at
+wavelength l."""
+@inline function _point_bars_to_terms!(chi_bar,eta_bar,Pbar,χ,P,nz,l)
+    T=eltype(chi_bar)
+    @inbounds for k in 1:nz
+        cn=χ[k,l]+P[1,k,l]; acc=zero(T)
+        for j in (2,3,4,5,6,7,9,10,11)
+            g=Pbar[j,k,l]; acc+=g*P[j,k,l]; Pbar[j,k,l]=g/cn
         end
+        cb=Pbar[1,k,l]-acc/cn^2; eb=Pbar[8,k,l]
+        chi_bar[k,l]=cb; Pbar[1,k,l]=cb; eta_bar[k,l]=eb
+    end
+    nothing
+end
+
+# ---------------------------------------------------------------------------
+# The DELO-Bezier pullback
+# ---------------------------------------------------------------------------
+
+"""The pullback of `_steffen(hu, hd, yu, y0, yd)` for the cotangent `vbar` of its value: the cotangents of
+(hu, hd, yu, y0, yd), on the branch the forward takes."""
+@inline function _steffen_vjp(hu,hd,yu,y0,yd,vbar)
+    su=(y0-yu)/hu; sd=(yd-y0)/hd; z=zero(vbar)
+    _sgn(su)+_sgn(sd)==0 && return z,z,z,z,z
+    w=(su*hd+sd*hu)/(hu+hd)
+    au=abs(su); ad=abs(sd); aw=abs(w)/2
+    if au<=ad && au<=aw
+        sub=2vbar; sdb=z; hub=z; hdb=z
+    elseif ad<=aw
+        sub=z; sdb=2vbar; hub=z; hdb=z
+    else
+        s=hu+hd; sub=vbar*hd/s; sdb=vbar*hu/s; hub=vbar*(sd-w)/s; hdb=vbar*(su-w)/s
+    end
+    # su = (y0 - yu)/hu, sd = (yd - y0)/hd
+    hub-sub*su/hu, hdb-sdb*sd/hd, -sub/hu, sub/hu-sdb/hd, sdb/hd
+end
+
+"""The pullback of `_bezier_step` at its result `x` for the cotangent `xbar`: the cotangents of the incoming vector, of
+the upwind and downwind reduced terms, their derivatives, the two source vectors and theirs, and of Δτ. With
+λ = M⁻ᵀ x̄ for the step's matrix M (solved as the forward system is)."""
+@inline function _bezier_step_vjp(dt,I,Ku,K0,dKu,dK0,Su,S0,dSu,dS0,x,xbar)
+    co=_bezier3_coefficients(_seed(dt,Val(1),1))
+    ε,α,β,γ,θ=map(c->c.value,co); dε,dα,dβ,dγ,dθ=map(c->c.partials[1],co)
+    d=dt/3; g=γ*d; b=θ*d; a=β+θ+b; cu=g-γ-α
+    M=_bezier_matrix(a,b,K0,dK0)
+    λ=_solve4((M[1],M[5],M[9],M[13],M[2],M[6],M[10],M[14],M[3],M[7],M[11],M[15],M[4],M[8],M[12],M[16]),xbar)   # Mᵀ
+    Kut=_transposed(Ku); K0t=_transposed(K0)
+    Kuλ=_reduced_product(Kut,λ); KuKuλ=_reduced_product(Kut,Kuλ); dKuλ=_reduced_product(_transposed(dKu),λ)
+    K0λ=_reduced_product(K0t,λ)
+    KuI=_reduced_product(Ku,I); KuKuI=_reduced_product(Ku,KuI); dKuI=_reduced_product(dKu,I); KuSu=_reduced_product(Ku,Su)
+    K0S0=_reduced_product(K0,S0); K0x=_reduced_product(K0,x); K0K0x=_reduced_product(K0,K0x); dK0x=_reduced_product(dK0,x)
+    Ibar=map((l,p,q,r)->ε*l+cu*p+g*(q-r),λ,Kuλ,KuKuλ,dKuλ)
+    Kub=map((p,q,r,s)->cu*p+g*(q+r-s),_reduced_outer(λ,I),_reduced_outer(λ,KuI),_reduced_outer(Kuλ,I),_reduced_outer(λ,Su))
+    dKub=map(p->-g*p,_reduced_outer(λ,I))
+    Sub=map((l,p)->(α+γ)*l-g*p,λ,Kuλ); dSub=map(v->g*v,λ)
+    S0b=map((l,p)->(β+θ)*l+b*p,λ,K0λ); dS0b=map(v->-b*v,λ)
+    K0b=map((p,q,r,s)->b*p-a*q-b*(r+s),_reduced_outer(λ,S0),_reduced_outer(λ,x),_reduced_outer(λ,K0x),_reduced_outer(K0λ,x))
+    dK0b=map(p->b*p,_reduced_outer(λ,x))
+    # the scalars: ε, α, γ, the products g = γd and b = θd, and a = β + θ + b of the matrix
+    εb=_dot4(λ,I); λSu=_dot4(λ,Su); λKuI=_dot4(λ,KuI); λS0=_dot4(λ,S0)
+    αb=λSu-λKuI; γb=λSu-λKuI
+    gb=λKuI+_dot4(λ,KuKuI)-_dot4(λ,dKuI)-_dot4(λ,KuSu)+_dot4(λ,dSu)
+    ab=-_dot4(λ,K0x)
+    bb=_dot4(λ,K0S0)-_dot4(λ,dS0)-_dot4(λ,K0K0x)+_dot4(λ,dK0x)+ab
+    βb=λS0+ab; θb=λS0+ab+bb*d; γb+=gb*d
+    db=gb*γ+bb*θ
+    dtb=εb*dε+αb*dα+βb*dβ+γb*dγ+θb*dθ+db/3
+    Ibar,Kub,K0b,dKub,dK0b,Sub,S0b,dSub,dS0b,dtb
+end
+
+@inline _addt(a::Tuple,b::Tuple)=map(+,a,b)
+
+"""
+    _formal_solve_stokes_vjp!(chi_bar, eta_bar, Pbar, z_bar, ::DELOBezierSolver, χ, η, P, z, out_bar, s; incident=nothing)
+
+The pullback of DELO-Bezier's `formal_solve_stokes!` (arguments as for DELO-linear's). A forward pass keeps, per point,
+χ_I, its path derivative, the Δτ of the step above it, the τ derivatives of K' and S and the Stokes vector entering
+each step; the reverse pass pulls back through the steps, then the derivatives (Steffen's on the branch taken, or the
+one-sided slopes at the ends), the Δτ's and the path derivatives of χ_I, then the path lengths. Allocates nothing.
+"""
+function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOBezierSolver,χ,η,P,z,out_bar,s::StokesColumnWork;
+        incident=nothing)
+    nz,nλ=size(χ); T=eltype(χ)
+    size(out_bar,1)>=nλ && size(out_bar,2)==4 || throw(DimensionMismatch("Stokes cotangent is not wavelengths × 4"))
+    length(s.before)>=nz && length(s.bc)>=nz || throw(DimensionMismatch("Stokes work is not sized for the column"))
+    nz>=2 || throw(ArgumentError("DELO-Bezier needs at least two points"))
+    fill!(chi_bar,zero(T)); fill!(eta_bar,zero(T)); fill!(Pbar,zero(T))
+    c=s.bc; ch=s.bch; dt=s.bdt; dK=s.bdK; dS=s.bdS; before=s.before
+    cb=s.bcb; chb=s.bchb; dtb=s.bdtb; Kb=s.bKb; Sb=s.bSb; dKb=s.bdKb; dSb=s.bdSb; hb=s.bhb
+    z6=ntuple(_->zero(T),Val(6)); z4=ntuple(_->zero(T),Val(4))
+    h(k)=abs(z[k+1]-z[k])
+    @inbounds for l in 1:nλ
+        # forward: χ_I and its path derivative, the Δτ's, the derivatives of K' and S, the vector entering each step
+        for k in 1:nz; c[k]=χ[k,l]+P[1,k,l]; end
+        ch[nz]=(c[nz-1]-c[nz])/h(nz-1); ch[1]=(c[1]-c[2])/h(1)
+        for j in 2:nz-1; ch[j]=_steffen(h(j),h(j-1),c[j+1],c[j],c[j-1]); end
+        for k in 1:nz-1; dt[k]=_bezier_dtau(h(k),c[k+1],c[k],ch[k+1],ch[k]); end
+        for j in 1:nz
+            _,Sj,Kj=_bezier_point(χ,η,P,j,l)
+            if j==nz || j==1
+                ku=j==nz ? nz : 2; kd=ku-1
+                _,Sd,Kd=_bezier_point(χ,η,P,kd,l); _,Su,Ku=_bezier_point(χ,η,P,ku,l)
+                dK[j]=_slope(dt[kd],Ku,Kd); dS[j]=_slope(dt[kd],Su,Sd)
+            else
+                _,Su,Ku=_bezier_point(χ,η,P,j+1,l); _,Sd,Kd=_bezier_point(χ,η,P,j-1,l)
+                dK[j]=_steffen(dt[j],dt[j-1],Ku,Kj,Kd); dS[j]=_steffen(dt[j],dt[j-1],Su,Sj,Sd)
+            end
+        end
+        _,Sn,Kn=_bezier_point(χ,η,P,nz,l)
+        I0=incident===nothing ? _propagation_solve(one(T),Kn,Sn) : (T(incident),zero(T),zero(T),zero(T))
+        I=I0
+        for k in nz-1:-1:1
+            before[k]=I
+            _,Su,Ku=_bezier_point(χ,η,P,k+1,l); _,S0,K0=_bezier_point(χ,η,P,k,l)
+            I=_bezier_step(dt[k],I,Ku,K0,dK[k+1],dK[k],Su,S0,dS[k+1],dS[k])
+        end
+        # reverse through the steps, from the top
+        for k in 1:nz; cb[k]=zero(T); chb[k]=zero(T); dtb[k]=zero(T); hb[k]=zero(T); Kb[k]=z6; Sb[k]=z4; dKb[k]=z6; dSb[k]=z4; end
+        Ibar=(out_bar[l,1],out_bar[l,2],out_bar[l,3],out_bar[l,4])
+        for k in 1:nz-1
+            _,Su,Ku=_bezier_point(χ,η,P,k+1,l); _,S0,K0=_bezier_point(χ,η,P,k,l)
+            x=_bezier_step(dt[k],before[k],Ku,K0,dK[k+1],dK[k],Su,S0,dS[k+1],dS[k])
+            Ib,Kub,K0b,dKub,dK0b,Sub,S0b,dSub,dS0b,db=_bezier_step_vjp(dt[k],before[k],Ku,K0,dK[k+1],dK[k],Su,S0,
+                dS[k+1],dS[k],x,Ibar)
+            Kb[k+1]=_addt(Kb[k+1],Kub); Kb[k]=_addt(Kb[k],K0b); dKb[k+1]=_addt(dKb[k+1],dKub); dKb[k]=_addt(dKb[k],dK0b)
+            Sb[k+1]=_addt(Sb[k+1],Sub); Sb[k]=_addt(Sb[k],S0b); dSb[k+1]=_addt(dSb[k+1],dSub); dSb[k]=_addt(dSb[k],dS0b)
+            dtb[k]+=db; Ibar=Ib
+        end
+        # the bottom point's vector, (1 + K')⁻¹ S
+        if incident===nothing
+            r=_propagation_solve(one(T),_transposed(Kn),Ibar)
+            Sb[nz]=_addt(Sb[nz],r); Kb[nz]=_addt(Kb[nz],map(g->-g,_reduced_outer(r,I0)))
+        end
+        # the τ derivatives of K' and S to the points and the Δτ's
+        for j in 1:nz
+            _,Sj,Kj=_bezier_point(χ,η,P,j,l)
+            if j==nz || j==1
+                ku=j==nz ? nz : 2; kd=ku-1; Δ=dt[kd]
+                dtb[kd]-=(sum(map(*,dKb[j],dK[j]))+sum(map(*,dSb[j],dS[j])))/Δ
+                Kb[kd]=_addt(Kb[kd],map(g->g/Δ,dKb[j])); Kb[ku]=_addt(Kb[ku],map(g->-g/Δ,dKb[j]))
+                Sb[kd]=_addt(Sb[kd],map(g->g/Δ,dSb[j])); Sb[ku]=_addt(Sb[ku],map(g->-g/Δ,dSb[j]))
+            else
+                _,Su,Ku=_bezier_point(χ,η,P,j+1,l); _,Sd,Kd=_bezier_point(χ,η,P,j-1,l)
+                for e in 1:6
+                    hu_,hd_,yu_,y0_,yd_=_steffen_vjp(dt[j],dt[j-1],Ku[e],Kj[e],Kd[e],dKb[j][e])
+                    dtb[j]+=hu_; dtb[j-1]+=hd_
+                    Kb[j+1]=Base.setindex(Kb[j+1],Kb[j+1][e]+yu_,e); Kb[j]=Base.setindex(Kb[j],Kb[j][e]+y0_,e)
+                    Kb[j-1]=Base.setindex(Kb[j-1],Kb[j-1][e]+yd_,e)
+                end
+                for e in 1:4
+                    hu_,hd_,yu_,y0_,yd_=_steffen_vjp(dt[j],dt[j-1],Su[e],Sj[e],Sd[e],dSb[j][e])
+                    dtb[j]+=hu_; dtb[j-1]+=hd_
+                    Sb[j+1]=Base.setindex(Sb[j+1],Sb[j+1][e]+yu_,e); Sb[j]=Base.setindex(Sb[j],Sb[j][e]+y0_,e)
+                    Sb[j-1]=Base.setindex(Sb[j-1],Sb[j-1][e]+yd_,e)
+                end
+            end
+        end
+        # Δτ_k = h/2 (c_{k+1} + c_k) + h²/12 (χ'_{k+1} - χ'_k)
+        for k in 1:nz-1
+            g=dtb[k]; hk=h(k)
+            cb[k+1]+=g*hk/2; cb[k]+=g*hk/2; chb[k+1]+=g*hk^2/12; chb[k]-=g*hk^2/12
+            hb[k]+=g*((c[k+1]+c[k])/2+hk/6*(ch[k+1]-ch[k]))
+        end
+        # the path derivatives of χ_I
+        hb[nz-1]-=chb[nz]*ch[nz]/h(nz-1); cb[nz-1]+=chb[nz]/h(nz-1); cb[nz]-=chb[nz]/h(nz-1)
+        hb[1]-=chb[1]*ch[1]/h(1); cb[1]+=chb[1]/h(1); cb[2]-=chb[1]/h(1)
+        for j in 2:nz-1
+            hu_,hd_,yu_,y0_,yd_=_steffen_vjp(h(j),h(j-1),c[j+1],c[j],c[j-1],chb[j])
+            hb[j]+=hu_; hb[j-1]+=hd_; cb[j+1]+=yu_; cb[j]+=y0_; cb[j-1]+=yd_
+        end
+        for k in 1:nz-1
+            g=hb[k]*sign(z[k+1]-z[k]); z_bar[k+1]+=g; z_bar[k]-=g
+        end
+        # the points: S = (ε_I/χ_I, Ẽ), χ_I directly in Δτ
+        for j in 1:nz
+            cj=c[j]; ej=η[j,l]+P[8,j,l]; S=Sb[j]
+            _add_point_bar!(Pbar,j,l,one(T),cb[j]-S[1]*(ej/cj)/cj,S[1]/cj,Kb[j],(S[2],S[3],S[4]))
+        end
+        _point_bars_to_terms!(chi_bar,eta_bar,Pbar,χ,P,nz,l)
     end
     chi_bar,eta_bar,Pbar,z_bar
 end

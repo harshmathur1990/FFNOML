@@ -15,6 +15,10 @@ abstract type AbstractStokesSolver <: AbstractFormalSolver end
 """DELO-linear (Rees, Murphy & Durrant 1989): `ScalarFormalSolver`'s scheme for the 4 x 4 equation, which it reduces to
 operation for operation without polarization."""
 struct DELOLinearSolver <: AbstractStokesSolver end
+"""Cubic DELO-Bezier (de la Cruz Rodríguez & Piskunov 2013, as RH and STiC): the effective source function a cubic
+Bezier in τ between the grid points, its control points from Steffen-limited derivatives; Δτ from a cubic Bezier of
+χ_I along the path. Third order on smooth atmospheres, without sub-steps."""
+struct DELOBezierSolver <: AbstractStokesSolver end
 struct OpacityContributor{M<:AbstractLineOpacityModel,P}
     model::M; populations::P
 end
@@ -39,6 +43,11 @@ mutable struct StokesColumnWork{T<:AbstractFloat}
     before::Vector{NTuple{4,T}}
     c::Vector{T}; e::Vector{T}; I::Vector{NTuple{4,T}}; K::Vector{NTuple{6,T}}; E::Vector{NTuple{3,T}}
     cbar::Vector{T}; ebar::Vector{T}; Kbar::Vector{NTuple{6,T}}; Sbar::Vector{NTuple{4,T}}
+    # DELO-Bezier pullback, per point: χ_I, its path derivative, Δτ of the step above it, the τ derivatives of K' and S,
+    # and the cotangents of each
+    bc::Vector{T}; bch::Vector{T}; bdt::Vector{T}; bdK::Vector{NTuple{6,T}}; bdS::Vector{NTuple{4,T}}
+    bcb::Vector{T}; bchb::Vector{T}; bdtb::Vector{T}; bKb::Vector{NTuple{6,T}}; bSb::Vector{NTuple{4,T}}
+    bdKb::Vector{NTuple{6,T}}; bdSb::Vector{NTuple{4,T}}; bhb::Vector{T}
     backing::NTuple{6,Vector{T}}                     # P, Pw, Pd, out, b, bd
     dual_backing::NTuple{2,Vector{Differential{1}}}  # Pj, oj
 end
@@ -48,7 +57,9 @@ function StokesColumnWork(::Type{T}) where T<:AbstractFloat
         zeros(T,length(POLARIZED_TERMS),0,0),Array{D,3}(undef,length(POLARIZED_TERMS),0,0),zeros(T,0,4),
         Matrix{D}(undef,0,4),RayField{T}[],zeros(T,3,0),zeros(T,3,0),NTuple{4,T}[],zeros(T,n),zeros(T,n),
         Vector{NTuple{4,T}}(undef,n),Vector{NTuple{6,T}}(undef,n),Vector{NTuple{3,T}}(undef,n),zeros(T,n),zeros(T,n),
-        Vector{NTuple{6,T}}(undef,n),Vector{NTuple{4,T}}(undef,n),backing,dual)
+        Vector{NTuple{6,T}}(undef,n),Vector{NTuple{4,T}}(undef,n),
+        T[],T[],T[],NTuple{6,T}[],NTuple{4,T}[],T[],T[],T[],NTuple{6,T}[],NTuple{4,T}[],NTuple{6,T}[],NTuple{4,T}[],T[],
+        backing,dual)
 end
 """The Stokes buffers `s` sized for `n` points and `nλ` wavelengths."""
 function _stokes_work!(s::StokesColumnWork,n::Int,nλ::Int)
@@ -59,6 +70,7 @@ function _stokes_work!(s::StokesColumnWork,n::Int,nλ::Int)
     s.out=reshape(resize!(vout,4nλ),nλ,4); s.oj=reshape(resize!(voj,4nλ),nλ,4)
     s.b=reshape(resize!(vb,3n),3,n); s.bd=reshape(resize!(vbd,3n),3,n)
     resize!(s.field,n); resize!(s.before,n)
+    foreach(v->resize!(v,n),(s.bc,s.bch,s.bdt,s.bdK,s.bdS,s.bcb,s.bchb,s.bdtb,s.bKb,s.bSb,s.bdKb,s.bdSb,s.bhb))
     s.n=n; s.nλ=nλ
     s
 end
