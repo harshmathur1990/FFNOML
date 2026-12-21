@@ -85,7 +85,9 @@ partition functions. Per region, the sources share one formal solution, so blend
   line cores and 23 % in the profile's slope, which a weak-field Stokes V follows). Outside the table, the exact value.
 - **Broadening:** Doppler widths include vturb in quadrature (vturb is not a network input). Van der Waals
   broadening of Kurucz lines follows RH: ABO with σ and α from the list or the Barklem tables, the list's γ, then
-  Unsöld.
+  Unsöld. Linear Stark broadening of hydrogen (`Stark_linear_Sutton`) is Sutton's (1978) half-width converted to
+  γ = 4π · 0.425 · a₁ · 0.6 (n_u² − n_l²) nₑ^(2/3) (nₑ in cm⁻³), as in Muspel and MULTI3D; RH's `StarkLinear` leaves out
+  the factor 4π · 0.425 = 5.34, which halves its photospheric Hα damping against ours.
 - **Resonance lines** (Lyman, Ca II H and K) need partial redistribution, which is not implemented: their cores are
   not reliable. Only Hα and Ca II 8542 have been compared with RH and MULTI3D.
 
@@ -149,6 +151,12 @@ Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] forma
   polarized term is zero at every point, a kink of the limiter: V is not linear in the field there. Its tangent and
   pullback take the branch of zero derivatives, a few per cent from the directional derivative; V still has a gradient
   in B∥, and away from B = 0 it is exact. DELO-linear has neither kink.
+- **Checked against RH** (the 1.5D Stokes of Mathur et al. 2025, ApJL 987, L39, on a Bifrost enhanced-network
+  snapshot): from the same atmosphere, populations and atomic data, Hα and Ca II 8542 I agree to 0.6 % and 2 % (rms)
+  and their V amplitudes to 2 % and 1 %. With the default data the Hα wings differ by a few per cent (the linear Stark
+  constant above), and the fine-structure atom differs from the paper's 10-level atom by 2 % in the wings (van der
+  Waals) and by under 1 % in the core and the polarization. With FFNO populations the weak-field B∥ maps of Hα and
+  Ca II 8542 correlate with RH's at 0.995 and 0.984.
 
 ## Population limits
 
