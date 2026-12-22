@@ -9,8 +9,8 @@ julia --project=FFNOInversion.jl FFNOInversion.jl/scripts/dry_run.jl CONFIG.toml
 ```
 
 Input and output paths are relative to the directory the run starts in (the run directory); `eos_table_file` and the
-camera files are relative to the TOML file. Unknown keys in `[equilibrium]`, `[population]` and `[[views]]` are
-errors; elsewhere they are ignored, so check spelling with the dry run.
+files of `[[observations]]` are relative to the TOML file. Unknown keys in `[equilibrium]`, `[population]` and
+`[[observations]]` are errors; elsewhere they are ignored, so check spelling with the dry run.
 
 ## Top level and `[inputs]`
 
@@ -20,9 +20,6 @@ an inversion file also runs it as a forward run, which is a quick way to see the
 
 **`initial_atmosphere_file`**: the atmosphere ([Inputs and outputs](io.md#the-atmosphere)). In an inversion it gives
 the grid, the start values of the controls, and every field that is not inverted.
-
-**`observation_file`**: the observations, inversions only. Pixels and wavelengths must be the atmosphere's and the
-regions'; nothing is interpolated.
 
 **`time_index`** (1): which snapshot to read when the datasets have a leading time axis.
 
@@ -35,15 +32,15 @@ reference and control layout). A run that resumes its own checkpoint ignores it.
 
 **`synthesis_file`**, **`atmosphere_file`**: the two outputs; they must differ and are overwritten.
 
-**`intensity_units`** (`"si"`): the per-frequency unit of the written spectra *and* of the observation file:
-`"si"` J s⁻¹ m⁻² Hz⁻¹ sr⁻¹ (RH's), `"cgs"` erg s⁻¹ cm⁻² Hz⁻¹ sr⁻¹ (STiC's). Each region's `normalization` then divides
-them. Choose the unit your observations are calibrated in, so that a synthesis file can be read back as observations.
+**`intensity_units`** (`"si"`): the per-frequency unit of the written spectra and of each line's `normalization`:
+`"si"` J s⁻¹ m⁻² Hz⁻¹ sr⁻¹ (RH's), `"cgs"` erg s⁻¹ cm⁻² Hz⁻¹ sr⁻¹ (STiC's). Each line's `normalization` then divides
+them. Observations in absolute units are converted, whichever of the two you choose.
 
-**`wavelength_frame`** (`"air"`): the frame of the written `wavelength_m`, a label only; the region wavelengths are
+**`wavelength_frame`** (`"air"`): the frame of the written `wavelength_m`, a label only; the wavelengths of the lines are
 always given in air and synthesis always runs in vacuum.
 
-**`normal_view`**: `true` also writes the μ = 1 view when the run computes only inclined views; by default it is
-written when the run uses it.
+**`views`**: views no observation has, written but not fitted: `"sun"` (from directly above, μ = 1) and tables `{name, mu,
+azimuth_deg}` ([Views](views.md#views)). A run without observations writes the view from above by itself.
 
 ## `[atmosphere]`
 
@@ -58,12 +55,6 @@ cube.
 
 **`vz_positive`** (`"up"`): `"down"` when the file's vz is positive downward. The input and output vz are negated;
 nothing else changes (vlos, the controls' velocity, is always positive toward the observer).
-
-**`columns`** (`"main"`): on a log τ or log m axis with an inclined main view (`[observation] view`), `"main"` runs the
-columns along its lines of sight: each column is an observed pixel, its nodes are on its own log τ₅₀₀ (or log m) along
-the line of sight, and HSEMHS solves on these slanted columns ([Views](views.md#the-main-view)). `"normal"` keeps
-vertical columns with nodes on the vertical axis, and samples the main view along rays. On z the columns are vertical
-either way.
 
 **`atmos_model_format`** (`"hdf5"`), **`atmos_directory`**, **`temperature_floor_k`**: read a MULTI3D run directory
 (`"multi3d"`) or IRIS/MURaM FITS cubes (`"iris"`) directly, forward only; cells colder than the floor are raised to it
@@ -129,24 +120,25 @@ only if HSEMHS reports unresolved cells.
 left out, and must agree if given. They set the network's wavenumbers, the PSF in pixels and the horizontal
 regularization, so they must be the true spacing.
 
-## `[[regions]]`
+## `[[lines]]`
 
 One table per spectral window, all synthesized together.
 
-**`start_angstrom`**, **`step_angstrom`**, **`count`**: a uniform grid of air wavelengths (vacuum below 200 nm). An
-inversion's grid must be the observation file's. Line wings matter for the photosphere, so keep a few Å around the
-core where the data have them.
+**`name`**: how the observations refer to it.
+
+**`start_angstrom`**, **`step_angstrom`**, **`count`**: a uniform grid of air wavelengths (vacuum below 200 nm). With
+observations it may be left out: it is then made finer and wider than the data ([Observations](views.md#observations)).
+Line wings matter for the photosphere, so keep a few Å around the core where the data have them.
 
 **`normalization`**: the written and observed spectra are `intensity_units` divided by it, e.g. the disk-centre
-continuum, so that the data are of order 1. Overlapping regions must use the same value.
+continuum, so that the data are of order 1. Overlapping lines must use the same value. With absolute data it may be left
+out: it is then the observed continuum.
 
-**`psf_type`**, **`psf_file`**: `"none"`, `"fpi"` or `"file"`; checked, but not applied yet. Instrumental smearing is
-`[observation.gaussian_psf]`, or a camera dataset's response.
-
-**`[[regions.sources]]`**: one or more per region, sharing one formal solution so that blends add up. `mode = "ffno"`:
-every bound-bound line of the H and Ca II atoms whose centre lies in the region, from the network's NLTE populations.
-`mode = "kurucz_lte"` with `linelist_file`: the lines of a Kurucz list, in LTE. A region with no line centre is an
-error that lists the lines available. Only Hα and Ca II 8542 have been checked against RH and MULTI3D.
+**`[[lines.sources]]`**, or `sources = [...]` (`[{mode = "ffno"}]`): one or more per line, sharing one formal solution so
+that blends add up. `mode = "ffno"`: every bound-bound line of the H and Ca II atoms whose centre lies in the window, from
+the network's NLTE populations. `mode = "kurucz_lte"` with `linelist_file`: the lines of a Kurucz list, in LTE. A window
+with no line centre is an error that lists the lines available. Only Hα and Ca II 8542 have been checked against RH and
+MULTI3D.
 
 ## `[population.mesh]`
 
@@ -212,6 +204,9 @@ holds. Synthesis then scales all its levels down to this multiple of what ρ hol
 **`continuum_populations`** (`"eos"`): the continuum takes hydrogen from the EOS, never from the network; the only
 choice.
 
+**`stokes`** (`["I"]`): the Stokes components a run without observations synthesizes, in I, Q, U, V order: any of them, e.g.
+`["I", "Q", "U", "V"]` or `["I", "V"]`; the field is in tesla. With observations their own `stokes` say it.
+
 **`formal_solver`**: `"scalar"` (Stokes I, without polarization), `"delo-linear"` (the 4 × 4 polarized solver, the
 scalar one's scheme) or `"delo-bezier"` (cubic DELO-Bezier, as RH and STiC: more accurate on a given grid, without
 sub-steps; [Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). By default `"delo-linear"` when
@@ -220,30 +215,10 @@ Stokes solver with Stokes I alone gives the Zeeman-split Stokes I of the atmosph
 `"scalar"` with Q, U or V is refused. With a Stokes solver the lines are split by their Zeeman patterns (Landé factors
 from the atom file or the Kurucz list); a line without Landé factors is unpolarized, with a warning naming it.
 
-## `[observation]`
+## `[[observations]]`, `[frame]`, `geometry`, `[camera_rays]`, `[spherical]`
 
-**`view`** (`"normal"`): the main view, a Cartesian one: the observation file is fitted on it, the outputs' root holds
-its spectra, and the velocity and field are given in its frame. With an inclined main view the normal view is computed
-only when a dataset sees it or `[outputs] normal_view = true` ([Views](views.md#the-main-view)).
-
-**`pixel_arcsec`** or **`pixel_m`**, with **`observer_distance_au`** (1; or `observer_distance_m`): the observed pixel.
-The columns are then a pixel apart across the tilt and a pixel/μ apart along it (`[grid]` need not be given). The
-limbward direction must lie along an image axis (within **`alignment_tolerance_deg`**, 0.5): **`rotation`**
-(`"user"`) stops with the angle to rotate the data by, `"ffno"` rotates the observation (and an atmosphere on the
-detector's grid) with **`interpolation`** `"nearest"`, `"linear"` (default) or `"cubic"`, and writes the products back
-on the detector in `detector/`.
-
-**`stokes`** (`["I"]`): the Stokes components synthesized, observed and written, in I, Q, U, V order: any of them, e.g.
-`["I", "Q", "U", "V"]` or `["I", "V"]`. The observation file's Stokes axis holds them in this order, and so do camera
-datasets (a dataset's own `stokes`, if given, must be the same). Q and U of the observation file are on its image axes
-(e1 the image of the local +x axis; [Views](views.md#polarization-reference-frames)); the field is in tesla.
-
-**`[observation.datasets]`**: the names of `intensity`, `sigma`, `wavelength_weights` and `spatial_weights` in the
-observation file. σ sets each point's weight in χ²; the weights (0 excludes a wavelength or a pixel) multiply it.
-
-**`[observation.gaussian_psf]`**: `spatial_fwhm_x_m`, `spatial_fwhm_y_m` (m) and `spectral_fwhm_nm` of a Gaussian blur
-applied to the synthesis before it is written or compared, forward runs included. 0 turns a direction off. Set it to
-the instrument's resolution when fitting real data, to 0 for synthetic data without blur.
+The data, or the instruments to synthesize, and where they look from: [Views, cameras and spherical
+geometry](views.md).
 
 ## `[regularization]`
 
@@ -326,8 +301,3 @@ to start. Raise it when the service loads slowly (large checkpoints, slow file s
 before they abort; set it above the longest call, so that a hung service ends the job instead of holding it.
 
 **`gpu_diagnostic_interval_seconds`** (30), **`gpu_diagnostics_directory`** (`""`): periodic waiting diagnostics.
-
-## Views, lines, datasets, spherical geometry
-
-`[[views]]`, `[[lines]]`, `[[datasets]]`, `[camera_rays]`, `geometry`, `[spherical]` and `[spherical.box]`:
-[Views, cameras and spherical geometry](views.md).

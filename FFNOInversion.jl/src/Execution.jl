@@ -726,9 +726,9 @@ function _with_restart_segment(config::RunConfig,environment=ENV)
 end
 
 function run_inversion_files!(config_path::AbstractString,factory::InversionModelFactory;
-        gradient_backend::AbstractObjectiveGradient=HybridAdjointObjectiveGradient(),restart=false,finish=false)
+        gradient_backend::AbstractObjectiveGradient=HybridAdjointObjectiveGradient(),restart=false,finish=false,load=load_config)
     Base.cumulative_compile_timing(true)         # the compile time of each RUN phase
-    config=_with_restart_segment(_with_job_deadline(load_config(config_path))); context=initialize_parallel(options=config.parallel)
+    config=_with_restart_segment(_with_job_deadline(load(config_path))); context=initialize_parallel(options=config.parallel)
     try
         inputs=_run_phase(()->isroot(context) ? read_inversion_inputs(config) : nothing,context,"read")
         result=run_inversion!(config,inputs,factory,context;gradient_backend=gradient_backend,restart=restart,finish=finish)

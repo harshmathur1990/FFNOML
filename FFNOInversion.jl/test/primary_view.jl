@@ -373,10 +373,10 @@ scale = 1000.0
 method = "lbfgs"
 """
         path=joinpath(directory,"run.toml")
-        write(path,toml("")); err=try load_config(path); "" catch e; sprint(showerror,e) end
+        write(path,toml("")); err=try FFNOInversion.load_expanded_config(path); "" catch e; sprint(showerror,e) end
         @test occursin("rotate the observation by",err)
         write(path,toml("rotation = \"ffno\"\ninterpolation = \"linear\""))
-        config=load_config(path); g=config.observation_geometry
+        config=FFNOInversion.load_expanded_config(path); g=config.observation_geometry
         @test isapprox(g.rotation_deg,-atand(0.2/0.5);atol=1e-3)
         @test (config.synthesis.dx_m,config.synthesis.dy_m)==footprint_spacing(g)
         inputs=read_inversion_inputs(config); a=inputs.atmosphere
@@ -530,7 +530,7 @@ redistribution = "non_prd"
 view = "limb"
 """
         path=joinpath(directory,"run.toml");write(path,cfg)
-        config=load_config(path);a=read_inversion_inputs(config).atmosphere
+        config=FFNOInversion.load_expanded_config(path);a=read_inversion_inputs(config).atmosphere
         @test config.atmosphere.observer_velocity && config.atmosphere.observer_field
         @test a.grid.frame==main && a.grid.view==main
         # the local fields are the observer's components along n, e1, e2 (vz_positive does not touch vlos)
@@ -539,7 +539,7 @@ view = "limb"
         @test all(observer_field_component(a,:Blos).≈0.03) && all(observer_field_component(a,:Bhor).≈0.02) && all(observer_field_component(a,:azi).≈0.7)
         # local and observer sets together are refused
         bad=replace(cfg,"vlos = \"vlos\""=>"vlos = \"vlos\"\nvz = \"vlos\"")
-        write(path,bad); @test_throws ArgumentError load_config(path)
+        write(path,bad); @test_throws ArgumentError FFNOInversion.load_expanded_config(path)
         @test_throws ArgumentError PV._vector_datasets(Dict("vlos"=>"a","Blos"=>"b","Bhor"=>"c"))
         # the outputs carry the observer's components and frame
         h5open(joinpath(directory,"out.h5"),"w") do f

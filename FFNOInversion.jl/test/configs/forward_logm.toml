@@ -6,8 +6,8 @@ time_index = 1
 
 [outputs]
 # wavelength_frame = "air"    # frame of the written wavelength_m, "air" or "vacuum"; a label only, synthesis is on the vacuum grid
-# per-frequency unit of the written spectra and of an observation file: "si" (J s^-1 m^-2 Hz^-1 sr^-1) or "cgs"
-# (erg s^-1 cm^-2 Hz^-1 sr^-1); each region's normalization then divides them (below: cgs disk-centre continua)
+# per-frequency unit of the written spectra: "si" (J s^-1 m^-2 Hz^-1 sr^-1) or "cgs"
+# (erg s^-1 cm^-2 Hz^-1 sr^-1); each line's normalization then divides them (below: cgs disk-centre continua)
 intensity_units = "cgs"
 synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/forward_atmosphere.h5"
@@ -54,14 +54,11 @@ vz = "vz"
 # Bz = "Bz"
 
 
-# Views (documentation: "Views, cameras and spherical geometry"). The input is always vertical columns, and the
-# normal view (mu = 1, named "normal") is always computed on them. [[views]] lists inclined views only, sampled along
-# rays from the vertical columns; each is written to views/<name>/ of both output files. The normal view is written at
-# the root when the run uses it, or always with [outputs] normal_view = true.
-# [[views]]
-# name = "inclined"
-# mu = 0.8                     # cos(theta), 0 < mu < 1
-# azimuth_deg = 0.0            # direction of the tilt, from +x toward +y
+# Other views (documentation: "Views, cameras and spherical geometry"). The columns are vertical and the root of both output
+# files holds the view from directly above (mu = 1). These are sampled along rays from the columns, into views/<name>/. For
+# the images of an instrument (its pixels, PSF and spectral response) use [[observations]].
+# In [outputs]:
+# views = [{name = "inclined", mu = 0.8, azimuth_deg = 0.0}]   # mu < 1; the tilt's direction, from +x toward +y
 
 [equilibrium]
 # HSEMHS reconstructs Pgas, rho, ne and the derived coordinate (height here) in process. The mode follows from
@@ -86,34 +83,34 @@ align = "ptot"               # "ptot": P + B^2/2mu0 equal at one height (B = 0 i
 dx_m = 48000.0
 dy_m = 48000.0
 
-[[regions]]
+[[lines]]
+name = "halpha"
 start_angstrom = 6561.92
 step_angstrom = 0.020
 count = 88
 normalization = 4.323060e-05
-psf_type = "none"
 
-[[regions.sources]]
-mode = "ffno"    # every line of the FFNO atoms centred in this region: levels and species come from the atom files
+[[lines.sources]]
+mode = "ffno"    # every line of the FFNO atoms centred in this window: levels and species come from the atom files
 
-[[regions]]
+[[lines]]
+name = "ca8542"
 start_angstrom = 8540.23102
 step_angstrom = 0.04267
 count = 88
 normalization = 4.227725e-05
-psf_type = "none"
 
-[[regions.sources]]
+[[lines.sources]]
 mode = "ffno"
 
-[[regions]]
+[[lines]]
+name = "fe6302"
 start_angstrom = 6301.24942
 step_angstrom = 0.01007
 count = 46
 normalization = 4.054384e-05
-psf_type = "none"
 
-[[regions.sources]]
+[[lines.sources]]
 mode = "kurucz_lte"
 linelist_file = "inputs/kurucz_6302.list"
 
@@ -134,18 +131,12 @@ linelist_file = "inputs/kurucz_6302.list"
 
 [physics]
 redistribution = "non_prd"
+stokes = ["I"]                 # or e.g. ["I", "Q", "U", "V"]
 # line_center = "reference"   # FFNO lines at laboratory wavelengths; "atom": the atom file's level energies
 # Physical limits on the FFNO populations that synthesis reads, for Hα and Ca II; the populations written to the atmosphere file stay raw.
 # ffno_population_limit = 1.09  # largest total of a species' levels, as a multiple of what rho holds; 0 turns it off
 # ffno_no_inversion = true      # the upper level is capped where the line opacity would turn negative
 # The continuum is Muspel's with hydrogen from the EOS; FFNO populations never enter it.
-
-[observation]
-stokes = ["I"]
-
-[observation.gaussian_psf]
-spatial_fwhm_x_m = 96000.0
-spatial_fwhm_y_m = 96000.0
 
 [parallel]
 enabled = true

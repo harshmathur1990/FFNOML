@@ -43,7 +43,7 @@ end
                 f["lm"]=axis; units===nothing || (HDF5.attributes(f["lm"])["units"]=units)
                 f["t"]=fields; for name in ("vx","vy","vz"); f[name]=0.1 .* fields; end
             end
-            config(text)=(p=joinpath(dir,"c$(hash(text)).toml"); write(p,text); load_config(p))
+            config(text)=(p=joinpath(dir,"c$(hash(text)).toml"); write(p,text); FFNOInversion.load_expanded_config(p))
             file=joinpath(dir,"a.h5"); write_file(file)
             cfg=config(logm_config_text(file))
             @test cfg.atmosphere.vertical_coordinate===:log10m && cfg.equilibrium.mode===:column_hse_logm
@@ -301,7 +301,7 @@ end
             t=logm_config_text(file;coordinate=coordinate,datasets=datasets(key,name),extra=equilibrium)
             replace(t,r"\[equilibrium\][^\[]*"=>"")
         end
-        config(t)=(p=joinpath(dir,"c$(hash(t)).toml"); write(p,t); load_config(p))
+        config(t)=(p=joinpath(dir,"c$(hash(t)).toml"); write(p,t); FFNOInversion.load_expanded_config(p))
         for (coordinate,key,name,mode) in (("log10m","log10m","lm",:given_logm),("log10tau500","logtau500","lt",:given_ltau),("z","z_m","zm",:given_z))
             cfg=config(text(coordinate,key,name))
             @test cfg.equilibrium.backend=="given" && cfg.equilibrium.mode===mode && cfg.equilibrium.eos_table_file==""

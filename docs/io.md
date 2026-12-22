@@ -5,7 +5,7 @@ A run has two scientific inputs and two outputs; the TOML file and the model fac
 | | File | Key | Used in |
 |---|---|---|---|
 | input | the atmosphere | `[inputs] initial_atmosphere_file` | forward and inversion |
-| input | the observations | `[inputs] observation_file` | inversion |
+| input | the observations | `[[observations]] file` | inversion |
 | output | the spectra | `[outputs] synthesis_file` | both |
 | output | the atmosphere | `[outputs] atmosphere_file` | both |
 
@@ -68,17 +68,22 @@ Both are given atmospheres on a z axis; `temperature_floor_k` raises cold cells.
 
 ## The observations
 
-| Dataset | Shape | |
-|---|---|---|
-| `intensity` | (time, Stokes, wavelength, y, x), time optional | in `intensity_units` divided by the region `normalization` |
-| `sigma` | as `intensity` | positive |
-| `wavelength_weights` | (wavelength, Stokes), time optional | 0 excludes a wavelength |
-| `spatial_weights` | (y, x), time optional | 0 excludes a pixel |
+FITS files of SST (SSTRED), Solar Orbiter/PHI and SDO/HMI and La Palma cubes are read as they are
+([Observations](views.md#observations)). Any other data go into an HDF5 file, at its root or in a group per observation:
 
-Shapes as above in Julia order; with `storage_order = "python"` in `[atmosphere]` the arrays of a NumPy file are
-reversed, e.g. (x, y, wavelength, Stokes) on disk. The wavelengths are those of the `[[regions]]`, concatenated, and
-the pixels those of the atmosphere: nothing is interpolated. A synthesis file can be read back as observations.
-Camera data on their own detector pixels are configured as datasets ([Views and cameras](views.md)).
+| Dataset or attribute | Shape | |
+|---|---|---|
+| `intensity` | (time, Stokes, wavelength, y, x), time optional | one line; NaN where there are no data |
+| `wavelength_m` | (wavelength) | m, air; need not be uniform |
+| `sigma` | as `intensity` | optional, positive; otherwise give `noise` |
+| a mask, named by `mask` | as `intensity`, or (y, x) | optional: 0 excludes a sample |
+| `BUNIT` | attribute | `"W m^-2 Hz^-1 sr^-1"`, `"erg s^-1 cm^-2 Hz^-1 sr^-1"`, or `"I_CONT"`; for any other unit give `continuum` |
+| `CTYPE1`, `CRPIX1`, `CRVAL1`, `CDELT1`, `CROTA2`, … | attributes | the pointing as a FITS WCS (HPLN-TAN, HPLT-TAN) |
+| `HGLN_OBS`, `HGLT_OBS`, `DSUN_OBS`, or `DATE-OBS` and `INSTRUME` | attributes | the observer, or the date for an instrument at the Earth |
+
+Synthetic data without a pointing need forced Cartesian geometry and a `view`. The shapes are as NumPy writes them;
+`storage_order = "julia"` in the observation reads the axes in the reversed order of FFNOInversion's own outputs, so a
+synthesized observation can be read back.
 
 The data term is the weighted sum of squared residuals divided by the number of active data points; the
 regularization is added to it. `total = data + regularization` in the log.
@@ -87,11 +92,11 @@ regularization is added to it. `total = data + regularization` in the log.
 
 | Dataset / attribute | |
 |---|---|
-| `intensity` | (time, Stokes, wavelength, y, x) after the PSF, in `intensity_units` divided by `normalization` (attribute `units`) |
-| `wavelength_m` | the regions' wavelengths, in `wavelength_frame` |
+| `intensity` | (time, Stokes, wavelength, y, x), every column's spectra on the lines' own grid, in `intensity_units` divided by `normalization` (attribute `units`) |
+| `wavelength_m` | the lines' wavelengths, one after the other, in `wavelength_frame` |
 | `normalization` | the divisor per wavelength |
 | `objective_total`, `objective_data`, `objective_regularization` | inversions |
-| `views/<name>/`, `datasets/<name>/` | inclined views and camera datasets |
+| `views/<name>/`, `datasets/<name>/` | other views, and the observations' images |
 | `execution_mode`, `axis_order`, `stokes` (the Stokes axis, e.g. `I,Q,U,V`), `formal_solver`, `wavelength_frame`, `views`, `normal_view_written`, `provenance_toml` | attributes |
 
 ## The atmosphere file

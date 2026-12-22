@@ -35,8 +35,7 @@ function _line_shift(d,ob)
     profile=[_nan_mean(ifelse.(@view(ob.mask[l,1,:,:]).>0,@view(ob.intensity[l,1,:,:]),NaN)) for l in eachindex(w)]
     all(isfinite,profile) || return nothing
     core=_line_core(w,profile);core===nothing && return nothing
-    line=lines[argmin(abs.(lines.-core))];o=open_observation(e["file"];scan=e["scan"])
-    rotation=_rotation_velocity(o,sum(e["x"])/2,sum(e["y"])/2)
+    line=lines[argmin(abs.(lines.-core))];rotation=e["rotation_m_s"]
     (;line,core,rotation,shift=(core/line-1)*299792458.0-rotation)
 end
 

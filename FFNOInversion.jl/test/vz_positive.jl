@@ -15,8 +15,8 @@ include(joinpath(@__DIR__,"..","scripts","forward_atmosphere_io.jl"))
                 for name in keys(f); g[name]=name=="vz" ? -read(f[name]) : read(f[name]); end
             end
         end
-        cu=load_config(native_z_config(dir,up))
-        cd_=load_config(native_z_config(dir,down;extra_atmos="vz_positive = \"down\""))
+        cu=FFNOInversion.load_expanded_config(native_z_config(dir,up))
+        cd_=FFNOInversion.load_expanded_config(native_z_config(dir,down;extra_atmos="vz_positive = \"down\""))
         @test cu.vz_positive===:up && cd_.vz_positive===:down
         a=read_inversion_inputs(cu).atmosphere; b=read_inversion_inputs(cd_).atmosphere
         @test native_depth(a.grid)==native_depth(b.grid)                 # z is not negated

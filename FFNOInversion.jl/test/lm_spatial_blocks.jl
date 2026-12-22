@@ -72,12 +72,12 @@ using Test, FFNOInversion, LinearAlgebra, Random
             "preconditioner_block_shape"=>[2,2,2],"preconditioner_block_size"=>4)
         path=joinpath(directory,"spatial.toml")
         open(io->F.TOML.print(io,document),path,"w")
-        failure=try load_config(path) catch error;error end
+        failure=try FFNOInversion.load_expanded_config(path) catch error;error end
         @test failure isa ArgumentError
         @test occursin("preconditioner_block_size",sprint(showerror,failure))
         document["solver"]["preconditioner_block_size"]=8
         open(io->F.TOML.print(io,document),path,"w")
-        @test load_config(path).solver.preconditioner_block_shape==(2,2,2)
+        @test FFNOInversion.load_expanded_config(path).solver.preconditioner_block_shape==(2,2,2)
     end
 
     # Cross-column inverse application is nonzero within a tile and zero outside.

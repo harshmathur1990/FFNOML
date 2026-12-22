@@ -535,8 +535,21 @@ function _horizontal_spacing(grid,file,x_dataset,y_dataset;derived=nothing)
     Float64(spacing[1]),Float64(spacing[2])
 end
 
-function load_config(path::AbstractString)
-    cfg,observed_files = _read_run_toml(path)
+"""
+    load_config(path) -> RunConfig
+
+The run configuration of a TOML file (docs/configuration.md).
+"""
+load_config(path::AbstractString)=_load_run_config(path,_read_run_toml(path)...)
+"""
+    load_expanded_config(path) -> RunConfig
+
+Internal: a TOML file in the form `[[observations]]` and `[outputs] views` expand into (`[[views]]`, `[[datasets]]`,
+`[[regions]]`, `[observation]`, ...), which `load_config` refuses from a user. The tests of the parts behind it use it.
+"""
+load_expanded_config(path::AbstractString)=_load_run_config(path,_read_run_toml(path;expanded=true)...)
+
+function _load_run_config(path,cfg,observed_files)
     observed_files && _observation_grid!(cfg)
     requested_mode=Symbol(get(cfg,"mode","inversion"))
     requested_mode in (:forward,:inversion) || throw(ArgumentError("mode must be forward or inversion"))

@@ -30,21 +30,19 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         [grid]
         dx_m = 1.0
         dy_m = 1.0
-        [[regions]]
+        [[lines]]
+        name = "ca8542"
         start_angstrom = 8541.9
         step_angstrom = 0.1
         count = 3
         normalization = 1.0
-        psf_type = "none"
-        [[regions.sources]]
+        [[lines.sources]]
         mode = "ffno"
-        [[regions.sources]]
+        [[lines.sources]]
         mode = "kurucz_lte"
         linelist_file = "lines.list"
         [physics]
         redistribution = "non_prd"
-        [observation]
-        stokes = ["I"]
         """)
         write(factory_path,"""
         using FFNOInversion
@@ -121,21 +119,22 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
 
         observation_path=joinpath(run_dir,"observations.h5")
         h5open(observation_path,"w") do file
-            file["intensity"]=ones(1,3,3,4)
-            file["sigma"]=ones(1,3,3,4)
-            file["wavelength_weights"]=ones(3,1)
-            file["spatial_weights"]=ones(3,4)
+            file["intensity"]=ones(4,3,3,1)                      # (Stokes, wavelength, y, x) in the file
+            file["wavelength_m"]=[8541.9,8542.0,8542.1].*1e-10
         end
         inversion=replace(read(config_path,String),
             "mode = \"forward\""=>"mode = \"inversion\"",
-            "initial_atmosphere_file = \"atmosphere.h5\""=>
-                "initial_atmosphere_file = \"atmosphere.h5\"\nobservation_file = \"observations.h5\"")
+            "[inputs]"=>"geometry = \"cartesian\"\n[inputs]")
         inversion *= """
-        [observation.datasets]
-        intensity = "intensity"
-        sigma = "sigma"
-        wavelength_weights = "wavelength_weights"
-        spatial_weights = "spatial_weights"
+        [[observations]]
+        name = "synthetic"
+        file = "observations.h5"
+        line = "ca8542"
+        view = {mu = 1.0, pixel_m = 1.0}
+        continuum = 1.0
+        noise = 0.01
+        spectral_response = "none"
+        psf = "none"
         [inversion]
         [[inversion.controls]]
         variable = "temperature"
@@ -156,7 +155,7 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         @test occursin("  Controls:       node model value (node values are the model, as STiC), hermite in depth\n"*
             "    temperature: nodes [-1.0, 0.0] (log10tau500)",inversion_report)
         @test occursin("  Solver:         ",inversion_report)
-        @test occursin("  Observed data:  file=",inversion_report)
+        @test occursin("  Observations:   "*observation_path,inversion_report) && occursin("  Observation synthetic: ",inversion_report)
         @test occursin("  Population mesh:\n    fixed: ",inversion_report)     # an inversion's mesh stays fixed
         delete!(ENV,"FFNO_SBATCH_ARGUMENTS")
     end

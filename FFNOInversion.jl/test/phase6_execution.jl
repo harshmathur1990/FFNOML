@@ -136,7 +136,7 @@ enabled = false
 threads_per_rank = $(Threads.nthreads())
 """)
         end
-        config=load_config(config_path)
+        config=FFNOInversion.load_expanded_config(config_path)
         inputs=read_inversion_inputs(config)
         @test inputs.atmosphere.temperature==temperature
         @test all(inputs.atmosphere.vturb.==800)
@@ -149,7 +149,7 @@ threads_per_rank = $(Threads.nthreads())
             HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),
                 equilibrium,CapabilityManifest())
         end)
-        result=run_inversion_files!(config_path,factory;gradient_backend=ForbiddenForwardGradient())
+        result=run_inversion_files!(config_path,factory;load=FFNOInversion.load_expanded_config,gradient_backend=ForbiddenForwardGradient())
         wait(server_ref[])
         @test isfile(synthesis_path) && isfile(output_atmosphere_path)
         @test result.objective===nothing && result.solver===nothing
@@ -171,7 +171,7 @@ threads_per_rank = $(Threads.nthreads())
         inversion_document["solver"]["max_iterations"]=1
         open(config_path,"w") do io; TOML.print(io,inversion_document); end
         initial_gradient=StartingAtmosphereGradient(copy(temperature),0)
-        inverted=run_inversion_files!(config_path,factory;gradient_backend=initial_gradient)
+        inverted=run_inversion_files!(config_path,factory;load=FFNOInversion.load_expanded_config,gradient_backend=initial_gradient)
         wait(server_ref[])
         @test initial_gradient.calls==1
         @test inverted.atmosphere.temperature==temperature
@@ -183,7 +183,7 @@ threads_per_rank = $(Threads.nthreads())
         document["inversion"]=Dict("controls"=>"ignored")
         document["solver"]=Dict("method"=>"ignored")
         open(config_path,"w") do io; TOML.print(io,document); end
-        explicit=run_inversion_files!(config_path,factory;gradient_backend=ForbiddenForwardGradient())
+        explicit=run_inversion_files!(config_path,factory;load=FFNOInversion.load_expanded_config,gradient_backend=ForbiddenForwardGradient())
         wait(server_ref[])
         @test explicit.synthesis.data==result.synthesis.data
         @test explicit.populations==result.populations
@@ -197,6 +197,6 @@ threads_per_rank = $(Threads.nthreads())
         delete!(document,"mode")
         document["solver"]=Dict("max_iterations"=>0)
         open(config_path,"w") do io; TOML.print(io,document); end
-        @test load_config(config_path).mode===:forward
+        @test FFNOInversion.load_expanded_config(config_path).mode===:forward
     end
 end

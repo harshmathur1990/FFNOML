@@ -257,14 +257,16 @@ representation, and supplies fields outside the fitted controls. Its reference a
 checkpoint. A resume takes precedence over `initial_controls_checkpoint` and logs that the latter was ignored.
 Dense/Krylov and LM/L-BFGS checkpoints cannot be resumed interchangeably.
 
-To **change spectral weights** and start from an existing inverted state, use a new run directory, a new observations
-file and a fresh start from controls:
+To **change spectral weights** and start from an existing inverted state, use a new run directory, new noise
+and a fresh start from controls:
 
 ```toml
 [inputs]
 initial_atmosphere_file = "inputs/initial_atmosphere.h5"
-observation_file = "data/observations_reweighted.h5"
 initial_controls_checkpoint = "../previous_run/outputs/inversion.checkpoint"
+
+[[observations]]                 # as before, but
+noise_at = [{angstrom = [6562.6, 6563.0], noise = 0.001}]
 
 # In this run's existing [solver] table:
 # resume = false
@@ -272,8 +274,8 @@ initial_controls_checkpoint = "../previous_run/outputs/inversion.checkpoint"
 ```
 
 Preserve the original reference atmosphere and control configuration. A normal resume checks the saved objective
-against the current problem; it is not the route for changing the objective. Spectral weights multiply residuals:
-core weights 4 and 3 contribute factors 16 and 9 to squared residuals. The logged `regularization` term is already
+against the current problem; it is not the route for changing the objective. The noise divides the residuals:
+a quarter of it at the core counts there 16 times in χ². The logged `regularization` term is already
 weighted, so `total = data + regularization`; do not multiply its strength again. Compare fits with the same unweighted
 line/core/wing diagnostics when weights differ between runs.
 

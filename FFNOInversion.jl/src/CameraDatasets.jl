@@ -22,9 +22,10 @@ function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission
     q=_spectral_quadrature(intrinsic);m=length(measured);n=length(intrinsic);R=zeros(m,n)
     if type===:none
         for i in 1:m
-            intrinsic[1]<=measured[i]<=intrinsic[end] || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
+            # (data on the grid itself: its ends may differ by the rounding of the two axes)
+            intrinsic[1]*(1-1e-12)<=measured[i]<=intrinsic[end]*(1+1e-12) || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
             if n==1;R[i,1]=1;continue;end
-            j=clamp(searchsortedlast(intrinsic,measured[i]),1,n-1);w=(measured[i]-intrinsic[j])/(intrinsic[j+1]-intrinsic[j])
+            j=clamp(searchsortedlast(intrinsic,measured[i]),1,n-1);w=clamp((measured[i]-intrinsic[j])/(intrinsic[j+1]-intrinsic[j]),0,1)
             R[i,j]=1-w;R[i,j+1]=w
         end
         return R

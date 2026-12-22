@@ -468,8 +468,8 @@ PSF, measured samples), [spherical] (R, the ray step, the work-unit size, and th
 """
 function plan_spherical_run(path::AbstractString; view=nothing, margin_cells::Integer=2, dx_m=nothing, dy_m=nothing,
                             nranks::Integer=1, threads::Integer=Threads.nthreads(), levels::Integer=0, weak_rays=nothing,
-                            weak_height_m::Real=0.0, log=println)
-    cfg, _ = _read_run_toml(path); base = dirname(abspath(path)); r = _spherical_run_view(cfg, base, view)
+                            weak_height_m::Real=0.0, log=println, expanded::Bool=false)
+    cfg, _ = _read_run_toml(path; expanded); base = dirname(abspath(path)); r = _spherical_run_view(cfg, base, view)
     mc = r.mc; s = mc.spherical; observer = r.observer
     lines = Dict(String(l["name"]) => l for l in get(cfg, "lines", Any[]))
     detectors = SphericalDetector[]; kernels = Matrix{Float64}[]; measured = Int[]; nλ = 0; periodic = Bool[]
@@ -521,9 +521,15 @@ storage order, the columns (z, y, x), and x_m, y_m the cell centres in box coord
 Nothing else is read: no truth enters.
 """
 function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, maps=nothing, maps_wcs=nothing,
-                    maps_hdu::Integer=1, reference_height_m::Real=0.0, velocity_projection::Symbol=:los, view=nothing)
+                    maps_hdu::Integer=1, reference_height_m::Real=0.0, velocity_projection::Symbol=:los, view=nothing,
+                    expanded::Bool=false)
     (prior === nothing) == (maps === nothing) && throw(ArgumentError("give exactly one source: prior or maps"))
-    cfg, observed = _read_run_toml(path); base = dirname(abspath(path)); atmos = _required(cfg, "atmosphere")
+    cfg, observed = _read_run_toml(path; expanded); base = dirname(abspath(path)); atmos = _required(cfg, "atmosphere")
+    if observed && lowercase(String(get(cfg, "geometry", "spherical"))) == "cartesian"
+        prior === nothing && throw(ArgumentError("a Cartesian run's columns are the reference observation's pixels: give their " *
+            "atmosphere directly as initial_atmosphere_file, or a prior here"))
+        return _prior_to_flat_grid(cfg, out, prior)
+    end
     if observed                             # the box from the observations' footprints, the maps on the first one's pixels
         _plan_observation_box!(cfg, base); view = something(view, cfg["views"][1]["name"])
     end

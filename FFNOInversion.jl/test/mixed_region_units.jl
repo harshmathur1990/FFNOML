@@ -127,26 +127,26 @@ import Muspel
 
     # configuration: intensity_units defaults to si, accepts cgs, rejects anything else
     text = read(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml"), String)
-    @test load_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.intensity_units === :si
+    @test FFNOInversion.load_expanded_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.intensity_units === :si
     for (units, ok) in (("cgs", true), ("kw", false))
         p = joinpath(dir, "c_$units.toml")
         write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nintensity_units = \"$units\"\n"))
         if ok
-            @test load_config(p).outputs.intensity_units === :cgs
-            @test occursin("intensity_units=cgs", dry_run_summary(load_config(p)))
+            @test FFNOInversion.load_expanded_config(p).outputs.intensity_units === :cgs
+            @test occursin("intensity_units=cgs", dry_run_summary(FFNOInversion.load_expanded_config(p)))
         else
-            @test_throws ArgumentError load_config(p)
+            @test_throws ArgumentError FFNOInversion.load_expanded_config(p)
         end
     end
     # the wavelength frame defaults to air, accepts vacuum, rejects anything else; line_center is in the summary
-    @test load_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.wavelength_frame === :air
+    @test FFNOInversion.load_expanded_config(joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")).outputs.wavelength_frame === :air
     p = joinpath(dir, "c_frame.toml")
     write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nwavelength_frame = \"vacuum\"\n"))
-    @test load_config(p).outputs.wavelength_frame === :vacuum
-    @test occursin("wavelength_frame=vacuum", dry_run_summary(load_config(p)))
-    @test occursin("line_center=reference", dry_run_summary(load_config(p)))
+    @test FFNOInversion.load_expanded_config(p).outputs.wavelength_frame === :vacuum
+    @test occursin("wavelength_frame=vacuum", dry_run_summary(FFNOInversion.load_expanded_config(p)))
+    @test occursin("line_center=reference", dry_run_summary(FFNOInversion.load_expanded_config(p)))
     write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nwavelength_frame = \"topocentric\"\n"))
-    @test_throws ArgumentError load_config(p)
+    @test_throws ArgumentError FFNOInversion.load_expanded_config(p)
 end
 
 # The observation file is in the output's unit: si or cgs divided by the region normalization. A written synthesis read
@@ -232,7 +232,7 @@ threads_per_rank = 1
 """)
         for units in ("cgs","si")
             path=joinpath(directory,"run_$units.toml"); write_config(path,units)
-            config=load_config(path)
+            config=FFNOInversion.load_expanded_config(path)
             nλ=length(config.synthesis.wavelength_m)
             # a blackbody in the synthesis unit is written as B_ν in the configured unit over the normalization
             temperature=[5000.0+100i+10j for _ in 1:1,i in 1:nx,j in 1:ny]
@@ -254,7 +254,7 @@ threads_per_rank = 1
             @test h5open(f->read(attributes(f)["wavelength_frame"]),synthesis_path)=="air"
             framed=joinpath(directory,"frame_$units.toml")
             write(framed,replace(read(path,String),r"\[outputs\]\n"=>"[outputs]\nwavelength_frame = \"vacuum\"\n"))
-            write_inversion_outputs(load_config(framed),result)
+            write_inversion_outputs(FFNOInversion.load_expanded_config(framed),result)
             @test h5read(synthesis_path,"wavelength_m")≈vacuum rtol=1e-12
             @test h5open(f->read(attributes(f)["wavelength_frame"]),synthesis_path)=="vacuum"
             @test h5read(synthesis_path,"intensity")==written
@@ -273,18 +273,18 @@ threads_per_rank = 1
             @test chi_read≈chi_file rtol=1e-10
             # a given electron density is for forward synthesis only: an inversion always takes nₑ from the EOS
             given=joinpath(directory,"given_ne_$units.toml"); withne=replace(read(path,String),"temperature = \"temperature\"\n"=>"temperature = \"temperature\"\nne = \"ne\"\n",count=1)
-            write(given,withne); err=try load_config(given); "" catch e; sprint(showerror,e) end
+            write(given,withne); err=try FFNOInversion.load_expanded_config(given); "" catch e; sprint(showerror,e) end
             @test occursin("forward synthesis only",err)
-            write(given,replace(withne,"max_iterations = 1"=>"max_iterations = 0")); @test load_config(given).atmosphere.ne_dataset=="ne"
-            write(given,"mode = \"forward\"\n"*withne); @test load_config(given).atmosphere.ne_dataset=="ne"
+            write(given,replace(withne,"max_iterations = 1"=>"max_iterations = 0")); @test FFNOInversion.load_expanded_config(given).atmosphere.ne_dataset=="ne"
+            write(given,"mode = \"forward\"\n"*withne); @test FFNOInversion.load_expanded_config(given).atmosphere.ne_dataset=="ne"
             # overlapping regions must share one normalization (given twice); separate regions need not
             text=read(path,String); other=joinpath(directory,"overlap_$units.toml")
             write(other,replace(text,"start_angstrom = 8541.0"=>"start_angstrom = 6562.5"))
-            @test_throws ArgumentError load_config(other)
+            @test_throws ArgumentError FFNOInversion.load_expanded_config(other)
             write(other,replace(text,"start_angstrom = 8541.0"=>"start_angstrom = 6562.5","normalization = 2.0"=>"normalization = 4.3e-5"))
-            @test length(load_config(other).regions)==2
+            @test length(FFNOInversion.load_expanded_config(other).regions)==2
             write(other,replace(text,"start_angstrom = 8541.0"=>"start_angstrom = 6563.0"))
-            @test length(load_config(other).regions)==2
+            @test length(FFNOInversion.load_expanded_config(other).regions)==2
         end
     end
 end

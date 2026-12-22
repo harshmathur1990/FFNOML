@@ -204,7 +204,7 @@ begin
         sst=deepcopy(document);sst["mode"]="forward";sst["outputs"]=Dict("synthesis_file"=>joinpath(directory,"sst","synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"sst","atmosphere.h5"))
         sst["datasets"]=[merge(datasets[1],Dict("wavelength_angstrom"=>[6562.75,6562.8],"spectral_response"=>Dict("type"=>"sst_fpi")))]
-        sst_config=load_config(write_config("sst.toml",sst));sst_wave=sst_config.synthesis.wavelength_m
+        sst_config=FFNOInversion.load_expanded_config(write_config("sst.toml",sst));sst_wave=sst_config.synthesis.wavelength_m
         chosen=F._sst_response(only(sst_config.multi_camera.datasets),sst_wave)
         @test only(F._build_camera_operator(sst_config,grid).datasets).response≈spectral_response(sst_wave,
             [6562.75e-10,6562.8e-10];type=:fpi,profile=chosen.profile,prefilter=chosen.prefilter)
@@ -215,14 +215,14 @@ begin
         forward["datasets"]=[merge(d,Dict("wavelength_angstrom"=>[6562.71,6562.83,6562.9])) for d in datasets]
         forward["outputs"]=Dict("synthesis_file"=>joinpath(directory,"forward","synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"forward","atmosphere.h5"))
-        config=load_config(write_config("forward.toml",forward))
+        config=FFNOInversion.load_expanded_config(write_config("forward.toml",forward))
         @test config.multi_camera!==nothing && length(config.multi_camera.datasets)==2
         # Fine detector sampling must warn at operator construction, then use the
         # same conservative map and its exact transpose without refining the cube.
         fine=deepcopy(forward)
         fine["datasets"]=fine["datasets"][1:1]
         fine["datasets"][1]["spatial"]["pixel_m"]=20e3
-        fine_config=load_config(write_config("fine.toml",fine))
+        fine_config=FFNOInversion.load_expanded_config(write_config("fine.toml",fine))
         fine_operator=@test_logs (:warn,r"Camera pixels are finer") F._build_camera_operator(fine_config,grid)
         @test only(fine_operator.datasets).camera.geometry.pixel_m==20e3
         server=Ref{Any}()
@@ -264,7 +264,7 @@ begin
         inversion["solver"]=Dict("method"=>"lm","max_iterations"=>1,"checkpoint_path"=>joinpath(directory,"lm.checkpoint"))
         inversion["outputs"]=Dict("synthesis_file"=>joinpath(directory,"inversion","synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"inversion","atmosphere.h5"))
-        config=load_config(write_config("inversion.toml",inversion))
+        config=FFNOInversion.load_expanded_config(write_config("inversion.toml",inversion))
         observations=F._read_camera_observations(config)
         @test observations[1].mask[2,1,mx,my]==0 && observations[1].intensity[2,1,mx,my]==0    # the NaN, zeroed under its mask
         result=run_inversion!(config,F.InversionInputBundle(atmosphere(),observations),factory(server),context;
@@ -308,7 +308,7 @@ end
             normal===nothing || (doc["outputs"]["normal_view"]=normal)
             views===nothing || (doc["views"]=views; doc["camera_rays"]=Dict("z_m"=>[180e3,120e3,60e3,0.0]))
             path=joinpath(directory,"$name.toml");open(io->F.TOML.print(io,doc),path,"w")
-            config=load_config(path);server=Ref{Any}()
+            config=FFNOInversion.load_expanded_config(path);server=Ref{Any}()
             factory=InversionModelFactory(1,(cfg,dist,ws,ctx)->begin
                 backend,task=fake_fsdp_population_backend(value=1.0f0,temperature_scaled=true);server[]=task
                 HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),AnalyticFixtureEquilibrium(),CapabilityManifest())

@@ -5,7 +5,8 @@
 #   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table), or an image
 #             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis; Solar Orbiter/PHI's level-2 Stokes files;
 #             SDO/HMI's hmi.S_720s, one file per filter position and Stokes component
-#   hdf5      intensity (time, Stokes, wavelength, y, x), wavelength_m, optional sigma; WCS keys as root attributes
+#   hdf5      intensity (time, Stokes, wavelength, y, x), or without time; wavelength_m, optional sigma; WCS keys as attributes;
+#             at the root of the file, or in a group of it
 #   lapalma   `.icube`/`.fcube` with the sidecar (LaPalma.jl): no pixel scale and no orientation
 
 """One observation: `dims` = (nx, ny, wavelengths, Stokes, scans); `wavelength_m` in air; `wcs`, the image WCS of the scan
@@ -26,7 +27,7 @@ struct ObservationFile
     prefilter::Union{Nothing,NTuple{2,Float64}}
     unit::String
     has_sigma::Bool
-    source::Any                                  # the La Palma cube; the FITS axes' order
+    source::Any                                  # the La Palma cube; the FITS axes' order; the HDF5 group ("" at the root) and axis order
 end
 
 """
@@ -65,15 +66,19 @@ function observation_format(path)
 end
 
 """
-    open_observation(path; scan=1) -> ObservationFile
+    open_observation(path; scan=1, group="", storage_order="python") -> ObservationFile
 
 What the file says about scan `scan` (1-based). An observer not in the file is the Earth at the date, for data of
 ground-based and Earth-orbiting instruments; a file that names another spacecraft must give HGLN_OBS, HGLT_OBS, DSUN_OBS.
+`group`: the group of an HDF5 file that holds the observation; attributes it does not have are the file's.
+`storage_order`: `"julia"` for an HDF5 file with the axes as HDF5.jl shows them, such as FFNOInversion's output files.
 """
-function open_observation(path::AbstractString;scan::Integer=1)
+function open_observation(path::AbstractString;scan::Integer=1,group::AbstractString="",storage_order::AbstractString="python")
     f=observation_format(path)
+    f===:hdf5 || isempty(group) || throw(ArgumentError("$path: only an HDF5 file has groups"))
+    storage_order in ("python","julia") || throw(ArgumentError("storage_order must be \"python\" or \"julia\""))
     f===:fits && occursin(r"hmi\.S_\d+s.*[IQUV][0-5]\.fits",basename(path)) && return _open_hmi_observation(String(path),Int(scan))
-    f===:fits ? _open_fits_observation(String(path),Int(scan)) : f===:hdf5 ? _open_hdf5_observation(String(path),Int(scan)) :
+    f===:fits ? _open_fits_observation(String(path),Int(scan)) : f===:hdf5 ? _open_hdf5_observation(String(path),Int(scan),String(group),storage_order=="julia") :
         _open_lapalma_observation(String(path),Int(scan))
 end
 _check_scan(path,scan,n)=1<=scan<=n || throw(ArgumentError("$path: scan $scan of $n"))
@@ -209,22 +214,31 @@ function _open_fits_observation(path,scan)
     end
 end
 
-function _open_hdf5_observation(path,scan)
-    h5open(path,"r") do f
+# HDF5 datasets: (time, Stokes, wavelength, y, x) as NumPy writes them, so (x, y, wavelength, Stokes, time) here, or with
+# `julia` in that order here, as FFNOInversion's own output files; the time axis may be missing
+_hdf5_shape(d,julia)=(s=julia ? reverse(size(d)) : size(d);ndims(d)==4 ? (s...,1) : s)
+function _hdf5_scan(d,x,y,scan,julia)
+    julia || return Float64.(ndims(d)==4 ? d[x,y,:,:] : d[x,y,:,:,scan])
+    permutedims(Float64.(ndims(d)==4 ? d[:,:,y,x] : d[scan,:,:,y,x]),(4,3,2,1))
+end
+_hdf5_group(f,group)=isempty(group) ? f : haskey(f,group) ? f[group] : throw(ArgumentError("$(HDF5.filename(f)): no group $group"))
+function _open_hdf5_observation(path,scan,group,julia)
+    h5open(path,"r") do file
+        f=_hdf5_group(file,group)
         haskey(f,"intensity") && haskey(f,"wavelength_m") || throw(ArgumentError("$path: an HDF5 observation holds intensity "*
             "(time, Stokes, wavelength, y, x) and wavelength_m"))
-        shape=size(f["intensity"]);length(shape)==5 || throw(ArgumentError("$path: intensity has $(length(shape)) axes, not five "*
-            "(time, Stokes, wavelength, y, x)"))
+        shape=_hdf5_shape(f["intensity"],julia);length(shape)==5 || throw(ArgumentError("$path: intensity has $(length(shape)) axes, not "*
+            "(time, Stokes, wavelength, y, x) or (Stokes, wavelength, y, x)"))
         _check_scan(path,scan,shape[5]);wave=vec(Float64.(read(f["wavelength_m"])))
         length(wave)==shape[3] || throw(DimensionMismatch("$path: $(length(wave)) wavelengths for $(shape[3]) samples"))
-        a=attributes(f);h=Dict{String,Any}(k=>read(a[k]) for k in keys(a))
+        h=Dict{String,Any}(k=>read(a[k]) for a in (attributes(file),attributes(f)) for k in keys(a))
         wcs=Dict{String,Any}(k=>v for (k,v) in h if occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$",k))
         date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
         stokes=haskey(h,"stokes") ? Symbol.(vec(collect(h["stokes"]))) : shape[4]==1 ? [:I] : [:I,:Q,:U,:V][1:min(shape[4],4)]
         length(stokes)==shape[4] || throw(ArgumentError("$path: $(shape[4]) Stokes components, named $(join(stokes,", "))"))
         instrument=_header_get(h,"INSTRUME")
         ObservationFile(path,:hdf5,shape,scan,wave,stokes,wcs,_header_observer(path,h,date),nothing,date,
-            instrument===nothing ? nothing : Symbol(lowercase(string(instrument))),nothing,string(get(h,"BUNIT","")),haskey(f,"sigma"),nothing)
+            instrument===nothing ? nothing : Symbol(lowercase(string(instrument))),nothing,string(get(h,"BUNIT","")),haskey(f,"sigma"),(;group,julia))
     end
 end
 
@@ -248,18 +262,46 @@ function read_observation(o::ObservationFile;x::AbstractUnitRange=1:o.dims[1],y:
         "$(o.path): pixels $x × $y outside $(o.dims[1]) × $(o.dims[2])"))
     o.format===:lapalma && return Float64.(read_lapalma(o.source;scan=o.scan,x,y))
     if o.format===:hdf5
-        return h5open(f->Float64.(f["intensity"][x,y,:,:,o.scan]),o.path,"r")
+        return h5open(f->_hdf5_scan(_hdf5_group(f,o.source.group)["intensity"],x,y,o.scan,o.source.julia),o.path,"r")
     end
     if o.format===:hmi
         out=Array{Float64}(undef,length(x),length(y),6,4)
         for s in 1:4,l in 1:6; out[:,:,l,s].=_hmi_image(hdu->read(hdu,x,y),o.source[l,s]); end
         return out
     end
-    FITSIO.FITS(o.path) do f
-        roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(f[1],i) for (i,r) in enumerate(roles)]
-        a=read(f[1],ranges...);kept=[r for r in (:x,:y,:wave,:stokes) if r in roles]
-        rest=[i for (i,r) in enumerate(roles) if !(r in kept)]
-        a=permutedims(a,[[findfirst(==(r),roles) for r in kept];rest])
-        Float64.(reshape(a,length(x),length(y),o.dims[3],o.dims[4]))
+    FITSIO.FITS(f->_read_fits_cube(f[1],o,x,y),o.path)
+end
+"""The scan's (x, y, wavelength, Stokes) of an HDU with the axes of the observation's own."""
+function _read_fits_cube(hdu,o,x,y)
+    roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(hdu,i) for (i,r) in enumerate(roles)]
+    a=read(hdu,ranges...);kept=[r for r in (:x,:y,:wave,:stokes) if r in roles]
+    rest=[i for (i,r) in enumerate(roles) if !(r in kept)]
+    a=permutedims(a,[[findfirst(==(r),roles) for r in kept];rest])
+    Float64.(reshape(a,length(x),length(y),o.dims[3],o.dims[4]))
+end
+
+"""
+    read_observation_mask(observation, name; x=1:nx, y=1:ny) -> (x, y, wavelength, Stokes)
+
+The mask `name` of the observation's file, zero where a sample is excluded: a dataset (HDF5) or an extension (FITS) of the
+intensity's shape, or of its images' (x, y), which then holds for every wavelength and Stokes component.
+"""
+function read_observation_mask(o::ObservationFile,name::AbstractString;x::AbstractUnitRange=1:o.dims[1],y::AbstractUnitRange=1:o.dims[2])
+    spread(a)=repeat(reshape(Float64.(a),length(x),length(y),1,1),1,1,o.dims[3],o.dims[4])
+    wrong(shape)=throw(DimensionMismatch("$(o.path): mask $name has size $shape; it needs the intensity's or $(o.dims[1:2])"))
+    mask=if o.format===:hdf5
+        h5open(o.path,"r") do file
+            f=_hdf5_group(file,o.source.group);julia=o.source.julia;haskey(f,name) || throw(ArgumentError("$(o.path): no mask dataset $name"));d=f[name]
+            ndims(d) in (4,5) && _hdf5_shape(d,julia)==o.dims ? _hdf5_scan(d,x,y,o.scan,julia) : size(d)==(julia ? reverse(o.dims[1:2]) : o.dims[1:2]) ? spread(julia ? permutedims(d[y,x]) : d[x,y]) : wrong(size(d))
+        end
+    elseif o.format===:fits
+        FITSIO.FITS(o.path) do f
+            hdu=try f[name] catch; throw(ArgumentError("$(o.path): no mask extension $name")) end
+            size(hdu)==size(f[1]) ? _read_fits_cube(hdu,o,x,y) : size(hdu)==o.dims[1:2] ? spread(read(hdu,x,y)) : wrong(size(hdu))
+        end
+    else
+        throw(ArgumentError("$(o.path): masks are read from HDF5 datasets and FITS extensions"))
     end
+    all(m->isfinite(m) && m>=0,mask) || throw(ArgumentError("$(o.path): mask $name must be finite and nonnegative"))
+    mask
 end

@@ -2,8 +2,9 @@
 The initial atmosphere of a spherical run, in its box (docs/views.md).
 
 Writes the atmosphere file the run reads ([inputs] initial_atmosphere_file), with the box recorded (group
-spherical_box), from the run configuration's [spherical.box] (centre, rotation, nx, ny) and [grid] (dx_m, dy_m), as
-tools/plan_spherical_box.jl writes them, and from one source:
+spherical_box). The box is planned from the footprints of the run's [[observations]], unless [spherical.box] (centre,
+rotation, nx, ny) and [grid] (dx_m, dy_m) give it, as tools/plan_spherical_box.jl writes them. A Cartesian run's
+atmosphere is written on the grid of its observations (--prior only). From one source:
   --prior FILE   one column (the vertical axis and every field of [atmosphere.datasets], 1-D) in every column;
   --maps FILE    observer-frame columns (z, y, x) on detector pixels, such as a 1.5-D inversion's atmosphere: each box
                  column takes the column seen where its radial line crosses --reference-height-m (default 0), an

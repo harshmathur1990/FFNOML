@@ -31,7 +31,7 @@ end
         cfg["atmosphere"]["storage_order"]="julia"
         cfg["atmosphere"]["datasets"]=Dict(n=>n for n in ("z_m","x_m","y_m","z_columns_m","temperature","vx","vy","vz","rho","ne","pgas"))
         cfg["grid"]=Dict("dx_m"=>10.,"dy_m"=>10.)
-        cfg["regions"]=cfg["regions"][1:2]
+        cfg["lines"]=cfg["lines"][1:2]
         cfg["equilibrium"]["eos_table_file"]=get(ENV,"HSEMHS_EOS_TABLE","")
         configpath=joinpath(directory,"forward.toml")
         open(io->TOML.print(io,cfg),configpath,"w")

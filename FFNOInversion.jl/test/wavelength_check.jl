@@ -16,7 +16,8 @@ import FFNOInversion as SG
                         "HGLT_OBS" => 0.0, "DSUN_OBS" => 1.496e11); attributes(f)[k] = v; end
             end
             I = repeat(1 .- 0.6 .* exp.(-((w .- λ0 * 1e-10 * (1 + velocity / c)) ./ 0.4e-10) .^ 2), 1, 1, 4, 4); I[mask.==0] .= 0
-            Dict{String,Any}("name" => name, "observation" => Dict{String,Any}("file" => path, "scan" => 1, "x" => [1, 4], "y" => [1, 4])),
+            Dict{String,Any}("name" => name, "observation" => Dict{String,Any}("file" => path, "scan" => 1, "x" => [1, 4], "y" => [1, 4],
+                "rotation_m_s" => SG._rotation_velocity(SG.open_observation(path), 2.5, 2.5))),
                 (intensity=I, mask=mask, wavelength=w)
         end
         shift(o) = SG._line_shift(o...).shift; warned(os...) = SG._check_line_shifts(first.(collect(os)), last.(collect(os)))

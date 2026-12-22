@@ -81,6 +81,7 @@ include("SphericalRuntime.jl")
 include("SphericalPlanning.jl")
 include("ObservationConfig.jl")
 include("WavelengthCheck.jl")
+include("CartesianObservations.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS, RayWorkspace, SphericalMeshAtmosphere

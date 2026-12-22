@@ -46,7 +46,7 @@ import HDF5
             write(p,"""mode = "$mode"\n[inputs]\ntime_index = 1\n[outputs]\nsynthesis_file = "s.h5"\natmosphere_file = "o.h5"\n[atmosphere]\natmos_model_format = "multi3d"\natmos_directory = "$snap"\n[equilibrium]\neos_table_file = "t.h5"\n$given
             [[regions]]\nstart_angstrom = 6562.0\nstep_angstrom = 0.1\ncount = 5\nnormalization = 1.0\npsf_type = "none"\n[[regions.sources]]\nmode = "ffno"
             [physics]\nredistribution = "non_prd"\n[observation]\nstokes = ["I"]\n[solver]\nmax_iterations = $(mode=="forward" ? 0 : 1)\n[parallel]\nenabled = false\nthreads_per_rank = 1\n""")
-            load_config(p)
+            FFNOInversion.load_expanded_config(p)
         end
         given(file;extra="")="[population.given]\n$extra[population.given.files]\nH = \"$file\"\n"
         cfg=config(given(write_run(joinpath(snap,"H"),:flip_y)))

@@ -650,6 +650,14 @@ function _camera_geometry(raw;shape=nothing)
         roll_deg=Float64(get(raw,"roll_deg",0.0)),offset_m=Tuple(Float64.(get(raw,"offset_m",[0,0]))),
         origin_m=haskey(raw,"origin_m") ? Tuple(Float64.(raw["origin_m"])) : nothing,flip=Symbol(get(raw,"flip","none")))
 end
+"""The camera with its detector's lower pixel edge from `center_pixel`, the (1-based) pixel at which it sees the centre of
+the atmosphere's box; unchanged without it."""
+function _placed_camera(geom,view,spatial,grid)
+    haskey(spatial,"center_pixel") || return geom
+    c=_camera_matrix(view,geom)*[(first(grid.x)+last(grid.x))/2,(first(grid.y)+last(grid.y))/2];p=geom.pixel_m;q=Float64.(spatial["center_pixel"])
+    CameraGeometry(pixel_m=p,nx=geom.nx,ny=geom.ny,roll_deg=geom.roll_deg,offset_m=geom.offset_m,flip=geom.flip,
+        origin_m=(c[1]-(q[1]-0.5)*p,c[2]-(q[2]-0.5)*p))
+end
 function _read_camera_observations(config)
     observations=[haskey(d,"observation") ? _read_observation_dataset(d,config.stokes) : h5open(d["file"],"r") do f
         storage=Symbol(get(d,"storage_order","python"));storage in (:python,:julia) || throw(ArgumentError("dataset storage_order must be python or julia"))
@@ -691,7 +699,7 @@ function _build_camera_operator(config,grid,observations=nothing;spherical=nothi
         ob=observations===nothing ? nothing : observations[i]
         measured=ob===nothing ? Float64.(_required(raw,"wavelength_angstrom")).*1e-10 : ob.wavelength
         spatial=get(raw,"spatial",Dict());shape=ob===nothing ? nothing : size(ob.intensity)[3:4]
-        geom=_camera_geometry(spatial;shape)
+        geom=_placed_camera(_camera_geometry(spatial;shape),mc.views[vi],spatial,grid)
         if geom.pixel_m+1e-9<max(config.synthesis.dx_m,config.synthesis.dy_m)
             @warn "Camera pixels are finer than the atmospheric grid; conservative piecewise-constant resampling preserves the supplied footprint resolution and does not add physical resolution" dataset=raw["name"] pixel_m=geom.pixel_m dx_m=config.synthesis.dx_m dy_m=config.synthesis.dy_m
         end
@@ -860,8 +868,10 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
                 "FWHM $(round(1e3s.fwhm;digits=1)) mÅ, $(length(s.profile)) grid points; prefilter centre $(round(s.prefilter[1]*1e10;digits=2)) Å, "*
                 "FWHM $(round(s.prefilter[2]*1e10;digits=2)) Å")
         end
-        for d in operator.datasets
+        for (d,raw) in zip(operator.datasets,mc.datasets)
             d isa CameraDataset || continue
+            haskey(raw,"flat_drift_pixels") && _log_line(context,"CAMERA dataset=$(d.name) flat geometry: up to "*
+                "$(round(raw["flat_drift_pixels"];sigdigits=3)) pixels from the curved Sun at the corners of its field")
             _log_line(context,"CAMERA dataset=$(d.name) view=$(mc.view_names[d.view_index]) shape=$(_dataset_shape(d)) masked_partial_pixels=$(count(<(1-1e-8),d.camera.coverage))")
         end
     end

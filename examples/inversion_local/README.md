@@ -54,6 +54,6 @@ documentation ("How a run works").
 ## Camera images
 
 `inputs/camera_mu05.h5` holds Hα and Ca II 8542 images at μ = 0.5 on 0.059″ detector pixels (observer at 1 AU): a
-32 × 32 pixel window over a 252 × 252 box, with `inputs/falc_252x252.h5` as its FAL-C start. The commented camera
-block in `inversion.toml` fits them on the detector's own pixels; the comment above it lists the three changes to make.
+32 × 32 pixel window over a 252 × 252 box, with `inputs/falc_252x252.h5` as its FAL-C start. The comment below the
+observations in `inversion.toml` lists the changes that fit them on the detector's own pixels.
 That box has 252² columns, so it needs far more memory and time than the 21 × 21 crop.
