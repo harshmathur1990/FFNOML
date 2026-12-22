@@ -95,8 +95,9 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     eos::E
     gravity::T
     nabla::T
-    last_features::Any        # mesh features and populations of the last prediction (reused by the VJP)
+    last_features::Any        # mesh features (a kept copy) and populations of the last prediction (reused by the VJP)
     last_populations::Any
+    last_version::Int         # the FFNO request key of last_features (`next_inputs_version`)
     native_z::Bool            # also on a native z atmosphere ([population.mesh] enabled = true); columns stay Cartesian
     corona_temperature::Float64
     corona_transition::Float64
@@ -121,7 +122,7 @@ function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMe
         log::Bool=true)
     gravity>0 || throw(ArgumentError("population mesh gravity must be positive"))
     log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
-    MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,native_z,
+    MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,0,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
         config.interpolation,false,nothing,0,nothing,nothing,nothing,nothing,Dict{Any,Any}())
 end
@@ -344,15 +345,32 @@ function _cached_mesh_features(model,atmosphere)
     key=model.feature_key; inputs=_feature_inputs(atmosphere)
     key!==nothing && isequal(key[1],model.mesh) && length(key[2])==length(inputs) &&
         all(isequal(a,b) for (a,b) in zip(key[2],inputs)) && return model.features
-    f=_mesh_features(model,atmosphere)
-    model.feature_key=(copy(model.mesh),map(copy,inputs)); model.features=f; model.mesh_atmosphere=nothing
+    # one kept array, overwritten for each new state: the caches that take it compare versions, not arrays
+    _,nx,ny=size(atmosphere.temperature)
+    f=_mesh_features!(_mesh_buffer(model,:features,Float64,6,length(model.mesh),nx,ny),model,atmosphere)
+    model.feature_key=_copy_fields!(key,model.mesh,inputs); model.features=f
     f
 end
-"""`_mesh_atmosphere` of the cached features `f` (the same array) on the grid of `atmosphere`."""
-function _cached_mesh_atmosphere(model,atmosphere,f)
-    c=model.mesh_atmosphere
-    c!==nothing && c[1]===f && c[2]===atmosphere.grid && return c[3]
-    m=_mesh_atmosphere(model,atmosphere,f); model.mesh_atmosphere=(f,atmosphere.grid,m)
+"""`(mesh, inputs)` copied into the arrays of `key` when they fit (the states of an inversion: no new arrays), else new
+copies."""
+function _copy_fields!(key,mesh,inputs)
+    key!==nothing && length(key[1])==length(mesh) && length(key[2])==length(inputs) &&
+        all(typeof(a)==typeof(b) && size(a)==size(b) for (a,b) in zip(key[2],inputs)) || return (copy(mesh),map(copy,inputs))
+    copyto!(key[1],mesh); foreach(copyto!,key[2],inputs)
+    key
+end
+"""
+The FFNO request atmosphere of the mesh features `f` of request key `version` on the grid of `atmosphere` (or a grid):
+kept while the version is, overwritten in place for the next (the same mesh and grid), else made.
+"""
+function _cached_mesh_atmosphere(model,atmosphere,f,version)
+    grid=_grid(atmosphere); c=model.mesh_atmosphere
+    # the mesh atmosphere's grid is the mesh with the columns' x and y (`_mesh_atmosphere`)
+    same=c!==nothing && (c.grid===grid || c.grid.x==grid.x && c.grid.y==grid.y)
+    same && c.version==version && return c.atmosphere
+    reuse=same && c.mesh==model.mesh && size(c.atmosphere.temperature)==size(f)[2:4]
+    m=reuse ? _mesh_atmosphere!(c.atmosphere,f) : _mesh_atmosphere(model,grid,f)
+    model.mesh_atmosphere=(version=version,grid=grid,mesh=reuse ? c.mesh : copy(model.mesh),atmosphere=m)
     m
 end
 """
@@ -486,6 +504,14 @@ end
 # The prediction on the mesh needs only the global grid (x, y and the view), not the atmosphere: rank 0 runs it from the
 # gathered mesh features alone (RootDistributedPopulationModel).
 _mesh_atmosphere(model,atmosphere::Atmosphere3D,f)=_mesh_atmosphere(model,atmosphere.grid,f)
+"""The fields of the mesh atmosphere `m` (`_mesh_atmosphere`'s) set to those of the features `f`, in place."""
+function _mesh_atmosphere!(m,f)
+    @views begin
+        m.temperature.=f[1,:,:,:]; m.vx.=f[2,:,:,:]; m.vy.=f[3,:,:,:]; m.vz.=f[4,:,:,:]
+        m.rho.=exp10.(f[6,:,:,:]); m.ne.=exp10.(f[5,:,:,:])
+    end
+    m
+end
 function _mesh_atmosphere(model,grid::Grid3D{T},f) where T
     nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
     grid=Grid3D(VerticalAxis(:z_m,T.(model.mesh)),grid.x,grid.y)
@@ -496,13 +522,21 @@ end
 _grid(atmosphere::Atmosphere3D)=atmosphere.grid
 _grid(grid::Grid3D)=grid
 
-"""Predict the mesh populations of the features `f` and cache them; `atmosphere` may be the global grid alone."""
+"""
+Predict the mesh populations of the features `f` and cache them (`last_features`, a kept copy, `last_populations`);
+`atmosphere` may be the global grid alone. The request key is the held features' version when `f` equals them, else a
+new one (`next_inputs_version`). Nothing is recorded until the prediction returns.
+"""
 function _mesh_predict!(model,atmosphere,f,::Type{T},levels) where T
     grid=_grid(atmosphere); nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
+    held=model.last_features; same=held!==nothing && size(held)==size(f) && held==f
+    version=same ? model.last_version : next_inputs_version()
     # the mesh populations of the current state: one kept array, overwritten by each new prediction (`last_populations`)
-    pm=fill!(_mesh_buffer(model,:mesh_populations,T,nm,nx,ny,levels),zero(T)); set_population_inputs_key!(model.inner,f)
-    predict_populations!(pm,model.inner,_mesh_atmosphere(model,atmosphere,f))
-    model.last_features=f; model.last_populations=pm
+    model.last_features=nothing; model.last_populations=nothing
+    pm=fill!(_mesh_buffer(model,:mesh_populations,T,nm,nx,ny,levels),zero(T)); set_population_inputs_key!(model.inner,version)
+    predict_populations!(pm,model.inner,_cached_mesh_atmosphere(model,grid,f,version))
+    lf=_mesh_buffer(model,:last_features,Float64,size(f)...); (same && lf===held) || copyto!(lf,f)
+    model.last_features=lf; model.last_version=version; model.last_populations=pm
 end
 
 """Mesh index pair and weight for a height: mesh[j] >= zeta >= mesh[j+1] (clamped to the mesh ends)."""
@@ -525,7 +559,7 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
     size(out)[1:3]==size(atmosphere.temperature) || throw(DimensionMismatch("population shape differs from atmosphere"))
     atmosphere.z===nothing && throw(ArgumentError("population mesh needs the equilibrium heights z"))
     _mesh_for!(model,atmosphere)
-    f=_mesh_features(model,atmosphere)
+    f=_cached_mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(out,4)
     pm=_mesh_predict!(model,atmosphere,f,T,levels)
     _mesh_to_columns!(out,model.mesh,pm,atmosphere.z,model.interpolation===:cubic;make=_spline_pool(model,levels,nz))
@@ -577,13 +611,14 @@ function population_vjp!(feature_bar::AbstractArray{T,4},z_bar::AbstractArray{T,
     pm_bar=_mesh_back_map_vjp!(fill!(_mesh_buffer(model,:pm_bar,T,nm,nx,ny,levels),zero(T)),z_bar,model,atmosphere,pm,
         population_bar)
     if model.mesh_population_bar!==nothing         # the spherical views' cotangent of the same mesh populations
-        features,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
-        features==f || error("population mesh: the spherical views' population cotangent belongs to another state")
+        version,extra=model.mesh_population_bar; model.mesh_population_bar=nothing
+        version==model.last_version || error("population mesh: the spherical views' population cotangent belongs to another state")
         pm_bar.+=extra
     end
     fm_bar=fill!(_mesh_buffer(model,:fm_bar,T,6,nm,nx,ny),zero(T)); zm_bar=fill!(_mesh_buffer(model,:zm_bar,T,nm,nx,ny),zero(T))
-    set_population_inputs_key!(model.inner,f)       # f: the kept features, the same array while they are unchanged
-    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),pm_bar)  # mesh heights fixed: zm_bar unused
+    set_population_inputs_key!(model.inner,model.last_version)      # f: the last prediction's features (`_mesh_populations`)
+    population_vjp_fixed_heights!(fm_bar,zm_bar,model.inner,_cached_mesh_atmosphere(model,atmosphere,f,model.last_version),
+        pm_bar)                                                         # mesh heights fixed: zm_bar unused
     _mesh_columns_vjp!(feature_bar,z_bar,model,atmosphere,f,fm_bar)
 end
 
@@ -653,8 +688,8 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::MeshPopulatio
     fm_dot=_mesh_tangents!(_mesh_buffer(model,:fm_dot,Float32,6,nm,nx,ny),model,atmosphere,f,feature_dot,z_direction)
     # the spherical views keep the mesh tangent (`mesh_tangent`): then it is a new array
     pm_dot=model.keep_mesh_tangent ? zeros(T,nm,nx,ny,levels) : fill!(_mesh_buffer(model,:pm_dot,T,nm,nx,ny,levels),zero(T))
-    set_population_inputs_key!(model.inner,f)
-    population_jvp!(pm_dot,model.inner,_cached_mesh_atmosphere(model,atmosphere,f),fm_dot)
+    set_population_inputs_key!(model.inner,model.last_version)
+    population_jvp!(pm_dot,model.inner,_cached_mesh_atmosphere(model,atmosphere,f,model.last_version),fm_dot)
     model.keep_mesh_tangent && (model.mesh_tangent=pm_dot; model.mesh_tangent_count+=1)
     _mesh_back_map_jvp!(population_dot,model,atmosphere,pm,pm_dot,z_direction)
 end

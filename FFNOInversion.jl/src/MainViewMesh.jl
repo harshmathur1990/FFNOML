@@ -18,16 +18,18 @@ mutable struct ShearedPopulationModel{M<:AbstractPopulationModel} <: AbstractPop
     to_vertical::ShearPlan            # level k of the columns read at −t z_k: the vertical columns
     to_columns::ShearPlan             # level k of the vertical columns read at +t z_k: the columns
     vertical::Any                     # the vertical mesh atmosphere of the last request (rebuilt for new features)
-    source::Any                       # the column-mesh atmosphere it was built from
+    source::Any                       # the column-mesh atmosphere it was built from, and its request key
+    source_key::Any
+    key::Any                          # the next request's key (`set_population_inputs_key!`)
     buffers::Dict{Symbol,Any}         # tangents, cotangents and populations on the vertical columns, kept between calls
 end
 function ShearedPopulationModel(inner::AbstractPopulationModel,slant::NTuple{2,Float64},dx::Real,dy::Real)
     ShearedPopulationModel(inner,slant,Float64(dx),Float64(dy),Float64[],ShearPlan(Float64[],1.0,1.0,slant,-1),
-        ShearPlan(Float64[],1.0,1.0,slant,1),nothing,nothing,Dict{Symbol,Any}())
+        ShearPlan(Float64[],1.0,1.0,slant,1),nothing,nothing,nothing,nothing,Dict{Symbol,Any}())
 end
 
 _unwrap_population_model(model::ShearedPopulationModel)=_unwrap_population_model(model.inner)
-set_population_inputs_key!(model::ShearedPopulationModel,key)=set_population_inputs_key!(model.inner,key)
+set_population_inputs_key!(model::ShearedPopulationModel,key)=(model.key=key; set_population_inputs_key!(model.inner,key))
 _population_wire_type(model::ShearedPopulationModel,::Type{T}) where T=_population_wire_type(model.inner,T)
 
 """The plans for the heights of the mesh atmosphere `a` (one height per level, top first), rebuilt when they change."""
@@ -84,10 +86,11 @@ function _shear_buffer(model::ShearedPopulationModel,key::Symbol,::Type{T},dims.
 end
 
 """The mesh atmosphere `a` (on the columns) moved to the vertical columns, as the network sees it: kept while `a` is
-the same atmosphere (the mesh model keeps one per set of features), its arrays reused for the next."""
+the same atmosphere with the same request key (the mesh model overwrites its request atmosphere for each new version),
+its arrays reused for the next."""
 function _vertical_mesh_atmosphere(model::ShearedPopulationModel,a::Atmosphere3D)
     _shear_plans!(model,a)
-    model.source===a && model.vertical!==nothing && return model.vertical
+    model.source===a && model.vertical!==nothing && model.key!==nothing && model.source_key==model.key && return model.vertical
     v=model.vertical
     if v===nothing || size(v.temperature)!=size(a.temperature) || eltype(v.temperature)!=eltype(a.temperature)
         z=copy(a.z); S=eltype(a.temperature)
@@ -110,7 +113,7 @@ function _vertical_mesh_atmosphere(model::ShearedPopulationModel,a::Atmosphere3D
         end
         target.=exp10.(moved)
     end
-    model.vertical=v; model.source=a
+    model.vertical=v; model.source=a; model.source_key=model.key
     v
 end
 

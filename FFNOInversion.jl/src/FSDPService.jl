@@ -51,12 +51,17 @@ mutable struct FSDPFFNOModel <: AbstractPopulationModel
 end
 
 """
-Names the inputs (features and heights) of a population model's next request by `key`: a value that identifies them,
-an array never changed in place and replaced whenever they change (the population mesh's features). A request whose
-key is the one the service last received carries `SAME_INPUTS` instead of them, and the service reuses its copy:
-every derivative product of an LM iteration has the same inputs (0.8 GB on a full map). A key is used by one request.
+Names the inputs (features and heights) of a population model's next request by `key`: a version that identifies them
+(`next_inputs_version`), taken anew whenever they change, so that their arrays can be overwritten in place (the
+population mesh keeps one per state). A request whose key is the one the service last received carries `SAME_INPUTS`
+instead of them, and the service reuses its copy: every derivative product of an LM iteration has the same inputs
+(0.8 GB on a full map). A key is used by one request.
 """
 set_population_inputs_key!(model,key)=nothing
+const _INPUTS_VERSION=Threads.Atomic{Int}(0)
+"""A new FFNO request key: one counter for the process, so that no two sets of inputs share a key, whichever model or
+array holds them."""
+next_inputs_version()=Threads.atomic_add!(_INPUTS_VERSION,1)+1
 set_population_inputs_key!(model::FSDPFFNOModel,key)=(model.inputs_key=key; nothing)
 # the service computes in Float32 and its tangents and cotangents cross the socket as Float32
 _population_wire_type(::FSDPFFNOModel,::Type)=Float32

@@ -505,8 +505,8 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
     if root
         for (species, b) in _population_backends(m.populations)
             rm = b.root_model; lp = bar.log_populations isa AbstractDict ? bar.log_populations[species] : bar.log_populations
-            # the features of the state (compared, not copied: the population VJP of this same product takes them)
-            rm.mesh_population_bar = (rm.last_features, _ascending(lp) ./ rm.last_populations)
+            # the request key of the state's features (the population VJP of this same product checks it)
+            rm.mesh_population_bar = (rm.last_version, _ascending(lp) ./ rm.last_populations)
         end
         g = m.global_fields
         for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end

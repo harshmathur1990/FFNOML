@@ -184,11 +184,13 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     nx,ny=length(grid.x),length(grid.y); levels=backend.levels
     started=time()
     _distributed_mesh_for!(model,a,context)
-    # this rank's mesh features (kept between forwards; the gathered copy is the state's own array, the FFNO request key)
-    f=_mesh_features!(_mesh_buffer(model,:rank_features,Float64,6,length(model.mesh),size(a.temperature,2),size(a.temperature,3)),model,a)
+    # this rank's mesh features and, on rank 0, the gathered ones: kept between forwards (the request key is a version)
+    nm=length(model.mesh)
+    f=_mesh_features!(_mesh_buffer(model,:rank_features,Float64,6,nm,size(a.temperature,2),size(a.temperature,3)),model,a)
     features=allreduce_max(time()-started,context)
-    built=time(); nm=length(model.mesh)
-    global_features=gather_field(_field(f,distributed.tile,(6,nm,nx,ny)),context;tag=351)
+    built=time()
+    global_features=isroot(context) ? _mesh_buffer(model,:global_features,Float64,6,nm,nx,ny) : f
+    gather_field!(global_features,f,distributed.tile,context,_gather_scratch(model,distributed,context,6nm);tag=351)
     gathered=time()
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
@@ -211,6 +213,14 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     _forward_stage(context,"populations rank-mesh seconds features=$(r(features)) gather=$(r(gathered-built)) "*
         "predict=$(r(predicted-gathered)) scatter=$(r(scattered-predicted)) columns=$(r(columns))")
     out
+end
+
+"""The kept scratch of a gather of `per_column` values per column: the largest rank's tile."""
+function _gather_scratch(model,distributed,context,per_column)
+    g=distributed.global_grid; nx,ny=length(g.x),length(g.y)
+    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
+        (tile_for_rank(nx,ny,r,context.size;grid=distributed.tile.process_grid) for r in 0:context.size-1))
+    _mesh_buffer(model,:gather_scratch,Float64,per_column*tilemax)
 end
 
 """`_mesh_for!` over the ranks: the adaptive mesh from the extent and needed spacing of every rank's columns."""
