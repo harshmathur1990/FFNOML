@@ -8,14 +8,17 @@ end
 """Linear map from intrinsic intensities to instrument wavelength samples.
 
 `transmission` is (measured wavelength, intrinsic wavelength), before wavelength
-quadrature and row normalisation. FPI/filters/file use measured transmissions;
-FPI can alternatively use finesse and free_spectral_range_m. No instrument is
+quadrature and row normalisation: filters/file use it. `:fpi` takes the instrument
+`profile` and `prefilter` of a STiC profile file (`stic_response`). No instrument is
 associated with a particular opacity source.
 """
-function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission=nothing,
-        finesse=0.0,free_spectral_range_m=0.0)
+function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission=nothing,profile=nothing,prefilter=nothing)
     type in (:none,:gaussian,:fpi,:filters,:file) || throw(ArgumentError("unsupported spectral response $type"))
     all(isfinite,intrinsic) && all(isfinite,measured) && all(>(0),intrinsic) && all(>(0),measured) || throw(ArgumentError("invalid spectral coordinates"))
+    if type===:fpi
+        profile===nothing && throw(ArgumentError("the fpi response needs a STiC profile file (iprof, pref)"))
+        return stic_response(intrinsic,measured,profile,prefilter)
+    end
     q=_spectral_quadrature(intrinsic);m=length(measured);n=length(intrinsic);R=zeros(m,n)
     if type===:none
         for i in 1:m
@@ -31,9 +34,6 @@ function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission
     elseif type===:gaussian
         isfinite(fwhm_m) && fwhm_m>0 || throw(ArgumentError("Gaussian response needs positive fwhm_m"))
         R.=exp.(-4log(2).*((reshape(intrinsic,1,:).-measured)./fwhm_m).^2)
-    elseif type===:fpi
-        finesse>0 && free_spectral_range_m>0 || throw(ArgumentError("FPI requires transmission or finesse and free_spectral_range_m"))
-        R.=1 ./ (1 .+(2finesse/pi)^2 .* sinpi.((reshape(intrinsic,1,:).-measured)./free_spectral_range_m).^2)
     else
         throw(ArgumentError("$type response requires tabulated transmission"))
     end
@@ -41,6 +41,51 @@ function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission
     R .*=transpose(q);s=sum(R;dims=2)
     all(>(0),s) || throw(ArgumentError("response has no support on the intrinsic window"))
     R./s
+end
+
+"""
+STiC's `fpi` response (its src/fpi.cc) as a (measured, intrinsic) matrix: the spectrum times the prefilter, convolved
+with the tabulated instrument profile, divided by the prefilter again. `profile` is sampled with the step of the
+(uniform) intrinsic grid, centred, its last point dropped when their number is even, and normalised to unit sum; it ends
+where its table does. Beyond the window the first and last points are repeated. `prefilter` = (centre [m], FWHM [m],
+number of cavities): 1 / (1 + (2 (λ - centre) / FWHM)^(2 cavities)). A measured wavelength between two grid points takes
+the linear interpolation of their responses (STiC's are on the grid).
+"""
+function stic_response(intrinsic,measured,profile,prefilter)
+    n=length(intrinsic);n>=2 || throw(ArgumentError("the fpi response needs a grid of wavelengths"))
+    step=(intrinsic[end]-intrinsic[1])/(n-1)
+    all(i->abs(intrinsic[i]-intrinsic[1]-(i-1)*step)<=1e-3step,1:n) ||
+        throw(ArgumentError("the fpi response convolves on a uniform wavelength grid"))
+    all(isfinite,profile) && all(>=(0),profile) && !isempty(profile) || throw(ArgumentError("the fpi profile must be finite and nonnegative"))
+    np=length(profile)-iseven(length(profile));total=sum(@view profile[1:np])
+    total>0 || throw(ArgumentError("the fpi profile is empty"))
+    centre,fwhm,cavities=prefilter
+    isfinite(centre) && isfinite(cavities) && fwhm>0 && cavities>0 || throw(ArgumentError("invalid prefilter (centre, FWHM, cavities) = $prefilter"))
+    pref=[1/(1+((2(λ-centre)/fwhm)^2)^cavities) for λ in intrinsic];c=np÷2
+    R=zeros(length(measured),n)
+    for (i,λ) in enumerate(measured)
+        x=(λ-intrinsic[1])/step;-1e-3<=x<=n-1+1e-3 || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
+        x=abs(x-round(x))<=1e-3 ? round(x) : x
+        k0=clamp(floor(Int,x),0,n-2)
+        for (k,w) in ((k0,1-(x-k0)),(k0+1,x-k0))
+            w==0 && continue
+            for j in 0:np-1                            # the convolution: profile point j weights the grid point k - (j - c)
+                l=clamp(k-(j-c),0,n-1)
+                R[i,l+1]+=w*profile[j+1]/total*pref[l+1]/pref[k+1]
+            end
+        end
+    end
+    R
+end
+
+"""The instrument profile and the prefilter (centre [m, air], FWHM [m], cavities) of a STiC profile file (NetCDF-4:
+`iprof`, and `pref` = centre [Å, air], FWHM [Å], cavities), as its `region` lines name them."""
+function read_stic_profile(path)
+    h5open(path,"r") do f
+        haskey(f,"iprof") && haskey(f,"pref") || throw(ArgumentError("$path: a STiC fpi profile file holds iprof and pref"))
+        p=vec(Float64.(read(f["pref"])));length(p)==3 || throw(ArgumentError("$path: pref must be (centre, FWHM, cavities)"))
+        vec(Float64.(read(f["iprof"]))),(p[1]*1e-10,p[2]*1e-10,p[3])
+    end
 end
 
 """A normalised 2-D sky-plane PSF; file kernels may be nonseparable."""

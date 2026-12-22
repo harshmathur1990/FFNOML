@@ -528,7 +528,7 @@ function distributed_regularization_penalty(distributed::DistributedAtmosphere,s
     a=distributed.local_atmosphere; terms=Dict{Symbol,Float64}()
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; typ==0 && continue
-        values=_regularized_field!(work.values,a,var); scale=get(spec.scales,var,one(eltype(values)))
+        values=_vertical_values!(_regularized_field!(work.values,a,var),var,typ); scale=get(spec.scales,var,one(eltype(values)))
         localpen=var===:pgas_boundary && typ==1 ? _boundary_penalty(values,scale) :
             _vertical_penalty_loop(values,scale,_vertical_spacing_axis(a.grid,spec),typ)
         weight=length(values); globalpen=allreduce_sum(localpen*weight,context)/allreduce_sum(weight,context)
@@ -536,11 +536,10 @@ function distributed_regularization_penalty(distributed::DistributedAtmosphere,s
     end
     # Horizontal terms use a root-free global reduction over uniquely owned forward differences.
     for (var,weight) in spec.horizontal
-        order=spec.horizontal_order
-        halo=exchange_halos!(_halo_work(work,order),_scaled_field!(work,a,var,get(spec.scales,var,one(eltype(a.temperature)))),
-            distributed.tile,context)
+        order=spec.horizontal_order; scale=get(spec.scales,var,one(eltype(a.temperature)))
+        halo=exchange_halos!(_halo_work(work,order),_scaled_field!(work,a,var,scale),distributed.tile,context)
         sx,sy,cx,cy=_horizontal_sums(halo,size(work.values),distributed.tile,length(distributed.global_grid.x),
-            length(distributed.global_grid.y),order,dx,dy)
+            length(distributed.global_grid.y),order,dx,dy,_difference_period(var,scale))
         gx=allreduce_sum(sx,context)/max(allreduce_sum(cx,context),1)
         gy=allreduce_sum(sy,context)/max(allreduce_sum(cy,context),1)
         terms[var]=get(terms,var,0.0)+weight*(gx+gy)
@@ -646,18 +645,18 @@ end
 # cell's arithmetic boxed its Float64s (four allocations per cell and variable at every forward)
 """Sums of the squared forward differences (order 1) or second differences (order 2) along x and y over the cells this
 rank owns, and their counts, from the haloed tile `halo` of a field of local shape `shape`."""
-function _horizontal_sums(halo,shape,tile,nxg,nyg,order,dx,dy)
+function _horizontal_sums(halo,shape,tile,nxg,nyg,order,dx,dy,period)
     sx=sy=0.0; cx=cy=0
     for k in 1:shape[1],i in 1:shape[2],j in 1:shape[3]
         gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
         if gi<=nxg-order
-            d=order==1 ? (halo[k,i+order+1,j+order]-halo[k,i+order,j+order])/dx :
-                (halo[k,i+order+2,j+order]-2halo[k,i+order+1,j+order]+halo[k,i+order,j+order])/dx^2
+            d=order==1 ? _shortest(halo[k,i+order+1,j+order]-halo[k,i+order,j+order],period)/dx :
+                _second_difference(halo[k,i+order,j+order],halo[k,i+order+1,j+order],halo[k,i+order+2,j+order],period)/dx^2
             sx+=d*d; cx+=1
         end
         if gj<=nyg-order
-            d=order==1 ? (halo[k,i+order,j+order+1]-halo[k,i+order,j+order])/dy :
-                (halo[k,i+order,j+order+2]-2halo[k,i+order,j+order+1]+halo[k,i+order,j+order])/dy^2
+            d=order==1 ? _shortest(halo[k,i+order,j+order+1]-halo[k,i+order,j+order],period)/dy :
+                _second_difference(halo[k,i+order,j+order],halo[k,i+order,j+order+1],halo[k,i+order,j+order+2],period)/dy^2
             sy+=d*d; cy+=1
         end
     end
@@ -747,7 +746,7 @@ function distributed_regularization_vjp!(bar,distributed::DistributedAtmosphere,
     a=distributed.local_atmosphere
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; typ==0 && continue
-        values=_regularized_field!(work.values,a,var); scale=get(spec.scales,var,one(eltype(values)))
+        values=_vertical_values!(_regularized_field!(work.values,a,var),var,typ); scale=get(spec.scales,var,one(eltype(values)))
         factor=spec.vertical.regularize*spec.vertical.weights[i]*length(values)/allreduce_sum(length(values),context)
         if var===:pgas_boundary && typ==1
             @views bar.pgas[1:1,:,:].+=(factor/scale).*(2 .*(values./scale.-1)./length(values))
@@ -764,7 +763,8 @@ function distributed_regularization_vjp!(bar,distributed::DistributedAtmosphere,
         cx,cy=_horizontal_counts(size(work.values),distributed.tile,nxg,nyg,order)
         Cx=max(allreduce_sum(cx,context),1); Cy=max(allreduce_sum(cy,context),1)
         hw=_halo_work(work,-order); fill!(hw.padded,0)
-        _horizontal_vjp!(hw.padded,halo,size(work.values),distributed.tile,nxg,nyg,order,dx,dy,weight,Cx,Cy)
+        _horizontal_vjp!(hw.padded,halo,size(work.values),distributed.tile,nxg,nyg,order,dx,dy,weight,Cx,Cy,
+            _difference_period(var,scale))
         cotangent=exchange_halos_vjp!(hw,distributed.tile,context)
         cotangent./=scale
         _add_variable_cotangent!(bar,a,var,cotangent)
@@ -784,24 +784,24 @@ end
 
 """`hb` += the cotangent of the haloed tile `halo` of the horizontal penalty `weight` (Σ d²/C over x and y); a function
 barrier, as `_horizontal_sums`."""
-function _horizontal_vjp!(hb,halo,shape,tile,nxg,nyg,o,dx,dy,weight,Cx,Cy)
+function _horizontal_vjp!(hb,halo,shape,tile,nxg,nyg,o,dx,dy,weight,Cx,Cy,period)
     @inbounds for k in 1:shape[1],i in 1:shape[2],j in 1:shape[3]
         gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
         if gi<=nxg-o
             if o==1
-                d=(halo[k,i+2,j+1]-halo[k,i+1,j+1])/dx; w=weight*2d/Cx/dx
+                d=_shortest(halo[k,i+2,j+1]-halo[k,i+1,j+1],period)/dx; w=weight*2d/Cx/dx
                 hb[k,i+2,j+1]+=w; hb[k,i+1,j+1]-=w
             else
-                d=(halo[k,i+4,j+2]-2halo[k,i+3,j+2]+halo[k,i+2,j+2])/dx^2; w=weight*2d/Cx/dx^2
+                d=_second_difference(halo[k,i+2,j+2],halo[k,i+3,j+2],halo[k,i+4,j+2],period)/dx^2; w=weight*2d/Cx/dx^2
                 hb[k,i+4,j+2]+=w; hb[k,i+3,j+2]-=2w; hb[k,i+2,j+2]+=w
             end
         end
         if gj<=nyg-o
             if o==1
-                d=(halo[k,i+1,j+2]-halo[k,i+1,j+1])/dy; w=weight*2d/Cy/dy
+                d=_shortest(halo[k,i+1,j+2]-halo[k,i+1,j+1],period)/dy; w=weight*2d/Cy/dy
                 hb[k,i+1,j+2]+=w; hb[k,i+1,j+1]-=w
             else
-                d=(halo[k,i+2,j+4]-2halo[k,i+2,j+3]+halo[k,i+2,j+2])/dy^2; w=weight*2d/Cy/dy^2
+                d=_second_difference(halo[k,i+2,j+2],halo[k,i+2,j+3],halo[k,i+2,j+4],period)/dy^2; w=weight*2d/Cy/dy^2
                 hb[k,i+2,j+4]+=w; hb[k,i+2,j+3]-=2w; hb[k,i+2,j+2]+=w
             end
         end

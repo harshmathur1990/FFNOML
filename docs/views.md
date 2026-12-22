@@ -83,14 +83,15 @@ file = "inputs/camera_ca.h5"        # intensity, sigma, wavelength_m; optional m
 weight = 1.0
 storage_order = "python"
 wavelength_frame = "air"
-spectral_response = {type = "fpi", file = "inputs/transmission.h5"}
+spectral_response = {type = "sst_fpi"}   # the SST instrument of this line
 spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", integration_subpixels = 2}
 ```
 
 | Key | Meaning |
 |---|---|
 | `file` | `intensity`, `sigma` (time, Stokes, wavelength, y, x) and `wavelength_m`; names via `intensity_dataset`, `sigma_dataset`, `wavelength_dataset`, a zero `mask_dataset` excludes samples. Measured wavelengths may be non-uniform |
-| `spectral_response` | `{type = "none"}` (linear sampling), `"gaussian"` with `fwhm_angstrom`, `"fpi"` with `finesse` and `free_spectral_range_angstrom` (an ideal etalon), or a `file` with `wavelength_m` and `transmission` (measured sample, wavelength) per measured sample |
+| `spectral_response` | `{type = "none"}` (linear sampling), `"gaussian"` with `fwhm_angstrom`, `"sst_fpi"` (CRISP, CRISP2 or CHROMIS: made for the line, below), `"fpi"` with a STiC profile `file` (below), or `"file"` with `wavelength_m` and `transmission` (measured sample, wavelength) per measured sample |
+| `weight` | the dataset's weight in the data term: the weighted mean of the datasets' own mean squared residuals, so equal weights count equally whatever the numbers of pixels and wavelengths. Every forward run logs each dataset's share |
 | `spatial.pixel_arcsec` or `pixel_m` | detector pixel size; arcseconds need `observer_distance_au` or `observer_distance_m` |
 | `spatial.origin_m`, `roll_deg`, `offset_m`, `flip` | registration of the detector on the box (`flip = "x"`, `"y"`, `"none"`) |
 | `spatial.nx`, `ny` | detector size (default: the data's) |
@@ -101,9 +102,23 @@ spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, roll_deg = 0.0, off
 
 The camera integrates the exact overlap of the projected footprint with each pixel, and its transpose uses the same
 weights. No pixel may be finer than the larger grid spacing (a finer one gives a warning: it adds no resolution); a
-finer atmosphere grid is fine. Each dataset's residual is √w · mask · (model − data)/σ. Several instruments may share a
+finer atmosphere grid is fine. Each dataset's residual is mask · (model − data)/σ, scaled by its weight and number of fitted samples. Several instruments may share a
 line and view; a second observer is another view.
 `datasets/<name>/` of the synthesis file holds each synthetic image cube, with the residuals in an inversion.
+
+**The `sst_fpi` response** needs no file: the etalon profile is computed for the line, on its own wavelength grid, and
+applied as the `fpi` response below. The instrument is CHROMIS below 5000 Å, else CRISP, or CRISP2 from 1 August 2025
+when `date = "YYYY-MM-DD"` is given; the date also picks CRISP's filters before 2018. Etalons, converging beam and
+prefilters are those of the SSTRED pipeline. The run log gives the instrument, the FWHM and the prefilter. Optional keys:
+`instrument`, `date`, `prefilter` = [centre Å, FWHM Å, cavities], and `erh`, `erl`, added to the reflectivities of the high-
+and low-resolution etalon. CHROMIS's reflectivities are nominal, not measured with wavelength.
+
+**The `fpi` response** is STiC's: the synthesized spectrum times the prefilter, convolved with the instrument profile,
+divided by the prefilter again. The file is the one STiC's `region` lines name (NetCDF-4): `iprof`, the profile sampled
+with the step of the line's wavelength grid and centred, and `pref` = prefilter centre [Å], FWHM [Å] and number of
+cavities. Synthesize a grid finer than the data and longer by a few points at both ends, as STiC's `prepare_data.py`
+does: beyond the grid the end points are repeated, and only the measured wavelengths enter χ². The profile has no
+wavelength scale of its own, so it must be made for the grid's step.
 
 ## Spherical geometry
 

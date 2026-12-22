@@ -73,6 +73,24 @@ function _atmospheric_variable(atmosphere::Atmosphere3D, variable::Symbol)
     throw(ArgumentError("unsupported regularized variable $variable"))
 end
 
+# The azimuth is an angle: neighbours at +179° and −179° are 2° apart. Its differences take the shortest way round (the
+# nearest multiple of 2π removed), in height by unwrapping each column and horizontally difference by difference. The
+# removed multiple is constant, so tangents and cotangents are those of the plain differences; only the values need it.
+"""The period of the horizontal differences of `variable` divided by `scale`: 2π/scale for the azimuth, else Inf."""
+_difference_period(variable,scale) = variable===:azi ? 2pi/scale : Inf
+@inline _shortest(d,period) = period==Inf ? d : d-period*round(d/period)
+"""c − 2b + a, for a finite `period` as the difference of the two shortest differences."""
+@inline _second_difference(a,b,c,period) = period==Inf ? c-2b+a : _shortest(c-b,period)-_shortest(b-a,period)
+"""`values` of `variable` for the vertical regularization `typ`: the azimuth's columns unwrapped in place (not for type 3,
+the deviation from zero), any other variable as it is."""
+function _vertical_values!(values,variable,typ)
+    variable===:azi && typ!=3 || return values
+    @inbounds for j in axes(values,3),i in axes(values,2),k in 2:size(values,1)
+        d=values[k,i,j]-values[k-1,i,j]; values[k,i,j]-=2pi*round(d/2pi)
+    end
+    values
+end
+
 _mean_square(a) = isempty(a) ? zero(eltype(a)) : sum(abs2,a)/length(a)
 
 """Native vertical coordinate divided by its regularization length scale, or
@@ -100,8 +118,8 @@ function _vertical_penalty(a,axis,typ)
     _mean_square(diff(slope,dims=1) ./ reshape(diff(centers),:,1,1))
 end
 
-function _horizontal_penalty(a,dx,dy,order)
-    gx = diff(a,dims=2) ./ dx; gy = diff(a,dims=3) ./ dy
+function _horizontal_penalty(a,dx,dy,order,period=Inf)
+    gx = _shortest.(diff(a,dims=2),period) ./ dx; gy = _shortest.(diff(a,dims=3),period) ./ dy
     order == 1 && return _mean_square(gx)+_mean_square(gy)
     _mean_square(diff(gx,dims=2)./dx)+_mean_square(diff(gy,dims=3)./dy)
 end
@@ -113,7 +131,7 @@ function regularization_penalty(atmosphere::Atmosphere3D,spec::RegularizationSpe
     for (i,variable) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ = spec.vertical.types[i]
         typ == 0 && continue
-        a = _atmospheric_variable(atmosphere,variable)
+        a = _vertical_values!(_atmospheric_variable(atmosphere,variable),variable,typ)
         scale = get(spec.scales,variable,one(eltype(a)))
         penalty = if variable === :pgas_boundary && typ == 1
             _mean_square(a./scale .- 1) # STiC-style boundary enhancement relative to its reference scale
@@ -125,7 +143,8 @@ function regularization_penalty(atmosphere::Atmosphere3D,spec::RegularizationSpe
     for (variable,weight) in spec.horizontal
         a = _atmospheric_variable(atmosphere,variable)
         scale = get(spec.scales,variable,one(eltype(a)))
-        terms[variable] = get(terms,variable,0.0)+weight*_horizontal_penalty(a./scale,dx_m,dy_m,spec.horizontal_order)
+        terms[variable] = get(terms,variable,0.0)+weight*_horizontal_penalty(a./scale,dx_m,dy_m,spec.horizontal_order,
+            _difference_period(variable,scale))
     end
     (total=sum(values(terms);init=0.0),terms=terms)
 end

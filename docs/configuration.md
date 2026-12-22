@@ -255,6 +255,8 @@ change of one scale unit. The log reports the total as `regularization`.
 μ = 1), vturb, B, inclination (to the line of sight), azimuth (on the sky), pgas_boundary. The sky components have no
 slot.
 
+Differences of the azimuth, in height and horizontally, take the shortest way round: +179° and −179° are 2° apart.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `types` | `[4, 1, 3, 0, 0, 0, 1]` | per slot: 0 none; 1 first derivative in depth (penalises gradients: smooth profiles); 2 deviation from the column's mean; 3 deviation from zero (pulls the field to 0, e.g. vturb); 4 second derivative (penalises curvature, allows gradients). Temperature ignores 2 and 3. On `pgas_boundary`, type 1 penalises (P_top / scale − 1)², the gas pressure of the top level against its scale |

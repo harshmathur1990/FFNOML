@@ -129,7 +129,7 @@ mode = "ffno"
 # wavelength_frame = "air"             # "vacuum"
 # storage_order = "python"             # "julia"
 # weight = 1.0
-# spectral_response = {type = "none"}  # "gaussian" (fwhm_angstrom), "fpi" (finesse, free_spectral_range_angstrom), or a file
+# spectral_response = {type = "none"}  # "gaussian" (fwhm_angstrom), "sst_fpi" (CRISP, CHROMIS), "fpi" (file = a STiC profile file), or "file"
 # spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, origin_m = [5325063.35, 11291991.49], nx = 32, ny = 32, roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", integration_subpixels = 1, psf = "none"}
 #   spatial: pixel_arcsec (with observer_distance_au or observer_distance_m) or pixel_m; origin_m, the lower edge of
 #   the first pixel (default: the box's projected corner); nx, ny (default: the data's); roll_deg, offset_m;

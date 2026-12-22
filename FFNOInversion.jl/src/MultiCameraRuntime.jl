@@ -685,7 +685,7 @@ function _build_camera_operator(config,grid,observations=nothing;spherical=nothi
                 spherical.datasets[i])
             continue
         end
-        range=starts[li]+1:starts[li+1];wave=config.synthesis.wavelength_m[range]
+        range=starts[li]+1:starts[li+1]
         ob=observations===nothing ? nothing : observations[i]
         measured=ob===nothing ? Float64.(_required(raw,"wavelength_angstrom")).*1e-10 : ob.wavelength
         spatial=get(raw,"spatial",Dict());shape=ob===nothing ? nothing : size(ob.intensity)[3:4]
@@ -700,38 +700,57 @@ function _build_camera_operator(config,grid,observations=nothing;spherical=nothi
         finegeom=CameraGeometry(pixel_m=geom.pixel_m/k,nx=coarse.output_shape[1]*k+2halo[1],ny=coarse.output_shape[2]*k+2halo[2],
             roll_deg=geom.roll_deg,offset_m=geom.offset_m,origin_m=(first(coarse.x_m)-geom.pixel_m/2-halo[1]*geom.pixel_m/k,first(coarse.y_m)-geom.pixel_m/2-halo[2]*geom.pixel_m/k),flip=geom.flip)
         camera=k==1 && halo==(0,0) ? coarse : CameraMap(grid.x,grid.y,config.synthesis.dx_m,config.synthesis.dy_m,mc.views[vi],finegeom)
-        response=get(raw,"spectral_response",Dict());typ=Symbol(get(response,"type","none"));transmission=nothing
-        if haskey(response,"file")
-            transmission=h5open(response["file"],"r") do f
-                axis=vec(Float64.(read(f["wavelength_m"])));M=Float64.(read(f["transmission"]))
-                get(response,"storage_order","python")=="python" && (M=permutedims(M))
-                size(M,1)==length(measured) && size(M,2)==length(axis) || throw(DimensionMismatch("response file dimensions differ"))
-                # Interpolate tabulated response onto the intrinsic (air wavelength) grid, zero beyond its support.
-                out=zeros(length(measured),length(wave))
-                for j in eachindex(wave)
-                    first(axis)<=wave[j]<=last(axis) || continue
-                    weights=spectral_response(axis,[wave[j]]);out[:,j].=M*vec(weights)
-                end
-                out
-            end
-        end
-        R=spectral_response(wave,measured;type=typ,fwhm_m=Float64(get(response,"fwhm_angstrom",0.0))*1e-10,transmission,
-            finesse=Float64(get(response,"finesse",0.0)),free_spectral_range_m=Float64(get(response,"free_spectral_range_angstrom",0.0))*1e-10)
-        scale=output_intensity_scale(config.regions,config.outputs.intensity_units)[range]
+        R,scale=_dataset_response(config,raw,range,measured)
         push!(ds,CameraDataset(String(raw["name"]),vi,collect(range).+(vi-1)*nλ,R,camera,kernel,k,measured,scale,halo;
             stokes=config.stokes))
     end
     CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),length(config.stokes.components),nx,ny))
 end
+"""
+Scales the masks of the datasets (`weights` on their `ranges`) so that the data term, the sum of squares over all fitted
+samples divided by their number, is Σ w_d χ²_d / Σ w_d: χ²_d is dataset d's own mean square residual and w_d its weight.
+Equal weights then count equally whatever the numbers of pixels and wavelengths, and the data term keeps its size
+against the regularization when a dataset is added. A dataset without a fitted sample, or of weight 0, is left out.
+"""
+function _balance_datasets!(weights,ranges,requested)
+    counts=[count(>(0),@view weights[r]) for r in ranges]
+    used=[n>0 && w>0 for (n,w) in zip(counts,requested)]
+    any(used) || throw(ArgumentError("no dataset has a fitted sample and a positive weight"))
+    total=sum(counts[used]);share=sum(requested[used])
+    for (r,n,w,u) in zip(ranges,counts,requested,used)
+        @view(weights[r]).*=u ? sqrt(w/share*total/n) : 0.0
+    end
+    weights
+end
+
+"""One run-log line with every dataset's share of the data term and its weighted mean square residual (collective), so
+that a dataset the fit neglects shows. Other observation models have one dataset: nothing."""
+_log_dataset_chi2(model,output,observation,distributed,active,context)=nothing
+function _log_dataset_chi2(model::CameraObservation,output,observation,distributed,active,context)
+    length(model.datasets)>1 || return nothing
+    n1,S,nx,_=model.packed_shape;xr=distributed.tile.xrange;yr=distributed.tile.yrange;last_=last.(model.ranges)
+    chi=zeros(length(model.datasets))
+    for y in axes(output,4),x in axes(output,3),s in axes(output,2),i in axes(output,1)
+        w=observation.inversion_weights[i,s,x,y];w==0 && continue
+        k=i+n1*((s-1)+S*((xr[x]-1)+nx*(yr[y]-1)))         # the sample's place in the packed cube
+        chi[searchsortedfirst(last_,k)]+=abs2(w*(output[i,s,x,y]-observation.spectrum.data[i,s,x,y])/observation.sigma[i,s,x,y])
+    end
+    chi=[allreduce_sum(c,context)/active for c in chi];total=sum(chi)
+    _log_line(context,"DATASETS chi2 "*join(("$(d.name)=$(round(c;sigdigits=4)) ($(round(100c/max(total,floatmin());digits=1))%)"
+        for (d,c) in zip(model.datasets,chi)),"  "))
+end
+
 function _pack_camera_observations(model,observations,config)
     data=zeros(model.packed_shape);sigma=ones(model.packed_shape);weights=zeros(model.packed_shape)
+    requested=[Float64(get(raw,"weight",1.0)) for raw in config.multi_camera.datasets]
     for (d,r,ob,raw) in zip(model.datasets,model.ranges,observations,config.multi_camera.datasets)
         size(ob.intensity)==_dataset_shape(d) || throw(DimensionMismatch("dataset $(d.name) shape differs"))
         valid=_dataset_valid(d)
         d isa CameraDataset && get(raw,"include_periodic_fill",false) && fill!(valid,true)   # spherical: in the rays' validity
         data[r].=vec(ob.intensity);sigma[r].=vec(ob.sigma)
-        weights[r].=vec(ob.mask.*reshape(valid,1,1,size(valid)...).*sqrt(Float64(get(raw,"weight",1.0))))
+        weights[r].=vec(ob.mask.*reshape(valid,1,1,size(valid)...))
     end
+    _balance_datasets!(weights,model.ranges,requested)
     ObservationCube(SpectralCube(data,collect(Float64,1:size(data,1)),config.stokes),sigma,weights)
 end
 """The observation of the main view alone (the observation file on the model grid, with its Gaussian PSF) when other
@@ -830,6 +849,15 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
         synthesizer=_spherical_synthesizer(synthesizer,nλ*nv,spherical,model.populations,distributed,context)
     end
     if operator!==nothing && isroot(context)
+        stops=cumsum([r.count for r in config.regions])
+        for raw in mc.datasets                                  # what sst_fpi chose, since the user did not write it
+            get(get(raw,"spectral_response",Dict()),"type","none")=="sst_fpi" || continue
+            li=only(findall(==(only(raw["lines"])),mc.line_names))
+            s=_sst_response(raw,config.synthesis.wavelength_m[stops[li]-config.regions[li].count+1:stops[li]])
+            _log_line(context,"SST_FPI dataset=$(raw["name"]) instrument=$(uppercase(String(s.instrument))) at $(round(s.w0;digits=2)) Å: "*
+                "FWHM $(round(1e3s.fwhm;digits=1)) mÅ, $(length(s.profile)) grid points; prefilter centre $(round(s.prefilter[1]*1e10;digits=2)) Å, "*
+                "FWHM $(round(s.prefilter[2]*1e10;digits=2)) Å")
+        end
         for d in operator.datasets
             d isa CameraDataset || continue
             _log_line(context,"CAMERA dataset=$(d.name) view=$(mc.view_names[d.view_index]) shape=$(_dataset_shape(d)) masked_partial_pixels=$(count(<(1-1e-8),d.camera.coverage))")

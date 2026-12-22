@@ -47,7 +47,7 @@ function _vertical_residual_map(v,typ,axis;boundary=false,linear=false)
     typ==1 ? slope : diff(slope,dims=1)./reshape(diff((axis[1:end-1].+axis[2:end])./2),:,1,1)
 end
 
-function _horizontal_residual_map(values,problem,context,dimension,order,spacing)
+function _horizontal_residual_map(values,problem,context,dimension,order,spacing,period=Inf)
     tile=problem.distributed.tile;grid=problem.distributed.global_grid
     nxg=length(grid.x);nyg=length(grid.y);nz,nx,ny=size(values)
     halo=exchange_halos(_field(values,tile,(nz,nxg,nyg)),context,order)
@@ -56,9 +56,10 @@ function _horizontal_residual_map(values,problem,context,dimension,order,spacing
         gi=first(tile.xrange)+i-1;gj=first(tile.yrange)+j-1
         (dimension==2 ? gi<=nxg-order : gj<=nyg-order) || continue
         ii=i+order;jj=j+order
-        value=dimension==2 ? (order==1 ? halo[k,ii+1,jj]-halo[k,ii,jj] :
-            halo[k,ii+2,jj]-2halo[k,ii+1,jj]+halo[k,ii,jj]) :
-            (order==1 ? halo[k,ii,jj+1]-halo[k,ii,jj] : halo[k,ii,jj+2]-2halo[k,ii,jj+1]+halo[k,ii,jj])
+        value=dimension==2 ? (order==1 ? _shortest(halo[k,ii+1,jj]-halo[k,ii,jj],period) :
+            _second_difference(halo[k,ii,jj],halo[k,ii+1,jj],halo[k,ii+2,jj],period)) :
+            (order==1 ? _shortest(halo[k,ii,jj+1]-halo[k,ii,jj],period) :
+            _second_difference(halo[k,ii,jj],halo[k,ii,jj+1],halo[k,ii,jj+2],period))
         result[k,i,j]=value/spacing^order;count+=1
     end
     result,max(allreduce_sum(count,context),1)
@@ -88,7 +89,7 @@ function _distributed_residual_blocks(problem,context)
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i];weight=spec.vertical.regularize*spec.vertical.weights[i]
         (typ==0 || weight==0) && continue
-        values=_atmospheric_variable(a,var)./get(spec.scales,var,1.0)
+        values=_vertical_values!(_atmospheric_variable(a,var),var,typ)./get(spec.scales,var,1.0)
         boundary=var===:pgas_boundary && typ==1
         !boundary && typ in (1,4) && size(values,1)<(typ==1 ? 2 : 3) && continue
         residual=_vertical_residual_map(values,typ,axis;boundary)
@@ -101,7 +102,8 @@ function _distributed_residual_blocks(problem,context)
         weight=spec.horizontal[var];weight==0 && continue
         scale=get(spec.scales,var,1.0);values=_atmospheric_variable(a,var)./scale
         for (dimension,spacing) in ((2,problem.dx_m),(3,problem.dy_m))
-            residual,count=_horizontal_residual_map(values,problem,context,dimension,spec.horizontal_order,spacing)
+            residual,count=_horizontal_residual_map(values,problem,context,dimension,spec.horizontal_order,spacing,
+                _difference_period(var,scale))
             factor=sqrt(weight/count)
             push!(blocks,(variable=var,kind=:horizontal,typ=0,boundary=false,axis=nothing,
                 shape=size(residual),field_shape=size(values),factor=factor,scale=scale,

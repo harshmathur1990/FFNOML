@@ -842,12 +842,41 @@ function _population_levels_of(model, distributed, mesh_model)
         Dict(k => b.levels for (k, b) in pairs)
 end
 
+"""
+The response of `spectral_response = {type = "sst_fpi"}` for the wavelength grid `wave` [m] of a dataset's line: the SST
+instrument, its etalon profile at the middle of the window with the grid's step (`sst_profile`), and the prefilter in
+metres. Optional keys: `instrument` (crisp, crisp2, chromis; default from the wavelength and `date`), `date`
+(YYYY-MM-DD, for CRISP's filters and CRISP2), `prefilter` = [centre Å, FWHM Å, cavities], `erh`, `erl` (added to the
+reflectivities).
+"""
+function _sst_response(raw, wave)
+    response = raw["spectral_response"]; name = raw["name"]
+    unknown = setdiff(keys(response), ("type", "instrument", "date", "prefilter", "erh", "erl"))
+    isempty(unknown) || throw(ArgumentError("dataset $name: unknown sst_fpi key(s) $(join(sort(collect(unknown)), ", "))"))
+    length(wave) >= 2 || throw(ArgumentError("dataset $name: sst_fpi needs a line of more than one wavelength"))
+    d = get(response, "date", nothing); date = d === nothing ? nothing : d isa Date ? d : Date(first(string(d), 10))
+    lo, hi = first(wave) * 1e10, last(wave) * 1e10; w0 = (lo + hi) / 2
+    instrument = Symbol(lowercase(String(get(response, "instrument", sst_instrument(w0, date)))))
+    profile, fwhm = sst_profile(instrument, w0, (hi - lo) / (length(wave) - 1); erh=Float64(get(response, "erh", 0.0)),
+        erl=Float64(get(response, "erl", 0.0)))
+    p = haskey(response, "prefilter") ? Float64.(response["prefilter"]) : collect(sst_prefilter(instrument, lo, hi, date))
+    length(p) == 3 || throw(ArgumentError("dataset $name: prefilter is [centre, FWHM, cavities]"))
+    (; instrument, fwhm, w0, profile, prefilter=(p[1] * 1e-10, p[2] * 1e-10, p[3]))
+end
+
 """The spectral response of a dataset's window (`range` of the run's wavelengths) at the measured wavelengths, and the
 output intensity scale of the window."""
 function _dataset_response(config, raw, range, measured)
     wave = config.synthesis.wavelength_m[range]
-    response = get(raw, "spectral_response", Dict()); typ = Symbol(get(response, "type", "none")); transmission = nothing
-    if haskey(response, "file")
+    response = get(raw, "spectral_response", Dict()); typ = Symbol(get(response, "type", "none"))
+    transmission = profile = prefilter = nothing
+    if typ === :fpi
+        haskey(response, "file") || throw(ArgumentError("dataset $(raw["name"]): spectral_response type = \"fpi\" needs a STiC " *
+            "profile file (file = \"8542.nc\")"))
+        profile, prefilter = read_stic_profile(response["file"])
+    elseif typ === :sst_fpi
+        sst = _sst_response(raw, wave); profile, prefilter, typ = sst.profile, sst.prefilter, :fpi
+    elseif haskey(response, "file")
         transmission = h5open(response["file"], "r") do f
             axis = vec(Float64.(read(f["wavelength_m"]))); M = Float64.(read(f["transmission"]))
             get(response, "storage_order", "python") == "python" && (M = permutedims(M))
@@ -861,8 +890,7 @@ function _dataset_response(config, raw, range, measured)
         end
     end
     R = spectral_response(wave, measured; type=typ, fwhm_m=Float64(get(response, "fwhm_angstrom", 0.0)) * 1e-10, transmission,
-        finesse=Float64(get(response, "finesse", 0.0)),
-        free_spectral_range_m=Float64(get(response, "free_spectral_range_angstrom", 0.0)) * 1e-10)
+        profile, prefilter)
     R, output_intensity_scale(config.regions, config.outputs.intensity_units)[range]
 end
 

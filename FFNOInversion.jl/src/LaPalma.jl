@@ -174,7 +174,7 @@ function lapalma_sidecar(path::AbstractString)
 end
 
 """
-The wavelengths [m] of a sidecar's `lambda`: SSTRED stores Å (CRISP, CHROMIS); nm is accepted for values below 2000.
+The wavelengths [m] of a sidecar's `lambda`: nm (SSTRED's CRISP and CHROMIS sidecars), or Å for values of 2000 and more.
 """
 function _lapalma_wavelength_m(lambda)
     v=Float64.(vec(lambda)); all(isfinite,v) && all(>(0),v) || throw(ArgumentError("La Palma sidecar lambda: non-positive or non-finite"))

@@ -471,6 +471,8 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)
     end
+    _log_dataset_chi2(problem.model.observation,forward_result.spectrum.data,problem.observation,problem.distributed,
+        problem.active_residual_count,context)
     evaluation=ObjectiveEvaluation(components,forward_result.equilibrium,forward_result.timings)
     problem.evaluated[]=(parameters=copy(trial),recorded=equilibrium_recorded(problem.model.equilibrium),
         evaluation=evaluation)
