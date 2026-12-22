@@ -10,6 +10,9 @@ const MHS_EOS_TABLE=get(ENV,"HSEMHS_EOS_TABLE","")
     raw(model;kw...)=Dict{String,Any}("backend"=>"HSEMHS","model"=>model,"eos_table_file"=>"t.h5",(String(k)=>v for (k,v) in kw)...)
     c=FFNOInversion._equilibrium_config(raw("mhs";poisson=Dict("logtau_cut"=>-3.5,"max_steps"=>40,"precond"=>"Block")),:log10tau500,"/r")
     @test c.mode===:mhs_poisson_ltau && c.poisson isa HSEMHS.PoissonTauOptions && c.poisson.logtau_cut==-3.5
+    @test c.layer_scales===:initial && FFNOInversion._equilibrium_config(raw("mhs";poisson=Dict("layer_scales"=>"Median")),
+        :log10tau500,"/r").layer_scales===:median
+    @test_throws "layer_scales must be" FFNOInversion._equilibrium_config(raw("mhs";poisson=Dict("layer_scales"=>"first")),:log10tau500,"/r")
     @test c.poisson.max_steps==40 && c.poisson.precond===:block && c.poisson.polish==3 && !c.warm_start
     c=FFNOInversion._equilibrium_config(raw("mhs";poisson=Dict("logm_cut"=>-1.0,"polish"=>5,"warm_start"=>true)),:log10m,"/r")
     @test c.mode===:mhs_poisson_logm && c.poisson isa HSEMHS.PoissonMassOptions && c.poisson.opts.logtau_cut==-1.0 && c.poisson.opts.polish==5 && c.warm_start
@@ -61,6 +64,23 @@ if isfile(MHS_EOS_TABLE)
         @test dz.local_atmosphere.pgas≈hse rtol=1e-12
         close_equilibrium!(cb); close_equilibrium!(backend)
     end
+    # the layer scales of the weights: those of the initial atmosphere, whatever the later ones, or of each solve
+    initial=config(); median_=config(;poisson=Dict{String,Any}("layer_scales"=>"median")); scales(b)=HSEMHS.layer_scales(b.workspace)
+    d=distribute_atmosphere(Float64,atmosphere(),context);b=prepare_equilibrium(initial,d,context)
+    @test d.local_atmosphere.pgas===nothing && b.provenance["poisson_layer_scales"]=="initial"
+    dm=distribute_atmosphere(Float64,atmosphere(),context);bm=prepare_equilibrium(median_,dm,context)
+    @test reconstruct_equilibrium!(b,d,context).valid && reconstruct_equilibrium!(bm,dm,context).valid
+    s0=scales(bm); @test scales(b).H==s0.H && scales(b).dz==s0.dz && d.local_atmosphere.pgas==dm.local_atmosphere.pgas
+    for q in (d,dm); q.local_atmosphere.temperature.*=1.05; end
+    @test reconstruct_equilibrium!(b,d,context).valid && reconstruct_equilibrium!(bm,dm,context).valid
+    @test scales(b).H==s0.H && scales(b).dz==s0.dz && scales(bm).H!=s0.H
+    close_equilibrium!(b);close_equilibrium!(bm)
+    # an initial atmosphere without a field has them too: they depend on its temperature
+    d=distribute_atmosphere(Float64,atmosphere(;field=0.0),context);b=prepare_equilibrium(initial,d,context)
+    d.local_atmosphere.magnetic_field.Bz.=atmosphere().magnetic_field.Bz
+    @test reconstruct_equilibrium!(b,d,context).effective_mode===:mhs_poisson_ltau
+    @test scales(b).H≈s0.H rtol=1e-8
+    close_equilibrium!(b)
     # the adjoint of the Poisson solve (polish 3) against central differences of a functional of the outputs
     d=distribute_atmosphere(Float64,atmosphere(),context);backend=prepare_equilibrium(config(),d,context)
     set_equilibrium_record!(backend,true)

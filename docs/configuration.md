@@ -83,7 +83,10 @@ evaluation; a common recipe is to converge with `"column_hse"`, then refine with
 **`[equilibrium.poisson]`** (`model = "mhs"`): HSEMHS's Poisson options under their own names: on log τ
 `logtau_cut` (−4; the solved region lies below it), on log m `logm_cut`, on z `z_cut_m` (1 Mm), and `max_steps`,
 `cg_tol`, `cg_maxit`, `precond`, … (HSEMHS's `[poisson]` section). `polish` (3) Newton steps bring the solve to the
-stationary point the derivatives differentiate; keep it ≥ 3 in inversions. `warm_start` (false; log axes) starts each
+stationary point the derivatives differentiate; keep it ≥ 3 in inversions. `layer_scales` (`"initial"`): the solve
+weights the force balance of each layer by the medians over the columns of the scale height and the layer thickness;
+`"initial"` keeps those of the initial atmosphere for the whole run, so that the derivatives stay consistent as columns
+reorder, `"median"` takes them anew at every solve. `warm_start` (false; log axes) starts each
 solve from the last valid one instead of the column HSE: faster in an inversion, at the cost of a small dependence on
 the history.
 

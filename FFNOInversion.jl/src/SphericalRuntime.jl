@@ -297,16 +297,24 @@ function _spherical_state_mesh!(s, a, p)
     end
     a.h_neutral === nothing && a.h_proton === nothing || throw(ArgumentError(_SPHERICAL_HYDROGEN_REFUSAL))
     f = s.features = _mesh_features(model, a); held = _mesh_held(model, a); nm = length(model.mesh); _, lx, ly = size(a.temperature)
-    local_fields = s.local_fields
+    local_fields = s.local_fields; outside = Threads.Atomic{Int}(0)
     Threads.@threads for I in CartesianIndices((lx, ly))
         x, y = Tuple(I)
         for k in 1:nm
             for c in 1:6; local_fields[c, k, x, y] = f[c, k, x, y]; end
             local_fields[7, k, x, y] = held[1, k, x, y]
-            local_fields[8, k, x, y] = exp(_mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)[1])
+            local_fields[8, k, x, y] = try
+                exp(_mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)[1])
+            catch e
+                e isa NonFiniteFeaturesError || rethrow()
+                Threads.atomic_add!(outside, 1); NaN
+            end
             for c in 2:size(held, 1); local_fields[7+c, k, x, y] = held[c, k, x, y]; end     # Bx, By, Bz
         end
     end
+    # an infeasible trial, decided identically on every rank; no mesh atmosphere is left for the state
+    n = allreduce_sum(outside[], ctx)
+    n > 0 && (s.fingerprint = NaN; throw(NonFiniteFeaturesError("spherical mesh: $n mesh points outside the EOS table")))
     gather_field!(s.global_fields, local_fields, tile, ctx, s.scratch; tag=2201)
     root || return nothing
     g = s.global_fields; nx = size(g, 3); ny = size(g, 4)

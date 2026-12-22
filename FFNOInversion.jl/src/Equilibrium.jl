@@ -54,24 +54,28 @@ struct EquilibriumConfig
     eos_model::String                 # "lte" (Wittmann) or "nlte" (HSEMHS eos.model: hydrogen ionization of Bifrost hion runs); the table must be of it
     align_reference::Symbol           # τ and mass axes, align = "ptot": :initial (fixed at the initial atmosphere's median), :median (of each solve) or :fixed (given)
     warm_start::Bool                  # model = "mhs" on τ and mass axes: each solve starts from the last valid one (HSEMHS start = :previous)
+    layer_scales::Symbol              # model = "mhs": :initial (the weights' layer scales fixed at the initial atmosphere's) or :median (of each solve)
 end
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson)=EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,"lte")
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model)=
     EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,:median)
-EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference)=
-    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,false)
+EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,warm_start=false)=
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,warm_start,:median)
 
 const _EQ_KEYS = ("backend","model","gravity_m_s2","eos_table_file","eos_model","on_nonconvergence","column_z","column_ltau","column_logm",
     "poisson")
 # [equilibrium.poisson]: HSEMHS's Poisson options under their own names (PoissonZOptions on z, PoissonTauOptions on
-# log τ, PoissonMassOptions with logm_cut on log m); warm_start is FFNO's
+# log τ, PoissonMassOptions with logm_cut on log m); warm_start and layer_scales are FFNO's
 const _POISSON_SYMBOLS=(:cut_frame,:stop,:lm,:forcing,:precond,:damping)
 const _POISSON_INTEGERS=(:max_steps,:n_consec,:gn_consec,:cg_maxit,:cg_cap,:klow,:qual_maxit,:polish)
 
 """`[equilibrium.poisson]` for the native axis: HSEMHS's options (unknown keys are HSEMHS's errors), `polish` 3 unless
-given (Newton steps to the stationary point the adjoint differentiates), and FFNO's `warm_start` (default false)."""
+given (Newton steps to the stationary point the adjoint differentiates), FFNO's `warm_start` (default
+false) and `layer_scales` (`_fix_layer_scales!`): "initial" (default) or "median"."""
 function _poisson_options(raw,height::Bool,mass::Bool)
     raw=Dict{String,Any}(raw); warm=Bool(pop!(raw,"warm_start",false))
+    scales=Symbol(lowercase(String(pop!(raw,"layer_scales","initial"))))
+    scales in (:initial,:median) || throw(ArgumentError("[equilibrium.poisson] layer_scales must be \"initial\" or \"median\", got \"$scales\""))
     height && warm && throw(ArgumentError("[equilibrium.poisson] warm_start applies to log tau and log m axes (HSEMHS start = :previous)"))
     fields=height ? fieldnames(HSEMHS.PoissonZOptions) : (fieldnames(HSEMHS.PoissonTauOptions)...,:logm_cut)
     unknown=[k for k in keys(raw) if !(Symbol(k) in fields) || (mass && k=="logtau_cut") || (!mass && k=="logm_cut")]
@@ -80,7 +84,7 @@ function _poisson_options(raw,height::Bool,mass::Bool)
     options=Dict{Symbol,Any}(Symbol(k)=>value(Symbol(k),v) for (k,v) in raw)
     haskey(options,:polish) || (options[:polish]=3)
     o=height ? HSEMHS.PoissonZOptions(;options...) : mass ? HSEMHS.PoissonMassOptions(;options...) : HSEMHS.PoissonTauOptions(;options...)
-    o,warm
+    o,warm,scales
 end
 const EOS_MODELS = ("lte","nlte")
 
@@ -138,7 +142,7 @@ function _equilibrium_config(raw,vertical_coordinate::Symbol,base::AbstractStrin
     model in (:column_hse,:mhs) || throw(ArgumentError("equilibrium.model must be \"column_hse\" or \"mhs\", got \"$model\""))
     height=vertical_coordinate===:z_m; mass=vertical_coordinate===:log10m
     model===:column_hse && haskey(raw,"poisson") && throw(ArgumentError("[equilibrium.poisson] needs model = \"mhs\""))
-    poisson,warm=model===:mhs ? _poisson_options(get(raw,"poisson",Dict{String,Any}()),height,mass) : (nothing,false)
+    poisson,warm,scales=model===:mhs ? _poisson_options(get(raw,"poisson",Dict{String,Any}()),height,mass) : (nothing,false,:median)
     suffix=height ? "z" : mass ? "logm" : "ltau"
     mode=Symbol(model===:column_hse ? "column_hse_" : "mhs_poisson_",suffix)
     g=Float64(get(raw,"gravity_m_s2",274.0)); isfinite(g)&&g>0 || throw(ArgumentError("equilibrium.gravity_m_s2 must be positive"))
@@ -168,7 +172,7 @@ function _equilibrium_config(raw,vertical_coordinate::Symbol,base::AbstractStrin
     errors=column isa HSEMHS.ColumnTauOptions ? HSEMHS.option_errors(column,[0.0,1.0]) :
         filter(e->!occursin("z_ref",e),HSEMHS.option_errors(column,[1.0,0.0]))     # z_ref is checked against the axis at prepare
     isempty(errors) || throw(ArgumentError("[equilibrium] options: "*join(errors,"; ")))
-    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,_eos_model(raw),height ? :median : align_reference,warm)
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,_eos_model(raw),height ? :median : align_reference,warm,scales)
 end
 
 hsemhs_mode_name(mode::Symbol) = replace(String(mode),"_"=>"-")
@@ -616,6 +620,7 @@ function _prepare_hsemhs(eq,distributed,context,synthesis_eos,view=distributed.g
         provenance["poisson_warm_start"]=eq.warm_start
     end
     _fix_alignment_reference!(backend,distributed,context)
+    eq.model===:mhs && _fix_layer_scales!(backend,distributed,context)
     backend
 end
 
@@ -645,6 +650,34 @@ function _fix_alignment_reference!(backend::HSEMHSBackend,distributed,context)
     backend.provenance["align_reference_ln_pa"]=reference
     _log_line(context,"EQUILIBRIUM alignment reference fixed at the initial atmosphere's median: ln P_tot $(round(reference;digits=6)) " *
         "($(round(exp(reference);sigdigits=6)) Pa)")
+    backend
+end
+
+"""
+`layer_scales = "initial"` of `[equilibrium.poisson]`: fix the layer scales of the MHS solve's weights (HSEMHS: the medians
+over the columns of the pressure scale height and the layer thickness, of the solve's column-HSE start) at those of the
+initial atmosphere. The medians of each solve are not differentiable at the scale of a solver step (the columns reorder
+around them), and what a solve minimises would change with every step. Without a field the scales are those of a solve with
+a uniform vertical one: they depend on the temperature only, but for the alignment. Collective.
+"""
+function _fix_layer_scales!(backend::HSEMHSBackend,distributed,context)
+    eq=backend.config; ws=backend.workspace
+    backend.provenance["poisson_layer_scales"]=String(eq.layer_scales)
+    (eq.layer_scales===:initial && !backend.ne_given) || return backend
+    a=distributed.local_atmosphere; dims=_zyx_dims(a.temperature); B=a.magnetic_field
+    b=B===nothing ? 0.0 : max(maximum(abs,B.Bx;init=0.0),maximum(abs,B.By;init=0.0),maximum(abs,B.Bz;init=0.0))
+    zero_field=allreduce_max(b,context)==0
+    fields=ntuple(3) do c
+        out=_hsemhs_buffer!(backend,(:Bx,:By,:Bz)[c],dims)
+        zero_field ? fill!(out,c==3 ? 1e-4 : 0.0) : _to_zyx!(out,(B.Bx,B.By,B.Bz)[c])
+    end
+    st=HSEMHS.solve_embedded!(ws,_to_zyx!(_hsemhs_buffer!(backend,:lnT,dims),a.temperature,log),fields...).status
+    scales=HSEMHS.layer_scales(ws)
+    scales===nothing && throw(ArgumentError("layer_scales = \"initial\": the initial atmosphere has no equilibrium "*
+        "($(st.reason); $(join(st.messages,"; ")))"))
+    HSEMHS.set_layer_scales!(ws,scales)
+    km(v)=join(round.(extrema(v)./1e3;sigdigits=3)," to ")
+    _log_line(context,"EQUILIBRIUM layer scales of the MHS weights fixed at the initial atmosphere's medians: scale height $(km(scales.H)) km")
     backend
 end
 
