@@ -181,7 +181,8 @@ end
 function _mesh_pressure(eos, lnT, lnrho)
     lnP = _mesh_lnP(eos, lnT, lnrho)
     _, _, _, rT, rP, _, _, _, _, _ = WittBifrostEOS.state_d(eos, lnT, lnP)
-    isfinite(rT) && isfinite(rP) && rP > 0 || error("spherical mesh: EOS table has no state at T=$(exp(lnT)) K")
+    isfinite(rT) && isfinite(rP) && rP > 0 ||
+        throw(NonFiniteFeaturesError("spherical mesh: EOS table has no state at T=$(exp(lnT)) K"))
     lnP, -rT / rP, 1 / rP
 end
 

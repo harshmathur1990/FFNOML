@@ -141,7 +141,8 @@ function _mesh_lnP(eos,lnT,lnrho)
     lnP=lnrho+log(1.380649e-23*exp(lnT)/eos.mass_per_H)
     for _ in 1:50
         r,d,_=WittBifrostEOS.lnrho_dY(eos,lnT,lnP)
-        isfinite(r)&&isfinite(d)&&d>0 || error("population mesh: EOS table has no state at T=$(exp(lnT)) K, rho=$(exp(lnrho))")
+        isfinite(r)&&isfinite(d)&&d>0 || throw(NonFiniteFeaturesError(
+            "population mesh: EOS table has no state at T=$(exp(lnT)) K, rho=$(exp(lnrho))"))
         step=(lnrho-r)/d; lnP+=step
         abs(step)<1e-12 && return lnP
     end
@@ -152,8 +153,8 @@ end
 Writes (ln T, log10 ne, log10 rho) at the heights `zs` (decreasing, all below z_b) into `out` (3, length(zs))."""
 function _mesh_deep!(out,eos,g,nabla,zb,lnTb,lnrhob,zs)
     lnPb=_mesh_lnP(eos,lnTb,lnrhob); lnP=lnPb; z=zb
-    rate(lp)=(r=WittBifrostEOS.state(eos,lnTb+nabla*(lp-lnPb),lp)[1]; isfinite(r) || error(
-        "population mesh: deep extension left the EOS table"); exp(r)*g/exp(lp))   # d ln P / d depth
+    rate(lp)=(r=WittBifrostEOS.state(eos,lnTb+nabla*(lp-lnPb),lp)[1]; isfinite(r) || throw(NonFiniteFeaturesError(
+        "population mesh: deep extension left the EOS table")); exp(r)*g/exp(lp))   # d ln P / d depth
     for (m,target) in enumerate(zs)
         while z>target
             h=min(2.0e4,z-target)
@@ -407,12 +408,18 @@ end
 
 _mesh_features(model,atmosphere)=_mesh_features!(Array{Float64}(undef,6,length(model.mesh),size(atmosphere.temperature,2),
     size(atmosphere.temperature,3)),model,atmosphere)
-"""The mesh features of every column into `f` (6, nmesh, nx, ny); one column scratch per task."""
+"""The mesh features of every column into `f` (6, nmesh, nx, ny); one column scratch per task. A column that leaves the EOS
+table is NaN, so that the trial is rejected where the features are checked, on every rank alike."""
 function _mesh_features!(f,model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); nm=length(model.mesh)
     _each_index(nx*ny,_pooled(model,(:column_scratch,nz,nm),()->MeshColumnScratch(nz,nm));chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
-        _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y;scratch=s)
+        try
+            _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y;scratch=s)
+        catch e
+            e isa NonFiniteFeaturesError || rethrow()
+            f[:,:,x,y].=NaN
+        end
     end
     f
 end
@@ -528,6 +535,7 @@ Predict the mesh populations of the features `f` and cache them (`last_features`
 new one (`next_inputs_version`). Nothing is recorded until the prediction returns.
 """
 function _mesh_predict!(model,atmosphere,f,::Type{T},levels) where T
+    all(isfinite,f) || throw(NonFiniteFeaturesError("population mesh: the features of a column hold NaN or Inf, or left the EOS table"))
     grid=_grid(atmosphere); nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
     held=model.last_features; same=held!==nothing && size(held)==size(f) && held==f
     version=same ? model.last_version : next_inputs_version()

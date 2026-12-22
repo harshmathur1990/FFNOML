@@ -39,6 +39,26 @@ isdefined(Main, :_spherical_inversion_problem) || include("spherical_inversion_f
     end
 end
 
+@testset "spherical inversion: a trial outside the EOS table is rejected" begin
+    mktempdir() do dir
+        problem, layout, context, _ = _spherical_inversion_problem(dir)
+        forward() = SG.forward!(problem.workspace, problem.model, problem.distributed, context)
+        a = problem.distributed.local_atmosphere; T0 = copy(a.temperature)
+        first_ = forward(); @test first_.valid; spectrum = copy(first_.spectrum.data)
+        table = SG.WittBifrostEOS.load_table(MESH_EOS_TABLE)
+        @test_throws SG.NonFiniteFeaturesError SG._mesh_lnP(table, log(300.0), log(3e-4))
+        cold = findfirst(>(-0.5), SG.native_depth(a.grid)); nz = size(T0, 1)
+        for k in (cold, nz)                         # inside a column (its P on the mesh), and at its bottom (the deep extension)
+            a.temperature .= T0; a.temperature[k, 3, 4] = 300.0
+            r = forward(); @test !r.valid && r.reason === :nonfinite_features
+            a.temperature .= T0; r = forward(); @test r.valid && r.spectrum.data == spectrum
+        end
+        # the objective of such a trial is Inf, and the next one is not affected
+        p = SG.initial_parameters(layout); J = SG.evaluate_objective!(problem, layout, p, context).components.total
+        @test isfinite(J) && SG.evaluate_objective!(problem, layout, p, context).components.total == J
+    end
+end
+
 @testset "spherical inversion: controls no valid sample reaches are held" begin
     mktempdir() do dir
         f = _spherical_inversion_problem(dir; hold=true, horizontal=1e-2, controls=(12, 10), pixel=0.02, detector=(6, 4))

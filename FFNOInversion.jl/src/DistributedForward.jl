@@ -429,7 +429,7 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
         predicted=predict_distributed_populations!(workspace.populations,model.populations,distributed,context)
         populations_elapsed=(time_ns()-stage_start)/1e9
         if predicted===nothing
-            _forward_stage(context,"populations rejected reason=nonfinite_features (FFNO input holds NaN or Inf)")
+            _forward_stage(context,"populations rejected reason=nonfinite_features (FFNO input holds NaN or Inf, or left the EOS table)")
             timings=HybridForwardTimings(equilibrium_elapsed,populations_elapsed,0.0,0.0,(time_ns()-total_start)/1e9)
             return (spectrum=workspace.output,equilibrium=equilibrium,timings=timings,valid=false,reason=:nonfinite_features)
         end
@@ -443,11 +443,22 @@ function forward!(workspace::HybridForwardWorkspace,model::HybridForwardModel,
     end
     stage_start=time_ns(); churn=Base.gc_num()
     _forward_stage(context,"synthesis begin integration=$(_axis_integration(distributed.local_atmosphere) ? vertical_coordinate(distributed.local_atmosphere.grid) : "z")")
-    Base.ScopedValues.with(SYNTHESIS_PROGRESS=>isroot(context)) do
-        synthesize!(workspace.intrinsic,model.synthesizer,model.redistribution,distributed.local_atmosphere,
-            workspace.populations,workspace.synthesis_cache)
+    infeasible=try
+        Base.ScopedValues.with(SYNTHESIS_PROGRESS=>isroot(context)) do
+            synthesize!(workspace.intrinsic,model.synthesizer,model.redistribution,distributed.local_atmosphere,
+                workspace.populations,workspace.synthesis_cache)
+        end
+        nothing
+    catch e
+        e isa NonFiniteFeaturesError || rethrow()                  # raised on every rank (`_spherical_state_mesh!`)
+        e
     end
     synthesis_seconds=(time_ns()-stage_start)/1e9
+    if infeasible!==nothing
+        _forward_stage(context,"synthesis rejected reason=nonfinite_features ($(infeasible.message))")
+        timings=HybridForwardTimings(equilibrium_seconds,populations_seconds,synthesis_seconds,0.0,(time_ns()-total_start)/1e9)
+        return (spectrum=workspace.output,equilibrium=outcome,timings=timings,valid=false,reason=:nonfinite_features)
+    end
     _forward_stage(context,"synthesis done seconds=$(round(synthesis_seconds;digits=1)) $(_churn_since(churn,context))")
     stage_start=time_ns(); churn=Base.gc_num()
     _distributed_observation!(workspace.output,workspace.intrinsic,model.observation,distributed,context)
