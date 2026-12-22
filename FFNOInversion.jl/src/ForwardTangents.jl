@@ -13,7 +13,7 @@ function controls_tangent(problem,layout,parameters,direction;result=AtmosphereC
             expanded=scratch===nothing ? _control_work(problem,:tangent,spec.variable) : scratch
             _hermite_tangent!(expanded,field,dv,grid,tile,_node_shift(grid))
         end
-        isempty(problem.control_reference) || (expanded.*=_control_clamp_mask(problem,layout,spec,parameters))
+        !_correction_model(problem) || (expanded.*=_control_clamp_mask(problem,layout,spec,parameters))
         if spec.variable in VELOCITY_CONTROLS
             n=velocity_axis(a.grid.frame,spec.variable)
             result.vx.+=n[1].*expanded;result.vy.+=n[2].*expanded;result.vz.+=n[3].*expanded

@@ -279,7 +279,7 @@ end
 # Feasible one-coordinate finite-difference steps in scaled units. Physical
 # bounds apply to every affected voxel, including unresolved baseline structure.
 function _coordinate_step_limits(problem,layout,parameters,coordinate,context)
-    isempty(problem.control_reference) && return (Inf,Inf)
+    !_correction_model(problem) && return (Inf,Inf)
     index=findfirst(r->coordinate in r,layout.ranges)
     spec=layout.specs[index]; indices=layout.ranges[index]
     delta=reshape(parameters[indices],size(spec.initial)).-spec.initial

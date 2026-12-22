@@ -187,6 +187,11 @@ function _expand_observations!(cfg,base)
     entries=cfg["observations"];lines=Dict(String(_required(l,"name"))=>l for l in cfg["lines"])
     for raw in entries
         _check_keys(raw,_OBSERVATION_KEYS,"observation $(_required(raw,"name"))")
+        # the files of a PSF or a response, relative to this file (map_to_box reads a PSF before the run resolves paths)
+        for key in ("psf","spectral_response")
+            p=get(raw,key,nothing);p isa AbstractDict && haskey(p,"file") && !isabspath(p["file"]) &&
+                (raw[key]=merge(Dict{String,Any}(p),Dict{String,Any}("file"=>normpath(joinpath(base,p["file"])))))
+        end
         haskey(raw,"view") && !flat && throw(ArgumentError("observation $(raw["name"]): view = {mu, ...} is a flat view: set "*
             "geometry = \"cartesian\", or give its pointing"))
         haskey(lines,_required(raw,"line")) || throw(ArgumentError("observation $(raw["name"]): line $(raw["line"]) is not in [[lines]]"))
@@ -226,7 +231,7 @@ function _expand_observations!(cfg,base)
     datasets=Dict{String,Any}[]
     for (raw,o,(xr,yr),(response,_,_),unit,view,spatial) in zip(entries,os,crops,responses,si,seen,spatials)
         name=String(raw["name"]);common=Dict{String,Any}("name"=>name,"view"=>view,"lines"=>[String(raw["line"])],
-            "weight"=>Float64(get(raw,"weight",1.0)),"wavelength_angstrom"=>1e10.*sort(o.wavelength_m),"spectral_response"=>response,
+            "weight"=>Float64(get(raw,"weight",1.0)),"wavelength_angstrom"=>1e10.*sort(o.wavelength_m),"spectral_response"=>_sorted_response(response,o.wavelength_m),
             "include_periodic_fill"=>Bool(get(raw,"include_periodic_fill",false)))
         for key in ("flat_drift_pixels","frame_reference"); haskey(spatial,key) && (common[key]=pop!(spatial,key)); end
         common["spatial"]=spatial;push!(datasets,common);haskey(raw,"file") || continue
@@ -270,6 +275,13 @@ function _expand_observations!(cfg,base)
     cfg["views"]=views;cfg["datasets"]=datasets
     get!(cfg,"observation",Dict{String,Any}())["stokes"]=String.(stokes[1])
     cfg
+end
+
+"""A response with a file of transmissions per measured sample, its rows put in the order of the sorted wavelengths the
+data are read in (`_read_observation_dataset`); other responses as they are."""
+function _sorted_response(response,wavelength)
+    haskey(response,"file") && String(response["type"])=="file" && !issorted(wavelength) || return response
+    merge(response,Dict{String,Any}("row_order"=>sortperm(wavelength)))
 end
 
 """The image WCS of an observation's crop (empty without one)."""

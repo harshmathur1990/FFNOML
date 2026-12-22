@@ -63,6 +63,21 @@ end
     @test isodd(SG._planned_flat_grid(cfg(2)).nx) && iseven(SG._planned_flat_grid(cfg(1)).nx)
 end
 
+@testset "HDF5 observations: Stokes names in one string, vacuum wavelengths, responses in the data's order" begin
+    # as FFNOInversion writes its synthesis: datasets/<name>/ with the axes as HDF5.jl shows them
+    mktempdir() do dir
+        path = joinpath(dir, "s.h5"); w = [6564.0, 6564.5, 6565.0] .* 1e-10
+        h5open(path, "w") do f
+            g = create_group(create_group(f, "datasets"), "ha"); g["intensity"] = ones(4, 3, 5, 6); g["wavelength_m"] = w
+            attributes(g)["stokes"] = "I,Q,U,V"; attributes(g)["wavelength_frame"] = "vacuum"
+        end
+        o = SG.open_observation(path; group="datasets/ha", storage_order="julia")
+        @test o.stokes == [:I, :Q, :U, :V] && o.dims == (6, 5, 3, 4, 1) && o.wavelength_m ≈ SG._vacuum_to_air_nm.(w .* 1e9) .* 1e-9
+    end
+    r = Dict{String,Any}("type" => "file", "file" => "t.h5")
+    @test SG._sorted_response(r, [3.0, 1.0, 2.0])["row_order"] == [2, 3, 1] && SG._sorted_response(r, [1.0, 2.0]) === r
+end
+
 @testset "observation masks" begin
     mktempdir() do dir
         F = SG.FITSIO; path = joinpath(dir, "m.h5"); wave = [6562.6, 6562.7, 6562.8] .* 1e-10

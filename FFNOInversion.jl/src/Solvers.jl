@@ -230,7 +230,7 @@ end
 
 """Apply global coarse controls directly to the current rank-owned tile."""
 function apply_control_maps!(distributed::DistributedAtmosphere,layout::ControlMapLayout,
-                             parameters::AbstractVector;work=nothing)
+                             parameters::AbstractVector;work=nothing,field_reference=nothing)
     _check_parameter_length(layout,parameters)
     l0=h0=a0=nothing
     for spec in layout.specs
@@ -250,7 +250,10 @@ function apply_control_maps!(distributed::DistributedAtmosphere,layout::ControlM
             copyto!(_control_destination(distributed.local_atmosphere,spec.variable),expanded)
         end
     end
-    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(distributed.local_atmosphere,l0,h0,a0)
+    ref=field_reference
+    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(distributed.local_atmosphere,l0,h0,a0;
+        prior=ref===nothing ? nothing : (ref[:Blos_prior],ref[:Bhor_prior],ref[:azi_prior]),
+        state=ref===nothing ? nothing : (ref[:Bhor_state],ref[:azi_state]))
     all(isfinite,distributed.local_atmosphere.temperature) || throw(ArgumentError("control expansion produced invalid temperature"))
     minimum(distributed.local_atmosphere.temperature)>0 || throw(ArgumentError("control expansion produced non-positive temperature"))
     distributed
@@ -351,6 +354,23 @@ function _restore_trial_reference!(problem::DistributedInversionProblem)
     atmosphere
 end
 
+"""Whether the problem's controls are corrections to the start (`node_model = "correction"`) rather than the values."""
+_correction_model(problem)=startswith(problem.correction_signature,"corrections")
+
+"""
+The value model's field state when it has field controls: the start's components in the observer's frame (the components
+no control sets stay at them, so that a zero Bhor does not lose the azimuth) and the state's Bhor and azi (the derivatives'),
+made at the first control step, on the start atmosphere, and kept in `control_reference`. `nothing` without field controls.
+"""
+function _field_reference!(problem,layout)
+    any(spec->spec.variable in FIELD_CONTROLS,layout.specs) || return nothing
+    ref=problem.control_reference; haskey(ref,:Bhor_state) && return ref
+    a=problem.distributed.local_atmosphere
+    for q in FIELD_CONTROLS; ref[Symbol(q,:_prior)]=_control_values(a,q); end
+    ref[:Bhor_state]=copy(ref[:Bhor_prior]); ref[:azi_state]=copy(ref[:azi_prior])
+    ref
+end
+
 """Apply node *increments* to an immutable rank-owned starting field.
 
 The packed coordinates retain physical node units for solver scaling/bounds;
@@ -363,8 +383,8 @@ bound never blocks the step of every other control.
 """
 function apply_control_maps!(problem::DistributedInversionProblem,layout::ControlMapLayout,parameters)
     problem.evaluated[]=nothing
-    isempty(problem.control_reference) && return apply_control_maps!(problem.distributed,layout,parameters;
-        work=v->_control_work(problem,:values,v))
+    !_correction_model(problem) && return apply_control_maps!(problem.distributed,layout,parameters;
+        work=v->_control_work(problem,:values,v),field_reference=_field_reference!(problem,layout))
     problem.correction_signature=="corrections-v1:" * _layout_signature(layout) || throw(ArgumentError(
         "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
     _check_parameter_length(layout,parameters)
@@ -416,12 +436,12 @@ model, in the problem's work field (`bar`'s own fields are never changed)."""
 function _masked_control_bar(bar,spec,problem,layout,parameters)
     out=_control_work(problem,:bar,spec.variable)
     field=_control_bar(bar,spec.variable,problem;out)
-    isempty(problem.control_reference) && return field
+    !_correction_model(problem) && return field
     out.=field.*_control_clamp_mask(problem,layout,spec,parameters)
 end
 
 function _physical_controls_valid(problem,layout,context)
-    isempty(problem.control_reference) && return true
+    !_correction_model(problem) && return true
     valid=all(all(v->isfinite(v)&&spec.lower<=v<=spec.upper,
         _control_values(problem.distributed.local_atmosphere,spec.variable)) for spec in layout.specs)
     allreduce_sum(valid ? 1 : 0,context)==context.size
@@ -762,7 +782,7 @@ into a fresh solver; optimizer history and old checkpoints are not transferable.
 """
 function refine_control_maps(problem::DistributedInversionProblem,layout::ControlMapLayout,
         parameters::AbstractVector,context::ParallelContext;kwargs...)
-    isempty(problem.control_reference) && throw(ArgumentError("refinement stage requires a correction-based problem"))
+    !_correction_model(problem) && throw(ArgumentError("refinement stage requires a correction-based problem"))
     accepted=evaluate_objective!(problem,layout,parameters,context)
     isfinite(accepted.components.total) || throw(ArgumentError("cannot refine an infeasible atmosphere"))
     refined=refine_control_maps(layout,parameters;kwargs...)

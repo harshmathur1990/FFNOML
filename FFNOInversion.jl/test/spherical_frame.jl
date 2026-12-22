@@ -81,6 +81,13 @@ end
         @test all(v -> isapprox(v, 700.0; rtol=1e-12), SG.observer_velocity(a, :vlos)) && SG.observer_velocity(a, :vx_sky) ≈ before
         # a control step (velocity along each column's own line of sight, and the field) holds no field-sized arrays
         @test (@allocated SG.apply_control_maps!(f.problem, f.layout, q)) < sizeof(a.temperature)
+        # node_model = "value" keeps the field's state too: at Bhor = 0 the derivatives take the controlled azimuth, not that
+        # of the zero field, and the tangent holds no field-sized arrays
+        z = copy(p); z[f.layout.ranges[4]] .= 0.0; z[f.layout.ranges[5]] .= 1.0; SG.apply_control_maps!(f.problem, f.layout, z)
+        @test all(v -> isapprox(v, 1.0; atol=1e-12), f.problem.control_reference[:azi_state])
+        @test all(iszero, f.problem.control_reference[:Bhor_state])
+        t = SG.AtmosphereCotangent(a); SG.controls_tangent(f.problem, f.layout, z, v; result=t)
+        @test (@allocated SG.controls_tangent(f.problem, f.layout, z, v; result=t)) < sizeof(a.temperature)
         # the frame's own operations allocate nothing that grows with the columns
         g = zero(a.temperature); axes_ = SG.observer_axes(a.grid.frame); B = a.magnetic_field; b = SG.AtmosphereCotangent(a).magnetic_field
         calls() = (SG._observer_field_component!(g, axes_, B.Bx, B.By, B.Bz, :azi); SG._field_control_bar!(g, axes_, :azi, g, g, B.Bx, B.By, B.Bz);

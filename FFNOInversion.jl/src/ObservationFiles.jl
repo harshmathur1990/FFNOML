@@ -232,9 +232,13 @@ function _open_hdf5_observation(path,scan,group,julia)
         _check_scan(path,scan,shape[5]);wave=vec(Float64.(read(f["wavelength_m"])))
         length(wave)==shape[3] || throw(DimensionMismatch("$path: $(length(wave)) wavelengths for $(shape[3]) samples"))
         h=Dict{String,Any}(k=>read(a[k]) for a in (attributes(file),attributes(f)) for k in keys(a))
+        # vacuum wavelengths (a synthesis written with wavelength_frame = "vacuum") into air, as every observation's
+        lowercase(string(get(h,"wavelength_frame","air")))=="vacuum" && (wave=_vacuum_to_air_nm.(wave.*1e9).*1e-9)
         wcs=Dict{String,Any}(k=>v for (k,v) in h if occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$",k))
         date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
-        stokes=haskey(h,"stokes") ? Symbol.(vec(collect(h["stokes"]))) : shape[4]==1 ? [:I] : [:I,:Q,:U,:V][1:min(shape[4],4)]
+        # names as an array, or as one string such as "I,Q,U,V" (FFNOInversion's synthesis files)
+        names(s)=s isa AbstractString ? split(s,r"[,\s]+";keepempty=false) : vec(collect(s))
+        stokes=haskey(h,"stokes") ? Symbol.(names(h["stokes"])) : shape[4]==1 ? [:I] : [:I,:Q,:U,:V][1:min(shape[4],4)]
         length(stokes)==shape[4] || throw(ArgumentError("$path: $(shape[4]) Stokes components, named $(join(stokes,", "))"))
         instrument=_header_get(h,"INSTRUME")
         ObservationFile(path,:hdf5,shape,scan,wave,stokes,wcs,_header_observer(path,h,date),nothing,date,
