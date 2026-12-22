@@ -172,13 +172,25 @@ function _aligned_velocity(atmosphere,variable)
     u==(1.0,0.0,0.0) ? atmosphere.vx : u==(0.0,1.0,0.0) ? atmosphere.vy : u==(0.0,0.0,1.0) ? atmosphere.vz : nothing
 end
 
-"""Set an observer-frame velocity component to `values`, keeping the others: v ← v + (values − u·v) u."""
+"""Set an observer-frame velocity component to `values`, keeping the others: v ← v + (values − u·v) u (in place)."""
 function _set_vlos!(atmosphere::Atmosphere3D,values,variable::Symbol=:vlos)
     aligned=_aligned_velocity(atmosphere,variable); aligned===nothing || return copyto!(aligned,values)
-    u=velocity_axis(atmosphere.grid.frame,variable); delta=values.-observer_velocity(atmosphere,variable)
-    atmosphere.vx.+=u[1].*delta; atmosphere.vy.+=u[2].*delta; atmosphere.vz.+=u[3].*delta
+    _add_along!(atmosphere,velocity_axis(atmosphere.grid.frame,variable),values,true)
     atmosphere
 end
+"""v += (values − u·v) u when `replace`, else v += values u, point by point (`u`'s components numbers, or (1, nx, ny) per
+column)."""
+function _add_along!(a,u,values,replace::Bool)
+    vx,vy,vz=a.vx,a.vy,a.vz
+    @inbounds for i in CartesianIndices(vx)
+        e1=_component_at(u[1],i); e2=_component_at(u[2],i); e3=_component_at(u[3],i)
+        d=replace ? values[i]-(e1*vx[i]+e2*vy[i]+e3*vz[i]) : values[i]
+        vx[i]+=e1*d; vy[i]+=e2*d; vz[i]+=e3*d
+    end
+    a
+end
+@inline _component_at(x::Real,i)=x
+@inline _component_at(x::AbstractArray,i::CartesianIndex{3})=@inbounds x[1,i[2],i[3]]
 
 """The local field of the observer-frame components: those in `values` (a Dict of fields) replace the field's own,
 point by point; `prior` (Blos, Bhor, azi fields), when given, takes the field's place. Records the components in `state`
@@ -187,6 +199,12 @@ function _set_observer_field!(atmosphere::Atmosphere3D,values;prior=nothing,stat
     B=atmosphere.magnetic_field; B===nothing && throw(ArgumentError("field controls requested but B is unavailable"))
     _set_field_components!(B,observer_axes(atmosphere.grid.frame),get(values,:Blos,nothing),get(values,:Bhor,nothing),
         get(values,:azi,nothing),prior,state)
+    atmosphere
+end
+"""`_set_observer_field!` of the components given apart (`nothing`: the field's own), without a container for them."""
+function _set_observer_field!(atmosphere::Atmosphere3D,l0,h0,a0;prior=nothing,state=nothing)
+    B=atmosphere.magnetic_field; B===nothing && throw(ArgumentError("field controls requested but B is unavailable"))
+    _set_field_components!(B,observer_axes(atmosphere.grid.frame),l0,h0,a0,prior,state)
     atmosphere
 end
 function _set_field_components!(B,frame_axes,l0,h0,a0,prior,state)
@@ -214,7 +232,7 @@ end
 function apply_control_maps!(distributed::DistributedAtmosphere,layout::ControlMapLayout,
                              parameters::AbstractVector;work=nothing)
     _check_parameter_length(layout,parameters)
-    fields=Dict{Symbol,Any}()
+    l0=h0=a0=nothing
     for spec in layout.specs
         field=parameter_nodefield(layout,parameters,spec.variable)
         # `work(variable)`: a tile-sized field to expand into (the problem's), else a new one
@@ -222,13 +240,17 @@ function apply_control_maps!(distributed::DistributedAtmosphere,layout::ControlM
             expand_nodes!(work(spec.variable),field,distributed.global_grid,distributed.tile)
         if spec.variable in VELOCITY_CONTROLS
             _set_vlos!(distributed.local_atmosphere,expanded,spec.variable)
-        elseif spec.variable in FIELD_CONTROLS
-            fields[spec.variable]=expanded
+        elseif spec.variable===:Blos
+            l0=expanded
+        elseif spec.variable===:Bhor
+            h0=expanded
+        elseif spec.variable===:azi
+            a0=expanded
         else
             copyto!(_control_destination(distributed.local_atmosphere,spec.variable),expanded)
         end
     end
-    isempty(fields) || _set_observer_field!(distributed.local_atmosphere,fields)
+    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(distributed.local_atmosphere,l0,h0,a0)
     all(isfinite,distributed.local_atmosphere.temperature) || throw(ArgumentError("control expansion produced invalid temperature"))
     minimum(distributed.local_atmosphere.temperature)>0 || throw(ArgumentError("control expansion produced non-positive temperature"))
     distributed
@@ -348,22 +370,26 @@ function apply_control_maps!(problem::DistributedInversionProblem,layout::Contro
     _check_parameter_length(layout,parameters)
     a=problem.distributed.local_atmosphere; ref=problem.control_reference
     haskey(ref,:vlos_prior_vx) && (a.vx.=ref[:vlos_prior_vx]; a.vy.=ref[:vlos_prior_vy]; a.vz.=ref[:vlos_prior_vz])
-    fields=Dict{Symbol,Any}()
+    l0=h0=a0=nothing                                   # the field components controlled, if any
     for (spec,indices) in zip(layout.specs,layout.ranges)
         values=clamp!(_unclamped_control_values(problem,spec,indices,parameters),spec.lower,spec.upper)
         if spec.variable in VELOCITY_CONTROLS && _aligned_velocity(a,spec.variable)===nothing
-            u=velocity_axis(a.grid.frame,spec.variable); correction=values.-ref[spec.variable]
-            a.vx.+=u[1].*correction; a.vy.+=u[2].*correction; a.vz.+=u[3].*correction
+            values.-=ref[spec.variable]                # the correction, in the control's own work field
+            _add_along!(a,velocity_axis(a.grid.frame,spec.variable),values,false)
         elseif spec.variable in VELOCITY_CONTROLS
             copyto!(_aligned_velocity(a,spec.variable),values)
-        elseif spec.variable in FIELD_CONTROLS
-            fields[spec.variable]=values
+        elseif spec.variable===:Blos
+            l0=values
+        elseif spec.variable===:Bhor
+            h0=values
+        elseif spec.variable===:azi
+            a0=values
         else
             copyto!(_control_destination(a,spec.variable),values)
         end
     end
-    isempty(fields) || _set_observer_field!(a,fields;prior=(ref[:Blos_prior],ref[:Bhor_prior],ref[:azi_prior]),
-        state=(ref[:Bhor_state],ref[:azi_state]))
+    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(a,l0,h0,a0;
+        prior=(ref[:Blos_prior],ref[:Bhor_prior],ref[:azi_prior]),state=(ref[:Bhor_state],ref[:azi_state]))
     problem.distributed
 end
 

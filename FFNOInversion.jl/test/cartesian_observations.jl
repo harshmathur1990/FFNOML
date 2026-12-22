@@ -53,6 +53,16 @@ end
     end
 end
 
+@testset "Cartesian observations: the grid is planned from the reference's detector" begin
+    # two detectors on one view, of other parities: the columns follow the one [frame] reference names
+    set(nx, ny, reference) = Dict{String,Any}("view" => SG.NORMAL_VIEW, "frame_reference" => reference, "spatial" => Dict{String,Any}(
+        "roll_deg" => 0.0, "flip" => "none", "pixel_m" => 1e5, "nx" => nx, "ny" => ny, "center_pixel" => [(nx + 1) / 2, (ny + 1) / 2],
+        "offset_m" => [0.0, 0.0], "integration_subpixels" => 1, "psf" => "none"))
+    cfg(r) = Dict{String,Any}("views" => Any[], "observation" => Dict{String,Any}("view" => SG.NORMAL_VIEW),
+        "datasets" => [set(8, 6, r == 1), set(7, 5, r == 2)])
+    @test isodd(SG._planned_flat_grid(cfg(2)).nx) && iseven(SG._planned_flat_grid(cfg(1)).nx)
+end
+
 @testset "observation masks" begin
     mktempdir() do dir
         F = SG.FITSIO; path = joinpath(dir, "m.h5"); wave = [6562.6, 6562.7, 6562.8] .* 1e-10
@@ -159,6 +169,17 @@ end
             @test primary_view(config.multi_camera) == columns && Set(config.multi_camera.view_names) == Set(["normal", "slant", "side", "extra"])
             @test config.multi_camera.view_names == handmade.multi_camera.view_names
             @test all(isapprox.(I, J; rtol=1e-10)) && !(I[1] ≈ I[2]) && length(I) == 2
+        end
+        # without nx and ny a detector bounds the whole box
+        whole = flat("sun"); foreach(e -> (delete!(e, "nx"); delete!(e, "ny")), whole["observations"])
+        config, _, I = image(whole, _atmosphere_on(12, 10, 4.8e4, 4.8e4))
+        @test all(d -> d["spatial"]["nx"] == 0 && !haskey(d["spatial"], "center_pixel"), config.multi_camera.datasets)
+        # the box's image on each detector, 5.76 x 4.8 Mm seen at mu 0.8 on 50 km pixels and at mu 0.6 on 70 km pixels
+        for (i, d) in zip(I, config.multi_camera.datasets)
+            corners = [[x, y] for x in (0.0, 12 * 4.8e4), y in (0.0, 10 * 4.8e4)]; g = SG._camera_geometry(d["spatial"])
+            A = SG._camera_matrix(config.multi_camera.views[findfirst(==(d["view"]), config.multi_camera.view_names)], g)
+            p = reduce(hcat, (A * c for c in corners)) ./ d["spatial"]["pixel_m"]
+            @test all(isfinite, i) && size(i)[3:4] == Tuple(ceil.(Int, vec(maximum(p; dims=2) .- minimum(p; dims=2)) .- 1e-10))
         end
         bad = flat("nobody"); file = _write_document(dir, "bad.toml", bad); @test_throws "is not an observation" SG.load_config(file)
         bad = flat("sun"); bad["geometry"] = "spherical"; delete!(bad, "frame"); file = _write_document(dir, "bad.toml", bad)

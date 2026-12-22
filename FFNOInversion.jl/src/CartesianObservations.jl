@@ -88,8 +88,7 @@ The columns that hold the detectors of flat observations, their PSF halos includ
 pixels on the columns.
 """
 function _plan_flat_grid(flats,shapes,halos,reference;dx=nothing,dy=nothing)
-    r=flats[reference];along=is_vertical(r.view) ? :none : abs(cosd(r.view.azimuth_deg))>=abs(sind(r.view.azimuth_deg)) ? :x : :y
-    fx,fy=footprint_spacing(ObservationGeometry(r.pixel_m,r.view.mu,along,0.0,:linear,NaN));dx=something(dx,fx);dy=something(dy,fy)
+    r=flats[reference];dx,dy=_flat_spacing(r;dx,dy)
     half=[0.0,0.0]
     for (f,shape,halo) in zip(flats,shapes,halos)
         B=inv(_camera_matrix(f.view,CameraGeometry(;pixel_m=f.pixel_m,roll_deg=f.roll_deg,flip=f.flip)));q=f.center_pixel
@@ -103,6 +102,14 @@ function _plan_flat_grid(flats,shapes,halos,reference;dx=nothing,dy=nothing)
     s=shapes[reference];(nx=count(half[1],dx,s[swapped ? 2 : 1]),ny=count(half[2],dy,s[swapped ? 1 : 2]),dx_m=dx,dy_m=dy)
 end
 
+"""The column spacing (dx, dy) of the reference observation `r`: its pixels' footprints, a pixel across the tilt and a
+pixel/μ along it, unless given."""
+function _flat_spacing(r::FlatObservation;dx=nothing,dy=nothing)
+    along=is_vertical(r.view) ? :none : abs(cosd(r.view.azimuth_deg))>=abs(sind(r.view.azimuth_deg)) ? :x : :y
+    fx,fy=footprint_spacing(ObservationGeometry(r.pixel_m,r.view.mu,along,0.0,:linear,NaN))
+    something(dx,fx),something(dy,fy)
+end
+
 """The grid of a Cartesian run with `[[observations]]`, from its expanded datasets (`_plan_flat_grid`)."""
 function _planned_flat_grid(cfg)
     datasets=cfg["datasets"];views=Dict{String,ViewGeometry}(NORMAL_VIEW=>ViewGeometry())
@@ -113,7 +120,9 @@ function _planned_flat_grid(cfg)
         Tuple(Float64.(s(d)["center_pixel"])),Tuple(Float64.(s(d)["offset_m"])),nothing) for d in datasets]
     halos=[(k=s(d)["integration_subpixels"];(size(camera_psf(s(d),s(d)["pixel_m"]/k)).-1)./2k) for d in datasets]
     grid=get(cfg,"grid",Dict{String,Any}());main=get(cfg["observation"],"view","")
-    _plan_flat_grid(flats,[(s(d)["nx"],s(d)["ny"]) for d in datasets],halos,something(findfirst(d->d["view"]==main,datasets),1);dx=get(grid,"dx_m",nothing),dy=get(grid,"dy_m",nothing))
+    # the reference observation's detector (two observations may share its view), else one on the main view
+    reference=something(findfirst(d->get(d,"frame_reference",false)===true,datasets),findfirst(d->d["view"]==main,datasets),1)
+    _plan_flat_grid(flats,[(s(d)["nx"],s(d)["ny"]) for d in datasets],halos,reference;dx=get(grid,"dx_m",nothing),dy=get(grid,"dy_m",nothing))
 end
 
 """`map_to_box` for a Cartesian run: the column `prior` in every column of the planned grid."""

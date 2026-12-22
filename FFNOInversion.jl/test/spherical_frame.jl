@@ -79,6 +79,8 @@ end
         q = copy(p); q[f.layout.ranges[2]] .= 700.0; before = SG.observer_velocity(a, :vx_sky)
         SG.apply_control_maps!(f.problem, f.layout, q)
         @test all(v -> isapprox(v, 700.0; rtol=1e-12), SG.observer_velocity(a, :vlos)) && SG.observer_velocity(a, :vx_sky) ≈ before
+        # a control step (velocity along each column's own line of sight, and the field) holds no field-sized arrays
+        @test (@allocated SG.apply_control_maps!(f.problem, f.layout, q)) < sizeof(a.temperature)
         # the frame's own operations allocate nothing that grows with the columns
         g = zero(a.temperature); axes_ = SG.observer_axes(a.grid.frame); B = a.magnetic_field; b = SG.AtmosphereCotangent(a).magnetic_field
         calls() = (SG._observer_field_component!(g, axes_, B.Bx, B.By, B.Bz, :azi); SG._field_control_bar!(g, axes_, :azi, g, g, B.Bx, B.By, B.Bz);

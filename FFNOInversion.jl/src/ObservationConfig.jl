@@ -75,6 +75,7 @@ end
 
 """Pixel ranges of an entry's `crop = {x = [i0, i1], y = [j0, j1]}` (1-based, inclusive)."""
 function _entry_crop(raw,o)
+    o.dims[1]==o.dims[2]==0 && return 1:0,1:0           # an observation without a file and without nx, ny: the whole box
     crop=_check_keys(get(raw,"crop",Dict{String,Any}()),("x","y"),"observation $(raw["name"]), crop")
     range(key,n)=(v=Int.(get(crop,key,[1,n]));length(v)==2 && 1<=v[1]<=v[2]<=n || throw(ArgumentError(
         "observation $(raw["name"]): crop $key = $v is not a pixel range of 1:$n"));v[1]:v[2])
@@ -319,8 +320,8 @@ function _flat_geometry!(cfg,entries,os,wcs,crops)
     reference=="sun" || (cfg["observation"]=Dict{String,Any}("view"=>seen[first_]))
     r=flats[first_];atmos=get(cfg,"atmosphere",Dict{String,Any}())
     if lowercase(String(get(atmos,"atmos_model_format","hdf5")))=="hdf5" && !haskey(get(atmos,"datasets",Dict()),"x_m")
-        g=_plan_flat_grid([r],[(1,1)],[(0,0)],1;dx=get(get(cfg,"grid",Dict()),"dx_m",nothing),dy=get(get(cfg,"grid",Dict()),"dy_m",nothing))
-        grid=get!(cfg,"grid",Dict{String,Any}());grid["dx_m"]=g.dx_m;grid["dy_m"]=g.dy_m
+        g=get(cfg,"grid",Dict());dx,dy=_flat_spacing(r;dx=get(g,"dx_m",nothing),dy=get(g,"dy_m",nothing))
+        grid=get!(cfg,"grid",Dict{String,Any}());grid["dx_m"]=dx;grid["dy_m"]=dy
     end
     views,seen,spatials
 end
