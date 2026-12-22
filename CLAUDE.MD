@@ -1,0 +1,1 @@
+After implementing any significant change, request an independent review from Codex. Evaluate every finding critically. If you disagree, explain your reasoning to Codex and request reconsideration. Fix confirmed issues and request another review. Continue until convergence or three review rounds. Report unresolved disagreements to me. Never automatically merge changes.
