@@ -40,7 +40,7 @@ end
         @test_throws ArgumentError F.open_observation(file;scan=3)
         @test_throws ArgumentError F.read_observation(o;x=0:2)
         # an instrument that is not near the Earth has to say where it is
-        away=joinpath(dir,"phi.fits"); values[14]="PHI"; values[15]="Solar Orbiter"
+        away=joinpath(dir,"far.fits"); values[14]="METIS"; values[15]="Solar Orbiter"
         FI.FITS(away,"w") do f
             write(f,data;header=FI.FITSHeader(keys,values,fill("",length(keys))))
             write(f,["HPLN+HPLT+WAVE+TIME"],Any[reshape(table,:,1)];name="WCS-TAB")
@@ -69,5 +69,29 @@ end
         @test o.format===:lapalma && isempty(o.wcs) && o.center_arcsec==(12.5,-3.0) && o.date==DateTime("2024-05-21T02:00:01")
         @test o.wavelength_m≈[854.1,854.2,854.3].*1e-9 && isapprox(F.read_observation(o;y=2:3),raw[:,2:3,:,:,2]./100;rtol=1e-6)
         write(joinpath(dir,"x.txt"),"hello there"); @test_throws ArgumentError F.open_observation(joinpath(dir,"x.txt"))
+    end
+end
+
+@testset "observation files: a Solar Orbiter/PHI Stokes file" begin
+    F=FFNOInversion; FI=F.FITSIO; nl,nx,ny=3,6,5
+    data=Float32[100l+1000s+x+10y for l in 1:nl,s in 1:4,x in 1:nx,y in 1:ny]
+    header=["INSTRUME"=>"PHI","DETECTOR"=>"HRT","BUNIT"=>"I_CONT","CTYPE1"=>"HPLN-TAN","CTYPE2"=>"HPLT-TAN","CUNIT1"=>"arcsec",
+        "CUNIT2"=>"arcsec","CRPIX1"=>3.5,"CRPIX2"=>3.0,"CRVAL1"=>-300.0,"CRVAL2"=>50.0,"CDELT1"=>0.5,"CDELT2"=>0.5,"DATE-AVG"=>
+        "2022-03-08T00:00:32.683","HGLN_OBS"=>1.19,"HGLT_OBS"=>-4.32,"DSUN_OBS"=>7.311e10,"FGOV1PT1"=>55.99,"OBS_VR"=>-22034.0,
+        "OBS_VW"=>42644.0,"OBS_VN"=>-283.0]
+    mktempdir() do dir
+        file=joinpath(dir,"solo_L2_phi-hrt-stokes.fits")
+        FI.FITS(file,"w") do f
+            write(f,data;header=FI.FITSHeader(first.(header),Any[last.(header)...],fill("",length(header))))
+            write(f,["PHI_FG_setWavelength"],Any[Int64[6173021,6173022,6173021,6173021,6173091,6173091,6173091,6173091,6173387,6173387,
+                6173387,6173387]];name="PHI_PERIMAGE_information")
+        end
+        o=F.open_observation(file)
+        @test o.dims==(nx,ny,nl,4,1) && o.instrument===:phi_hrt && o.observer==(1.19,-4.32,7.311e10) && o.unit=="I_CONT"
+        # the oven 5.01 °C below its reference, the spacecraft approaching at 22 km/s
+        tx=-300*F.ARCSEC; v=-22034-42644*tx+283*50*F.ARCSEC
+        @test o.wavelength_m≈([6173.02125,6173.091,6173.387].*1e-10 .-5.01*37.625e-13)./(1+v/299792458) rtol=1e-9
+        @test F.read_observation(o;x=2:3,y=4:5)==[100l+1000s+x+10y for x in 2:3,y in 4:5,l in 1:nl,s in 1:4]
+        @test_throws ArgumentError F.open_observation(file;scan=2)
     end
 end

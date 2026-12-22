@@ -3,7 +3,7 @@
 # (the observer), so that the user does not write any of it. Opening reads headers and tables only; `read_observation`
 # reads one scan on a pixel crop.
 #   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table), or an image
-#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis
+#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis; Solar Orbiter/PHI's level-2 Stokes files
 #   hdf5      intensity (time, Stokes, wavelength, y, x), wavelength_m, optional sigma; WCS keys as root attributes
 #   lapalma   `.icube`/`.fcube` with the sidecar (LaPalma.jl): no pixel scale and no orientation
 
@@ -88,9 +88,44 @@ function _header_observer(path,h,date)
     earth_observer(date)
 end
 
+const _IMAGE_WCS_KEY=r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$|^LONPOLE$"
+
+# PHI's filtergraph: the wavelengths of its tables hold at 61 °C and move with the temperature of its oven. The slope is
+# within the flight model's calibration, 37.9 ± 4.9 mÅ/K (Solanki et al. 2020, A&A 642, A11); slope and reference put the
+# line of a 2022-03-08 file (56 °C, the spacecraft approaching the Sun at 22 km/s) 0.13 km/s from its place, 9 km/s without.
+const _PHI_REFERENCE_C=61.0
+const _PHI_SLOPE_M_PER_C=37.625e-13
+
+"""
+A PHI level-2 Stokes file (`solo_L2_phi-hrt-stokes_*`, `phi-fdt-stokes`): axes (wavelength, Stokes, x, y), of which the header
+names the image's only (CTYPE1, CTYPE2, though they are the array's third and fourth). The wavelengths are the
+filtergraph's settings (table PHI_PERIMAGE_information), corrected for its temperature and for the spacecraft's velocity
+relative to the Sun toward the field centre, so that they are those of an observer at rest. Intensities are in units of the
+quiet Sun's continuum (BUNIT I_CONT).
+"""
+function _open_phi_observation(path,f,h,shape,scan)
+    length(shape)==4 && shape[2]==4 || throw(ArgumentError("$path: a PHI Stokes file has the axes wavelength, four Stokes, x, y; "*
+        "this one has size $shape (take the phi-hrt-stokes or phi-fdt-stokes product)"))
+    _check_scan(path,scan,1);nl,ns,nx,ny=shape
+    set=parse.(Int,strip.(string.(read(f["PHI_PERIMAGE_information"],"PHI_FG_setWavelength"))))     # mÅ, one per exposure
+    groups=Vector{Int}[];for v in set; isempty(groups) || abs(v-last(groups)[1])>10 ? push!(groups,[v]) : push!(last(groups),v); end
+    length(groups)==nl || throw(ArgumentError("$path: $(length(groups)) filtergraph settings for $nl wavelengths"))
+    number(k)=(v=_header_get(h,k);v===nothing ? throw(ArgumentError("$path: no $k in the header")) : Float64(v))
+    wcs=Dict{String,Any}(k=>h[k] for k in keys(h) if occursin(_IMAGE_WCS_KEY,k))
+    tx,ty=pixel_to_world(ZenithalWCS(wcs),(nx+1)/2,(ny+1)/2)
+    receding=number("OBS_VR")-number("OBS_VW")*tx-number("OBS_VN")*ty                      # m/s, from the field centre
+    correction=(number("FGOV1PT1")-_PHI_REFERENCE_C)*_PHI_SLOPE_M_PER_C
+    wave=[(sum(g)/length(g)*1e-13+correction)/(1+receding/299792458.0) for g in groups]
+    date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
+    ObservationFile(path,:fits,(nx,ny,nl,ns,1),scan,wave,[:I,:Q,:U,:V],wcs,_header_observer(path,h,date),nothing,date,
+        occursin("FDT",uppercase(string(h["DETECTOR"]))) ? :phi_fdt : :phi_hrt,nothing,strip(string(something(_header_get(h,"BUNIT"),""))),
+        false,[:wave,:stokes,:x,:y])
+end
+
 function _open_fits_observation(path,scan)
     FITSIO.FITS(path) do f
         hdu=f[1];h=FITSIO.read_header(hdu);n=ndims(hdu);shape=size(hdu)
+        uppercase(strip(string(something(_header_get(h,"INSTRUME"),""))))=="PHI" && return _open_phi_observation(path,f,h,shape,scan)
         role(i)=(t=uppercase(first(split(string(something(_header_get(h,"CTYPE$i"),"")),'-')));
             t in ("HPLN","SOLX") ? :x : t in ("HPLT","SOLY") ? :y : t in ("WAVE","AWAV") ? :wave : t=="STOKES" ? :stokes :
             t in ("UTC","TIME","TAI") ? :time : :unknown)
@@ -119,7 +154,7 @@ function _open_fits_observation(path,scan)
             end
         else
             for k in keys(h)
-                occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$|^LONPOLE$",k) && (wcs[k]=h[k])
+                occursin(_IMAGE_WCS_KEY,k) && (wcs[k]=h[k])
             end
             wave_axis===nothing && throw(ArgumentError("$path: no wavelength axis (CTYPE WAVE)"))
             get_(k,d)=Float64(something(_header_get(h,"$k$wave_axis"),d));unit=string(something(_header_get(h,"CUNIT$wave_axis"),""))
