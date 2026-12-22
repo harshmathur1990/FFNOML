@@ -66,16 +66,25 @@ end
 @testset "HDF5 observations: Stokes names in one string, vacuum wavelengths, responses in the data's order" begin
     # as FFNOInversion writes its synthesis: datasets/<name>/ with the axes as HDF5.jl shows them
     mktempdir() do dir
-        path = joinpath(dir, "s.h5"); w = [6564.0, 6564.5, 6565.0] .* 1e-10
+        path = joinpath(dir, "s.h5"); air = [6564.0, 6564.5, 6565.0] .* 1e-10; w = SG._air_to_vacuum_nm.(air .* 1e9) .* 1e-9
         h5open(path, "w") do f
             g = create_group(create_group(f, "datasets"), "ha"); g["intensity"] = ones(4, 3, 5, 6); g["wavelength_m"] = w
             attributes(g)["stokes"] = "I,Q,U,V"; attributes(g)["wavelength_frame"] = "vacuum"
         end
         o = SG.open_observation(path; group="datasets/ha", storage_order="julia")
-        @test o.stokes == [:I, :Q, :U, :V] && o.dims == (6, 5, 3, 4, 1) && o.wavelength_m ≈ SG._vacuum_to_air_nm.(w .* 1e9) .* 1e-9
+        # back on the air grid the synthesis was written for, to round-off
+        @test o.stokes == [:I, :Q, :U, :V] && o.dims == (6, 5, 3, 4, 1) && maximum(abs.(o.wavelength_m ./ air .- 1)) < 1e-14
     end
     r = Dict{String,Any}("type" => "file", "file" => "t.h5")
     @test SG._sorted_response(r, [3.0, 1.0, 2.0])["row_order"] == [2, 3, 1] && SG._sorted_response(r, [1.0, 2.0]) === r
+    # a given grid is checked against each Gaussian response at the ends of its own data
+    line() = Dict{String,Any}("name" => "ha", "start_angstrom" => 6561.0, "step_angstrom" => 0.02, "count" => 181)
+    core = (wavelength_m=[6562.7, 6562.8, 6562.9] .* 1e-10,); wide = (wavelength_m=collect(6561.0:0.1:6564.6) .* 1e-10,)
+    g = (Dict{String,Any}("type" => "gaussian"), 0.15, 0.1); none = (Dict{String,Any}("type" => "none"), 0.0, Inf)
+    @test SG._line_grid!(line(), [core, wide], [g, none])["count"] == 181
+    @test_throws "cuts off" SG._line_grid!(line(), [core, wide], [none, g])
+    # without nx and ny an offset would move nothing
+    @test_throws "offset_m" SG._flat_from_view(Dict{String,Any}("name" => "o", "view" => Dict{String,Any}("pixel_m" => 1e5, "offset_m" => [1e5, 0.0])), nothing)
 end
 
 @testset "observation masks" begin

@@ -32,6 +32,9 @@ function _flat_from_view(raw,shape)
     0<mu<=1 || throw(ArgumentError("observation $(raw["name"]): mu must be in (0, 1]"))
     view=_flat_view(mu,Float64(get(v,"azimuth_deg",0.0)));p=Float64(_required(v,"pixel_m"))
     isfinite(p) && p>0 || throw(ArgumentError("observation $(raw["name"]): pixel_m must be positive"))
+    # a detector without nx, ny bounds the whole box wherever it points: an offset would do nothing
+    shape===nothing && any(!iszero,get(v,"offset_m",[0.0,0.0])) && throw(ArgumentError("observation $(raw["name"]): "*
+        "view.offset_m moves a detector of nx × ny pixels; without nx and ny it bounds the whole box"))
     FlatObservation(view,_box_aligned_roll(view)-Float64(get(v,"roll_deg",0.0)),Symbol(get(v,"flip","none")),p,
         ASTRONOMICAL_UNIT_M-SOLAR_RADIUS_M,shape===nothing ? nothing : (shape.+1)./2,Tuple(Float64.(get(v,"offset_m",[0.0,0.0]))),nothing)
 end

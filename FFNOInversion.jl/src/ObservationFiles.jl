@@ -81,6 +81,13 @@ function open_observation(path::AbstractString;scan::Integer=1,group::AbstractSt
     f===:fits ? _open_fits_observation(String(path),Int(scan)) : f===:hdf5 ? _open_hdf5_observation(String(path),Int(scan),String(group),storage_order=="julia") :
         _open_lapalma_observation(String(path),Int(scan))
 end
+"""The air wavelength [nm] whose vacuum wavelength (`_air_to_vacuum_nm`) is `v`, to round-off: a synthesis written in vacuum
+comes back on its own air grid (`_vacuum_to_air_nm` is that inverse to only ~1e-9)."""
+function _air_of_vacuum_nm(v)
+    a=_vacuum_to_air_nm(v)
+    for _ in 1:4; a-=_air_to_vacuum_nm(a)-v; end
+    a
+end
 _check_scan(path,scan,n)=1<=scan<=n || throw(ArgumentError("$path: scan $scan of $n"))
 _iso_date(s)=(t=tryparse(DateTime,first(strip(String(s)),19));t)
 _header_get(h,k)=haskey(h,k) && h[k]!==nothing && h[k]!="" ? h[k] : nothing
@@ -233,7 +240,7 @@ function _open_hdf5_observation(path,scan,group,julia)
         length(wave)==shape[3] || throw(DimensionMismatch("$path: $(length(wave)) wavelengths for $(shape[3]) samples"))
         h=Dict{String,Any}(k=>read(a[k]) for a in (attributes(file),attributes(f)) for k in keys(a))
         # vacuum wavelengths (a synthesis written with wavelength_frame = "vacuum") into air, as every observation's
-        lowercase(string(get(h,"wavelength_frame","air")))=="vacuum" && (wave=_vacuum_to_air_nm.(wave.*1e9).*1e-9)
+        lowercase(string(get(h,"wavelength_frame","air")))=="vacuum" && (wave=_air_of_vacuum_nm.(wave.*1e9).*1e-9)
         wcs=Dict{String,Any}(k=>v for (k,v) in h if occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$",k))
         date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
         # names as an array, or as one string such as "I,Q,U,V" (FFNOInversion's synthesis files)

@@ -139,8 +139,9 @@ function _line_grid!(line,os,responses)
     lo=minimum(1e10minimum(o.wavelength_m) for o in os);hi=maximum(1e10maximum(o.wavelength_m) for o in os)
     if given==3
         first_=Float64(line["start_angstrom"]);last_=first_+(Int(line["count"])-1)*Float64(line["step_angstrom"])
-        for (r,_,w) in responses
-            r["type"]=="gaussian" && min(lo-first_,last_-hi)<1.312w && throw(ArgumentError("line $name: its grid cuts off the "*
+        for (o,(r,_,w)) in zip(os,responses)                   # each response at the ends of its own data
+            a,b=1e10.*extrema(o.wavelength_m)
+            r["type"]=="gaussian" && min(a-first_,last_-b)<1.312w && throw(ArgumentError("line $name: its grid cuts off the "*
                 "Gaussian response at the ends of the data: extend it to $(round(1.312w;digits=3)) Å beyond them on each side"))
         end
         return line

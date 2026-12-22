@@ -899,8 +899,8 @@ function _dataset_response(config, raw, range, measured)
         transmission = h5open(response["file"], "r") do f
             axis = vec(Float64.(read(f["wavelength_m"]))); M = Float64.(read(f["transmission"]))
             get(response, "storage_order", "python") == "python" && (M = permutedims(M))
-            haskey(response, "row_order") && (M = M[Int.(response["row_order"]), :])   # the data's wavelength order
             size(M, 1) == length(measured) && size(M, 2) == length(axis) || throw(DimensionMismatch("response file dimensions differ"))
+            haskey(response, "row_order") && (M = M[Int.(response["row_order"]), :])   # the data's wavelength order
             out = zeros(length(measured), length(wave))
             for j in eachindex(wave)
                 first(axis) <= wave[j] <= last(axis) || continue
