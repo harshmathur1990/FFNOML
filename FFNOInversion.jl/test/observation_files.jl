@@ -95,3 +95,26 @@ end
         @test_throws ArgumentError F.open_observation(file;scan=2)
     end
 end
+
+@testset "observation files: an SDO/HMI Stokes set" begin
+    F=FFNOInversion; FI=F.FITSIO; nx,ny=5,4
+    header=["INSTRUME"=>"HMI_COMBINED","TELESCOP"=>"SDO/HMI","BUNIT"=>"DN/s","CTYPE1"=>"HPLN-TAN","CTYPE2"=>"HPLT-TAN","CUNIT1"=>"arcsec",
+        "CUNIT2"=>"arcsec","CRPIX1"=>3.0,"CRPIX2"=>2.5,"CRVAL1"=>-30.0,"CRVAL2"=>80.0,"CDELT1"=>0.504,"CDELT2"=>0.504,"CROTA2"=>0.013,
+        "DATE-OBS"=>"2022-03-07T23:58:34.200","CRLT_OBS"=>-7.26,"DSUN_OBS"=>1.4846e11,"OBS_VR"=>3228.0,"OBS_VW"=>28800.0,"OBS_VN"=>490.0]
+    value(s,i,x,y)=Float32(1000s+100i+10x+y)
+    mktempdir() do dir
+        name(s,i)=joinpath(dir,"hmi.S_720s.20220308_000000_TAI.$s$i.fits")
+        for (k,s) in enumerate("IQUV"),i in 0:5
+            FI.FITS(name(s,i),"w") do f
+                write(f,Float32[value(k,i,x,y) for x in 1:nx,y in 1:ny];header=FI.FITSHeader(first.(header),Any[last.(header)...],fill("",length(header))))
+            end
+        end
+        o=F.open_observation(name('Q',3))                       # any file of the set
+        @test o.format===:hmi && o.dims==(nx,ny,6,4,1) && o.stokes==[:I,:Q,:U,:V] && o.observer==(0.0,-7.26,1.4846e11)
+        v=3228-28800*(-30F.ARCSEC)-490*80F.ARCSEC
+        @test issorted(o.wavelength_m)
+        @test o.wavelength_m≈[6173.1713,6173.2401,6173.3089,6173.3777,6173.4465,6173.5153].*1e-10 ./(1+v/299792458) rtol=1e-9
+        d=F.read_observation(o;x=2:3,y=1:2); @test d[1,2,1,1]==value(1,5,2,2) && d[2,1,6,4]==value(4,0,3,1)     # shortest wavelength: I5
+        rm(name('V',2)); @test_throws ArgumentError F.open_observation(name('I',0))
+    end
+end

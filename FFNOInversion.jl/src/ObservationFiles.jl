@@ -3,7 +3,8 @@
 # (the observer), so that the user does not write any of it. Opening reads headers and tables only; `read_observation`
 # reads one scan on a pixel crop.
 #   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table), or an image
-#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis; Solar Orbiter/PHI's level-2 Stokes files
+#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis; Solar Orbiter/PHI's level-2 Stokes files;
+#             SDO/HMI's hmi.S_720s, one file per filter position and Stokes component
 #   hdf5      intensity (time, Stokes, wavelength, y, x), wavelength_m, optional sigma; WCS keys as root attributes
 #   lapalma   `.icube`/`.fcube` with the sidecar (LaPalma.jl): no pixel scale and no orientation
 
@@ -71,6 +72,7 @@ ground-based and Earth-orbiting instruments; a file that names another spacecraf
 """
 function open_observation(path::AbstractString;scan::Integer=1)
     f=observation_format(path)
+    f===:fits && occursin(r"hmi\.S_\d+s.*[IQUV][0-5]\.fits",basename(path)) && return _open_hmi_observation(String(path),Int(scan))
     f===:fits ? _open_fits_observation(String(path),Int(scan)) : f===:hdf5 ? _open_hdf5_observation(String(path),Int(scan)) :
         _open_lapalma_observation(String(path),Int(scan))
 end
@@ -87,6 +89,36 @@ function _header_observer(path,h,date)
     any(x->occursin(x,where_),_EARTH_BOUND) && date!==nothing || return nothing
     earth_observer(date)
 end
+
+"""The observer's velocity [m/s] away from the point (tx, ty) [rad] of the Sun, from the header's velocity relative to the
+Sun (radial outward, westward, northward)."""
+_receding(number,tx,ty)=number("OBS_VR")-number("OBS_VW")*tx-number("OBS_VN")*ty
+
+# HMI's six filter positions, I0 at +172 mÅ to I5 at -172 mÅ from 6173.3433 Å (Schou et al. 2012, Sol. Phys. 275, 229)
+const _HMI_WAVELENGTH_M=(6173.3433 .+(172.0 .-68.8 .*(0:5))./1e3).*1e-10
+
+"""
+An SDO/HMI Stokes set (`hmi.S_720s`): 24 FITS files named `...I0.fits` to `...V5.fits`, of which `path` is any one. The
+filter positions are put in order of wavelength and corrected for SDO's velocity away from the field centre, to an
+observer at rest. Intensities are in DN/s.
+"""
+function _open_hmi_observation(path,scan)
+    m=match(r"^(.*[._])([IQUV])([0-5])(\.fits(?:\.gz)?)$",path)
+    m===nothing && throw(ArgumentError("$path: an HMI Stokes set is named by one of its files, ....I0.fits to ....V5.fits"))
+    files=[string(m[1],s,i,m[4]) for i in 5:-1:0,s in "IQUV"];missing_=filter(!isfile,vec(files))      # ascending wavelength
+    isempty(missing_) || throw(ArgumentError("$path: $(length(missing_)) of the 24 files of this HMI set are missing, e.g. $(first(missing_))"))
+    _check_scan(path,scan,1);shape,h=_hmi_image(files[1],hdu->(size(hdu),FITSIO.read_header(hdu)))
+    number(k)=(v=_header_get(h,k);v===nothing ? throw(ArgumentError("$path: no $k in the header")) : Float64(v))
+    wcs=Dict{String,Any}(k=>h[k] for k in keys(h) if occursin(_IMAGE_WCS_KEY,k));nx,ny=shape
+    tx,ty=pixel_to_world(ZenithalWCS(wcs),(nx+1)/2,(ny+1)/2);date=_iso_date(something(_header_get(h,"DATE-OBS"),""))
+    # SDO is within 0.02° of the Earth's Stonyhurst longitude; its headers give Carrington coordinates
+    ObservationFile(path,:hmi,(nx,ny,6,4,1),scan,reverse(_HMI_WAVELENGTH_M)./(1+_receding(number,tx,ty)/299792458.0),
+        [:I,:Q,:U,:V],wcs,(0.0,number("CRLT_OBS"),number("DSUN_OBS")),nothing,date,:hmi,nothing,
+        strip(string(something(_header_get(h,"BUNIT"),""))),false,files)
+end
+"""`f` of the image HDU of an HMI file (the second when it is compressed)."""
+_hmi_image(f,file)=FITSIO.FITS(g->f(g[findfirst(i->g[i] isa FITSIO.ImageHDU && ndims(g[i])==2,1:length(g))]),file)
+_hmi_image(file::String,f)=_hmi_image(f,file)
 
 const _IMAGE_WCS_KEY=r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$|^LONPOLE$"
 
@@ -113,9 +145,8 @@ function _open_phi_observation(path,f,h,shape,scan)
     number(k)=(v=_header_get(h,k);v===nothing ? throw(ArgumentError("$path: no $k in the header")) : Float64(v))
     wcs=Dict{String,Any}(k=>h[k] for k in keys(h) if occursin(_IMAGE_WCS_KEY,k))
     tx,ty=pixel_to_world(ZenithalWCS(wcs),(nx+1)/2,(ny+1)/2)
-    receding=number("OBS_VR")-number("OBS_VW")*tx-number("OBS_VN")*ty                      # m/s, from the field centre
     correction=(number("FGOV1PT1")-_PHI_REFERENCE_C)*_PHI_SLOPE_M_PER_C
-    wave=[(sum(g)/length(g)*1e-13+correction)/(1+receding/299792458.0) for g in groups]
+    wave=[(sum(g)/length(g)*1e-13+correction)/(1+_receding(number,tx,ty)/299792458.0) for g in groups]
     date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
     ObservationFile(path,:fits,(nx,ny,nl,ns,1),scan,wave,[:I,:Q,:U,:V],wcs,_header_observer(path,h,date),nothing,date,
         occursin("FDT",uppercase(string(h["DETECTOR"]))) ? :phi_fdt : :phi_hrt,nothing,strip(string(something(_header_get(h,"BUNIT"),""))),
@@ -218,6 +249,11 @@ function read_observation(o::ObservationFile;x::AbstractUnitRange=1:o.dims[1],y:
     o.format===:lapalma && return Float64.(read_lapalma(o.source;scan=o.scan,x,y))
     if o.format===:hdf5
         return h5open(f->Float64.(f["intensity"][x,y,:,:,o.scan]),o.path,"r")
+    end
+    if o.format===:hmi
+        out=Array{Float64}(undef,length(x),length(y),6,4)
+        for s in 1:4,l in 1:6; out[:,:,l,s].=_hmi_image(hdu->read(hdu,x,y),o.source[l,s]); end
+        return out
     end
     FITSIO.FITS(o.path) do f
         roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(f[1],i) for (i,r) in enumerate(roles)]
