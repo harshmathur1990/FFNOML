@@ -91,6 +91,9 @@ function _validate_hdf5_inputs(config,run_dir)
 
     _required_file("HSEMHS EOS table",config.equilibrium.eos_table_file)
     config.mode===:forward && return atmosphere_path,nothing,atmosphere_shape
+    # [[observations]]: loading the configuration has opened every file and checked what it holds
+    FFNOInversion.has_datasets(config.multi_camera) && return atmosphere_path,join(unique(d["observation"]["file"] for d in config.multi_camera.datasets
+        if haskey(d,"observation")),", "),atmosphere_shape
 
     observation_path=_required_file("observations",_run_path(run_dir,config.observed.file))
     h5open(observation_path,"r") do file
@@ -325,6 +328,12 @@ function _configuration_details(io,config,run_dir)
         length(config.synthesis.wavelength_m)," wavelengths")
     println(io,"  Observation model: ",_fields(config.observation_model))
     config.observed===nothing || println(io,"  Observed data:  ",_fields(config.observed))
+    if config.multi_camera!==nothing
+        for d in config.multi_camera.datasets
+            println(io,"  Observation ",d["name"],": view=",d["view"]," line=",only(d["lines"])," ",_short(Dict(k=>v for (k,v) in d if
+                k in ("weight","spectral_response","spatial","observation"))))
+        end
+    end
     config.weights===nothing || println(io,"  Weights:        ",_fields(config.weights))
     if !isempty(config.controls)
         c=first(config.controls)

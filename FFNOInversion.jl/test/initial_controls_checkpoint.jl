@@ -34,18 +34,18 @@ end
     F=FFNOInversion
     mktempdir() do directory
         document=_start_controls_document(directory)
-        @test load_config(_write_document(document,joinpath(directory,"plain.toml"))).initial_controls_checkpoint===nothing
+        @test FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"plain.toml"))).initial_controls_checkpoint===nothing
         document["inputs"]["initial_controls_checkpoint"]="../previous/outputs/inversion.checkpoint"
-        config=load_config(_write_document(document,joinpath(directory,"start.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"start.toml")))
         @test config.initial_controls_checkpoint=="../previous/outputs/inversion.checkpoint"
         @test occursin("initial_controls_checkpoint=../previous/outputs/inversion.checkpoint",dry_run_summary(config))
         document["inputs"]["initial_controls_checkpoint"]=" "
-        @test_throws ArgumentError load_config(_write_document(document,joinpath(directory,"empty.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"empty.toml")))
         document["inputs"]["initial_controls_checkpoint"]="previous.checkpoint"
         lbfgs=deepcopy(document);lbfgs["solver"]=Dict("method"=>"lbfgs","max_iterations"=>1)
-        @test_throws ArgumentError load_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
         forward=deepcopy(document);forward["mode"]="forward"
-        @test_throws ArgumentError load_config(_write_document(forward,joinpath(directory,"forward.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(forward,joinpath(directory,"forward.toml")))
     end
 end
 
@@ -53,7 +53,7 @@ end
     F=FFNOInversion
     mktempdir() do directory
         document=_start_controls_document(directory;solver=Dict{String,Any}("resume"=>"if_present"))
-        config=load_config(_write_document(document,joinpath(directory,"run.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"run.toml")))
         @test F._with_restart_segment(config,Dict{String,String}())===config
         segment=F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"/run/restart/s1.checkpoint",
             "FFNO_RESTART_FILE"=>"/run/outputs/RESTART"))
@@ -62,13 +62,13 @@ end
         @test segment.solver.checkpoint_path==config.solver.checkpoint_path
         # the batch script's file replaces the configured one; without a checkpoint_path it is refused
         document["solver"]["restart_file"]="RESTART"
-        configured=load_config(_write_document(document,joinpath(directory,"restart.toml")))
+        configured=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"restart.toml")))
         @test configured.solver.restart_file=="RESTART"
         @test F._with_restart_segment(configured,Dict("FFNO_RESTART_FILE"=>"/run/outputs/RESTART")).solver.restart_file=="/run/outputs/RESTART"
         delete!(document["solver"],"checkpoint_path")
-        @test_throws ArgumentError load_config(_write_document(document,joinpath(directory,"nocheckpoint.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"nocheckpoint.toml")))
         lbfgs=deepcopy(document);lbfgs["solver"]=Dict("method"=>"lbfgs","max_iterations"=>1)
-        config=load_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
         @test_throws ArgumentError F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"x"))
     end
 end
@@ -114,7 +114,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
                 AnalyticFixtureEquilibrium(),CapabilityManifest())
         end)
         inputs=F.InversionInputBundle(f.problem.distributed.local_atmosphere,f.problem.observation)
-        first_config=load_config(_write_document(_start_controls_document(directory),joinpath(directory,"first.toml")))
+        first_config=FFNOInversion.load_expanded_config(_write_document(_start_controls_document(directory),joinpath(directory,"first.toml")))
         result=run_inversion!(first_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient())
         wait(server[])
         # move the saved controls, so that a second run starting from them is distinguishable from one that sampled the atmosphere
@@ -127,7 +127,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
         F.checkpoint!(source,merge(payload.state,(state=state,));manifest=payload.manifest)
         document=_start_controls_document(directory;solver=Dict("checkpoint_path"=>joinpath(directory,"second.checkpoint")))
         document["inputs"]["initial_controls_checkpoint"]=source
-        second_config=load_config(_write_document(document,joinpath(directory,"second.toml")))
+        second_config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"second.toml")))
         second,text=_quiet(()->run_inversion!(second_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient()))
         wait(server[])
         @test occursin("LM start controls from $source",text)
@@ -137,7 +137,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
         @test result.solver.state.parameters!=shifted
         # resuming its own checkpoint ignores the start controls, and says so
         document["solver"]["resume"]=true
-        resumed_config=load_config(_write_document(document,joinpath(directory,"resume.toml")))
+        resumed_config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"resume.toml")))
         resumed,text=_quiet(()->run_inversion!(resumed_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient()))
         wait(server[])
         @test occursin("initial_controls_checkpoint $source is not used",text)

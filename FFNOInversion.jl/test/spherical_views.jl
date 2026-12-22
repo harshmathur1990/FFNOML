@@ -186,6 +186,7 @@ end
 
 @testset "spherical views: the example configuration (configs/example_spherical_views.toml)" begin
     doc = SG.TOML.parsefile(joinpath(@__DIR__, "configs", "example_spherical_views.toml"))
+    @test SG.has_observations(doc); SG._refuse_removed_keys(doc); SG._expand_output_views!(SG._expand_observations!(doc, @__DIR__))
     views = [v for v in doc["views"] if get(v, "geometry", "") == "spherical"]; v = only(views)
     @test SG._spherical_view(v).observer[1] == v["observer_hgs"]["lon_deg"]
     s = SG._spherical_config(doc["spherical"], [v["name"]], doc["outputs"])
@@ -207,15 +208,15 @@ end
         c = SG.hgs_to_hpc(_VIEW_OBSERVER, SG.box_point(box, 0.0, 0.0, 0.0))[1:2] ./ SG.ARCSEC
         fits = _write_fits(joinpath(dir, "wcs.fits"), _detector_header(c, 8, 6), 8, 6)
         doc = _spherical_document(dir, fits)
-        config = SG.load_config(_write_document(dir, "run.toml", doc)); mc = config.multi_camera
+        config = SG.load_expanded_config(_write_document(dir, "run.toml", doc)); mc = config.multi_camera
         @test mc.view_names == ["normal", "incl", "sun"] && length(mc.views) == 2 && length(mc.spherical_views) == 1
         @test SG.has_inclined_views(mc) && SG.has_spherical_views(mc) && mc.spherical.center == (20.0, 5.0)
         @test config.population_mesh !== nothing && !config.population_mesh.adaptive        # fixed by default
         # the top-level default: every view spherical unless it says otherwise
         top = deepcopy(doc); top["geometry"] = "spherical"; top["views"] = [Dict("name" => "incl", "mu" => 0.8,
             "geometry" => "inclined"), Dict("name" => "sun")]
-        @test SG.load_config(_write_document(dir, "top.toml", top)).multi_camera.view_names == ["normal", "incl", "sun"]
-        refused(f) = (bad = deepcopy(doc); f(bad); @test_throws ArgumentError SG.load_config(_write_document(dir, "bad.toml", bad)))
+        @test SG.load_expanded_config(_write_document(dir, "top.toml", top)).multi_camera.view_names == ["normal", "incl", "sun"]
+        refused(f) = (bad = deepcopy(doc); f(bad); @test_throws ArgumentError SG.load_expanded_config(_write_document(dir, "bad.toml", bad)))
         refused(b -> b["population"]["mesh"]["refinement"] = "adaptive")                       # an adaptive mesh
         refused(b -> b["datasets"][1]["spatial"]["pixel_m"] = 4e4)                               # a Cartesian camera key
         refused(b -> delete!(b["datasets"][1]["spatial"], "wcs_fits"))                           # no pointing
@@ -224,13 +225,13 @@ end
         refused(b -> (b["inputs"]["initial_atmosphere_file"] = nobox))                          # a file without its box
         refused(b -> (b["inputs"]["initial_atmosphere_file"] = joinpath(dir, "absent.h5")))     # no file
         filebox = deepcopy(doc); delete!(filebox, "spherical")
-        fromfile = SG.load_config(_write_document(dir, "filebox.toml", filebox))
+        fromfile = SG.load_expanded_config(_write_document(dir, "filebox.toml", filebox))
         @test SG._spherical_box(fromfile, Dict(), 12, 10) === fromfile.multi_camera.spherical.file_box
         @test SG._spherical_box(config, Dict(), 12, 10).lon == deg2rad(20)                       # TOML and file agree
         @test_throws ArgumentError SG._spherical_box(config, Dict(), 13, 10)                    # not the atmosphere's grid
         for (key, value) in (("center_hgs_deg", [20.0, 5.0 + 1e-6]), ("rotation_deg", 10.001), ("nx", 13))
             moved = deepcopy(doc); moved["spherical"]["box"][key] = value
-            @test_throws ArgumentError SG._spherical_box(SG.load_config(_write_document(dir, "moved.toml", moved)), Dict(), 12, 10)
+            @test_throws ArgumentError SG._spherical_box(SG.load_expanded_config(_write_document(dir, "moved.toml", moved)), Dict(), 12, 10)
         end
         refused(b -> (b["outputs"]["spherical_samples"] = "yes"))                                # per-sample outputs: a Bool
         refused(b -> (b["views"] = b["views"][1:1]; delete!(b, "spherical"); delete!(b, "datasets");
@@ -277,7 +278,7 @@ end
         box0 = SG.SphericalBox(deg2rad(20), deg2rad(5); rotation=deg2rad(10), dx_m=4.8e4, dy_m=4.8e4, nx=12, ny=10)
         c = SG.hgs_to_hpc(_VIEW_OBSERVER, SG.box_point(box0, 0.0, 0.0, 0.0))[1:2] ./ SG.ARCSEC
         fits = _write_fits(joinpath(dir, "wcs.fits"), _detector_header(c, 8, 6), 8, 6)
-        config = SG.load_config(_write_document(dir, "run.toml", _spherical_document(dir, fits)))
+        config = SG.load_expanded_config(_write_document(dir, "run.toml", _spherical_document(dir, fits)))
         atmosphere = mesh_test_atmosphere(nx=12, ny=10); atmosphere.vturb .= 1.5e3
         server = Ref{Any}()
         factory = SG.InversionModelFactory(2, (cfg, dist, ws, ctx) -> begin

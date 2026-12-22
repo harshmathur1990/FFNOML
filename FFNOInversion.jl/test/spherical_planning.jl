@@ -205,7 +205,7 @@ end
         fits = _write_fits(joinpath(dir, "wcs.fits"), _detector_header(c, 8, 6; pixel=0.1), 8, 6)
         doc = _spherical_document(dir, fits); delete!(doc["spherical"], "box")    # centre and rotation from the plan
         quiet = _ -> nothing
-        planned = SG.plan_spherical_run(_write_document(dir, "plan.toml", doc); levels=2, margin_cells=1, log=quiet)
+        planned = SG.plan_spherical_run(_write_document(dir, "plan.toml", doc); levels=2, margin_cells=1, log=quiet, expanded=true)
         plan = planned.plan; s = planned.summary; pbox = plan.view.box
         @test s.parameters === nothing && s.warning == false                     # a forward run: no controls
         # the plan into the configuration, and a prior replicated into the box
@@ -215,14 +215,14 @@ end
             f["logtau_500"] = lt; f["temperature"] = 4300 .+ 1700 .* exp10.(lt) .^ 0.25
             f["vx"] = fill(100.0, 38); f["vy"] = fill(-50.0, 38); f["vz"] = fill(300.0, 38)
         end
-        written = SG.map_to_box(_write_document(dir, "box.toml", doc), joinpath(dir, "atmosphere.h5"); prior)
+        written = SG.map_to_box(_write_document(dir, "box.toml", doc), joinpath(dir, "atmosphere.h5"); prior, expanded=true)
         SG.HDF5.h5open(written) do f
             T = read(f["temperature"]); @test size(T) == (38, pbox.ny, pbox.nx) && all(T[:, 3, 5] .== T[:, 1, 1])
             @test read(f["vz"])[:, 2, 2] == fill(300.0, 38) && read(f["logtau_500"]) == lt
             @test SG._check_same_box(SG.read_spherical_box(f), pbox, "") isa SG.SphericalBox
         end
         doc["inputs"]["initial_atmosphere_file"] = written; doc["outputs"]["spherical_samples"] = true
-        config = SG.load_config(_write_document(dir, "run.toml", doc))
+        config = SG.load_expanded_config(_write_document(dir, "run.toml", doc))
         atmosphere = _atmosphere_on(pbox.nx, pbox.ny, pbox.dx_m, pbox.dy_m); server = Ref{Any}()
         result = SG.run_inversion!(config, SG.InversionInputBundle(atmosphere, nothing), _planning_factory(eos, κ, server),
             context); wait(server[])

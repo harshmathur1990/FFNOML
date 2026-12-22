@@ -120,7 +120,7 @@ function _spherical_inversion_problem(dir; mixed=false, cartesian_only=false, ho
     # the datasets' images: of the truth, or of the start (the shapes)
     # the documents (and the box atmosphere they write) are made by the root alone
     document(make, name) = (path = joinpath(dir, name); root && _write_document(dir, name, make()); SG.barrier(context); path)
-    forward = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, mode="forward", measured, line),
+    forward = SG.load_expanded_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, mode="forward", measured, line),
         "forward.toml"))
     m0, ws0, dist0, _ = _prepared_run(forward, with_vturb(something(truth, atmosphere)), nothing, context)
     SG.forward!(ws0, m0, dist0, context)
@@ -132,7 +132,7 @@ function _spherical_inversion_problem(dir; mixed=false, cartesian_only=false, ho
             f["$(d.name)/sigma"] = SG._with_time_slyx(0.01 .* abs.(image) .+ 1e-30); f["$(d.name)/wavelength_m"] = λ
         end
     end
-    config = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, horizontal, iterations,
+    config = SG.load_expanded_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, horizontal, iterations,
         controls, measured, line), "inversion.toml"))
     a = with_vturb(atmosphere)
     model, ws, dist, inputs = _prepared_run(config, a, root ? SG._read_camera_observations(config) : nothing, context)

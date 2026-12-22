@@ -57,7 +57,42 @@ end
         end
         o = SG.open_observation(fits); a = SG.read_observation_mask(o, "IMAGE_MASK"); @test size(a) == (5, 4, 3, 1) && all(iszero, a[2, 3, :, :]) && count(iszero, a) == 3
         @test all(isone, SG.read_observation_mask(o, "CUBE_MASK")); @test_throws "no mask extension" SG.read_observation_mask(o, "NONE")
+        # an observation in a group, without a time axis, with attributes of the file and its own
+        h5open(path, "w") do f
+            attributes(f)["BUNIT"] = "I_CONT"; g = SG.HDF5.create_group(f, "ha"); g["wavelength_m"] = wave; g["intensity"] = reshape(collect(1.0:60), 5, 4, 3, 1)
+            g["sigma"] = fill(0.1, 5, 4, 3, 1); g["keep"] = image; attributes(g)["DATE-OBS"] = "2022-06-24T09:00:00"
+        end
+        o = SG.open_observation(path; group="ha"); @test o.dims == (5, 4, 3, 1, 1) && o.unit == "I_CONT" && o.has_sigma && o.date !== nothing
+        @test SG.read_observation(o; x=2:3, y=1:1)[:, 1, 2, 1] == [22.0, 23.0] && count(iszero, SG.read_observation_mask(o, "keep")) == 3
+        # the same with the axes as FFNOInversion writes its outputs
+        reversed(a) = permutedims(a, ndims(a):-1:1); julia = joinpath(dir, "julia.h5")
+        h5open(julia, "w") do f; f["wavelength_m"] = wave; f["intensity"] = reversed(reshape(collect(1.0:60), 5, 4, 3, 1, 1)); f["keep"] = reversed(image); end
+        q = SG.open_observation(julia; storage_order="julia"); @test q.dims == o.dims && SG.read_observation(q; x=2:4, y=2:3) == SG.read_observation(o; x=2:4, y=2:3)
+        @test SG.read_observation_mask(q, "keep") == SG.read_observation_mask(o, "keep")
+        @test_throws "no group" SG.open_observation(path; group="hb"); @test_throws "groups" SG.open_observation(fits; group="ha")
     end
+end
+
+@testset "the keys a user no longer writes" begin
+    plain() = Dict{String,Any}("mode" => "forward", "inputs" => Dict{String,Any}(), "outputs" => Dict{String,Any}(), "atmosphere" => Dict{String,Any}(),
+        "lines" => [Dict{String,Any}("name" => "ha")])
+    for (change, replacement) in ((d -> d["regions"] = [], "[[lines]]"), (d -> d["datasets"] = [], "[[observations]]"), (d -> d["views"] = [], "[outputs] views"),
+            (d -> d["inputs"]["observation_file"] = "o.h5", "[[observations]]"), (d -> d["observation"] = Dict("stokes" => ["I"]), "[physics] stokes"),
+            (d -> d["observation"] = Dict("gaussian_psf" => Dict()), "psf"), (d -> d["observation"] = Dict("view" => "limb"), "[frame] reference"),
+            (d -> d["observation"] = Dict("rotation" => "ffno"), "[[observations]]"), (d -> d["atmosphere"]["columns"] = "normal", "[frame] reference"),
+            (d -> d["outputs"]["normal_view"] = true, "[outputs] views"))
+        d = plain(); @test SG._refuse_removed_keys(d) === d; change(d)
+        e = try SG._refuse_removed_keys(d); "" catch err; sprint(showerror, err) end
+        @test occursin("was removed", e) && occursin(replacement, e)
+    end
+    # the entry points refuse them; the internal form keeps its own
+    internal = joinpath(@__DIR__, "configs", "example_intensity_nonprd.toml")
+    @test_throws "was removed" SG.load_config(internal); @test SG.load_expanded_config(internal) isa SG.RunConfig
+    @test_throws "was removed" SG.map_to_box(internal, "unused.h5"; prior="unused.h5"); @test_throws "was removed" SG.plan_spherical_run(internal)
+    # a run without observations: the lines' defaults, the Stokes set, and nothing to fit
+    d = plain(); d["physics"] = Dict{String,Any}("stokes" => ["I", "V"]); SG._plain_run!(d)
+    @test d["observation"]["stokes"] == ["I", "V"] && isempty(d["physics"]) && only(d["lines"])["sources"] == [Dict("mode" => "ffno")]
+    @test_throws "there are none" SG._plain_run!(merge(plain(), Dict("mode" => "inversion"))); @test_throws "there are none" SG._plain_run!(merge(plain(), Dict("frame" => Dict())))
 end
 
 @testset "Cartesian and file-less observations: the runs they describe" begin
@@ -66,13 +101,13 @@ end
         c = SG.hgs_to_hpc(_VIEW_OBSERVER, SG.box_point(_DOCUMENT_BOX, 0.0, 0.0, 0.0))[1:2] ./ SG.ARCSEC
         fits = _write_fits(joinpath(dir, "wcs.fits"), _detector_header(c, 8, 6), 8, 6)
         base = _inversion_document(dir, fits, ""; mode="forward"); line = base["lines"][1]
-        image(doc, a) = (config = SG.load_config(_write_document(dir, "x.toml", doc)); r = _prepared_run(config, a, nothing, context);
+        image(doc, a) = (config = (haskey(doc, "observations") ? SG.load_config : SG.load_expanded_config)(_write_document(dir, "x.toml", doc)); r = _prepared_run(config, a, nothing, context);
             SG.forward!(r[2], r[1], r[3], context); (config, r[1], [copy(reshape(r[2].output.data[q], SG._dataset_shape(d)))
             for (d, q) in zip(r[1].observation.datasets, r[1].observation.ranges)]))
         psf = Dict("type" => "gaussian", "fwhm_arcsec" => 0.05); none = Dict("type" => "none")
         # spherical, without a file: the run its views and datasets describe
         _, _, I = image(base, _atmosphere_on(12, 10, 4.8e4, 4.8e4))
-        doc = deepcopy(base); foreach(k -> delete!(doc, k), ("views", "datasets", "observation"))
+        doc = deepcopy(base); foreach(k -> delete!(doc, k), ("views", "datasets", "observation")); doc["outputs"]["views"] = ["sun"]; delete!(doc["outputs"], "normal_view"); delete!(doc["inputs"], "observation_file")
         doc["observations"] = [Dict{String,Any}("name" => "disk", "line" => "ha", "wavelength_angstrom" => wave, "nx" => 8, "ny" => 6,
             "pointing" => Dict{String,Any}("center_hpc_arcsec" => collect(c), "pixel_arcsec" => 0.03, "roll_deg" => 0.0, "observer_hgs" =>
             Dict("lon_deg" => 0.0, "lat_deg" => 0.0, "distance_au" => 1.0)), "spectral_response" => "none", "psf" => psf,
@@ -88,7 +123,7 @@ end
                 "spectral_response" => "none", "psf" => Dict("type" => "gaussian", "fwhm_m" => 6e4))
             d["observations"] = [entry("slant", Dict("mu" => 0.8, "azimuth_deg" => 180.0, "pixel_m" => 5e4)),
                 entry("side", Dict("mu" => 0.6, "azimuth_deg" => 30.0, "pixel_m" => 7e4, "roll_deg" => 10.0))]
-            d["outputs"]["views"] = Any["sun", Dict("name" => "extra", "mu" => 0.7, "azimuth_deg" => 45.0)]; delete!(d["outputs"], "normal_view"); d
+            d["outputs"]["views"] = Any["sun", Dict("name" => "extra", "mu" => 0.7, "azimuth_deg" => 45.0)]; delete!(d["outputs"], "normal_view"); delete!(d["inputs"], "observation_file"); d
         end
         hand(main) = begin
             d = deepcopy(base); foreach(k -> delete!(d, k), ("spherical",)); d["observation"] = Dict{String,Any}("stokes" => ["I"])

@@ -132,7 +132,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
         document["outputs"]=Dict("synthesis_file"=>joinpath(directory,"synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"atmosphere.h5"))
         path=joinpath(directory,"run.toml"); open(io->F.TOML.print(io,document),path,"w")
-        config=load_config(path)
+        config=FFNOInversion.load_expanded_config(path)
         @test config.solver isa LMSolverOptions
         @test occursin("solver=lm",dry_run_summary(config))
         server=Ref{Any}()

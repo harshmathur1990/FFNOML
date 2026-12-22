@@ -240,7 +240,7 @@ threads_per_rank = $(Threads.nthreads())
                 TestHydrostaticEquilibrium(),CapabilityManifest())
         end)
         termination(path)=h5open(file->read(attributes(file)["solver_termination"]),path)
-        run(;kwargs...)=(result=run_inversion_files!(config_path,factory;kwargs...); wait(server_ref[]); result)
+        run(;kwargs...)=(result=run_inversion_files!(config_path,factory;load=FFNOInversion.load_expanded_config,kwargs...); wait(server_ref[]); result)
 
         # stop file present: the setup gradient runs, no iteration, and the outputs are still written
         write_config(""); touch(stop_file)
@@ -276,12 +276,12 @@ threads_per_rank = $(Threads.nthreads())
         @test termination(output_atmosphere_path)=="walltime"
         # a deadline in the configuration wins over the job's
         write_config("deadline = 1.0e12")
-        config=withenv(()->FFNOInversion._with_job_deadline(load_config(config_path)),"FFNO_JOB_END_EPOCH"=>"100")
+        config=withenv(()->FFNOInversion._with_job_deadline(FFNOInversion.load_expanded_config(config_path)),"FFNO_JOB_END_EPOCH"=>"100")
         @test config.solver.deadline==1.0e12
         write_config("")
-        @test FFNOInversion._with_job_deadline(load_config(config_path),Dict("FFNO_JOB_END_EPOCH"=>"100")).solver.deadline==100.0
-        @test isinf(FFNOInversion._with_job_deadline(load_config(config_path),Dict{String,String}()).solver.deadline)
-        @test_throws ArgumentError FFNOInversion._with_job_deadline(load_config(config_path),Dict("FFNO_JOB_END_EPOCH"=>"soon"))
+        @test FFNOInversion._with_job_deadline(FFNOInversion.load_expanded_config(config_path),Dict("FFNO_JOB_END_EPOCH"=>"100")).solver.deadline==100.0
+        @test isinf(FFNOInversion._with_job_deadline(FFNOInversion.load_expanded_config(config_path),Dict{String,String}()).solver.deadline)
+        @test_throws ArgumentError FFNOInversion._with_job_deadline(FFNOInversion.load_expanded_config(config_path),Dict("FFNO_JOB_END_EPOCH"=>"soon"))
     end
 end
 

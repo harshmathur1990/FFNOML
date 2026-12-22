@@ -46,7 +46,7 @@ site file ([How a run works](https://ffnoml.readthedocs.io/en/latest/runtime/#su
 
 ## 4. Outputs
 
-- `outputs/synthesis.h5`: `intensity` (time, Stokes, wavelength, y, x), in `intensity_units` divided by each region's
+- `outputs/synthesis.h5`: `intensity` (time, Stokes, wavelength, y, x), in `intensity_units` divided by each line's
   `normalization`, and `wavelength_m`.
 - `outputs/forward_atmosphere.h5`: the atmosphere with `pgas`, `rho`, `ne`, `z`, `chi500` and the populations
   `populations/H`, `populations/CA` (level, z, y, x) in m⁻³.

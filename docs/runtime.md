@@ -179,7 +179,7 @@ FFNO_SITE_ENV=/path/to/site.sh FFNOML_RUN_DIR="$run" FFNO_INVERSION_CONFIG="$run
   bash $pkg/scripts/submit_slurm.sh --nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4 --cpus-per-task=64
 ```
 
-- **The preflight** prints the run (mode, files, regions and their lines, outputs, layout) and checks the datasets and
+- **The preflight** prints the run (mode, files, spectral windows and their lines, outputs, layout) and checks the datasets and
   their shapes, line lists, factory assets and the layout: x slabs for the ranks, an FSDP world no wider than nx and
   ny/2 + 1, CPUs per node (`FFNO_CPUS_PER_NODE`). `sbatch` is called only after `Sanity check OK`; the report is kept in
   `preflight/` of the run directory.

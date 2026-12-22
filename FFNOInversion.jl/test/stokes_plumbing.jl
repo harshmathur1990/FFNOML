@@ -13,7 +13,7 @@ const _P6=FFNOInversion
         solver===nothing || (doc["physics"]["formal_solver"]=solver)
         path=joinpath(@__DIR__,"configs","_stokes_plumbing_$(getpid()).toml")
         try
-            open(io->TOML.print(io,doc),path,"w"); load_config(path)
+            open(io->TOML.print(io,doc),path,"w"); FFNOInversion.load_expanded_config(path)
         finally
             rm(path;force=true)
         end

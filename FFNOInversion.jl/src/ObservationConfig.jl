@@ -4,7 +4,7 @@
 # footprints (`map_to_box`) and then read from the initial atmosphere's file. A forward run's entry may have no file: then it
 # says what a file would (wavelengths, detector, pointing or view).
 
-const _OBSERVATION_KEYS=("name","file","line","scan","crop","stokes","weight","noise","noise_at","continuum","pointing",
+const _OBSERVATION_KEYS=("name","file","group","storage_order","line","scan","crop","stokes","weight","noise","noise_at","continuum","pointing",
     "offset_arcsec","spectral_response","psf","integration_subpixels","mask","view","wavelength_angstrom","nx","ny",
     "include_periodic_fill")
 const _FILELESS_KEYS=("wavelength_angstrom","nx","ny")
@@ -22,7 +22,7 @@ function _fileless_observation(raw)
     !isempty(wave) && all(x->isfinite(x) && x>0,wave) || throw(ArgumentError("observation $name: wavelength_angstrom must be positive"))
     haskey(raw,"nx")==haskey(raw,"ny") || throw(ArgumentError("observation $name: give nx and ny"))
     nx,ny=Int(get(raw,"nx",0)),Int(get(raw,"ny",0));(nx>0 && ny>0) || (nx==ny==0) || throw(ArgumentError("observation $name: nx and ny must be positive"))
-    for key in ("scan","crop","noise","noise_at","mask","continuum","weight","offset_arcsec")
+    for key in ("group","storage_order","scan","crop","noise","noise_at","mask","continuum","weight","offset_arcsec")
         haskey(raw,key) && throw(ArgumentError("observation $name has no file, so $key says nothing"))
     end
     stokes=Symbol.(get(raw,"stokes",["I"]))
@@ -38,7 +38,8 @@ function _entry_observation(raw,base)
     o=if haskey(raw,"file")
         any(k->haskey(raw,k),_FILELESS_KEYS) && throw(ArgumentError("observation $name: $(join(_FILELESS_KEYS,", ")) are for an "*
             "observation without a file"))
-        open_observation(isabspath(file) ? file : normpath(joinpath(base,file));scan=Int(get(raw,"scan",1)))
+        open_observation(isabspath(file) ? file : normpath(joinpath(base,file));scan=Int(get(raw,"scan",1)),
+            group=String(get(raw,"group","")),storage_order=String(get(raw,"storage_order","python")))
     else
         _fileless_observation(raw)
     end
@@ -239,7 +240,8 @@ function _expand_observations!(cfg,base)
             throw(ArgumentError("observation $name: its intensities are in \"$(o.unit)\": give continuum, the quiet Sun's "*
                 "continuum in that unit"))
         end
-        data=Dict{String,Any}("file"=>o.path,"scan"=>o.scan,"x"=>[first(xr),last(xr)],"y"=>[first(yr),last(yr)],"scale"=>scale)
+        data=Dict{String,Any}("file"=>o.path,"scan"=>o.scan,"group"=>String(get(raw,"group","")),
+            "storage_order"=>String(get(raw,"storage_order","python")),"x"=>[first(xr),last(xr)],"y"=>[first(yr),last(yr)],"scale"=>scale)
         haskey(raw,"mask") && (data["mask"]=String(raw["mask"]))
         if haskey(raw,"noise")
             data["noise"]=_entry_noise(raw["noise"],length(stokes[1]),name)
@@ -323,7 +325,7 @@ end
 """The data of an expanded observation, in units of its line's normalization, wavelengths increasing; samples the file has
 no data for are masked."""
 function _read_observation_dataset(d,stokes::StokesSet)
-    e=d["observation"];o=open_observation(e["file"];scan=e["scan"]);order=sortperm(o.wavelength_m);wave=o.wavelength_m[order]
+    e=d["observation"];o=open_observation(e["file"];scan=e["scan"],group=e["group"],storage_order=e["storage_order"]);order=sortperm(o.wavelength_m);wave=o.wavelength_m[order]
     s=[findfirst(==(c),o.stokes) for c in stokes.components];xr=e["x"][1]:e["x"][2];yr=e["y"][1]:e["y"][2]
     tolsxy(a)=permutedims(a[:,:,order,s],(3,4,1,2)).*e["scale"]
     intensity=tolsxy(read_observation(o;x=xr,y=yr))
@@ -334,7 +336,7 @@ function _read_observation_dataset(d,stokes::StokesSet)
         end
         repeat(reshape(σ,size(σ)...,1,1),1,1,length(xr),length(yr))
     else
-        tolsxy(h5open(f->Float64.(f["sigma"][xr,yr,:,:,o.scan]),o.path,"r"))
+        tolsxy(h5open(f->_hdf5_scan(_hdf5_group(f,o.source.group)["sigma"],xr,yr,o.scan,o.source.julia),o.path,"r"))
     end
     valid=isfinite.(intensity).&isfinite.(sigma).&(sigma.>0);intensity[.!valid].=0;sigma[.!valid].=1
     mask=haskey(e,"mask") ? permutedims(read_observation_mask(o,e["mask"];x=xr,y=yr)[:,:,order,s],(3,4,1,2)).*valid : Float64.(valid)
@@ -378,9 +380,51 @@ function _plan_observation_box!(cfg,base;margin_cells::Integer=2)
     cfg
 end
 
-"""The run configuration of a TOML file, its `[[observations]]` expanded, and whether it had any."""
-function _read_run_toml(path)
+# the keys `[[observations]]`, `[frame]`, `[outputs] views` and `[[lines]]` replaced: (table, key or nothing, what to write now)
+const _REMOVED_KEYS=(
+    (nothing,"regions","write each spectral window as [[lines]] with a name (without psf_type and psf_file)"),
+    (nothing,"datasets","describe each data file, or instrument to synthesize, in [[observations]]"),
+    (nothing,"views","[[observations]] say where they are seen from; list views no observation has in [outputs] views"),
+    ("inputs","observation_file","name the file in [[observations]] (file)"),
+    ("observation","datasets","an [[observations]] file has intensity and sigma under these names; a mask or noise_at replaces the weights"),
+    ("observation","gaussian_psf","give spectral_response and psf in [[observations]]"),
+    ("observation","view","the reference observation is the main view: [frame] reference"),
+    ("observation","stokes","give stokes in [[observations]], or [physics] stokes in a run without observations"),
+    ("observation",nothing,"the data and their geometry are in [[observations]]"),
+    ("atmosphere","columns","[frame] reference = \"sun\" keeps the columns of a Cartesian run vertical; an observation's name runs them along its line of sight"),
+    ("outputs","normal_view","[outputs] views = [\"sun\"] writes the view from directly above"))
+
+"""Refuses the keys a user no longer writes, naming what replaced them (docs/views.md)."""
+function _refuse_removed_keys(cfg)
+    for (table,key,now) in _REMOVED_KEYS
+        t=table===nothing ? cfg : get(cfg,table,nothing);t isa AbstractDict || continue
+        found=key===nothing ? true : haskey(t,key)
+        found && throw(ArgumentError((table===nothing ? "[[$key]]" : key===nothing ? "[$table]" : "[$table] $key")*" was removed: $now"))
+    end
+    cfg
+end
+
+"""A run without `[[observations]]`: lines of the FFNO by default, and the Stokes set of `[physics] stokes`. It has nothing to
+fit and no frame but the vertical."""
+function _plain_run!(cfg)
+    haskey(cfg,"frame") && throw(ArgumentError("[frame] refers to [[observations]], and there are none"))
+    get(cfg,"mode","inversion")=="forward" || get(get(cfg,"solver",Dict()),"max_iterations",nothing)==0 || throw(ArgumentError(
+        "an inversion fits [[observations]], and there are none"))
+    haskey(cfg,"lines") || throw(ArgumentError("give the spectral windows to synthesize as [[lines]]"))
+    foreach(l->get!(l,"sources",[Dict{String,Any}("mode"=>"ffno")]),cfg["lines"])
+    cfg["observation"]=Dict{String,Any}("stokes"=>pop!(get(cfg,"physics",Dict{String,Any}()),"stokes",["I"]))
+    cfg
+end
+
+"""The run configuration of a TOML file, its `[[observations]]` expanded, and whether it had any. `expanded`: the file may be
+in the internal form already (`load_expanded_config`)."""
+function _read_run_toml(path;expanded::Bool=false)
     cfg=TOML.parsefile(path);observed=haskey(cfg,"observations")
+    if !expanded
+        _refuse_removed_keys(cfg);observed || _plain_run!(cfg)
+        observed && haskey(get(cfg,"physics",Dict()),"stokes") && throw(ArgumentError("[physics] stokes is for runs without "*
+            "observations: give stokes in [[observations]]"))
+    end
     _expand_observations!(cfg,dirname(abspath(path)));_expand_output_views!(cfg)
     cfg,observed
 end

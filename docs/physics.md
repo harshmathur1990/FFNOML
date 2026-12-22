@@ -11,11 +11,11 @@ population mesh             columns onto a training-like height mesh, extended a
    ▼
 FFNO populations            the population service, one network per species
    ▼
-synthesis                   FFNO NLTE lines + Kurucz LTE lines + continuum, per region, per column
+synthesis                   FFNO NLTE lines + Kurucz LTE lines + continuum, per window, per column
    ▼
 views                       inclined views sampled along rays from the vertical columns
    ▼
-observation model           Gaussian PSF, or camera datasets on detector pixels
+observation model           each instrument's pixels, PSF and spectral response
    ▼
 objective (inversion)       weighted χ² + vertical and horizontal regularization
 ```
@@ -69,10 +69,10 @@ cotangent, which keeps the GPU memory of a VJP about three times lower.
 ## Synthesis
 
 All line physics is prepared once per run: the atoms (Muspel), continuum and Voigt tables, Kurucz line selections and
-partition functions. Per region, the sources share one formal solution, so blends (Fe I 6569 in the Hα wing, Si I
+partition functions. Per window, the sources share one formal solution, so blends (Fe I 6569 in the Hα wing, Si I
 8536 near Ca II 8542) add their opacity to the FFNO line's. A Kurucz line of the FFNO transition itself is dropped.
 
-- **Continuum:** one per region, at its central wavelength, from T, nₑ and the EOS's hydrogen (the given atmosphere's,
+- **Continuum:** one per window, at its central wavelength, from T, nₑ and the EOS's hydrogen (the given atmosphere's,
   when given). The network's populations never enter it.
 - **Formal solution:** short characteristics with the source function linear in τ, from the bottom (I = S) up. On a
   log τ axis the optical depth is integrated in ln τ₅₀₀ with χ₅₀₀, not in height, so a step through the transition
@@ -93,8 +93,8 @@ partition functions. Per region, the sources share one formal solution, so blend
 
 ## Zeeman patterns and the hydrogen fine-structure atom
 
-Full-Stokes synthesis and inversion: `[observation] stokes` and `[physics] formal_solver`
-([Configuration](configuration.md#physics)); columns, inclined views, camera datasets and spherical views. The Q/U frames of the views are in
+Full-Stokes synthesis and inversion: `stokes` of the observations (or `[physics] stokes`) and `[physics] formal_solver`
+([Configuration](configuration.md#physics)); flat and spherical views. The Q/U frames of the views are in
 [Views](views.md#polarization-reference-frames).
 
 - **Landé factors** of each line's levels: an atom level's `lande` entry, else LS coupling from the term in its label
@@ -172,8 +172,9 @@ The gradients follow both; the atmosphere file keeps the populations as predicte
 
 ## Observation model and objective
 
-`[observation.gaussian_psf]` convolves the spectral–spatial cube with Gaussian kernels across the MPI slabs. The data
-term is a χ² with (wavelength, Stokes) and (y, x) weights, normalised by the number of active points. The vertical
+The synthesized spectra are carried onto each instrument's detector: the camera map (flat views) or one ray per subpixel
+(spherical geometry), the PSF, the integration over the pixel, and the spectral response at the observed wavelengths
+([Views](views.md)). The data term is a χ² over the observations, each with its noise, mask and weight, normalised by the number of active points. The vertical
 regularization penalises, per variable, a derivative or a deviation (`types`), the horizontal one differences between
 neighbouring columns; both are reported separately.
 

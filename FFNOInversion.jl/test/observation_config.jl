@@ -51,6 +51,7 @@ end
         doc = _inversion_document(dir, "", ""; mode="forward")
         foreach(k -> delete!(doc, k), ("views", "datasets", "spherical", "observation", "grid"))
         doc["outputs"]["intensity_units"] = "cgs"; delete!(doc["outputs"], "normal_view")
+        delete!(doc["inputs"], "observation_file")
         doc["lines"] = [Dict{String,Any}("name" => "ha")]
         entry = Dict{String,Any}("name" => "camera", "file" => "camera.h5", "line" => "ha", "crop" => Dict("x" => [2, 9], "y" => [3, 8]),
             "offset_arcsec" => [0.4, -0.3], "spectral_response" => Dict("type" => "gaussian", "fwhm_angstrom" => 0.1),
@@ -79,7 +80,7 @@ end
         atmosphere = _tiled_atmosphere(box)
         image(config) = (r = _prepared_run(config, atmosphere, nothing, context); SG.forward!(r[2], r[1], r[3], context);
             d = only(r[1].observation.datasets); (d, copy(reshape(r[2].output.data[only(r[1].observation.ranges)], SG._dataset_shape(d)))))
-        d, I = image(config); _, J = image(SG.load_config(_write_document(dir, "hand.toml", hand)))
+        d, I = image(config); _, J = image(SG.load_expanded_config(_write_document(dir, "hand.toml", hand)))
         @test size(I) == (3, 1, 8, 6) && !any(d.op.mask) && all(>(0), I) && isapprox(I, J; rtol=1e-6)      # the planned box holds every ray
         # what the instrument would record of it, read back: the same numbers, with the stated noise, no sample lost but the NaN
         full = fill(NaN, 10, 9, 3, 1); full[2:9, 3:8, :, 1] .= permutedims(I[end:-1:1, 1, :, :], (2, 3, 1)) .* 2e-5; full[4, 5, 1, 1] = NaN
