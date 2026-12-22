@@ -1,0 +1,194 @@
+# Observation files of every kind an `[[observations]]` entry names, read into one description: what the file says about
+# the data (wavelengths, Stokes components, scans), where the instrument pointed (a TAN WCS of the images) and who looked
+# (the observer), so that the user does not write any of it. Opening reads headers and tables only; `read_observation`
+# reads one scan on a pixel crop.
+#   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table), or an image
+#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis
+#   hdf5      intensity (time, Stokes, wavelength, y, x), wavelength_m, optional sigma; WCS keys as root attributes
+#   lapalma   `.icube`/`.fcube` with the sidecar (LaPalma.jl): no pixel scale and no orientation
+
+"""One observation: `dims` = (nx, ny, wavelengths, Stokes, scans); `wavelength_m` in air; `wcs`, the image WCS of the scan
+as FITS keys (empty when the file has none); `observer`, HGS longitude, latitude [deg] and distance [m], or `nothing`;
+`center_arcsec`, the field centre when that alone is known; `prefilter`, centre and FWHM [m]; `notes`, what was derived."""
+struct ObservationFile
+    path::String
+    format::Symbol
+    dims::NTuple{5,Int}
+    scan::Int
+    wavelength_m::Vector{Float64}
+    stokes::Vector{Symbol}
+    wcs::Dict{String,Any}
+    observer::Union{Nothing,NTuple{3,Float64}}
+    center_arcsec::Union{Nothing,NTuple{2,Float64}}
+    date::Union{Nothing,DateTime}
+    instrument::Union{Nothing,Symbol}
+    prefilter::Union{Nothing,NTuple{2,Float64}}
+    unit::String
+    has_sigma::Bool
+    source::Any                                  # the La Palma cube; the FITS axes' order
+end
+
+"""
+    earth_observer(date) -> (lon_deg, lat_deg, distance_m)
+
+The Earth's centre in heliographic Stonyhurst coordinates (longitude 0) at `date` (UTC): the latitude B₀ and the distance
+from the low-precision solar coordinates of Meeus, Astronomical Algorithms, ch. 25 and 29 (0.01° and 10⁻⁴ au).
+"""
+function earth_observer(date::DateTime)
+    jd=datetime2julian(date);T=(jd-2451545)/36525
+    L=280.46646+36000.76983T+0.0003032T^2;M=357.52911+35999.05029T-0.0001537T^2;e=0.016708634-0.000042037T-0.0000001267T^2
+    C=(1.914602-0.004817T-0.000014T^2)*sind(M)+(0.019993-0.000101T)*sind(2M)+0.000289sind(3M)
+    lambda=L+C-0.00569-0.00478sind(125.04-1934.136T)
+    distance=1.000001018*(1-e^2)/(1+e*cosd(M+C))
+    node=73.6667+1.3958333*(jd-2396758)/36525              # of the solar equator on the ecliptic, inclination 7.25°
+    (0.0,asind(sind(lambda-node)*sind(7.25)),distance*ASTRONOMICAL_UNIT_M)
+end
+
+"""The TAN WCS (FITS keys) of an nx × ny image whose first and last pixel centres lie at the helioprojective `corners`
+[arcsec]: (x, y) at pixels (1, 1), (nx, 1), (1, ny), (nx, ny)."""
+function _corner_wcs(corners,nx,ny)
+    c11,cn1,c1n,cnn=corners;center=(c11.+cn1.+c1n.+cnn)./4
+    dx=(cn1.-c11.+cnn.-c1n)./(2(nx-1));dy=(c1n.-c11.+cnn.-cn1)./(2(ny-1))      # one pixel along each image axis
+    Dict{String,Any}("CTYPE1"=>"HPLN-TAN","CTYPE2"=>"HPLT-TAN","CUNIT1"=>"arcsec","CUNIT2"=>"arcsec","CRPIX1"=>(nx+1)/2,
+        "CRPIX2"=>(ny+1)/2,"CRVAL1"=>center[1],"CRVAL2"=>center[2],"CD1_1"=>dx[1],"CD1_2"=>dy[1],"CD2_1"=>dx[2],"CD2_2"=>dy[2])
+end
+
+"""The kind of an observation file, from its first bytes."""
+function observation_format(path)
+    isfile(path) || throw(ArgumentError("observation file not found: $path"))
+    head=open(io->read(io,9),path)
+    startswith(String(copy(head)),"SIMPLE  =") && return :fits
+    length(head)>=8 && head[1:8]==UInt8[0x89,0x48,0x44,0x46,0x0d,0x0a,0x1a,0x0a] && return :hdf5
+    is_lapalma(path) && return :lapalma
+    throw(ArgumentError("$path is not a FITS, HDF5 or La Palma file"))
+end
+
+"""
+    open_observation(path; scan=1) -> ObservationFile
+
+What the file says about scan `scan` (1-based). An observer not in the file is the Earth at the date, for data of
+ground-based and Earth-orbiting instruments; a file that names another spacecraft must give HGLN_OBS, HGLT_OBS, DSUN_OBS.
+"""
+function open_observation(path::AbstractString;scan::Integer=1)
+    f=observation_format(path)
+    f===:fits ? _open_fits_observation(String(path),Int(scan)) : f===:hdf5 ? _open_hdf5_observation(String(path),Int(scan)) :
+        _open_lapalma_observation(String(path),Int(scan))
+end
+_check_scan(path,scan,n)=1<=scan<=n || throw(ArgumentError("$path: scan $scan of $n"))
+_iso_date(s)=(t=tryparse(DateTime,first(strip(String(s)),19));t)
+_header_get(h,k)=haskey(h,k) && h[k]!==nothing && h[k]!="" ? h[k] : nothing
+
+const _EARTH_BOUND=("SST","SWEDISH","DKIST","GREGOR","GONG","SDO","HMI","AIA","HINODE","IRIS","CRISP","CHROMIS","EARTH")
+"""The observer of a header: its HGLN_OBS, HGLT_OBS, DSUN_OBS; else (Earth-bound instruments) the Earth at `date`."""
+function _header_observer(path,h,date)
+    k=("HGLN_OBS","HGLT_OBS","DSUN_OBS");have=map(x->_header_get(h,x)!==nothing,k)
+    all(have) && return Tuple(Float64.(getindex.(Ref(h),k)))
+    where_=uppercase(join((String(string(something(_header_get(h,x),""))) for x in ("TELESCOP","INSTRUME","OBSRVTRY")),' '))
+    any(x->occursin(x,where_),_EARTH_BOUND) && date!==nothing || return nothing
+    earth_observer(date)
+end
+
+function _open_fits_observation(path,scan)
+    FITSIO.FITS(path) do f
+        hdu=f[1];h=FITSIO.read_header(hdu);n=ndims(hdu);shape=size(hdu)
+        role(i)=(t=uppercase(first(split(string(something(_header_get(h,"CTYPE$i"),"")),'-')));
+            t in ("HPLN","SOLX") ? :x : t in ("HPLT","SOLY") ? :y : t in ("WAVE","AWAV") ? :wave : t=="STOKES" ? :stokes :
+            t in ("UTC","TIME","TAI") ? :time : :unknown)
+        roles=[role(i) for i in 1:n];bad=[i for i in 1:n if roles[i]===:unknown && shape[i]>1]
+        isempty(bad) || throw(ArgumentError("$path: axis $(first(bad)) has CTYPE $(repr(_header_get(h,"CTYPE$(first(bad))"))); "*
+            "an observation's axes are HPLN, HPLT, WAVE, STOKES and UTC"))
+        axis(r)=findfirst(==(r),roles);len(r)=(i=axis(r);i===nothing ? 1 : shape[i])
+        axis(:x)===nothing || axis(:y)===nothing ? throw(ArgumentError("$path: no HPLN and HPLT image axes")) : nothing
+        (axis(:x),axis(:y))==(1,2) || throw(ArgumentError("$path: x and y are axes $(axis(:x)) and $(axis(:y)); give the image "*
+            "cube (SSTRED's _im.fits), whose first two axes are x and y, not the spectral one (_sp.fits)"))
+        nx,ny,nl,ns,nt=len(:x),len(:y),len(:wave),len(:stokes),len(:time);_check_scan(path,scan,nt)
+        date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""));wave_axis=axis(:wave)
+        tab=something(_header_get(h,"PS1_0"),"");wcs=Dict{String,Any}();wave=Float64[]
+        if occursin("TAB",string(_header_get(h,"CTYPE1"))) && !isempty(tab)          # SSTRED: coordinates in a table
+            name=String(h["PS1_1"]);parts=split(name,'+');c=read(f[String(tab)],name)
+            i(p)=(k=findfirst(==(p),parts);k===nothing ? throw(ArgumentError("$path: no $p in the coordinate table $name")) : k)
+            length(c)==length(parts)*4*nl*nt || throw(ArgumentError("$path: coordinate table of size $(size(c)) for a "*
+                "cube of $nl wavelengths and $nt scans"))
+            c=reshape(c,length(parts),2,2,nl,nt);middle=(nl+1)÷2
+            at(a,b)=(c[i("HPLN"),a,b,middle,scan],c[i("HPLT"),a,b,middle,scan])
+            wcs=_corner_wcs((at(1,1),at(2,1),at(1,2),at(2,2)),nx,ny);wave=c[i("WAVE"),1,1,:,scan]
+            unit=wave_axis===nothing ? "nm" : string(something(_header_get(h,"CUNIT$wave_axis"),"nm"))
+            if "TIME" in parts && _header_get(h,"DATEREF")!==nothing
+                reference=_iso_date(h["DATEREF"])
+                reference===nothing || (date=reference+Millisecond(round(Int,1000sum(c[i("TIME"),1,1,:,scan])/nl)))
+            end
+        else
+            for k in keys(h)
+                occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$|^LONPOLE$",k) && (wcs[k]=h[k])
+            end
+            wave_axis===nothing && throw(ArgumentError("$path: no wavelength axis (CTYPE WAVE)"))
+            get_(k,d)=Float64(something(_header_get(h,"$k$wave_axis"),d));unit=string(something(_header_get(h,"CUNIT$wave_axis"),""))
+            wave=[get_("CRVAL",NaN)+(k-get_("CRPIX",1))*get_("CDELT",NaN) for k in 1:nl]
+        end
+        scale=Dict("nm"=>1e-9,"Angstrom"=>1e-10,"angstrom"=>1e-10,"m"=>1.0,"um"=>1e-6)
+        haskey(scale,strip(unit)) || throw(ArgumentError("$path: wavelength unit $(repr(unit))"))
+        wave=wave.*scale[strip(unit)];all(isfinite,wave) && all(>(0),wave) || throw(ArgumentError("$path: the header gives no wavelengths"))
+        s=axis(:stokes);components=if s===nothing
+            [:I]
+        else
+            code=[round(Int,Float64(something(_header_get(h,"CRVAL$s"),1))+(k-Float64(something(_header_get(h,"CRPIX$s"),1)))*
+                Float64(something(_header_get(h,"CDELT$s"),1))) for k in 1:ns]
+            all(in(1:4),code) || throw(ArgumentError("$path: Stokes codes $code are not I, Q, U, V"));[:I,:Q,:U,:V][code]
+        end
+        p=map(k->_header_get(h,k),("WAVELNTH","WAVEMIN","WAVEMAX","WAVEUNIT"))
+        prefilter=any(isnothing,p) ? nothing : (Float64(p[1])*10.0^p[4],(Float64(p[3])-Float64(p[2]))*10.0^p[4])
+        instrument=_header_get(h,"INSTRUME");instrument=instrument===nothing ? nothing : Symbol(lowercase(strip(string(instrument))))
+        ObservationFile(path,:fits,(nx,ny,nl,ns,nt),scan,wave,components,wcs,_header_observer(path,h,date),nothing,date,
+            instrument,prefilter,strip(string(something(_header_get(h,"BUNIT"),""))),false,roles)
+    end
+end
+
+function _open_hdf5_observation(path,scan)
+    h5open(path,"r") do f
+        haskey(f,"intensity") && haskey(f,"wavelength_m") || throw(ArgumentError("$path: an HDF5 observation holds intensity "*
+            "(time, Stokes, wavelength, y, x) and wavelength_m"))
+        shape=size(f["intensity"]);length(shape)==5 || throw(ArgumentError("$path: intensity has $(length(shape)) axes, not five "*
+            "(time, Stokes, wavelength, y, x)"))
+        _check_scan(path,scan,shape[5]);wave=vec(Float64.(read(f["wavelength_m"])))
+        length(wave)==shape[3] || throw(DimensionMismatch("$path: $(length(wave)) wavelengths for $(shape[3]) samples"))
+        a=attributes(f);h=Dict{String,Any}(k=>read(a[k]) for k in keys(a))
+        wcs=Dict{String,Any}(k=>v for (k,v) in h if occursin(r"^(CTYPE|CUNIT|CRPIX|CRVAL|CDELT)[12]$|^(PC|CD)[12]_[12]$|^CROTA2$",k))
+        date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""))
+        stokes=haskey(h,"stokes") ? Symbol.(vec(collect(h["stokes"]))) : shape[4]==1 ? [:I] : [:I,:Q,:U,:V][1:min(shape[4],4)]
+        length(stokes)==shape[4] || throw(ArgumentError("$path: $(shape[4]) Stokes components, named $(join(stokes,", "))"))
+        instrument=_header_get(h,"INSTRUME")
+        ObservationFile(path,:hdf5,shape,scan,wave,stokes,wcs,_header_observer(path,h,date),nothing,date,
+            instrument===nothing ? nothing : Symbol(lowercase(string(instrument))),nothing,string(get(h,"BUNIT","")),haskey(f,"sigma"),nothing)
+    end
+end
+
+function _open_lapalma_observation(path,scan)
+    c=open_lapalma(path);_check_scan(path,scan,c.nscans);s=c.sidecar
+    m=match(r"(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\d",basename(path));day=m===nothing ? nothing : DateTime(m[1])
+    date=day!==nothing && c.times isa AbstractArray{<:Real} && ndims(c.times)==2 ?
+        day+Millisecond(round(Int,1000sum(@view c.times[:,scan])/size(c.times,1))) : m===nothing ? nothing : DateTime(m.match)
+    center=haskey(s,"xcent0") && haskey(s,"ycent0") ? (Float64(s["xcent0"]),Float64(s["ycent0"])) : nothing
+    ObservationFile(path,:lapalma,size(c),scan,c.wavelength_m,c.header.stokes,Dict{String,Any}(),
+        date===nothing ? nothing : earth_observer(date),center,date,nothing,nothing,"",false,c)
+end
+
+"""
+    read_observation(observation; x=1:nx, y=1:ny) -> (x, y, wavelength, Stokes) Float64, NaN where the file has no data
+
+The scan's intensities on the pixels (x, y), in the file's unit.
+"""
+function read_observation(o::ObservationFile;x::AbstractUnitRange=1:o.dims[1],y::AbstractUnitRange=1:o.dims[2])
+    first(x)>=1 && last(x)<=o.dims[1] && first(y)>=1 && last(y)<=o.dims[2] || throw(ArgumentError(
+        "$(o.path): pixels $x × $y outside $(o.dims[1]) × $(o.dims[2])"))
+    o.format===:lapalma && return Float64.(read_lapalma(o.source;scan=o.scan,x,y))
+    if o.format===:hdf5
+        return h5open(f->Float64.(f["intensity"][x,y,:,:,o.scan]),o.path,"r")
+    end
+    FITSIO.FITS(o.path) do f
+        roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(f[1],i) for (i,r) in enumerate(roles)]
+        a=read(f[1],ranges...);kept=[r for r in (:x,:y,:wave,:stokes) if r in roles]
+        rest=[i for (i,r) in enumerate(roles) if !(r in kept)]
+        a=permutedims(a,[[findfirst(==(r),roles) for r in kept];rest])
+        Float64.(reshape(a,length(x),length(y),o.dims[3],o.dims[4]))
+    end
+end
