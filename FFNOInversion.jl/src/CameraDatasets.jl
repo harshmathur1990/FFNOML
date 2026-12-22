@@ -281,7 +281,8 @@ _camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype
 the work-unit size, and the box centre (HGS [deg], or HPC [arcsec] seen from the view `center_view`; `center_frame`
 nothing when the TOML gives no box), rotation and, optionally, nx and ny. `file_box` is the box the initial atmosphere
 file records (`load_config`); the two must agree where both are given. `samples`: `[outputs] spherical_samples`, every
-ray sample written, refused above `max_sample_output_gib`."""
+ray sample written, refused above `max_sample_output_gib`. `reference`: the spherical view whose observer's frame the
+velocity and field controls, inputs and outputs use (nothing: the main view's, the box's own axes when vertical)."""
 struct SphericalConfig
     rsun_m::Float64
     max_step_m::Union{Nothing,Float64}
@@ -296,6 +297,7 @@ struct SphericalConfig
     file_box::Union{Nothing,SphericalBox}
     samples::Bool
     max_sample_output_gib::Float64
+    reference::Union{Nothing,String}
 end
 
 """A spherical view's observer from the TOML (`observer_hgs`: lon_deg, lat_deg, distance_au or distance_m), or nothing

@@ -185,15 +185,19 @@ point by point; `prior` (Blos, Bhor, azi fields), when given, takes the field's 
 (the derivatives' Bhor and azi), when given."""
 function _set_observer_field!(atmosphere::Atmosphere3D,values;prior=nothing,state=nothing)
     B=atmosphere.magnetic_field; B===nothing && throw(ArgumentError("field controls requested but B is unavailable"))
-    axes=observer_axes(atmosphere.grid.frame)
-    l0=get(values,:Blos,nothing); h0=get(values,:Bhor,nothing); a0=get(values,:azi,nothing)
-    @inbounds for i in eachindex(B.Bx)
+    _set_field_components!(B,observer_axes(atmosphere.grid.frame),get(values,:Blos,nothing),get(values,:Bhor,nothing),
+        get(values,:azi,nothing),prior,state)
+    atmosphere
+end
+function _set_field_components!(B,frame_axes,l0,h0,a0,prior,state)
+    @inbounds for i in CartesianIndices(B.Bx)
+        axes=_axes_at(frame_axes,i)
         l,h,az=prior===nothing ? observer_field(axes,B.Bx[i],B.By[i],B.Bz[i]) : (prior[1][i],prior[2][i],prior[3][i])
         l0===nothing || (l=l0[i]); h0===nothing || (h=h0[i]); a0===nothing || (az=a0[i])
         B.Bx[i],B.By[i],B.Bz[i]=local_field(axes,l,h,az)
         state===nothing || (state[1][i]=h; state[2][i]=az)
     end
-    atmosphere
+    nothing
 end
 
 """A control and a local component describe one vector twice: reject vlos, vx_sky, vy_sky with vx, vy, vz, and Blos,

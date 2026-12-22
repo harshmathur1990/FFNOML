@@ -96,6 +96,40 @@ psf = "none"                     # or, besides the angles, fwhm_m, fwhm_x_m, fwh
 its +x axis along the image of the box's; `roll_deg` turns it counterclockwise, `offset_m` = [x, y] moves it on the sky
 and `flip` mirrors it. Without `file`, `nx` and `ny` the detector bounds the whole box.
 
+### The observer's frame
+
+You give and read velocities and magnetic fields as one observer sees them: `vlos` along the line of sight (positive
+toward the observer), `vx_sky`, `vy_sky` along the image axes, and `Blos`, `Bhor` and `azi` (radians). That observer is the
+first observation's, or:
+
+```toml
+[frame]
+reference = "phi"      # an observation's name, or "sun"
+```
+
+- **An observation**: e1 is the +x axis of its image on the sky, e2 = n × e1. The direction n changes from column to
+  column over the curved Sun; every column has its own axes, taken where it crosses the photosphere (z = 0).
+- **`"sun"`**: the same names as seen from directly above: `vlos` is the vertical velocity, `vx_sky`, `vy_sky` and `azi` are on the
+  box's x and y axes.
+
+The controls, their regularization, the initial atmosphere's datasets (`[atmosphere.datasets]` `vlos`, `vx_sky`, `vy_sky`, `Blos`,
+`Bhor`, `azi`) and the outputs use this frame. The outputs also hold the box's own `vx`, `vy`, `vz`, `Bx`, `By`, `Bz`, and the axes in the
+group `observer_axes` (`mu`, `n`, `e1`, `e2` of every column).
+
+**Node depths.** Control nodes in log τ₅₀₀ or log column mass count along the reference's line of sight: a node at q lies at
+q + log₁₀ μ on its column's own axis, with μ of that column at z = 0. The columns themselves stay radial, and the
+equilibrium is solved on them. Below μ = 0.1 the shift keeps its value there (one dex). With `reference = "sun"`, and for
+nodes in height, there is no shift.
+
+**On each instrument's pixels.** The atmosphere file has a group `detector/<observation>/` per observation. Each pixel holds
+the radial column that its line of sight meets at z = 0, interpolated between the four columns around that point, with
+the velocity and field in that instrument's own frame, and `mu`. The values are not those along the slanted line of sight: high
+in the atmosphere and toward the limb the ray crosses other columns. The vertical axis is the column's own; divide τ by
+`mu` for the optical depth along the line of sight. Pixels off the disc are NaN.
+
+`map_to_box.jl` carries the observer-frame datasets too. A `--prior` column is taken to be in the run's frame. `--maps` are in
+the frame of their own observer and image (`--maps-wcs`) and are turned into the run's.
+
 ## Views
 
 The columns are vertical, or in Cartesian geometry the lines of sight of the reference observation, the **main view**.
@@ -175,4 +209,4 @@ and sin²γ of its inclination to n̂, and sin²γ cos 2χ, sin²γ sin 2χ of i
 |---|---|
 | columns and inclined views | the view's sky axes, the camera map's before roll and flip: e1 = (μ cos φ, μ sin φ, −sin θ), e2 = (−sin φ, cos φ, 0); x̂ and ŷ in the vertical view |
 | observations in Cartesian geometry | the detector axes: a roll ρ turns (Q, U) by 2ρ, a flip negates U (`camera_stokes!`, after the camera map; I and V are unchanged) |
-| spherical views | the observer's helioprojective axes at each ray, +Tx (solar west) and +Ty (solar north), carried into each sample's local box basis; the planar reference ray keeps them. A spherical dataset's Q and U stay on these axes, whatever the rotation of its detector's WCS |
+| spherical views | along the rays, the observer's helioprojective axes at each ray, +Tx (solar west) and +Ty (solar north), carried into each sample's local box basis; the planar reference ray keeps them. A spherical dataset's Q and U are then turned to its detector's axes: by twice the angle of the WCS's +x axis from +Tx, and U negated when the image is mirrored (`detector_stokes_matrix`) |

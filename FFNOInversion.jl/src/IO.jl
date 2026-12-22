@@ -426,15 +426,21 @@ function _sample_control_field(atmosphere::Atmosphere3D{T},config::ControlMapCon
     xtarget=config.control_nx==1 ? T[0] : collect(range(zero(T),one(T),length=config.control_nx))
     ytarget=config.control_ny==1 ? T[0] : collect(range(zero(T),one(T),length=config.control_ny))
     values=Array{T}(undef,length(config.nodes),config.control_nx,config.control_ny)
+    shift=_node_shift(atmosphere.grid)
     for (k,node) in enumerate(config.nodes),(i,x) in enumerate(xtarget),(j,y) in enumerate(ytarget)
-        z0,z1,wz=_bracket(depth,node)
         x0,x1,wx=length(xsource)==1 ? (1,1,zero(T)) : _bracket(xsource,x)
         y0,y1,wy=length(ysource)==1 ? (1,1,zero(T)) : _bracket(ysource,y)
-        v0=(1-wx)*((1-wy)*source[z0,x0,y0]+wy*source[z0,x0,y1])+
-            wx*((1-wy)*source[z0,x1,y0]+wy*source[z0,x1,y1])
-        v1=(1-wx)*((1-wy)*source[z1,x0,y0]+wy*source[z1,x0,y1])+
-            wx*((1-wy)*source[z1,x1,y0]+wy*source[z1,x1,y1])
-        values[k,i,j]=(1-wz)*v0+wz*v1
+        if shift===nothing
+            z0,z1,wz=_bracket(depth,node)
+            v0=(1-wx)*((1-wy)*source[z0,x0,y0]+wy*source[z0,x0,y1])+
+                wx*((1-wy)*source[z0,x1,y0]+wy*source[z0,x1,y1])
+            v1=(1-wx)*((1-wy)*source[z1,x0,y0]+wy*source[z1,x0,y1])+
+                wx*((1-wy)*source[z1,x1,y0]+wy*source[z1,x1,y1])
+            values[k,i,j]=(1-wz)*v0+wz*v1
+        else                                            # each column at the node's place on its own axis
+            at(ix,iy)=((lo,hi,w)=_bracket(depth,node+T(shift[ix,iy]));(1-w)*source[lo,ix,iy]+w*source[hi,ix,iy])
+            values[k,i,j]=(1-wx)*((1-wy)*at(x0,y0)+wy*at(x0,y1))+wx*((1-wy)*at(x1,y0)+wy*at(x1,y1))
+        end
     end
     NodeField(values,config.nodes,config.kind)
 end

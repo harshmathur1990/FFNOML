@@ -78,6 +78,7 @@ include("MultiCameraRuntime.jl")
 include("SphericalSynthesis.jl")
 include("SphericalViews.jl")
 include("SphericalRuntime.jl")
+include("SphericalFrame.jl")
 include("SphericalPlanning.jl")
 include("ObservationConfig.jl")
 include("WavelengthCheck.jl")
@@ -85,7 +86,7 @@ include("CartesianObservations.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS, RayWorkspace, SphericalMeshAtmosphere
-export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes, primary_view, column_view
+export ViewGeometry, ColumnFrame, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes, primary_view, column_view
 export observer_axes, observer_velocity, observer_field_component, VELOCITY_CONTROLS, FIELD_CONTROLS
 export ShearedPopulationModel, ObservationGeometry, ImageResampling, pointing_geometry, footprint_spacing, resample_image, resample_image!
 export VerticalAxis, VERTICAL_KINDS, vertical_unit, vertical_coordinate, native_depth, nlevels

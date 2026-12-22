@@ -94,7 +94,7 @@ function read_multi3d_atmosphere(config::RunConfig{T}) where T
     temperature=_raise_temperature_floor!(fields.temperature,config.atmosphere.temperature_floor_k)
     vz=config.vz_positive===:down ? -fields.vz : fields.vz
     grid=Grid3D(VerticalAxis(:z_m,z),T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m,
-        ViewGeometry(),primary_view(config.multi_camera))
+        ViewGeometry(),_reference_frame(config,nx,ny))
     atmosphere=Atmosphere3D(grid,temperature,fields.vx,fields.vy,vz,zeros(T,nz,nx,ny);z=repeat(reshape(z,:,1,1),1,nx,ny),ne=fields.ne)
     set_given_inputs!(atmosphere;rho=fields.rho,hydrogen=fields.hydrogen)
 end

@@ -176,8 +176,7 @@ it is returned as it is. A dataset's `observation` table says how `_read_camera_
 function _expand_observations!(cfg,base)
     haskey(cfg,"observations") || return cfg
     has_observations(cfg) || throw(ArgumentError("[[observations]] is empty"))
-    for key in ("views","datasets","regions","observation","frame")
-        key=="frame" && get(cfg,"geometry","")=="cartesian" && continue
+    for key in ("views","datasets","regions","observation")
         haskey(cfg,key) && throw(ArgumentError("[[observations]] takes the place of [$key]: give one of them"))
     end
     geometry=lowercase(String(get(cfg,"geometry","spherical")));geometry in ("spherical","cartesian") || throw(ArgumentError(
@@ -256,6 +255,15 @@ function _expand_observations!(cfg,base)
                 "fraction of the continuum), or one value per Stokes component"))
         end
         common["observation"]=data
+    end
+    # the observer whose frame the user works in: the first observation's unless [frame] reference names another or "sun"
+    # (a Cartesian run has taken it already: _flat_geometry!)
+    if !flat
+    frame=_check_keys(get(cfg,"frame",Dict{String,Any}()),("reference",),"[frame]")
+    reference=String(get(frame,"reference",names[1]))
+    reference=="sun" || reference in names || throw(ArgumentError("[frame] reference = \"$reference\" is not an observation "*
+        "($(join(names,", "))) or \"sun\""))
+    reference=="sun" || (get!(cfg,"spherical",Dict{String,Any}())["reference"]=reference);delete!(cfg,"frame")
     end
     delete!(cfg,"observations")
     cfg["views"]=views;cfg["datasets"]=datasets

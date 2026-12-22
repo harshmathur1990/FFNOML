@@ -124,12 +124,14 @@ function _block_jvp!(out,block,a,d,problem,context,work::RegularizationWork)
         P=exchange_halos!(_halo_work(work,block.order),v,problem.distributed.tile,context)
         _horizontal_jvp!(out,P,problem.distributed,block.dimension,block.order,block.spacing,s,f)
     elseif block.boundary || block.typ==3
-        for n in 1:length(out); out[n]=f*(v[n]/s); end
+        _scaled_jvp!(out,v,s,f)
     else
         _vertical_jvp!(out,v,block.axis,block.typ,s,f)
     end
     out
 end
+# a function barrier: the variable's array type is known only at run time
+_scaled_jvp!(out,v,s,f)=(for n in 1:length(out); out[n]=f*(v[n]/s); end; out)
 """The tangent of a regularized variable: a field of `d`, or written into `buffer` (vlos)."""
 function _variable_tangent!(buffer,a,d,variable)
     variable in VELOCITY_CONTROLS || return _variable_tangent(a,d,variable)
