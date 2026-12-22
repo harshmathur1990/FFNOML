@@ -40,6 +40,19 @@ _hpc_of(lon, lat, o) = SG.hgs_to_hpc(o, SG.hgs_cartesian(deg2rad(lon), deg2rad(l
     end
 end
 
+@testset "Cartesian observations: the frame on the reference detector's axes" begin
+    # e1 is the sky direction whose image is the detector's +x axis: a point s e1 on the sky, carried along n to the
+    # photosphere, lands on +x of the detector; e2 = n × e1 completes it; an aligned detector keeps the view's own axes
+    for (mu, φ) in ((1.0, 0.0), (0.6, 30.0), (0.35, 200.0)), roll in (0.0, 28.0, -115.0), flip in (:none, :y)
+        v = SG._flat_view(mu, φ); g = SG.CameraGeometry(; pixel_m=1.0, roll_deg=SG._box_aligned_roll(v) - roll, flip)
+        n, e1, e2 = SG._detector_axes(v, g)
+        @test abs(SG._dot(e1, n)) < 1e-12 && abs(SG._dot(e1, e1) - 1) < 1e-12 && all(isapprox.(e2, SG._cross(n, e1); atol=1e-12))
+        foot = SG._sub(e1, SG._scale(e1[3] / n[3], n)); image = SG._camera_matrix(v, g) * [foot[1], foot[2]]
+        @test image[1] > 0 && abs(image[2]) < 1e-12 * image[1]
+        roll == 0 && flip === :none && @test all(isapprox.(e1, SG.observer_axes(v)[2]; atol=1e-12))
+    end
+end
+
 @testset "observation masks" begin
     mktempdir() do dir
         F = SG.FITSIO; path = joinpath(dir, "m.h5"); wave = [6562.6, 6562.7, 6562.8] .* 1e-10

@@ -227,7 +227,7 @@ function _expand_observations!(cfg,base)
         name=String(raw["name"]);common=Dict{String,Any}("name"=>name,"view"=>view,"lines"=>[String(raw["line"])],
             "weight"=>Float64(get(raw,"weight",1.0)),"wavelength_angstrom"=>1e10.*sort(o.wavelength_m),"spectral_response"=>response,
             "include_periodic_fill"=>Bool(get(raw,"include_periodic_fill",false)))
-        for key in ("flat_drift_pixels",); haskey(spatial,key) && (common[key]=pop!(spatial,key)); end
+        for key in ("flat_drift_pixels","frame_reference"); haskey(spatial,key) && (common[key]=pop!(spatial,key)); end
         common["spatial"]=spatial;push!(datasets,common);haskey(raw,"file") || continue
         # data × scale: in units of the line's normalization
         scale=if haskey(raw,"continuum")
@@ -314,6 +314,7 @@ function _flat_geometry!(cfg,entries,os,wcs,crops)
         f.drift_pixels===nothing || !isfinite(f.drift_pixels) || (s["flat_drift_pixels"]=f.drift_pixels)
         s
     end
+    reference=="sun" || (spatials[first_]["frame_reference"]=true)      # its image axes are the frame's (`_reference_frame`)
     # the columns are the reference's pixels; an input with its own x axis, or a snapshot, brings its spacing
     reference=="sun" || (cfg["observation"]=Dict{String,Any}("view"=>seen[first_]))
     r=flats[first_];atmos=get(cfg,"atmosphere",Dict{String,Any}())

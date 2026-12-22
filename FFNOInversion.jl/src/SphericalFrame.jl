@@ -54,12 +54,36 @@ function _view_observer(mc::MultiCameraConfig, name)
 end
 
 """The observer's frame of the run's nx × ny atmosphere: that of `[spherical] reference` (`[frame] reference` with
-`[[observations]]`) on every column, else the main view's."""
+`[[observations]]`) on every column; in a Cartesian run that of the reference observation's detector; else the main view's."""
 function _reference_frame(config, nx, ny)
-    mc = config.multi_camera; has_spherical_views(mc) && mc.spherical.reference !== nothing || return primary_view(mc)
+    mc = config.multi_camera
+    has_spherical_views(mc) && mc.spherical.reference !== nothing || return _flat_reference_frame(mc, nx, ny)
     observers = Dict(name => first(_view_observer(mc, name)) for name in mc.view_names[length(mc.views)+1:end])
     o, α = _view_observer(mc, mc.spherical.reference)
     column_frame(_spherical_box(config, observers, nx, ny), o, α, mc.spherical.reference)
+end
+
+"""
+The frame of a Cartesian run whose reference observation's detector is turned on the sky: the main view's n, with e1 the
+sky direction of the detector's +x axis (the horizontal displacement its camera map takes to +x, less its part along n)
+and e2 = n × e1, the same on every column (no node shift: the columns run along n). The main view itself when the detector
+is aligned with the image of the box's x axis, or without a reference observation.
+"""
+function _flat_reference_frame(mc, nx, ny)
+    v = primary_view(mc); i = findfirst(d -> get(d, "frame_reference", false) === true, mc.datasets)
+    i === nothing && return v
+    d = mc.datasets[i]; d["view"] == mc.view_names[1] || return v
+    n, f1, f2 = _detector_axes(v, _camera_geometry(d["spatial"]))
+    maximum(abs.(f1 .- observer_axes(v)[2])) <= 1e-12 && return v
+    uniform(u) = ntuple(k -> fill(u[k], 1, nx, ny), 3)
+    ColumnFrame(uniform(n), uniform(f1), uniform(f2), zeros(nx, ny), String(d["name"]))
+end
+
+"""(n, e1, e2) of view `v` with e1 the sky direction of the +x axis of a detector with camera `geom`: the horizontal
+displacement the camera map takes to +x, less its part along n; e2 = n × e1."""
+function _detector_axes(v::ViewGeometry, geom)
+    h = _camera_matrix(v, geom) \ [1.0, 0.0]; n = observer_axes(v)[1]; q = (h[1], h[2], 0.0)
+    f1 = _unit(_sub(q, _scale(_dot(q, n), n))); (n, f1, _cross(n, f1))
 end
 
 """Attributes and axes of a frame that varies over the columns: the group `observer_axes` with `mu` and n, e1, e2

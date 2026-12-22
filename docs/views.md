@@ -70,9 +70,9 @@ field of view, because the rays cross the whole height of the population mesh.
 azimuth and the detector's placement and turn come from the pointings, on the plane that touches the Sun at the field
 centre of the reference, the first observation (`[frame] reference = "<name>"` takes another). The columns run along the
 reference's line of sight, one per pixel: a pixel apart across the tilt, a pixel/μ along it, on the box axis nearest to
-the limbward direction of its image. The observer's frame (`azi`, `vx_sky`, Q and U of the main view) has its first axis
-along the image of the box's x axis; a turned detector is taken into account by its dataset's camera map, never by
-resampling the data. `[frame] reference = "sun"` keeps the columns and the frame vertical. The run log says by how many
+the limbward direction of its image. The observer's frame (`azi`, `vx_sky`, `vy_sky`) has its first axis along the +x axis of the
+reference's detector on the sky, as in spherical runs; a turned detector is taken into account by its dataset's camera
+map, never by resampling the data. `[frame] reference = "sun"` keeps the columns and the frame vertical. The run log says by how many
 pixels the flat geometry misses the curved Sun at the corners of each field. `map_to_box.jl` with `--prior` writes the
 column on the grid of the detectors; an atmosphere on the reference's own pixels is used as it is.
 
