@@ -68,6 +68,7 @@ part_mpi() {
     local m="${julia} --project=. --startup-file=no --threads=2" o=${output}/mpi
     run "${cpu_host}" "set -e; mkdir -p ${o}; cd ${package}
         mpiexec=\$(${julia} --project=. -e 'using MPI; print(MPI.mpiexec().exec[1])')
+        for r in 1 2 3; do \$mpiexec -n \$r ${m} test/mpi_camera_stokes_worker.jl; done
         for r in 1 2; do \$mpiexec -n \$r ${m} test/mpi_camera_worker.jl ${o}/camera_\$r.jls; done
         ${m} test/mpi_camera_compare.jl ${o}/camera_1.jls ${o}/camera_2.jls
         for r in 1 2; do FFNO_CAMERA_TEST_MAIN_VIEW=1 \$mpiexec -n \$r ${m} test/mpi_camera_worker.jl ${o}/camera_main_\$r.jls; done

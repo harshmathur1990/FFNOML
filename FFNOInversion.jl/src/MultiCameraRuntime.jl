@@ -447,7 +447,7 @@ function _camera_work!(model::CameraObservation,distributed,context)
     global4(shape)=root ? zeros(shape) : zeros(0,0,0,0)
     w.gathered=global4(model.input_shape);w.inputbar=global4(model.input_shape)
     w.packed=global4(model.packed_shape);w.packedbar=global4(model.packed_shape)
-    w.scratch=zeros(max(model.input_shape[1],model.packed_shape[1])*tilemax)
+    w.scratch=zeros(max(model.input_shape[1],model.packed_shape[1])*model.input_shape[2]*tilemax)
     datasetbytes=sum(_dataset_bytes(d) for d in model.datasets;init=0)
     bytes=sizeof(w.gathered)+sizeof(w.inputbar)+sizeof(w.packed)+sizeof(w.packedbar)+sizeof(w.scratch)+datasetbytes
     _log_line(context,"CAMERA operator buffers (allocated once): $(length(model.datasets)) datasets, intrinsic $(model.input_shape), "*
