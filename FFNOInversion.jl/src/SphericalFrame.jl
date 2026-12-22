@@ -70,7 +70,8 @@ and e2 = n × e1, the same on every column (no node shift: the columns run along
 is aligned with the image of the box's x axis, or without a reference observation.
 """
 function _flat_reference_frame(mc, nx, ny)
-    v = primary_view(mc); i = findfirst(d -> get(d, "frame_reference", false) === true, mc.datasets)
+    v = primary_view(mc); mc === nothing && return v
+    i = findfirst(d -> get(d, "frame_reference", false) === true, mc.datasets)
     i === nothing && return v
     d = mc.datasets[i]; d["view"] == mc.view_names[1] || return v
     n, f1, f2 = _detector_axes(v, _camera_geometry(d["spatial"]))
