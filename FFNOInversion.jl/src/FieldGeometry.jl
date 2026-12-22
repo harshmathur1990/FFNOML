@@ -6,7 +6,8 @@
 #    has e1 = x̂, e2 = ŷ. A camera's roll and flip turn the detector image's Q/U afterwards (`camera_stokes!`).
 #  - Spherical rays: the observer's helioprojective axes at the ray, e1 = +Tx (solar west), e2 = +Ty (solar north),
 #    taken into each sample's local box basis (x̂, ŷ, r̂) as n̂ is. The planar reference ray of a spherical ray keeps the
-#    spherical ray's frame, taken into the box-centre basis.
+#    spherical ray's frame, taken into the box-centre basis. The detector image's Q/U are turned to the detector's axes
+#    afterwards (`detector_stokes_matrix`).
 #
 # The field components are in the atmosphere's own basis (x, y, z of the columns, or the local box basis of a spherical
 # mesh), as the velocity is.

@@ -517,7 +517,10 @@ storage order, the columns (z, y, x), and x_m, y_m the cell centres in box coord
   default the view's first dataset's pointing), such as a 1.5-D inversion's atmosphere. Every box column takes the
   column seen where its radial line crosses `reference_height_m`, an approximation for slanted rays. The maps' vz is the
   line-of-sight velocity (in the run's vz_positive sign), carried into the box by `velocity_projection` (`:los` or
-  `:radial`); their vx and vy are not used, nor is a magnetic field.
+  `:radial`); their vx and vy are not used, nor is a local magnetic field.
+Where [atmosphere.datasets] names them in the observer's frame (vlos, vx_sky, vy_sky; Blos, Bhor, azi) the box file holds
+them in the run's own ([frame] reference): a prior's are taken to be in it, a map's are in the frame of the maps'
+observer and image and are turned into it. The depth axis is copied as it is, the columns' own.
 Nothing else is read: no truth enters.
 """
 function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, maps=nothing, maps_wcs=nothing,
@@ -537,40 +540,70 @@ function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, ma
         dy_m=Float64(_required(grid, "dy_m")), nx=s.nx, ny=s.ny)
     vertical = only(k for k in ("logtau500", "z_m", "log10m") if haskey(datasets, k))
     scalars = [k for k in ("temperature", "vturb", "ne", "rho", "pgas") if haskey(datasets, k)]
-    magnetic = [k for k in ("Bx", "By", "Bz") if haskey(datasets, k)]
+    _vector_datasets(datasets)              # one frame each, complete
+    observer_v = haskey(datasets, "vlos"); observer_b = haskey(datasets, "Blos")
+    velocity = observer_v ? [k for k in ("vlos", "vx_sky", "vy_sky") if haskey(datasets, k)] : ["vx", "vy", "vz"]
+    magnetic = observer_b ? ["Blos", "Bhor", "azi"] : [k for k in ("Bx", "By", "Bz") if haskey(datasets, k)]
     haskey(datasets, "hydrogen_populations") && throw(ArgumentError("map_to_box does not carry hydrogen populations"))
     fields = Dict{String,Array{Float64,3}}(); note = ""; axis = Float64[]
     if prior !== nothing
         h5open(prior, "r") do f
             axis = vec(Float64.(read(f[datasets[vertical]]))); nz = length(axis)
-            for k in [scalars; ["vx", "vy", "vz"]; magnetic]
+            for k in [scalars; velocity; magnetic]
                 v = vec(Float64.(read(f[datasets[k]]))); length(v) == nz || throw(DimensionMismatch("prior $k has " *
                     "$(length(v)) points, the vertical axis $nz"))
                 fields[k] = repeat(reshape(v, nz, 1, 1), 1, box.nx, box.ny)
             end
         end
-        fields["vz"] .*= sign                   # vz positive up, as the maps' projection gives it
+        observer_v || (fields["vz"] .*= sign)   # vz positive up, as the maps' projection gives it
         note = "prior: $(abspath(prior)), one column replicated over the box"
     else
-        isempty(magnetic) || throw(ArgumentError("map_to_box does not carry a magnetic field from maps"))
+        isempty(magnetic) || observer_b || throw(ArgumentError("map_to_box carries a magnetic field from maps in the " *
+            "observer's frame only: name Blos, Bhor and azi in [atmosphere.datasets]"))
+        (observer_v || observer_b) && velocity_projection !== :los && throw(ArgumentError("velocity_projection is for maps of vz"))
         wcs = ZenithalWCS(maps_wcs === nothing ? r.headers[first(r.datasets)] : _fits_header(maps_wcs, Int(maps_hdu)))
-        outside = 0
+        outside = 0; vectors = Dict{String,Array{Float64,3}}()
         h5open(maps, "r") do f
             axis = vec(Float64.(read(f[datasets[vertical]])))
             read_zxy(k) = _zyx_to_zxy(Float64.(_time_slice(_from_atmosphere_storage(read(f[datasets[k]]), order), 1, 3, k)))
-            for k in [scalars; "vz"]
+            for k in (observer_v ? scalars : [scalars; "vz"])
                 v, n = map_to_columns(read_zxy(k), wcs, box, r.observer, reference_height_m); outside = max(outside, n)
                 size(v, 1) == length(axis) || throw(DimensionMismatch("maps $k have $(size(v, 1)) heights, the axis $(length(axis))"))
                 fields[k] = v
             end
+            onto(v) = first(map_to_columns(v, wcs, box, r.observer, reference_height_m))
+            observer_v && for k in velocity; vectors[k] = onto(read_zxy(k)); end
+            if observer_b                   # the azimuth through the transverse field's two components
+                h, az = read_zxy("Bhor"), read_zxy("azi"); vectors["Blos"] = onto(read_zxy("Blos"))
+                vectors["B1"] = onto(h .* cos.(az)); vectors["B2"] = onto(h .* sin.(az))
+            end
         end
-        vx, vy, vz = project_velocity(sign .* fields["vz"], box, r.observer, reference_height_m; projection=velocity_projection)
-        fields["vx"] = vx; fields["vy"] = vy; fields["vz"] = vz
+        if observer_v || observer_b
+            from = observer_axes(column_frame(box, r.observer, first(image_axes(wcs)), "maps"))
+            to = observer_axes(s.reference === nothing ? ViewGeometry() :
+                column_frame(box, _view_observer(r.mc, s.reference)..., s.reference))
+            none = zeros(length(axis), box.nx, box.ny)
+        end
+        if observer_v
+            v = _change_axes((vectors["vlos"], get(vectors, "vx_sky", none), get(vectors, "vy_sky", none)), from, to)
+            for (k, x) in zip(("vlos", "vx_sky", "vy_sky"), v)
+                haskey(datasets, k) ? (fields[k] = x) : maximum(abs, x) > 1e-6 * max(1.0, maximum(abs, v[1])) && throw(ArgumentError(
+                    "the maps' velocity has a component $k in the run's frame: name $k in [atmosphere.datasets]"))
+            end
+        end
+        if observer_b
+            b = _change_axes((vectors["Blos"], vectors["B1"], vectors["B2"]), from, to)
+            fields["Blos"] = b[1]; fields["Bhor"] = hypot.(b[2], b[3]); fields["azi"] = atan.(b[3], b[2])
+        end
+        if !observer_v
+            vx, vy, vz = project_velocity(sign .* fields["vz"], box, r.observer, reference_height_m; projection=velocity_projection)
+            fields["vx"] = vx; fields["vy"] = vy; fields["vz"] = vz
+        end
         note = "maps: $(abspath(maps)), each column the observer-frame column seen where its radial line crosses " *
             "z = $(reference_height_m) m (an approximation for slanted rays); velocities: line of sight projected " *
             "$(velocity_projection); $outside columns outside the maps took their nearest edge"
     end
-    fields["vz"] = sign .* fields["vz"]         # back to the file's vz sign
+    observer_v || (fields["vz"] = sign .* fields["vz"])     # back to the file's vz sign
     mkpath(dirname(abspath(out)))
     h5open(out, "w") do f
         f[datasets[vertical]] = axis

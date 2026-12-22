@@ -4,6 +4,7 @@
 using LinearAlgebra
 import FFNOInversion as SG
 isdefined(Main, :_spherical_document) || include(joinpath(@__DIR__, "spherical_view_fixtures.jl"))
+isdefined(Main, :_ZeemanViewLine) || include(joinpath(@__DIR__, "zeeman_view_line.jl"))
 
 SG.supports_analytic_derivatives(::_GrayViewOpacity) = true
 SG.supports_analytic_derivatives(::SmoothMeshTestPopulations) = true
@@ -85,11 +86,15 @@ function _spherical_test_model(config, context)
     features = SG.isroot(context) ? mesh : SG.MeshPopulationModel(SG.MeshFeaturesOnly(), config.population_mesh, eos, 274.0;
         log=false)
     line = SG.FFNOTransition(:H, 656.28e-9, 1, 2, 0.64, 1.67e-27, 0.0)
-    synthesizer = SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayViewOpacity(κ)), SG.OpacityContributor(line)])
+    # with several Stokes parameters, a Zeeman line in the FFNO line's place: these populations make that one so opaque (τ of
+    # 10¹⁰ in a step) that rounding in the Stokes solver, not its derivatives, would set the transpose test
+    synthesizer = length(config.stokes.components) == 1 ?
+        SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayViewOpacity(κ)), SG.OpacityContributor(line)]) :
+        SG.MixedIntensitySynthesizer([SG.OpacityContributor(_GrayViewOpacity(κ)), SG.OpacityContributor(SG.ZeemanLine(_ZeemanViewLine(656.28e-9, 6e-12, 3e3), _VIEW_PATTERN))], SG.DELOLinearSolver())
     λ = config.synthesis.wavelength_m
     SG.HybridForwardModel(SG.RootDistributedPopulationModel(SG.isroot(context) ? mesh : nothing, 2, features), SG.NonPRD(),
         [SG.RegionSynthesisSetup(λ, λ, synthesizer)], SG.IdentityObservation(), _SphericalTestEquilibrium(),
-        SG.CapabilityManifest())
+        SG.CapabilityManifest(stokes=config.stokes.components))
 end
 
 """The run of `config` on `atmosphere` as `run_inversion!` builds it: (model, workspace, distributed, inputs)."""
@@ -106,11 +111,12 @@ end
 A spherical inversion problem, built from TOML as `run_inversion!` builds it (collective; the files are written by the
 root into `dir`, which every rank sees). The observations are the
 datasets' images of `truth` when given (σ = 1% of them), otherwise 1% brighter than the start. Returns (problem,
-layout, context, config).
+layout, context, config). `edit!(document)` changes the TOML documents before they are written; the atmosphere's
+vectors are then in the frame of `[spherical] reference` where it names one.
 """
 function _spherical_inversion_problem(dir; mixed=false, cartesian_only=false, horizontal=0.0, atmosphere=mesh_test_atmosphere(nx=12, ny=10),
                                       truth=nothing, hold=false, iterations=1, pixel=0.03, detector=(8, 6), controls=(6, 5),
-                                      measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5),
+                                      measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5), edit! = identity,
                                       context=SG.serial_context(options=SG.ParallelOptions(threads_per_rank=Threads.nthreads())))
     root = SG.isroot(context)
     c = SG.hgs_to_hpc(_VIEW_OBSERVER, SG.box_point(_DOCUMENT_BOX, 0.0, 0.0, 0.0))[1:2] ./ SG.ARCSEC
@@ -119,22 +125,25 @@ function _spherical_inversion_problem(dir; mixed=false, cartesian_only=false, ho
     with_vturb(a) = (b = deepcopy(a); b.vturb .= 1.5e3; b)
     # the datasets' images: of the truth, or of the start (the shapes)
     # the documents (and the box atmosphere they write) are made by the root alone
-    document(make, name) = (path = joinpath(dir, name); root && _write_document(dir, name, make()); SG.barrier(context); path)
+    document(make, name) = (path = joinpath(dir, name); root && _write_document(dir, name, (d = make(); edit!(d); d)); SG.barrier(context); path)
     forward = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, mode="forward", measured, line),
         "forward.toml"))
-    m0, ws0, dist0, _ = _prepared_run(forward, with_vturb(something(truth, atmosphere)), nothing, context)
+    framed(a, config) = (g = a.grid; a.grid = SG.Grid3D(g.vertical, g.x, g.y, g.view,
+        SG._reference_frame(config, length(g.x), length(g.y))); a)
+    m0, ws0, dist0, _ = _prepared_run(forward, framed(with_vturb(something(truth, atmosphere)), forward), nothing, context)
     SG.forward!(ws0, m0, dist0, context)
     images = SG.gather_spectrum(ws0.output, dist0, context)
     root && SG.HDF5.h5open(file, "w") do f
         for (d, r) in zip(m0.observation.datasets, m0.observation.ranges)
             image = reshape(images.data[r], SG._dataset_shape(d))
             f["$(d.name)/intensity"] = SG._with_time_slyx(image)
-            f["$(d.name)/sigma"] = SG._with_time_slyx(0.01 .* abs.(image) .+ 1e-30); f["$(d.name)/wavelength_m"] = λ
+            f["$(d.name)/sigma"] = SG._with_time_slyx(0.01 .* abs.(image[:, 1:1, :, :]) .* ones(size(image)) .+ 1e-30)    # of Stokes I
+            f["$(d.name)/wavelength_m"] = λ
         end
     end
     config = SG.load_config(document(() -> _inversion_document(dir, fits, file; mixed, cartesian_only, horizontal, iterations,
         controls, measured, line), "inversion.toml"))
-    a = with_vturb(atmosphere)
+    a = framed(with_vturb(atmosphere), config)
     model, ws, dist, inputs = _prepared_run(config, a, root ? SG._read_camera_observations(config) : nothing, context)
     obs = SG.distribute_observation(Float64, root ? inputs.observation : nothing, model.observation.packed_shape,
         ws.output.wavelength_m, config.stokes, context)
@@ -158,3 +167,24 @@ end
 """RMS over the columns of `columns` of the field `f` against `g` (both (nz, nx, ny)), at every level."""
 _column_rms(f, g, columns) = count(columns) == 0 ? NaN :
     sqrt(sum(abs2, (f .- g)[:, columns]) / (size(f, 1) * count(columns)))
+
+"""The fixtures' atmosphere with a field, and the spherical document with Stokes parameters, observer-frame controls and
+regularization in the frame of its view; the detector is rolled."""
+function _framed_atmosphere()
+    a = mesh_test_atmosphere(nx=12, ny=10); g(f) = [f(k, i, j) for k in axes(a.temperature, 1), i in 1:12, j in 1:10]
+    a.magnetic_field === nothing || return a
+    SG.Atmosphere3D(a.grid, a.temperature, a.vx, a.vy, a.vz, a.vturb; rho=a.rho, ne=a.ne, z=a.z, logtau500=a.logtau500,
+        magnetic_field=SG.MagneticField3D(g((k, i, j) -> 0.05 + 0.01sin(i / 3)), g((k, i, j) -> -0.03 + 0.01cos(j / 2)), g((k, i, j) -> 0.08 + 5e-4k)))
+end
+function _framed_document!(doc)
+    doc["observation"]["stokes"] = ["I", "Q", "U", "V"]; doc["spherical"] = Dict{String,Any}(doc["spherical"]..., "reference" => "sun")
+    doc["atmosphere"]["datasets"]["Bx"] = "Bx"; doc["atmosphere"]["datasets"]["By"] = "By"; doc["atmosphere"]["datasets"]["Bz"] = "Bz"
+    haskey(doc, "inversion") || return doc
+    control(v, lo, hi, s) = Dict{String,Any}("variable" => v, "log_tau_nodes" => [-4.5, -2.5, -0.5], "control_nx" => 4, "control_ny" => 3,
+        "lower" => lo, "upper" => hi, "scale" => s)
+    doc["inversion"]["controls"] = [control("temperature", 3000.0, 9000.0, 1000.0), control("vlos", -1e4, 1e4, 1000.0),
+        control("Blos", -1.0, 1.0, 0.1), control("Bhor", 0.0, 1.0, 0.1), control("azi", -10.0, 10.0, 1.0)]
+    doc["regularization"]["vertical"] = Dict("types" => [1, 1, 0, 1, 1, 1, 0], "regularize" => 1e-3, "weights" => ones(7))
+    doc["regularization"]["horizontal"] = Dict("temperature" => 1e4, "vlos" => 1e4, "Blos" => 1e4, "Bhor" => 1e4, "azi" => 1e4)
+    doc
+end

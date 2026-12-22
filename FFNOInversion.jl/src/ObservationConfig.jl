@@ -144,7 +144,7 @@ it is returned as it is. A dataset's `observation` table says how `_read_camera_
 function _expand_observations!(cfg,base)
     haskey(cfg,"observations") || return cfg
     has_observations(cfg) || throw(ArgumentError("[[observations]] is empty"))
-    for key in ("views","datasets","regions","observation","frame","camera_rays")
+    for key in ("views","datasets","regions","observation","camera_rays")
         haskey(cfg,key) && throw(ArgumentError("[[observations]] takes the place of [$key]: give one of them"))
     end
     lowercase(String(get(cfg,"geometry","spherical")))=="spherical" || throw(ArgumentError("[[observations]] is for spherical "*
@@ -211,6 +211,13 @@ function _expand_observations!(cfg,base)
             "spatial"=>merge(Dict{String,Any}("wcs"=>wcs,"nx"=>length(xr),"ny"=>length(yr),
                 "integration_subpixels"=>Int(get(raw,"integration_subpixels",1))),_entry_psf(raw,o))))
     end
+    # the observer whose frame the user works in: the first observation's unless [frame] reference names another or "sun"
+    frame=_check_keys(get(cfg,"frame",Dict{String,Any}()),("reference",),"[frame]");names=String[raw["name"] for raw in entries]
+    reference=String(get(frame,"reference",names[1]))
+    reference=="sun" || reference in names || throw(ArgumentError("[frame] reference = \"$reference\" is not an observation "*
+        "($(join(names,", "))) or \"sun\""))
+    "sun" in names && throw(ArgumentError("an observation cannot be called \"sun\": that is the box's own frame"))
+    reference=="sun" || (get!(cfg,"spherical",Dict{String,Any}())["reference"]=reference);delete!(cfg,"frame")
     delete!(cfg,"observations")
     cfg["views"]=views;cfg["datasets"]=datasets;cfg["observation"]=Dict{String,Any}("stokes"=>String.(stokes[1]))
     cfg

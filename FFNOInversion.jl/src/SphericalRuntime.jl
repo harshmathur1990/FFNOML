@@ -13,7 +13,7 @@ layout, as the camera route's packed output); the observation reads them back as
 # Configuration (§9)
 # ---------------------------------------------------------------------------------------------------------------------
 
-const _SPHERICAL_KEYS = ("rsun_m", "max_step_m", "max_ray_memory_gib", "work_unit_cells", "box")
+const _SPHERICAL_KEYS = ("rsun_m", "max_step_m", "max_ray_memory_gib", "work_unit_cells", "box", "reference")
 const _SPHERICAL_BOX_KEYS = ("center_hgs_deg", "center_hpc_arcsec", "center_view", "rotation_deg", "nx", "ny")
 const _SPHERICAL_VIEW_KEYS = ("name", "geometry", "observer_hgs")
 const _SPHERICAL_SPATIAL_KEYS = ("wcs_fits", "wcs_hdu", "wcs", "nx", "ny", "integration_subpixels", "psf", "fwhm_arcsec",
@@ -56,6 +56,8 @@ function _spherical_config(raw, spherical_names, outputs=Dict{String,Any}())
             "[spherical.box] center_hpc_arcsec is seen from a spherical view: set center_view to one of $(join(spherical_names, ", "))"))
         f, (x[1], x[2]), v
     end
+    reference = get(raw, "reference", nothing); reference === nothing || reference in spherical_names || throw(ArgumentError(
+        "[spherical] reference = \"$reference\" is not a spherical view ($(join(spherical_names, ", ")))"))
     n(key) = haskey(box, key) ? (Int(box[key]) >= 1 ? Int(box[key]) : throw(ArgumentError("[spherical.box] $key >= 1"))) : nothing
     step = get(raw, "max_step_m", nothing); step === nothing || Float64(step) > 0 || throw(ArgumentError(
         "[spherical] max_step_m must be positive"))
@@ -66,12 +68,12 @@ function _spherical_config(raw, spherical_names, outputs=Dict{String,Any}())
         "[outputs] max_sample_output_gib must be positive"))
     SphericalConfig(Float64(get(raw, "rsun_m", SOLAR_RADIUS_M)), step === nothing ? nothing : Float64(step),
         Float64(get(raw, "max_ray_memory_gib", 64.0)), cells, frame, c, view, Float64(get(box, "rotation_deg", 0.0)),
-        n("nx"), n("ny"), nothing, samples, limit)
+        n("nx"), n("ny"), nothing, samples, limit, reference)
 end
 
 """The spherical configuration with the box its initial atmosphere file records (§10)."""
 _with_file_box(s::SphericalConfig, box) = SphericalConfig(s.rsun_m, s.max_step_m, s.max_ray_memory_gib, s.work_unit_cells,
-    s.center_frame, s.center, s.center_view, s.rotation_deg, s.nx, s.ny, box, s.samples, s.max_sample_output_gib)
+    s.center_frame, s.center, s.center_view, s.rotation_deg, s.nx, s.ny, box, s.samples, s.max_sample_output_gib, s.reference)
 
 """
 The box of a spherical run's initial atmosphere (§10): an HDF5 file must record it (`spherical_box`, written by
@@ -302,6 +304,7 @@ function _spherical_state_mesh!(s, a, p)
             for c in 1:6; local_fields[c, k, x, y] = f[c, k, x, y]; end
             local_fields[7, k, x, y] = held[1, k, x, y]
             local_fields[8, k, x, y] = exp(_mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)[1])
+            for c in 2:size(held, 1); local_fields[7+c, k, x, y] = held[c, k, x, y]; end     # Bx, By, Bz
         end
     end
     gather_field!(s.global_fields, local_fields, tile, ctx, s.scratch; tag=2201)
@@ -319,7 +322,7 @@ function _spherical_state_mesh!(s, a, p)
     up(c) = reverse(g[c, :, :, :]; dims=1)
     populations = p isa AbstractDict ? pops : only(values(pops))
     SphericalMeshAtmosphere(reverse(Float64.(model.mesh)), up(1), up(2), up(3), up(4), up(7), up(8), exp10.(up(6)),
-        exp10.(up(5)); populations)
+        exp10.(up(5)); magnetic=size(g, 1) > 8 ? (up(9), up(10), up(11)) : nothing, populations)
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -604,12 +607,15 @@ struct SphericalCameraDataset <: AbstractCameraDataset
     view::SphericalView
     detector::Int
     table::RayTable
+    stokes::StokesSet
+    turn::NTuple{4,Float64}       # Q and U from the rays' axes (+Tx, +Ty) to the detector's (`detector_stokes_matrix`)
+    seed::Array{Float64,4}        # the adjoint's detector cotangent, turned back
 end
 _dataset_shape(d::SphericalCameraDataset) = (length(d.measured_m), size(d.op.image, 1) ÷ length(d.measured_m),
     d.op.detector.nx, d.op.detector.ny)
 _detector_coverage(d::SphericalCameraDataset) = d.op.validity
 _dataset_valid(d::SphericalCameraDataset) = .!d.op.mask
-_dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image)
+_dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image) + sizeof(d.seed)
 """What a checkpoint must match of a spherical dataset: its place in the planes, PSF, wavelengths, pointing and box."""
 _dataset_signature(d::SphericalCameraDataset) = (d.name, d.view_index, d.first_plane, d.planes, d.offset, d.op.kernel,
     d.measured_m, d.op.detector.wcs, d.op.detector.nx, d.op.detector.ny, d.op.detector.integration, d.view.observer,
@@ -624,6 +630,8 @@ end
 _dataset_shape(d::SphericalDatasetShape) = d.shape
 _dataset_bytes(d::SphericalDatasetShape) = 0
 
+# Q and U leave the rays on the observer's helioprojective axes and are turned to the detector's after the image
+# operator, which acts on each parameter alone.
 # the detector image holds every Stokes component's measured samples one after the other along its first axis, as the
 # rays' spectra do: (measured × S, 1, nx, ny) is the image (measured, S, nx, ny) in memory
 function _dataset_forward!(d::SphericalCameraDataset, input)
@@ -631,10 +639,12 @@ function _dataset_forward!(d::SphericalCameraDataset, input)
     @inbounds for q in eachindex(s)
         l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); s[q] = input[d.first_plane-1+l, c, i, j]
     end
-    detector_image!(d.op, s)
+    image = detector_image!(d.op, s); _turn_stokes!(reshape(image, _dataset_shape(d)), d.stokes, d.turn); image
 end
 function _dataset_adjoint!(out, d::SphericalCameraDataset, seed)
-    S = size(out, 2); nx = size(out, 3); s = detector_image_adjoint!(d.spectra, d.op, reshape(seed, size(d.op.image)))
+    S = size(out, 2); nx = size(out, 3); m = d.turn
+    turned = copyto!(d.seed, seed); _turn_stokes!(reshape(turned, _dataset_shape(d)), d.stokes, (m[1], m[3], m[2], m[4]))
+    s = detector_image_adjoint!(d.spectra, d.op, turned)
     @inbounds for q in eachindex(s)
         l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); out[d.first_plane-1+l, c, i, j] += s[q]
     end
@@ -759,7 +769,8 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             op = SphericalDetectorImage(det, q.kernel, valid, length(q.measured) * S)
             datasets[i] = SphericalCameraDataset(String(mc.datasets[i]["name"]),
                 only(findall(==(mc.datasets[i]["view"]), mc.view_names)), nλ_planes + 1, P, q.offset, op, q.measured,
-                zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t)
+                zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t, config.stokes, detector_stokes_matrix(det.wcs),
+                zeros(size(op.image)))
             _log_line(context, "SPHERICAL dataset=$(mc.datasets[i]["name"]) detector=$(det.nx)x$(det.ny) subpixels=" *
                 "$(det.integration) rays=$(prod(fine_shape(det))) solved=$(count(valid)) masked_pixels=$(count(op.mask)) " *
                 "psf_lost_weight=0 (normalised on the subpixel grid)")

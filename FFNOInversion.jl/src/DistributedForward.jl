@@ -37,7 +37,7 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
         MagneticField3D(bx,by,bz)
     else nothing end
     local_grid=Grid3D(metadata.grid.vertical,copy(metadata.grid.x[tile.xrange]),copy(metadata.grid.y[tile.yrange]),
-        metadata.grid.view,metadata.grid.frame)
+        metadata.grid.view,tile_frame(metadata.grid.frame,tile.xrange,tile.yrange))
     local_atmos=Atmosphere3D(local_grid,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
         logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=metadata.column_heights)
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
@@ -688,6 +688,35 @@ function _vertical_penalty_grad(a,axis,typ)
     g
 end
 
+"""Adds the cotangent `g` of the field quantity `variable` (B, inc, azi, Blos, Bhor in the frame `axes`) to the local
+field's: (b1, b2, bl) along e1, e2, n; the cotangent goes back along the same axes."""
+function _add_field_cotangent!(xb,yb,zb,axes,bx,by,bz,variable::Symbol,g)
+    @inbounds for i in CartesianIndices(g)
+        n,e1,e2=_axes_at(axes,i)
+        x=bx[i]; y=by[i]; z=bz[i]
+        b1=e1[1]*x+e1[2]*y+e1[3]*z; b2=e2[1]*x+e2[2]*y+e2[3]*z; bl=n[1]*x+n[2]*y+n[3]*z
+        s2=b1^2+b2^2+bl^2; s=sqrt(s2); h2=b1^2+b2^2
+        g1,g2,gl=if variable===:B
+            s>0 || continue
+            (g[i]*b1/s,g[i]*b2/s,g[i]*bl/s)
+        elseif variable===:inc                     # inc = acos(bl/|B|)
+            (s>0 && abs(bl/s)<1) || continue
+            w=-g[i]/sqrt(1-(bl/s)^2)/(s2*s)
+            (w*(-bl*b1),w*(-bl*b2),w*h2)
+        elseif variable===:azi                     # azi = atan(b2, b1)
+            h2>0 || continue
+            (-g[i]*b2/h2,g[i]*b1/h2,0.0)
+        elseif variable===:Blos
+            (0.0,0.0,g[i])
+        else                                        # Bhor = √(b1² + b2²)
+            h2>0 || continue
+            h=sqrt(h2); (g[i]*b1/h,g[i]*b2/h,0.0)
+        end
+        xb[i]+=g1*e1[1]+g2*e2[1]+gl*n[1]; yb[i]+=g1*e1[2]+g2*e2[2]+gl*n[2]; zb[i]+=g1*e1[3]+g2*e2[3]+gl*n[3]
+    end
+    nothing
+end
+
 """Adds ∂/∂field of the cotangent `g` of the regularized variable `variable` (as `_atmospheric_variable` forms it) to `bar`."""
 function _add_variable_cotangent!(bar,atmosphere,variable::Symbol,g)
     if variable===:temperature || variable in (:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z)
@@ -704,30 +733,8 @@ function _add_variable_cotangent!(bar,atmosphere,variable::Symbol,g)
     elseif variable in (:Bx,:By,:Bz)
         getfield(bar.magnetic_field,variable).+=g
     elseif variable in (:B,:inc,:azi,:Blos,:Bhor)
-        # in the observer's frame: (b1, b2, bl) along e1, e2, n; the cotangent goes back along the same axes
-        B=atmosphere.magnetic_field; mb=bar.magnetic_field; n,e1,e2=observer_axes(atmosphere.grid.frame)
-        @inbounds for i in eachindex(g)
-            x=B.Bx[i]; y=B.By[i]; z=B.Bz[i]
-            b1=e1[1]*x+e1[2]*y+e1[3]*z; b2=e2[1]*x+e2[2]*y+e2[3]*z; bl=n[1]*x+n[2]*y+n[3]*z
-            s2=b1^2+b2^2+bl^2; s=sqrt(s2); h2=b1^2+b2^2
-            g1,g2,gl=if variable===:B
-                s>0 || continue
-                (g[i]*b1/s,g[i]*b2/s,g[i]*bl/s)
-            elseif variable===:inc                     # inc = acos(bl/|B|)
-                (s>0 && abs(bl/s)<1) || continue
-                w=-g[i]/sqrt(1-(bl/s)^2)/(s2*s)
-                (w*(-bl*b1),w*(-bl*b2),w*h2)
-            elseif variable===:azi                     # azi = atan(b2, b1)
-                h2>0 || continue
-                (-g[i]*b2/h2,g[i]*b1/h2,0.0)
-            elseif variable===:Blos
-                (0.0,0.0,g[i])
-            else                                        # Bhor = √(b1² + b2²)
-                h2>0 || continue
-                h=sqrt(h2); (g[i]*b1/h,g[i]*b2/h,0.0)
-            end
-            mb.Bx[i]+=g1*e1[1]+g2*e2[1]+gl*n[1]; mb.By[i]+=g1*e1[2]+g2*e2[2]+gl*n[2]; mb.Bz[i]+=g1*e1[3]+g2*e2[3]+gl*n[3]
-        end
+        B=atmosphere.magnetic_field; mb=bar.magnetic_field
+        _add_field_cotangent!(mb.Bx,mb.By,mb.Bz,observer_axes(atmosphere.grid.frame),B.Bx,B.By,B.Bz,variable,g)
     else
         throw(ArgumentError("unsupported regularized variable $variable"))
     end

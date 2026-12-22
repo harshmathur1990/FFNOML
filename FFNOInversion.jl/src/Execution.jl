@@ -181,9 +181,10 @@ function read_inversion_inputs(config::RunConfig{T}) where T
             hydrogen===nothing || (hydrogen=permutedims(rot(permutedims(hydrogen,(1,4,2,3));log=true),(1,3,4,2)))
             nx,ny=rotation.target; x,y=T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m
         end
+        frame=_reference_frame(config,nx,ny)
         # the observer's frame into the local one: v = vlos n + vx_sky e1 + vy_sky e2, B = Blos n + B_sky
         if observer_v || observer_b
-            n,e1,e2=observer_axes(primary_view(config.multi_camera))
+            n,e1,e2=observer_axes(frame)
             local3(a,b,c)=(T.(a.*e1[1].+b.*e2[1].+c.*n[1]),T.(a.*e1[2].+b.*e2[2].+c.*n[2]),T.(a.*e1[3].+b.*e2[3].+c.*n[3]))
             observer_v && ((vx,vy,vz)=local3(vx,vy,vz))
             observer_b && magnetic!==nothing && (magnetic=MagneticField3D(local3(magnetic.Bx,magnetic.By,magnetic.Bz)...))
@@ -194,7 +195,7 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         bottom_first && (vertical=reverse(vertical))
         columns=column_view(config.multi_camera,kind)
         _check_input_view(file,config.atmosphere.file,columns)
-        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y,columns,primary_view(config.multi_camera))
+        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y,columns,frame)
         magnetic=magnetic===nothing ? nothing : MagneticField3D(flip(magnetic.Bx),flip(magnetic.By),flip(magnetic.Bz))
         # a native height axis is also the atmosphere's (column-independent) z field
         column_heights=config.atmosphere.column_z_dataset!==nothing
@@ -361,7 +362,9 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         back===nothing || _write_detector_atmosphere(file,config,back,result.atmosphere)
         # spherical views: where on the Sun the columns stand, so that the output can start the next run
         if has_spherical_views(mc)
-            write_spherical_box!(file,first(d for d in result.views.observation.datasets if d isa SphericalCameraDataset).view.box)
+            sets=[d for d in result.views.observation.datasets if d isa SphericalCameraDataset]
+            write_spherical_box!(file,first(sets).view.box); detector=haskey(file,"detector") ? file["detector"] : create_group(file,"detector")
+            for d in sets; _write_instrument_atmosphere!(create_group(detector,d.name),atmosphere,d); end
         end
         attributes(file)["execution_mode"]=string(config.mode)
         attributes(file)["provenance_toml"]=sprint(io->TOML.print(io,result.provenance;sorted=true))
@@ -418,9 +421,10 @@ function _write_observer_frame(group,atmosphere)
     if atmosphere.magnetic_field!==nothing
         for name in FIELD_CONTROLS; group[string(name)]=_with_time_zyx(observer_field_component(atmosphere,name)); end
     end
-    n,e1,e2=observer_axes(atmosphere.grid.frame)
-    attributes(group)["observer_frame_mu"]=atmosphere.grid.frame.mu
-    attributes(group)["observer_frame_azimuth_deg"]=atmosphere.grid.frame.azimuth_deg
+    frame=atmosphere.grid.frame; frame isa ColumnFrame && return _write_column_frame(group,frame)
+    n,e1,e2=observer_axes(frame)
+    attributes(group)["observer_frame_mu"]=frame.mu
+    attributes(group)["observer_frame_azimuth_deg"]=frame.azimuth_deg
     attributes(group)["observer_frame"]="vlos, Blos along n (toward the observer); vx_sky, vy_sky and azi (radians, from e1 "*
         "toward e2) on the sky; n = $(collect(n)), e1 = $(collect(e1)) (the image of the local +x axis), e2 = $(collect(e2))"
     nothing
@@ -766,5 +770,7 @@ function _atmosphere_reference_id(atmosphere)
             SHA.update!(hash,reinterpret(UInt8,vec(getfield(atmosphere.magnetic_field,name))))
         end
     end
+    frame=atmosphere.grid.frame                        # nodes and observer-frame controls depend on it
+    frame isa ColumnFrame && for u in observer_axes(frame),v in u; SHA.update!(hash,reinterpret(UInt8,vec(v))); end
     bytes2hex(SHA.digest!(hash))
 end
