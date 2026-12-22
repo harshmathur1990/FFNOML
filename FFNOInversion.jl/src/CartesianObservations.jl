@@ -151,18 +151,18 @@ function _prior_to_flat_grid(cfg,out,prior)
 end
 
 """
-`[outputs] views`: spectra and atmosphere of views no observation has, on the run's columns: `"sun"`, seen from directly
+`[outputs] views`: spectra and atmosphere of views no observation has, on the run's columns: `"normal"`, seen from directly
 above (μ = 1), and tables {name, mu, azimuth_deg}. They become `normal_view` and Cartesian `[[views]]`.
 """
 function _expand_output_views!(cfg)
     outputs=get(cfg,"outputs",Dict{String,Any}());haskey(outputs,"views") || return cfg
     for v in pop!(outputs,"views")
         if v isa AbstractString
-            v=="sun" || throw(ArgumentError("[outputs] views: \"$v\" is not a view: give \"sun\" or {name, mu, azimuth_deg}"))
+            v==NORMAL_VIEW || throw(ArgumentError("[outputs] views: \"$v\" is not a view: give \"$NORMAL_VIEW\" or {name, mu, azimuth_deg}"))
             outputs["normal_view"]=true
         else
             _check_keys(v,("name","mu","azimuth_deg"),"[outputs] views");mu=Float64(_required(v,"mu"))
-            0<mu<1 || throw(ArgumentError("[outputs] views $(_required(v,"name")): mu must be in (0, 1); \"sun\" is mu = 1"))
+            0<mu<1 || throw(ArgumentError("[outputs] views $(_required(v,"name")): mu must be in (0, 1); \"$NORMAL_VIEW\" is mu = 1"))
             push!(get!(cfg,"views",Dict{String,Any}[]),Dict{String,Any}("name"=>String(_required(v,"name")),"geometry"=>"cartesian",
                 "mu"=>mu,"azimuth_deg"=>Float64(get(v,"azimuth_deg",0.0))))
         end

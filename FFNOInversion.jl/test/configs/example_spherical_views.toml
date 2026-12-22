@@ -23,7 +23,7 @@ synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/forward_atmosphere.h5"
 intensity_units = "cgs"
 wavelength_frame = "air"
-views = ["sun", {name = "slant", mu = 0.5, azimuth_deg = 0.0}]   # the same tilt in flat geometry, and from above
+views = ["normal", {name = "slant", mu = 0.5, azimuth_deg = 0.0}]   # the same tilt in flat geometry, and from above
 # spherical_samples = true       # also write every ray sample of the observations (both frames, the mesh fields)
 
 [atmosphere]

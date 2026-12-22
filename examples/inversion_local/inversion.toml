@@ -15,7 +15,7 @@ synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/inverted_atmosphere.h5"
 intensity_units = "cgs"                # "si": J s^-1 m^-2 Hz^-1 sr^-1; "cgs": erg s^-1 cm^-2 Hz^-1 sr^-1 (per frequency)
 # wavelength_frame = "air"             # "vacuum": frame of the written wavelength_m (synthesis is always on vacuum)
-# views = ["sun", {name = "limb", mu = 0.5, azimuth_deg = 0.0}]   # views no observation has, not fitted, to views/<name>/ ("sun": mu = 1)
+# views = ["normal", {name = "limb", mu = 0.5, azimuth_deg = 0.0}]   # views no observation has, not fitted, to views/<name>/ ("normal": mu = 1)
 
 [atmosphere]
 vertical_coordinate = "log10tau500"    # "log10m" (column mass, kg m^-2) or "z" (height, m)

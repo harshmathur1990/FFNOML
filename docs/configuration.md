@@ -39,7 +39,7 @@ them. Observations in absolute units are converted, whichever of the two you cho
 **`wavelength_frame`** (`"air"`): the frame of the written `wavelength_m`, a label only; the wavelengths of the lines are
 always given in air and synthesis always runs in vacuum.
 
-**`views`**: views no observation has, written but not fitted: `"sun"` (from directly above, μ = 1) and tables `{name, mu,
+**`views`**: views no observation has, written but not fitted: `"normal"` (from directly above, μ = 1) and tables `{name, mu,
 azimuth_deg}` ([Views](views.md#views)). A run without observations writes the view from above by itself.
 
 ## `[atmosphere]`

@@ -154,8 +154,8 @@ Any other view is computed along rays sampled from the columns.
   local Bx, By, Bz and vx, vy, vz. Seen from directly above they are vz, vx, vy, Bz, the horizontal field and its azimuth
   from +x.
 
-**Views no observation has.** `[outputs] views = ["sun", {name = "limb", mu = 0.5, azimuth_deg = 90.0}]` also writes the
-spectra of every column and the atmosphere along the rays of other views: `"sun"` is seen from directly above (μ = 1, at
+**Views no observation has.** `[outputs] views = ["normal", {name = "limb", mu = 0.5, azimuth_deg = 90.0}]` also writes the
+spectra of every column and the atmosphere along the rays of other views: `"normal"` is seen from directly above (μ = 1, at
 the root of the files), the others are flat views in `views/<name>/`, with the ray origins `x_m`, `y_m` in the synthesis
 file. They are not fitted.
 

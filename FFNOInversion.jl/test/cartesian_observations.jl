@@ -154,7 +154,7 @@ end
         psf = Dict("type" => "gaussian", "fwhm_arcsec" => 0.05); none = Dict("type" => "none")
         # spherical, without a file: the run its views and datasets describe
         _, _, I = image(base, _atmosphere_on(12, 10, 4.8e4, 4.8e4))
-        doc = deepcopy(base); foreach(k -> delete!(doc, k), ("views", "datasets", "observation")); doc["outputs"]["views"] = ["sun"]; delete!(doc["outputs"], "normal_view"); delete!(doc["inputs"], "observation_file")
+        doc = deepcopy(base); foreach(k -> delete!(doc, k), ("views", "datasets", "observation")); doc["outputs"]["views"] = ["normal"]; delete!(doc["outputs"], "normal_view"); delete!(doc["inputs"], "observation_file")
         doc["observations"] = [Dict{String,Any}("name" => "disk", "line" => "ha", "wavelength_angstrom" => wave, "nx" => 8, "ny" => 6,
             "pointing" => Dict{String,Any}("center_hpc_arcsec" => collect(c), "pixel_arcsec" => 0.03, "roll_deg" => 0.0, "observer_hgs" =>
             Dict("lon_deg" => 0.0, "lat_deg" => 0.0, "distance_au" => 1.0)), "spectral_response" => "none", "psf" => psf,
@@ -170,7 +170,7 @@ end
                 "spectral_response" => "none", "psf" => Dict("type" => "gaussian", "fwhm_m" => 6e4))
             d["observations"] = [entry("slant", Dict("mu" => 0.8, "azimuth_deg" => 180.0, "pixel_m" => 5e4)),
                 entry("side", Dict("mu" => 0.6, "azimuth_deg" => 30.0, "pixel_m" => 7e4, "roll_deg" => 10.0))]
-            d["outputs"]["views"] = Any["sun", Dict("name" => "extra", "mu" => 0.7, "azimuth_deg" => 45.0)]; delete!(d["outputs"], "normal_view"); delete!(d["inputs"], "observation_file"); d
+            d["outputs"]["views"] = Any["normal", Dict("name" => "extra", "mu" => 0.7, "azimuth_deg" => 45.0)]; delete!(d["outputs"], "normal_view"); delete!(d["inputs"], "observation_file"); d
         end
         hand(main) = begin
             d = deepcopy(base); foreach(k -> delete!(d, k), ("spherical",)); d["observation"] = Dict{String,Any}("stokes" => ["I"])

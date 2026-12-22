@@ -417,7 +417,7 @@ const _REMOVED_KEYS=(
     ("observation","stokes","give stokes in [[observations]], or [physics] stokes in a run without observations"),
     ("observation",nothing,"the data and their geometry are in [[observations]]"),
     ("atmosphere","columns","[frame] reference = \"sun\" keeps the columns of a Cartesian run vertical; an observation's name runs them along its line of sight"),
-    ("outputs","normal_view","[outputs] views = [\"sun\"] writes the view from directly above"))
+    ("outputs","normal_view","[outputs] views = [\"normal\"] writes the view from directly above"))
 
 """Refuses the keys a user no longer writes, naming what replaced them (docs/views.md)."""
 function _refuse_removed_keys(cfg)
