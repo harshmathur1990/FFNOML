@@ -255,11 +255,39 @@ function read_observation(o::ObservationFile;x::AbstractUnitRange=1:o.dims[1],y:
         for s in 1:4,l in 1:6; out[:,:,l,s].=_hmi_image(hdu->read(hdu,x,y),o.source[l,s]); end
         return out
     end
-    FITSIO.FITS(o.path) do f
-        roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(f[1],i) for (i,r) in enumerate(roles)]
-        a=read(f[1],ranges...);kept=[r for r in (:x,:y,:wave,:stokes) if r in roles]
-        rest=[i for (i,r) in enumerate(roles) if !(r in kept)]
-        a=permutedims(a,[[findfirst(==(r),roles) for r in kept];rest])
-        Float64.(reshape(a,length(x),length(y),o.dims[3],o.dims[4]))
+    FITSIO.FITS(f->_read_fits_cube(f[1],o,x,y),o.path)
+end
+"""The scan's (x, y, wavelength, Stokes) of an HDU with the axes of the observation's own."""
+function _read_fits_cube(hdu,o,x,y)
+    roles=o.source;ranges=[r===:x ? x : r===:y ? y : r===:time ? (o.scan:o.scan) : 1:size(hdu,i) for (i,r) in enumerate(roles)]
+    a=read(hdu,ranges...);kept=[r for r in (:x,:y,:wave,:stokes) if r in roles]
+    rest=[i for (i,r) in enumerate(roles) if !(r in kept)]
+    a=permutedims(a,[[findfirst(==(r),roles) for r in kept];rest])
+    Float64.(reshape(a,length(x),length(y),o.dims[3],o.dims[4]))
+end
+
+"""
+    read_observation_mask(observation, name; x=1:nx, y=1:ny) -> (x, y, wavelength, Stokes)
+
+The mask `name` of the observation's file, zero where a sample is excluded: a dataset (HDF5) or an extension (FITS) of the
+intensity's shape, or of its images' (x, y), which then holds for every wavelength and Stokes component.
+"""
+function read_observation_mask(o::ObservationFile,name::AbstractString;x::AbstractUnitRange=1:o.dims[1],y::AbstractUnitRange=1:o.dims[2])
+    spread(a)=repeat(reshape(Float64.(a),length(x),length(y),1,1),1,1,o.dims[3],o.dims[4])
+    wrong(shape)=throw(DimensionMismatch("$(o.path): mask $name has size $shape; it needs the intensity's or $(o.dims[1:2])"))
+    mask=if o.format===:hdf5
+        h5open(o.path,"r") do f
+            haskey(f,name) || throw(ArgumentError("$(o.path): no mask dataset $name"));d=f[name]
+            size(d)==o.dims ? Float64.(d[x,y,:,:,o.scan]) : size(d)==o.dims[1:2] ? spread(d[x,y]) : wrong(size(d))
+        end
+    elseif o.format===:fits
+        FITSIO.FITS(o.path) do f
+            hdu=try f[name] catch; throw(ArgumentError("$(o.path): no mask extension $name")) end
+            size(hdu)==size(f[1]) ? _read_fits_cube(hdu,o,x,y) : size(hdu)==o.dims[1:2] ? spread(read(hdu,x,y)) : wrong(size(hdu))
+        end
+    else
+        throw(ArgumentError("$(o.path): masks are read from HDF5 datasets and FITS extensions"))
     end
+    all(m->isfinite(m) && m>=0,mask) || throw(ArgumentError("$(o.path): mask $name must be finite and nonnegative"))
+    mask
 end

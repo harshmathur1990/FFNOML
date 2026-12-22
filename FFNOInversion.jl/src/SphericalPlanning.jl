@@ -524,6 +524,11 @@ function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, ma
                     maps_hdu::Integer=1, reference_height_m::Real=0.0, velocity_projection::Symbol=:los, view=nothing)
     (prior === nothing) == (maps === nothing) && throw(ArgumentError("give exactly one source: prior or maps"))
     cfg, observed = _read_run_toml(path); base = dirname(abspath(path)); atmos = _required(cfg, "atmosphere")
+    if observed && lowercase(String(get(cfg, "geometry", "spherical"))) == "cartesian"
+        prior === nothing && throw(ArgumentError("a Cartesian run's columns are the reference observation's pixels: give their " *
+            "atmosphere directly as initial_atmosphere_file, or a prior here"))
+        return _prior_to_flat_grid(cfg, out, prior)
+    end
     if observed                             # the box from the observations' footprints, the maps on the first one's pixels
         _plan_observation_box!(cfg, base); view = something(view, cfg["views"][1]["name"])
     end

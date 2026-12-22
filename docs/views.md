@@ -65,7 +65,8 @@ local Bx, By, Bz and vx, vy, vz. At μ = 1 they are vz, vx, vy, Bz, the horizont
 ## Observations
 
 `[[observations]]` describes a run by its data files. What a file knows (wavelengths, Stokes components, pointing,
-observer, date) is read from it; you give the noise, the spectral response and the PSF. The geometry is spherical.
+observer, date) is read from it; you give the noise, the spectral response and the PSF. The geometry is spherical unless `geometry = "cartesian"` forces the flat
+approximation (below).
 
 ```toml
 [[lines]]
@@ -93,7 +94,9 @@ psf = {type = "airy", aperture_m = 0.97}
 | `psf` | required: `{type = "gaussian", fwhm_arcsec = ...}` (or `fwhm_x_arcsec`, `fwhm_y_arcsec`, `psf_angle_deg`), `{type = "airy", aperture_m = ...}`, `{type = "file", file = ...}`, or `"none"` |
 | `offset_arcsec` | [x, y] added to the file's pointing, to align the observations with each other. `FFNOInversion.suggest_offset(reference, target)` finds it from the magnetograms (or the continua) of two observations |
 | `pointing` | for a file without a WCS (La Palma cubes): `pixel_arcsec`, `roll_deg` (the image axes from solar west and north, counterclockwise), and `center_hpc_arcsec`, `date` or `observer_hgs` where the file does not have them |
-| `weight`, `integration_subpixels` | as for the camera datasets below |
+| `mask` | a dataset of the HDF5 file or an extension of the FITS file, of the intensity's shape or of its images' (x, y): zero excludes a sample |
+| `weight`, `integration_subpixels`, `include_periodic_fill` | as for the camera datasets below |
+| `wavelength_angstrom`, `nx`, `ny` | instead of `file`, in a forward run: the instrument to synthesize, with its `pointing` (or `view`, below) and `stokes` (default `["I"]`); the line then needs its `normalization` |
 
 A line's grid (`start_angstrom`, `step_angstrom`, `count`) is optional: by default the step is a third of the smallest
 observed step, or finer, so that it is also at most a third of the response's FWHM, and the grid extends beyond the data
@@ -111,6 +114,40 @@ julia --project=FFNOInversion.jl FFNOInversion.jl/tools/map_to_box.jl run.toml b
 `box.h5` is the run's `initial_atmosphere_file`; it records the box, so `[grid]` and `[spherical.box]` are not needed.
 Make it again when the observations, their crop or their offsets change. Toward the limb the box is much longer than the
 field of view, because the rays cross the whole height of the population mesh.
+
+**Forced Cartesian geometry.** With `geometry = "cartesian"` every observation is a flat view: one μ, parallel rays. μ, the
+azimuth and the detector's placement and turn come from the pointings, on the plane that touches the Sun at the field
+centre of the reference, the first observation (`[frame] reference = "<name>"` takes another). The columns run along the
+reference's line of sight, one per pixel: a pixel apart across the tilt, a pixel/μ along it, on the box axis nearest to
+the limbward direction of its image. The observer's frame (`azi`, `vx_sky`, Q and U of the main view) has its first axis
+along the image of the box's x axis; a turned detector is taken into account by its dataset's camera map, never by
+resampling the data. `[frame] reference = "sun"` keeps the columns and the frame vertical. The run log says by how many
+pixels the flat geometry misses the curved Sun at the corners of each field. `map_to_box.jl` with `--prior` writes the
+column on the grid of the detectors; an atmosphere on the reference's own pixels is used as it is.
+
+Data without a pointing, such as a synthetic cube, give the view instead (Cartesian geometry only):
+
+```toml
+geometry = "cartesian"
+
+[[observations]]
+name = "synthetic"
+file = "synthetic_mu08.h5"
+line = "ha"
+view = {mu = 0.8, azimuth_deg = 30.0, pixel_m = 4.8e4}
+continuum = 1.0                  # the file is in units of the line's normalization
+noise = 0.01
+spectral_response = "none"
+psf = "none"                     # or, besides the angles, fwhm_m, fwhm_x_m, fwhm_y_m
+```
+
+`azimuth_deg` is the direction of the tilt from +x toward +y of the atmosphere's box. The detector is centred on the box,
+its +x axis along the image of the box's; `roll_deg` turns it counterclockwise, `offset_m` = [x, y] moves it on the sky
+and `flip` mirrors it. Without `file`, `nx` and `ny` the detector bounds the whole box.
+
+**Other views.** `[outputs] views = ["sun", {name = "limb", mu = 0.5, azimuth_deg = 90.0}]` also writes the spectra and the
+atmosphere of views no observation has: `"sun"` is seen from directly above (μ = 1, at the root of the files), the others
+are in `views/<name>/`. They are not fitted.
 
 ## Camera datasets
 
