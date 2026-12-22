@@ -31,8 +31,12 @@ if isfile(MHS_EOS_TABLE)
     function atmosphere(view=ViewGeometry();field=1.0)
         grid=Grid3D(VerticalAxis(:log10tau500,axis),4.8e4 .*collect(0:nx-1),4.8e4 .*collect(0:ny-1),view)
         T=[4500.0+1500.0*exp10(min(axis[k],0.5)/2)+30.0*sin(2pi*i/nx)+12.0*cos(2pi*j/ny) for k in 1:nz,i in 1:nx,j in 1:ny]
+        # no two columns alike: the solve's layer medians have no derivative at a tie
+        T.*=1 .+1e-3.*randn(MersenneTwister(3),nz,nx,ny)
+        # Bz varies horizontally, so that the field carries a current (J x B is not zero)
         B=MagneticField3D(field.*[1e-2*cos(2pi*i/nx) for k in 1:nz,i in 1:nx,j in 1:ny],
-            field.*[5e-3*sin(2pi*j/ny) for k in 1:nz,i in 1:nx,j in 1:ny],field.*fill(2e-2,nz,nx,ny))
+            field.*[5e-3*sin(2pi*j/ny) for k in 1:nz,i in 1:nx,j in 1:ny],
+            field.*[2e-2*(1+0.3*cos(2pi*i/nx)*sin(2pi*j/ny)) for k in 1:nz,i in 1:nx,j in 1:ny])
         Atmosphere3D(grid,T,zeros(nz,nx,ny),zeros(nz,nx,ny),zeros(nz,nx,ny),zeros(nz,nx,ny);magnetic_field=B)
     end
     config(;poisson=Dict{String,Any}())=FFNOInversion._equilibrium_config(Dict{String,Any}("backend"=>"HSEMHS","model"=>"mhs",
