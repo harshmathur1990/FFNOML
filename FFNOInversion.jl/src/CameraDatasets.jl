@@ -258,27 +258,40 @@ struct SphericalViewConfig
     observer::Union{Nothing,NTuple{3,Float64}}       # lon [deg], lat [deg], distance [m]
 end
 
-"""The views of a run: `views[1]` is the normal view (μ = 1, the vertical columns themselves, always computed), then the
-Cartesian `[[views]]` (μ < 1, sampled along rays through the columns), then the spherical ones (`spherical_views`, rays
-from an observer, docs/views.md; `spherical` is `[spherical]`); the `[[datasets]]` fitted to them;
-`normal_output`: the normal view's spectra and atmosphere are written (always when the calculation uses it, else when
-`[outputs] normal_view = true`)."""
+"""The views of a run: `views[1]` is the main view (`[observation] view`, by default the normal view, μ = 1): the
+observation file is fitted on it and the outputs' root holds it. Then the other Cartesian views (the normal view among
+them when it is fitted or written), then the spherical ones (`spherical_views`, rays from an observer, docs/views.md;
+`spherical` is `[spherical]`); the `[[datasets]]` fitted to them; `normal_output`: the main view's spectra and atmosphere
+are written at the root (always for an inclined main view; for the normal view when the calculation uses it, else when
+`[outputs] normal_view = true`); `main_columns`: on a log τ₅₀₀ or log m axis the columns run along the main view's
+lines of sight (`[atmosphere] columns = "main"`, the default), else they stay vertical (`"normal"`)."""
 struct MultiCameraConfig
     line_names::Vector{String}
-    view_names::Vector{String}          # the normal view, the Cartesian [[views]], then the spherical ones
-    views::Vector{ViewGeometry}         # the normal and Cartesian views (view_names[1:length(views)])
+    view_names::Vector{String}          # the main view, the other Cartesian views, then the spherical ones
+    views::Vector{ViewGeometry}         # the main and the other Cartesian views (view_names[1:length(views)])
     datasets::Vector{Dict{String,Any}}
     ray_z_m::Union{Nothing,Vector{Float64}}
     base_directory::String
     normal_output::Bool
     spherical_views::Vector{SphericalViewConfig}   # view_names[length(views)+1:end]
     spherical::Union{Nothing,SphericalConfig}
+    main_columns::Bool
+    geometry::Union{Nothing,ObservationGeometry}   # the observation file's pixels and rotation (`_main_view_geometry`)
 end
 """The configuration with another `[spherical]` (with the box of the initial atmosphere file, `_spherical_file_box`)."""
 _with_spherical(mc::MultiCameraConfig,spherical)=MultiCameraConfig(mc.line_names,mc.view_names,mc.views,mc.datasets,
-    mc.ray_z_m,mc.base_directory,mc.normal_output,mc.spherical_views,spherical)
+    mc.ray_z_m,mc.base_directory,mc.normal_output,mc.spherical_views,spherical,mc.main_columns,mc.geometry)
 const NORMAL_VIEW="normal"
-"""True when the run computes views along rays (μ < 1) besides the normal view."""
+"""The main view of a run (`[observation] view`): the normal view without `[[views]]`."""
+primary_view(mc)=mc===nothing ? ViewGeometry() : mc.views[1]
+"""The view along which the atmosphere's columns run: the main view on a log τ₅₀₀ or log m axis (the nodes and the
+equilibrium then follow its lines of sight, as HSEMHS's footprint grid) unless `[atmosphere] columns = "normal"`, else
+vertical (a z axis: HSEMHS's height modes solve on (x, y, z) whatever the view)."""
+column_view(mc,vertical_coordinate::Symbol)=vertical_coordinate===:z_m || mc===nothing || !mc.main_columns ? ViewGeometry() :
+    primary_view(mc)
+"""True when some view is sampled along rays through the columns (any view but the columns' own)."""
+has_ray_views(mc,vertical_coordinate::Symbol)=mc!==nothing && any(!=(column_view(mc,vertical_coordinate)),mc.views)
+"""True when the run computes views besides its main view."""
 has_inclined_views(mc)=mc!==nothing && length(mc.views)>1
 """True when the run has spherical views (docs/views.md)."""
 has_spherical_views(mc)=mc!==nothing && !isempty(mc.spherical_views)

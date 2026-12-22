@@ -56,16 +56,25 @@ outputs](io.md#the-atmosphere)). Use the axis your atmosphere was made on; an in
 reversed on reading; `"julia"` for files written by HDF5.jl. A wrong value shows up as a shape error or a transposed
 cube.
 
-**`vz_positive`** (`"up"`): `"down"` when the file's vz is positive downward. The input and output vz are negated and
-the vz control bounds mirrored; nothing else changes.
+**`vz_positive`** (`"up"`): `"down"` when the file's vz is positive downward. The input and output vz are negated;
+nothing else changes (vlos, the controls' velocity, is always positive toward the observer).
+
+**`columns`** (`"main"`): on a log τ or log m axis with an inclined main view (`[observation] view`), `"main"` runs the
+columns along its lines of sight: each column is an observed pixel, its nodes are on its own log τ₅₀₀ (or log m) along
+the line of sight, and HSEMHS solves on these slanted columns ([Views](views.md#the-main-view)). `"normal"` keeps
+vertical columns with nodes on the vertical axis, and samples the main view along rays. On z the columns are vertical
+either way.
 
 **`atmos_model_format`** (`"hdf5"`), **`atmos_directory`**, **`temperature_floor_k`**: read a MULTI3D run directory
 (`"multi3d"`) or IRIS/MURaM FITS cubes (`"iris"`) directly, forward only; cells colder than the floor are raised to it
 (default 3250 K for iris, 0 for multi3d).
 
 **`[atmosphere.datasets]`**: the names of the datasets in the file: the axis (`logtau500`, `log10m`, or `z_m` with
-`x_m`, `y_m`), `temperature`, `vx`, `vy`, `vz`, and optionally `vturb` (zero without it) and `Bx`, `By`, `Bz` (all three
-or none; B = 0 without them). Forward runs may also map `ne`, `rho`, `pgas` and `hydrogen_populations`: then the
+`x_m`, `y_m`), `temperature`, the velocity, and optionally `vturb` (zero without it) and the field (B = 0 without it).
+The velocity is `vx`, `vy`, `vz` (the local frame: z up, x and y the box axes) or, in the observer's frame, `vlos`
+(along the main view's line of sight, positive toward the observer) with `vx_sky`, `vy_sky` (along the image axes,
+zero when absent). The field is `Bx`, `By`, `Bz` or, in the observer's frame, `Blos`, `Bhor` and `azi` (the transverse
+strength and its azimuth on the sky from the image's +x axis, radians), all three or none. Forward runs may also map `ne`, `rho`, `pgas` and `hydrogen_populations`: then the
 equilibrium is not solved and what is given is used as is ([A given atmosphere](io.md#a-given-atmosphere)).
 `z_columns_m` gives every column its own heights (forward, given atmosphere, on z).
 
@@ -74,7 +83,18 @@ equilibrium is not solved and what is given is used as is ([A given atmosphere](
 HSEMHS turns T (and B) into pressure, density, electron density, the derived axis (heights, or τ₅₀₀ on z) and χ₅₀₀,
 column by column, at every evaluation.
 
-**`backend`** (`"HSEMHS"`), **`model`** (`"column_hse"`): hydrostatic equilibrium per column, the only model available.
+**`backend`** (`"HSEMHS"`), **`model`** (`"column_hse"`): `"column_hse"` is hydrostatic equilibrium per column; `"mhs"`
+is magnetohydrostatic equilibrium, ∇P = ρg + J×B, solved by HSEMHS's Poisson modes (mhs-poisson-ltau, -logm, -z) from
+the column HSE below a cut, with the column HSE above it. A field that is zero everywhere selects the column HSE.
+Both have their adjoint and their tangent, so both invert with L-BFGS and matrix-free LM. MHS costs much more per
+evaluation; a common recipe is to converge with `"column_hse"`, then refine with `"mhs"` from the result.
+
+**`[equilibrium.poisson]`** (`model = "mhs"`): HSEMHS's Poisson options under their own names: on log τ
+`logtau_cut` (−4; the solved region lies below it), on log m `logm_cut`, on z `z_cut_m` (1 Mm), and `max_steps`,
+`cg_tol`, `cg_maxit`, `precond`, … (HSEMHS's `[poisson]` section). `polish` (3) Newton steps bring the solve to the
+stationary point the derivatives differentiate; keep it ≥ 3 in inversions. `warm_start` (false; log axes) starts each
+solve from the last valid one instead of the column HSE: faster in an inversion, at the cost of a small dependence on
+the history.
 
 **`eos_table_file`**: the HSEMHS EOS table. It must be built with the same partition functions and abundances as the
 synthesis EOS library; the run checks this. The population mesh also needs it.
@@ -84,9 +104,9 @@ with it), with a table built for that model. It changes P, ρ, nₑ and χ₅₀
 
 **`gravity_m_s2`** (274.0): surface gravity.
 
-**`on_nonconvergence`** (`"reject_trial"`, or `"abort"`): accepted, but not acted on yet: when the equilibrium of an
-atmosphere fails (outside the EOS table, a column that folds), the run stops with the reason in either case. Only a
-trial whose network input is not finite is rejected and the step shortened.
+**`on_nonconvergence`** (`"reject_trial"`, or `"abort"`): what an MHS solve that does not converge does: the trial is
+rejected and the step shortened, or the run stops. An equilibrium that fails outright (outside the EOS table, a column
+that folds) stops the run with the reason.
 
 **`[equilibrium.column_ltau]`**, **`[equilibrium.column_logm]`** (log axes): the τ-hydrostatic top closure (log τ) or
 P = g m (log m) fixes the pressure, so there is no boundary to set. `align` (`"ptot"`) shifts the columns vertically
@@ -202,11 +222,21 @@ from the atom file or the Kurucz list); a line without Landé factors is unpolar
 
 ## `[observation]`
 
+**`view`** (`"normal"`): the main view, a Cartesian one: the observation file is fitted on it, the outputs' root holds
+its spectra, and the velocity and field are given in its frame. With an inclined main view the normal view is computed
+only when a dataset sees it or `[outputs] normal_view = true` ([Views](views.md#the-main-view)).
+
+**`pixel_arcsec`** or **`pixel_m`**, with **`observer_distance_au`** (1; or `observer_distance_m`): the observed pixel.
+The columns are then a pixel apart across the tilt and a pixel/μ apart along it (`[grid]` need not be given). The
+limbward direction must lie along an image axis (within **`alignment_tolerance_deg`**, 0.5): **`rotation`**
+(`"user"`) stops with the angle to rotate the data by, `"ffno"` rotates the observation (and an atmosphere on the
+detector's grid) with **`interpolation`** `"nearest"`, `"linear"` (default) or `"cubic"`, and writes the products back
+on the detector in `detector/`.
+
 **`stokes`** (`["I"]`): the Stokes components synthesized, observed and written, in I, Q, U, V order: any of them, e.g.
 `["I", "Q", "U", "V"]` or `["I", "V"]`. The observation file's Stokes axis holds them in this order, and so do camera
-datasets (a dataset's own `stokes`, if given, must be the same). Q and U are in the view's frame
-([Views](views.md#polarization-reference-frames)); the field (`Bx`, `By`, `Bz` in `[atmosphere.datasets]`) is in the
-atmosphere's basis, in tesla.
+datasets (a dataset's own `stokes`, if given, must be the same). Q and U of the observation file are on its image axes
+(e1 the image of the local +x axis; [Views](views.md#polarization-reference-frames)); the field is in tesla.
 
 **`[observation.datasets]`**: the names of `intensity`, `sigma`, `wavelength_weights` and `spatial_weights` in the
 observation file. σ sets each point's weight in χ²; the weights (0 excludes a wavelength or a pixel) multiply it.
@@ -221,8 +251,9 @@ The objective is χ² (per data point) plus, per term, `regularize` × weight ×
 over the whole cube. Each field is first divided by its `[regularization.scales]` entry, so a penalty of 1 means a
 change of one scale unit. The log reports the total as `regularization`.
 
-**`[regularization.vertical]`**: seven slots, STiC's: temperature, vlos (n·v, the vertical velocity at μ = 1), vturb,
-B, inclination, azimuth, pgas_boundary. `vx` and `vy` have no slot.
+**`[regularization.vertical]`**: seven slots, STiC's: temperature, vlos (along the main view's line of sight; vz at
+μ = 1), vturb, B, inclination (to the line of sight), azimuth (on the sky), pgas_boundary. The sky components have no
+slot.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -232,14 +263,15 @@ B, inclination, azimuth, pgas_boundary. `vx` and `vy` have no slot.
 | `length_scale_dex` | 1 | on log axes, derivatives are per this many dex |
 | `length_scale_m` | 100 km | on z, per this many metres |
 
-**`[regularization.horizontal]`**: per variable (`temperature`, `vx`, `vy`, `vz`, `vturb`, …), the strength of a
+**`[regularization.horizontal]`**: per variable (`temperature`, `vlos`, `vx_sky`, `vy_sky`, `Blos`, `Bhor`, `vturb`, the
+local `vx`, `vy`, `vz`, …), the strength of a
 penalty on the difference between neighbouring columns divided by dx, dy **in metres** (first differences, or second
 with `horizontal_order = 2`). Because of the metres, a step of one scale unit between columns 100 km apart contributes
 10⁻¹⁰ × the strength: strengths of order dx² (10¹⁰ at 100 km) are needed to matter. It is the only smoothness on vx and
 vy. Control maps coarser than the grid smooth horizontally too.
 
-**`[regularization.scales]`**: the unit of each field in the penalties, per variable: `temperature`, `vlos`, `vx`,
-`vy`, `vz`, `vturb`, `B`, `inc`, `azi`, `pgas_boundary`. A missing scale is 1 (in SI units, so give them all); the
+**`[regularization.scales]`**: the unit of each field in the penalties, per variable: `temperature`, `vlos`,
+`vx_sky`, `vy_sky`, `vx`, `vy`, `vz`, `vturb`, `B`, `Blos`, `Bhor`, `inc`, `azi`, `pgas_boundary`. A missing scale is 1 (in SI units, so give them all); the
 examples use 1000 K, 1000 m/s, 0.1 T, 1 rad and 0.1 Pa.
 
 ## `[inversion]` and `[[inversion.controls]]`
@@ -256,7 +288,7 @@ One **`[[inversion.controls]]`** table per inverted variable:
 
 | Key | Meaning |
 |---|---|
-| `variable` | `temperature`, `vx`, `vy`, `vz`, `vlos` (= vz), `vturb`, `Bx`, `By`, `Bz`. Variables without a table keep the start atmosphere's values. Camera fits need vx, vy, vz, not vlos |
+| `variable` | `temperature`, `vturb`, and in the observer's frame (the main view's): `vlos` (along the line of sight, positive toward the observer), `vx_sky`, `vy_sky` (along the image axes), `Blos`, `Bhor` (the transverse strength, ≥ 0) and `azi` (its azimuth on the sky from the image's +x axis, radians). Each sets its own component and keeps the others; at μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x. The local vx, vy, vz, Bx, By, Bz are not controls. Variables without a table keep the start atmosphere's values |
 | `log_tau_nodes`, `log_m_nodes`, `z_nodes_m` | node positions on the input's axis. More nodes resolve more structure but are harder to constrain; 10 per variable from log τ −8 to 1.5 fitted FAL-C. The top node sets where the transition region starts, since the corona is added above the column |
 | `control_nx`, `control_ny` (1) | the control map size. Equal to the grid: one set of nodes per pixel. Smaller: the nodes are interpolated horizontally, which smooths and reduces the number of controls |
 | `lower`, `upper` | physical bounds of the field; points carried past them are held at them. Make the temperature bound high enough for a transition region (150 kK) |

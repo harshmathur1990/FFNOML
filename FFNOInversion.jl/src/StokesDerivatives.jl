@@ -49,7 +49,7 @@ Stokes vector, from `I` entering), as `formal_solve_stokes!` takes them; the sub
 @inline function _stokes_substeps!(s::StokesColumnWork,χ,η,P,z,k,l,I)
     c=s.c; e=s.e; Kq=s.K; Eq=s.E; Iq=s.I
     @inbounds begin
-        ca=χ[k+1,l]+P[1,k+1,l]; ea=η[k+1,l]+P[8,k+1,l]; cb=χ[k,l]+P[1,k,l]; eb=η[k,l]+P[8,k,l]
+        ca=χ[k+1,l]+P[ETA_I,k+1,l]; ea=η[k+1,l]+P[EPS_I,k+1,l]; cb=χ[k,l]+P[ETA_I,k,l]; eb=η[k,l]+P[EPS_I,k,l]
         Ka=_reduced_matrix(P,k+1,l,ca); Ea=_reduced_emission(P,k+1,l,ca)
         Kb=_reduced_matrix(P,k,l,cb); Eb=_reduced_emission(P,k,l,cb)
         m=_substeps(ca,cb,ea,eb); dz=z[k+1]-z[k]; h=abs(dz)/m
@@ -72,7 +72,7 @@ end
 (`_formal_solve_stokes_vjp!` keeps them there until it converts them)."""
 @inline function _add_point_bar!(Pbar,k,l,scale,cb,eb,Kb,Eb)
     @inbounds begin
-        Pbar[1,k,l]+=scale*cb; Pbar[8,k,l]+=scale*eb
+        Pbar[ETA_I,k,l]+=scale*cb; Pbar[EPS_I,k,l]+=scale*eb
         for j in 1:6; Pbar[j+1,k,l]+=scale*Kb[j]; end
         for j in 1:3; Pbar[j+8,k,l]+=scale*Eb[j]; end
     end
@@ -98,7 +98,7 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOLinearSolver
     z6=ntuple(_->zero(T),6); z4=ntuple(_->zero(T),4)
     @inbounds for l in 1:nλ
         # forward: the bottom point's Stokes vector and the vector entering each step
-        cn=χ[nz,l]+P[1,nz,l]; en=η[nz,l]+P[8,nz,l]
+        cn=χ[nz,l]+P[ETA_I,nz,l]; en=η[nz,l]+P[EPS_I,nz,l]
         Kn=_reduced_matrix(P,nz,l,cn); En=_reduced_emission(P,nz,l,cn)
         I0=incident===nothing ? _propagation_solve(one(T),Kn,(en/cn,En...)) : (T(incident),zero(T),zero(T),zero(T))
         I=I0
@@ -154,12 +154,12 @@ wavelength l."""
 @inline function _point_bars_to_terms!(chi_bar,eta_bar,Pbar,χ,P,nz,l)
     T=eltype(chi_bar)
     @inbounds for k in 1:nz
-        cn=χ[k,l]+P[1,k,l]; acc=zero(T)
+        cn=χ[k,l]+P[ETA_I,k,l]; acc=zero(T)
         for j in (2,3,4,5,6,7,9,10,11)
             g=Pbar[j,k,l]; acc+=g*P[j,k,l]; Pbar[j,k,l]=g/cn
         end
-        cb=Pbar[1,k,l]-acc/cn^2; eb=Pbar[8,k,l]
-        chi_bar[k,l]=cb; Pbar[1,k,l]=cb; eta_bar[k,l]=eb
+        cb=Pbar[ETA_I,k,l]-acc/cn^2; eb=Pbar[EPS_I,k,l]
+        chi_bar[k,l]=cb; Pbar[ETA_I,k,l]=cb; eta_bar[k,l]=eb
     end
     nothing
 end
@@ -172,12 +172,11 @@ end
 (hu, hd, yu, y0, yd), on the branch the forward takes."""
 @inline function _steffen_vjp(hu,hd,yu,y0,yd,vbar)
     su=(y0-yu)/hu; sd=(yd-y0)/hd; z=zero(vbar)
-    _sgn(su)+_sgn(sd)==0 && return z,z,z,z,z
-    w=(su*hd+sd*hu)/(hu+hd)
-    au=abs(su); ad=abs(sd); aw=abs(w)/2
-    if au<=ad && au<=aw
+    w=(su*hd+sd*hu)/(hu+hd); branch=_steffen_branch(su,sd,w)
+    branch==0 && return z,z,z,z,z
+    if branch==1
         sub=2vbar; sdb=z; hub=z; hdb=z
-    elseif ad<=aw
+    elseif branch==2
         sub=z; sdb=2vbar; hub=z; hdb=z
     else
         s=hu+hd; sub=vbar*hd/s; sdb=vbar*hu/s; hub=vbar*(sd-w)/s; hdb=vbar*(su-w)/s
@@ -233,8 +232,10 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOBezierSolver
         incident=nothing)
     nz,nλ=size(χ); T=eltype(χ)
     size(out_bar,1)>=nλ && size(out_bar,2)==4 || throw(DimensionMismatch("Stokes cotangent is not wavelengths × 4"))
-    length(s.before)>=nz && length(s.bc)>=nz || throw(DimensionMismatch("Stokes work is not sized for the column"))
+    length(s.before)>=nz || throw(DimensionMismatch("Stokes work is not sized for the column"))
+    _bezier_work!(s,nz)
     nz>=2 || throw(ArgumentError("DELO-Bezier needs at least two points"))
+    _bezier_path_contract(z)
     fill!(chi_bar,zero(T)); fill!(eta_bar,zero(T)); fill!(Pbar,zero(T))
     c=s.bc; ch=s.bch; dt=s.bdt; dK=s.bdK; dS=s.bdS; before=s.before
     cb=s.bcb; chb=s.bchb; dtb=s.bdtb; Kb=s.bKb; Sb=s.bSb; dKb=s.bdKb; dSb=s.bdSb; hb=s.bhb
@@ -242,7 +243,7 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOBezierSolver
     h(k)=abs(z[k+1]-z[k])
     @inbounds for l in 1:nλ
         # forward: χ_I and its path derivative, the Δτ's, the derivatives of K' and S, the vector entering each step
-        for k in 1:nz; c[k]=χ[k,l]+P[1,k,l]; end
+        for k in 1:nz; c[k]=χ[k,l]+P[ETA_I,k,l]; end
         ch[nz]=(c[nz-1]-c[nz])/h(nz-1); ch[1]=(c[1]-c[2])/h(1)
         for j in 2:nz-1; ch[j]=_steffen(h(j),h(j-1),c[j+1],c[j],c[j-1]); end
         for k in 1:nz-1; dt[k]=_bezier_dtau(h(k),c[k+1],c[k],ch[k+1],ch[k]); end
@@ -265,12 +266,13 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOBezierSolver
             _,Su,Ku=_bezier_point(χ,η,P,k+1,l); _,S0,K0=_bezier_point(χ,η,P,k,l)
             I=_bezier_step(dt[k],I,Ku,K0,dK[k+1],dK[k],Su,S0,dS[k+1],dS[k])
         end
+        emergent=I
         # reverse through the steps, from the top
         for k in 1:nz; cb[k]=zero(T); chb[k]=zero(T); dtb[k]=zero(T); hb[k]=zero(T); Kb[k]=z6; Sb[k]=z4; dKb[k]=z6; dSb[k]=z4; end
         Ibar=(out_bar[l,1],out_bar[l,2],out_bar[l,3],out_bar[l,4])
         for k in 1:nz-1
             _,Su,Ku=_bezier_point(χ,η,P,k+1,l); _,S0,K0=_bezier_point(χ,η,P,k,l)
-            x=_bezier_step(dt[k],before[k],Ku,K0,dK[k+1],dK[k],Su,S0,dS[k+1],dS[k])
+            x=k==1 ? emergent : before[k-1]        # the step's result: the vector entering the step above it
             Ib,Kub,K0b,dKub,dK0b,Sub,S0b,dSub,dS0b,db=_bezier_step_vjp(dt[k],before[k],Ku,K0,dK[k+1],dK[k],Su,S0,
                 dS[k+1],dS[k],x,Ibar)
             Kb[k+1]=_addt(Kb[k+1],Kub); Kb[k]=_addt(Kb[k],K0b); dKb[k+1]=_addt(dKb[k+1],dKub); dKb[k]=_addt(dKb[k],dK0b)
@@ -324,7 +326,7 @@ function _formal_solve_stokes_vjp!(chi_bar,eta_bar,Pbar,z_bar,::DELOBezierSolver
         end
         # the points: S = (ε_I/χ_I, Ẽ), χ_I directly in Δτ
         for j in 1:nz
-            cj=c[j]; ej=η[j,l]+P[8,j,l]; S=Sb[j]
+            cj=c[j]; ej=η[j,l]+P[EPS_I,j,l]; S=Sb[j]
             _add_point_bar!(Pbar,j,l,one(T),cb[j]-S[1]*(ej/cj)/cj,S[1]/cj,Kb[j],(S[2],S[3],S[4]))
         end
         _point_bars_to_terms!(chi_bar,eta_bar,Pbar,χ,P,nz,l)

@@ -144,7 +144,7 @@ end
     grad=objective_gradient!(HybridAdjointObjectiveGradient(),base,f.layout,p,context).gradient
     views=[ViewGeometry(),ViewGeometry(0.6,30.0,:inclined)]
     synth=CG.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[180e3,120e3,60e3,0.],40e3,40e3;active=[true,false])
-    obs=CG.NormalViewObservation(base.model.observation,n,SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),zeros(n,1,nx,ny))
+    obs=CG.PrimaryViewObservation(base.model.observation,n,SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),zeros(n,1,nx,ny))
     ws=HybridForwardWorkspace(base.workspace.populations,SpectralCube(zeros(2n,1,nx,ny),repeat(wave,2),StokesSet(:I)),
         SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),base.workspace.synthesis_cache)
     model=HybridForwardModel(base.model.populations,NonPRD(),synth,obs,base.model.equilibrium,CapabilityManifest())

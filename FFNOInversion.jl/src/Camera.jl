@@ -146,8 +146,13 @@ function _turn_stokes!(data::AbstractArray{<:Real,4},stokes::StokesSet,(m11,m12,
     iq=findfirst(==(:Q),stokes.components); iu=findfirst(==(:U),stokes.components)
     iq===nothing && iu===nothing && return data
     if iq===nothing || iu===nothing
-        (iq===nothing ? m12==0 && m22==1 : m21==0 && m11==1) || throw(ArgumentError(
+        # one of Q, U alone: fine when the turn does not mix them (a roll by a multiple of 90°, a flip): its own
+        # diagonal coefficient, ±1, then applies
+        (iq===nothing ? abs(m12)<1e-12 : abs(m21)<1e-12) || throw(ArgumentError(
             "a camera roll or flip that mixes Q and U needs both in the Stokes set"))
+        i,m=iq===nothing ? (iu,m22) : (iq,m11); f=round(m)
+        f==1 && return data
+        @inbounds for j in axes(data,4),k in axes(data,3),l in axes(data,1); data[l,i,k,j]*=f; end
         return data
     end
     @inbounds for j in axes(data,4),i in axes(data,3),l in axes(data,1)

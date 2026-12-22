@@ -11,23 +11,30 @@ struct CoupledResidualLinearization{P,L,X,C,E,R}
 end
 
 function _variable_tangent(a,d,variable)
-    variable===:vlos && return view_direction(a.grid.view)[1].*d.vx.+
-        view_direction(a.grid.view)[2].*d.vy.+view_direction(a.grid.view)[3].*d.vz
+    if variable in VELOCITY_CONTROLS
+        u=velocity_axis(a.grid.frame,variable)
+        return u[1].*d.vx.+u[2].*d.vy.+u[3].*d.vz
+    end
     variable===:pgas_boundary && return @view(d.pgas[1:1,:,:])
     variable in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z) && return getfield(d,variable)
     variable in (:Bx,:By,:Bz) && return getfield(d.magnetic_field,variable)
-    if variable in (:B,:inc,:azi)
-        b=a.magnetic_field;bd=d.magnetic_field
-        magnitude=sqrt.(b.Bx.^2 .+b.By.^2 .+b.Bz.^2)
-        md=ifelse.(magnitude.>0,(b.Bx.*bd.Bx.+b.By.*bd.By.+b.Bz.*bd.Bz)./max.(magnitude,eps()),0.)
+    if variable in (:B,:inc,:azi,:Blos,:Bhor)
+        # in the observer's frame (ObserverFrame.jl): the field and its tangent along e1, e2 and n
+        b=a.magnetic_field;bd=d.magnetic_field;n,e1,e2=observer_axes(a.grid.frame)
+        along(u,f)=u[1].*f.Bx.+u[2].*f.By.+u[3].*f.Bz
+        b1,b2,bl=along(e1,b),along(e2,b),along(n,b); d1,d2,dl=along(e1,bd),along(e2,bd),along(n,bd)
+        variable===:Blos && return dl
+        magnitude=sqrt.(b1.^2 .+b2.^2 .+bl.^2)
+        md=ifelse.(magnitude.>0,(b1.*d1.+b2.*d2.+bl.*dl)./max.(magnitude,eps()),0.)
         variable===:B && return md
         if variable===:inc
-            cosine=b.Bz./max.(magnitude,eps())
+            cosine=bl./max.(magnitude,eps())
             return ifelse.((magnitude.>0).&(abs.(cosine).<1),
-                -(bd.Bz.-cosine.*md)./(max.(magnitude,eps()).*sqrt.(max.(1 .-cosine.^2,eps()))),0.)
+                -(dl.-cosine.*md)./(max.(magnitude,eps()).*sqrt.(max.(1 .-cosine.^2,eps()))),0.)
         end
-        horizontal=b.Bx.^2 .+b.By.^2
-        return ifelse.(horizontal.>0,(b.Bx.*bd.By.-b.By.*bd.Bx)./max.(horizontal,eps()),0.)
+        horizontal=b1.^2 .+b2.^2
+        variable===:Bhor && return ifelse.(horizontal.>0,(b1.*d1.+b2.*d2)./sqrt.(max.(horizontal,eps())),0.)
+        return ifelse.(horizontal.>0,(b1.*d2.-b2.*d1)./max.(horizontal,eps()),0.)
     end
     throw(ArgumentError("matrix-free regularization tangent is unavailable for $variable"))
 end
@@ -123,8 +130,8 @@ function _block_jvp!(out,block,a,d,problem,context,work::RegularizationWork)
 end
 """The tangent of a regularized variable: a field of `d`, or written into `buffer` (vlos)."""
 function _variable_tangent!(buffer,a,d,variable)
-    variable===:vlos || return _variable_tangent(a,d,variable)
-    n=view_direction(a.grid.view)
+    variable in VELOCITY_CONTROLS || return _variable_tangent(a,d,variable)
+    n=velocity_axis(a.grid.frame,variable)
     buffer.=n[1].*d.vx.+n[2].*d.vy.+n[3].*d.vz
 end
 function _vertical_jvp!(out,v,axis,typ,s,f)

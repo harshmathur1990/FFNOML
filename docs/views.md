@@ -1,7 +1,7 @@
 # Views, cameras and spherical geometry
 
-The atmosphere is always vertical columns, and the equilibrium and the networks always work on them. Off disk centre,
-the spectra are computed along slanted rays sampled from those columns.
+The atmosphere's columns are vertical, or the lines of sight of an inclined main view. The networks always see
+vertical columns. Every other view is computed along rays sampled from the columns.
 
 ## Views
 
@@ -21,10 +21,46 @@ native z axis, or the mean equilibrium height of each native level, or `[camera_
 Thermodynamic fields are interpolated logarithmically, velocities and populations linearly, and the Doppler shift is
 n·v. The derivatives include the moving column heights.
 
-Without camera datasets an inversion fits the observation file on the normal view, and listed views are computed
-for the outputs only. Outputs: the normal view at the root of both files when it is used (or
+Without camera datasets an inversion fits the observation file on the main view (the normal view unless
+`[observation] view` names another, below), and listed views are computed for the outputs only. Outputs: the normal view at the root of both files when it is used (or
 `[outputs] normal_view = true`), each inclined view in `views/<name>/`: spectra with the ray origins `x_m`, `y_m` in
 the synthesis file, the atmosphere and populations on the ray mesh in the atmosphere file.
+
+## The main view
+
+`[observation] view = "limb"` makes a Cartesian view the main view: the observation file is fitted on it, its spectra
+are at the root of the outputs, and the velocity and field controls are in its frame. On a log τ₅₀₀ or log m axis the
+atmosphere's columns are then its lines of sight (`[atmosphere] columns = "main"`, the default): one column per
+observed pixel, its nodes on log τ₅₀₀ along the line of sight, as a 1.5-D inversion of off-centre data places them. You
+make the input atmosphere on the observation's own x, y grid; the solar geometry is FFNOML's.
+
+- **The equilibrium** runs on the slanted columns (HSEMHS's footprint grid): τ and m along the line of sight, column HSE
+  with μ g, and the Poisson balance of the slanted columns (`model = "mhs"`).
+- **The networks** see vertical columns: every level of the population mesh is moved by −t z (t = tan θ (cos φ, sin φ),
+  periodic bilinear interpolation) before them and their populations by +t z back, with exact derivatives.
+- **Other views**, the normal view included, are sampled from the slanted columns with their slant relative to the
+  main view's. The normal view is computed only when a dataset sees it or `[outputs] normal_view = true`.
+
+`[atmosphere] columns = "normal"` keeps vertical columns (nodes on the vertical axis) and samples the main view along
+rays; on z the columns are vertical either way (HSEMHS's height modes solve on (x, y, z)), and τ₅₀₀ is along the line
+of sight.
+
+**From the pointing.** Give the main view's `center_hpc_arcsec` = [Tx, Ty] and `roll_deg` (the image axes from solar west
+and north, counterclockwise) instead of `mu` and `azimuth_deg`, and the observed pixel (`[observation] pixel_arcsec`
+with `observer_distance_au`, or `pixel_m`): FFNOML computes μ and the limbward direction, and the column spacing (a
+pixel across the tilt, a pixel/μ along it). The columns are a rectangular grid only when the limbward direction lies
+along an image axis. Otherwise `[observation] rotation = "user"` stops with the angle to rotate the data by, and
+`rotation = "ffno"` rotates the observation onto an aligned grid (`interpolation` `"nearest"`, `"linear"` or `"cubic"`;
+pixels outside the detector get no weight; Q and U turn with the image) and writes the main view's spectra and the
+atmosphere back on the detector (`detector/` in both files). An atmosphere rotated here gives its velocity and field in
+the observer's frame. For arbitrary pointing or large fields of view use spherical geometry (below).
+
+**The observer's frame.** Velocities and fields are given and written as the observer of the main view sees them: `vlos`
+along the line of sight (positive toward the observer), `vx_sky`, `vy_sky` along the image axes, and `Blos`, `Bhor` (the
+transverse strength) and `azi` (its azimuth on the sky from the image's +x axis, radians). The image axes are e1, the
+image of the local +x axis, and e2 = n × e1. The controls, the vertical regularization of vlos, B, inclination (to the
+line of sight) and azimuth, the input datasets and the outputs use them; HSEMHS, the networks and the synthesis use the
+local Bx, By, Bz and vx, vy, vz. At μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x.
 
 ## Camera datasets
 
@@ -66,7 +102,7 @@ spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, roll_deg = 0.0, off
 The camera integrates the exact overlap of the projected footprint with each pixel, and its transpose uses the same
 weights. No pixel may be finer than the larger grid spacing (a finer one gives a warning: it adds no resolution); a
 finer atmosphere grid is fine. Each dataset's residual is √w · mask · (model − data)/σ. Several instruments may share a
-line and view; a second observer is another view. Camera datasets need `vx`, `vy`, `vz` controls, not `vlos`.
+line and view; a second observer is another view.
 `datasets/<name>/` of the synthesis file holds each synthetic image cube, with the residuals in an inversion.
 
 ## Spherical geometry
@@ -99,5 +135,6 @@ and sin²γ of its inclination to n̂, and sin²γ cos 2χ, sin²γ sin 2χ of i
 | Geometry | e1, e2 |
 |---|---|
 | columns and inclined views | the view's sky axes, the camera map's before roll and flip: e1 = (μ cos φ, μ sin φ, −sin θ), e2 = (−sin φ, cos φ, 0); x̂ and ŷ in the vertical view |
+| the observation file of an inclined main view | its image axes (e1 the image of the local +x axis, e2 = n × e1): the view's Q and U are turned onto them before the fit (`ImageFrameObservation`) |
 | camera datasets | the detector axes: a roll ρ turns (Q, U) by 2ρ, a flip negates U (`camera_stokes!`, after the camera map; I and V are unchanged) |
 | spherical views | the observer's helioprojective axes at each ray, +Tx (solar west) and +Ty (solar north), carried into each sample's local box basis; the planar reference ray keeps them. A spherical dataset's Q and U stay on these axes, whatever the rotation of its detector's WCS |

@@ -190,7 +190,7 @@ scale = 1000.0
 
 [[inversion.controls]]
 # "vlos" equals "vz" here (the normal view's line of sight is vertical); it is rejected with camera datasets.
-variable = "vz"
+variable = "vlos"                      # along the line of sight, positive toward the observer
 z_nodes_m = [-2.0e5, 0.0, 6.0e5, 1.5e6]   # node heights [m]
 control_nx = 8
 control_ny = 8

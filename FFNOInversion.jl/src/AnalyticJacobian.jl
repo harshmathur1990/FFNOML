@@ -3,6 +3,7 @@ supports_analytic_derivatives(model)=false
 supports_analytic_derivatives(::MockPopulationModel)=true
 supports_analytic_derivatives(model::FSDPFFNOModel)=model.service.backend===:FFNO_PASSES
 supports_analytic_derivatives(model::MeshPopulationModel)=model.adaptive===nothing && supports_analytic_derivatives(model.inner)
+supports_analytic_derivatives(model::ShearedPopulationModel)=supports_analytic_derivatives(model.inner)
 supports_analytic_derivatives(model::LocalDistributedPopulationModel)=supports_analytic_derivatives(model.model)
 supports_analytic_derivatives(model::RootDistributedPopulationModel)=model.root_model===nothing || supports_analytic_derivatives(model.root_model)
 supports_analytic_derivatives(model::CompositeDistributedPopulationModel)=all(supports_analytic_derivatives,values(model.models))
@@ -32,8 +33,7 @@ function _controls_pullback(problem,layout,parameters,bar,context)
     status in (:exact,:stationary) || error("analytic equilibrium pullback is unavailable or not stationary: $status")
     gradient=zeros(eltype(parameters),layout.parameter_count)
     for spec in layout.specs
-        field=_direct_bar(bar,spec.variable,problem.distributed.global_grid.view)
-        isempty(problem.control_reference) || (field=field.*_control_clamp_mask(problem,layout,spec,parameters))
+        field=_masked_control_bar(bar,spec,problem,layout,parameters)
         accumulate_control_vjp!(gradient,layout,spec.variable,field,problem.distributed,context;parameters)
     end
     all(isfinite,gradient) || error("analytic residual pullback produced non-finite derivatives")

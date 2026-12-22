@@ -51,7 +51,7 @@ end
 
 function _atmospheric_variable(atmosphere::Atmosphere3D, variable::Symbol)
     variable === :temperature && return atmosphere.temperature
-    variable === :vlos && return los_velocity_field(atmosphere)
+    variable in VELOCITY_CONTROLS && return observer_velocity(atmosphere,variable)
     variable in (:vx,:vy,:vz,:vturb) && return getfield(atmosphere,variable)
     if variable in (:pgas,:rho,:ne,:z)
         value = getfield(atmosphere,variable)
@@ -62,14 +62,13 @@ function _atmospheric_variable(atmosphere::Atmosphere3D, variable::Symbol)
         isnothing(atmosphere.pgas) && throw(ArgumentError("pgas_boundary requested but pgas is unavailable"))
         return @view atmosphere.pgas[1:1,:,:]
     end
-    if variable in (:Bx,:By,:Bz,:B,:inc,:azi)
+    # B, inc and azi in the observer's frame: inc from the line of sight, azi on the sky (ObserverFrame.jl)
+    if variable in (:Bx,:By,:Bz,:B,:inc,:azi,:Blos,:Bhor)
         field = atmosphere.magnetic_field
         isnothing(field) && throw(ArgumentError("$variable requested but B is unavailable"))
         variable in (:Bx,:By,:Bz) && return getfield(field,variable)
-        strength = sqrt.(field.Bx.^2 .+ field.By.^2 .+ field.Bz.^2)
-        variable === :B && return strength
-        variable === :inc && return acos.(clamp.(field.Bz ./ max.(strength,eps(eltype(strength))),-1,1))
-        return atan.(field.By,field.Bx)
+        variable === :B && return sqrt.(field.Bx.^2 .+ field.By.^2 .+ field.Bz.^2)
+        return observer_field_component(atmosphere,variable)
     end
     throw(ArgumentError("unsupported regularized variable $variable"))
 end

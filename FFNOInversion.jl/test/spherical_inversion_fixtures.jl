@@ -40,7 +40,7 @@ The run's TOML document: `_spherical_document`'s spherical view, with the normal
 dataset on the inclined view when `mixed` (that one alone when `cartesian_only`), measured at `measured` from the line's grid `line` (start and step in Å,
 count); the mesh inside the columns (their tops are near 1.64 Mm), so that no corona
 extension is built, which the smooth test populations (exponential in T) would make opaque. In inversion mode the
-datasets read `file`, with temperature and vz controls and LM.
+datasets read `file`, with temperature and vlos controls (vz at μ = 1) and LM.
 """
 function _inversion_document(dir, fits, file; mixed=false, cartesian_only=false, horizontal=0.0, mode="inversion",
                              iterations=1, controls=(6, 5), measured=[6562.65, 6562.7, 6562.75], line=(6562.6, 0.05, 5))
@@ -64,12 +64,12 @@ function _inversion_document(dir, fits, file; mixed=false, cartesian_only=false,
     end
     control(variable, lower, upper) = Dict{String,Any}("variable" => variable, "log_tau_nodes" => [-5.0, -2.5, 0.0],
         "control_nx" => controls[1], "control_ny" => controls[2], "lower" => lower, "upper" => upper, "scale" => 1000.0)
-    doc["inversion"] = Dict{String,Any}("controls" => [control("temperature", 3000.0, 9000.0), control("vz", -1e4, 1e4)])
+    doc["inversion"] = Dict{String,Any}("controls" => [control("temperature", 3000.0, 9000.0), control("vlos", -1e4, 1e4)])
     doc["regularization"] = Dict{String,Any}("horizontal_order" => 1,
         "vertical" => Dict("types" => [1, 1, 0, 0, 0, 0, 0], "regularize" => 1e-3, "weights" => ones(7)),
-        "horizontal" => Dict("temperature" => horizontal, "vz" => horizontal),
+        "horizontal" => Dict("temperature" => horizontal, "vlos" => horizontal),
         "scales" => Dict("temperature" => 1000.0, "vlos" => 1000.0, "vturb" => 1000.0, "B" => 0.1, "inc" => 1.0,
-            "azi" => 1.0, "pgas_boundary" => 0.1, "vx" => 1000.0, "vy" => 1000.0, "vz" => 1000.0))
+            "azi" => 1.0, "pgas_boundary" => 0.1))
     doc["solver"] = Dict{String,Any}("method" => "lm", "max_iterations" => iterations,
         "checkpoint_path" => joinpath(dir, "lm.checkpoint"))
     doc

@@ -42,7 +42,7 @@ else
         @test FFNOInversion._equilibrium_config(raw("column_hse"),:log10tau500,"/r").eos_table_file=="/r/t.h5"
         bad(msg,args...) = (err=try FFNOInversion._equilibrium_config(args...); "" catch e; sprint(showerror,e) end;
                             @test occursin(msg,err))
-        bad("Phase 4",raw("mhs"),:log10tau500,"/r")
+        @test FFNOInversion._equilibrium_config(raw("mhs"),:log10tau500,"/r").mode===:mhs_poisson_ltau   # mhs_equilibrium.jl
         bad("only equilibrium backend",merge(raw("column_hse"),Dict("backend"=>"legacy")),:log10tau500,"/r")
         bad("P_ref_pa is required",raw("column_hse"),:z_m,"/r")
         bad("does not apply to a native log-tau run",raw("column_hse";column_z=cz),:log10tau500,"/r")

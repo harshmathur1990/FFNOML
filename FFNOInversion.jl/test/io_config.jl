@@ -55,7 +55,7 @@ using TOML
     withenv("FFNO_THREADS_PER_RANK"=>"0") do
         @test_throws ArgumentError load_config(path)
     end
-    @test getfield.(cfg.controls,:variable) == [:temperature,:vz]
+    @test getfield.(cfg.controls,:variable) == [:temperature,:vlos]       # velocity nodes in the observer frame
     @test cfg.controls[1].control_nx == 8
     @test cfg.controls[2].lower == -30000.0
     @test cfg.solver isa LBFGSSolverOptions
@@ -65,7 +65,7 @@ using TOML
     @test occursin("solver=bounded_lbfgs",summary)
     @test occursin("atmosphere_storage_order=julia",summary)
     @test FFNOInversion._solver(Dict{String,Any}("method"=>"prototype_pattern_search")) isa PrototypeSolverOptions
-    @test occursin("controls=temperature,vz",summary)
+    @test occursin("controls=temperature,vlos",summary)
     mktempdir() do directory
         document=TOML.parsefile(path)
         document["atmosphere"]["storage_order"]="invalid"

@@ -262,7 +262,7 @@ upper = 150000.0
 scale = 1000.0                         # unit of the scaled control
 
 [[inversion.controls]]
-variable = "vz"
+variable = "vlos"                      # along the line of sight, positive toward the observer
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21
@@ -271,7 +271,7 @@ upper = 30000.0
 scale = 1000.0
 
 [[inversion.controls]]
-variable = "vx"
+variable = "vx_sky"                    # along the image x axis
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21
@@ -280,7 +280,7 @@ upper = 30000.0
 scale = 1000.0
 
 [[inversion.controls]]
-variable = "vy"
+variable = "vy_sky"                    # along the image y axis
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21

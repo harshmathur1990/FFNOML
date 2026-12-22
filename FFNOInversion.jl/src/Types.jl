@@ -66,19 +66,22 @@ Base.:(==)(a::ViewGeometry, b::ViewGeometry) = a.mu == b.mu && a.azimuth_deg == 
 
 """Three-dimensional inversion grid: a native vertical axis plus horizontal pixel
 coordinates. x and y must be finite and strictly increasing (one point allowed).
-`view` is the viewing angle of the run (default: vertical)."""
+`view` is the direction the columns run along (default: vertical): the Doppler shift and the path of their formal
+solution. `frame` is the observer's: the main view (`[observation] view`), whose line of sight and sky axes the
+velocity and field controls, their regularization and the outputs use (`observer_axes`); by default `view`."""
 struct Grid3D{T<:AbstractFloat}
     vertical::VerticalAxis{T}
     x::Vector{T}
     y::Vector{T}
     view::ViewGeometry
+    frame::ViewGeometry
     function Grid3D(vertical::VerticalAxis{T}, x::AbstractVector{T}, y::AbstractVector{T},
-                    view::ViewGeometry=ViewGeometry()) where {T<:AbstractFloat}
+                    view::ViewGeometry=ViewGeometry(), frame::ViewGeometry=view) where {T<:AbstractFloat}
         length(x) >= 1 && length(y) >= 1 || throw(ArgumentError("x and y cannot be empty"))
         all(isfinite, x) && all(isfinite, y) || throw(ArgumentError("grid values must be finite"))
         all(>(zero(T)), diff(x)) || throw(ArgumentError("x must be strictly increasing; decreasing horizontal axes are not normalized"))
         all(>(zero(T)), diff(y)) || throw(ArgumentError("y must be strictly increasing; decreasing horizontal axes are not normalized"))
-        new{T}(vertical, collect(x), collect(y), view)
+        new{T}(vertical, collect(x), collect(y), view, frame)
     end
 end
 

@@ -43,8 +43,9 @@ include(joinpath(@__DIR__,"..","scripts","forward_atmosphere_io.jl"))
             @test read(f["intensity"])[1,1,:,:,:]≈permutedims((spectrum.*scale)[:,1,:,:],(1,3,2)) rtol=1e-14   # not reversed along y
         end
 
-        # controls: vz bounds in the file's sign are mirrored; other bounds and every node stay
-        raw=FFNOInversion.TOML.parse("""
+        # controls: velocity nodes are in the observer's frame (vlos positive toward the observer, whatever vz's sign in
+        # the files), so no bounds are mirrored; vz itself is refused
+        @test_throws ArgumentError FFNOInversion._controls(FFNOInversion.TOML.parse("""
 [inversion]
 [[inversion.controls]]
 variable = "vz"
@@ -52,15 +53,24 @@ z_nodes_m = [2.0e5, 1.0e6]
 lower = -1000.0
 upper = 3000.0
 scale = 1000.0
+""")["inversion"],:z_m)
+        raw=FFNOInversion.TOML.parse("""
+[inversion]
 [[inversion.controls]]
-variable = "vy"
+variable = "vlos"
+z_nodes_m = [2.0e5, 1.0e6]
+lower = -1000.0
+upper = 3000.0
+scale = 1000.0
+[[inversion.controls]]
+variable = "vy_sky"
 z_nodes_m = [2.0e5, 1.0e6]
 lower = -1000.0
 upper = 3000.0
 scale = 1000.0
 """)
         controls=FFNOInversion._controls_in_code_sign(FFNOInversion._controls(raw["inversion"],:z_m),:down)
-        @test controls[1].lower==-3000.0 && controls[1].upper==1000.0 && controls[1].nodes==[2.0e5,1.0e6]
+        @test controls[1].variable===:vlos && controls[1].lower==-1000.0 && controls[1].upper==3000.0 && controls[1].nodes==[2.0e5,1.0e6]
         @test controls[2].lower==-1000.0 && controls[2].upper==3000.0 && controls[2].nodes==[2.0e5,1.0e6]
 
         # the forward-atmosphere reader returns the code's vz from a file written with vz_positive = "down"

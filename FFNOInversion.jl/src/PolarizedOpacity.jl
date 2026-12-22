@@ -14,6 +14,10 @@
 
 """The terms of the polarized line opacity, in this order along the first axis of `polarized_opacity` buffers."""
 const POLARIZED_TERMS=(:eta_I,:eta_Q,:eta_U,:eta_V,:rho_Q,:rho_U,:rho_V,:eps_I,:eps_Q,:eps_U,:eps_V)
+# their rows in the buffers (the opacity, the formal solvers, their tangents and pullbacks): compile-time constants
+const ETA_I=1; const ETA_Q=2; const ETA_U=3; const ETA_V=4; const RHO_Q=5; const RHO_U=6; const RHO_V=7
+const EPS_I=8; const EPS_Q=9; const EPS_U=10; const EPS_V=11
+@assert POLARIZED_TERMS[ETA_I]===:eta_I && POLARIZED_TERMS[RHO_Q]===:rho_Q && POLARIZED_TERMS[EPS_V]===:eps_V
 
 """A zeroed buffer of the polarized line terms of `nz` levels and `nλ` wavelengths, `(11, nz, nλ)`: the terms of one
 level and wavelength next to each other, as the formal solver reads them."""
@@ -61,9 +65,9 @@ profile) times the profiles."""
 @inline function _add_polarized_terms!(P,k,l,absorb,emit,p)
     φI,φQ,φU,φV,ψQ,ψU,ψV=p
     @inbounds begin
-        P[1,k,l]+=absorb*φI; P[2,k,l]+=absorb*φQ; P[3,k,l]+=absorb*φU; P[4,k,l]+=absorb*φV
-        P[5,k,l]+=absorb*ψQ; P[6,k,l]+=absorb*ψU; P[7,k,l]+=absorb*ψV
-        P[8,k,l]+=emit*φI; P[9,k,l]+=emit*φQ; P[10,k,l]+=emit*φU; P[11,k,l]+=emit*φV
+        P[ETA_I,k,l]+=absorb*φI; P[ETA_Q,k,l]+=absorb*φQ; P[ETA_U,k,l]+=absorb*φU; P[ETA_V,k,l]+=absorb*φV
+        P[RHO_Q,k,l]+=absorb*ψQ; P[RHO_U,k,l]+=absorb*ψU; P[RHO_V,k,l]+=absorb*ψV
+        P[EPS_I,k,l]+=emit*φI; P[EPS_Q,k,l]+=emit*φQ; P[EPS_U,k,l]+=emit*φU; P[EPS_V,k,l]+=emit*φV
     end
     nothing
 end

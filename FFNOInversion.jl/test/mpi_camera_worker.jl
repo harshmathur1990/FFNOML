@@ -16,6 +16,13 @@ context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_ran
 try
     f=analytic_lm_fixture(context);base=f.problem;dist=base.distributed;grid=dist.global_grid
     views=[ViewGeometry(0.7,0.0,:inclined),ViewGeometry(0.9,40.0,:inclined)]
+    if get(ENV,"FFNO_CAMERA_TEST_MAIN_VIEW","0")=="1"
+        # columns along the first view (an inclined main view): it is synthesized on them, the other sampled along rays
+        a=gather_atmosphere(dist,context)
+        tilted=isroot(context) ? Atmosphere3D(Grid3D(a.grid.vertical,a.grid.x,a.grid.y,views[1]),a.temperature,a.vx,a.vy,a.vz,a.vturb) : nothing
+        dist=distribute_atmosphere(Float64,tilted,context);grid=dist.global_grid
+        reconstruct_equilibrium!(base.model.equilibrium,dist,context)
+    end
     wave=base.workspace.intrinsic.wavelength_m;n=length(wave)
     synth=F.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[200e3,100e3,0.],40e3,40e3)
     nx,ny=size(dist.local_atmosphere.temperature)[2:3]

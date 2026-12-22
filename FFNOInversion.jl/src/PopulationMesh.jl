@@ -115,7 +115,7 @@ mutable struct MeshPopulationModel{M<:AbstractPopulationModel,E,T<:AbstractFloat
     feature_key::Any
     features::Any
     mesh_atmosphere::Any
-    buffers::Dict{Symbol,Any}
+    buffers::Dict{Any,Any}             # by name (or (name, sizes...)): work arrays and scratch pools
 end
 function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMeshConfig,eos,gravity;native_z::Bool=false,
         log::Bool=true)
@@ -123,7 +123,7 @@ function MeshPopulationModel(inner::AbstractPopulationModel,config::PopulationMe
     log && !config.adaptive && _log_mesh("fixed",population_mesh(config))
     MeshPopulationModel(inner,population_mesh(config),eos,Float64(gravity),config.nabla,nothing,nothing,native_z,
         Float64(config.corona_temperature_k),Float64(config.corona_transition_m),config.adaptive ? config : nothing,
-        config.interpolation,false,nothing,0,nothing,nothing,nothing,nothing,Dict{Symbol,Any}())
+        config.interpolation,false,nothing,0,nothing,nothing,nothing,nothing,Dict{Any,Any}())
 end
 
 _mesh_active(model,atmosphere)=vertical_coordinate(atmosphere.grid)!==:z_m || model.native_z
@@ -287,11 +287,28 @@ function _spline_vjp!(Ybar,xbar,x,Y,M,points,Mbar,lambda,cp,dp)
     Ybar
 end
 
-"""Mesh features `(6, nmesh)` (T, vx, vy, vz, log10 ne, log10 rho) of column (x, y)."""
-function _mesh_column!(f,model,atmosphere,x,y,mesh=model.mesh)
-    a=_mesh_column_variables(atmosphere,x,y); zc=@view atmosphere.z[:,x,y]
-    cubic=model.interpolation===:cubic; M=cubic ? _spline_second(zc,a) : nothing
-    k=1; deep=Int[]; top=Int[]
+"""
+The scratch of `_mesh_column!` for one task, reused column after column: the column's variables (6, nz), the spline's
+work (cubic), the mesh points above and below the column and the extensions' values (3, nmesh).
+"""
+function MeshColumnScratch(nz::Integer,nm::Integer)
+    (a=zeros(6,nz),M=zeros(6,nz),R=zeros(6,nz),cp=zeros(nz),dp=zeros(6,nz),deep=sizehint!(Int[],nm),top=sizehint!(Int[],nm),
+     d=zeros(3,nm))
+end
+
+"""Mesh features `(6, nmesh)` (T, vx, vy, vz, log10 ne, log10 rho) of column (x, y); `scratch` (`MeshColumnScratch`)
+spares its work arrays."""
+function _mesh_column!(f,model,atmosphere,x,y,mesh=model.mesh;scratch=nothing)
+    zc=@view atmosphere.z[:,x,y]; cubic=model.interpolation===:cubic
+    if scratch===nothing
+        a=_mesh_column_variables(atmosphere,x,y); M=cubic ? _spline_second(zc,a) : nothing
+        deep=Int[]; top=Int[]; dtop=nothing; ddeep=nothing
+    else
+        a=_mesh_column_variables!(scratch.a,atmosphere,x,y)
+        M=cubic ? _spline_second!(scratch.M,scratch.R,scratch.cp,scratch.dp,zc,a) : nothing
+        deep=empty!(scratch.deep); top=empty!(scratch.top)
+    end
+    k=1
     for m in eachindex(mesh)
         kind,k,w=_mesh_locate(zc,mesh[m],k)
         kind===:deep && (push!(deep,m); continue)
@@ -302,15 +319,15 @@ function _mesh_column!(f,model,atmosphere,x,y,mesh=model.mesh)
         f[1,m]=exp(f[1,m])
     end
     if !isempty(top)
-        d=_mesh_corona!(Matrix{Float64}(undef,3,length(top)),model.eos,model.gravity,zc[1],a[1,1],a[6,1]*_LN10,
-            model.corona_temperature,model.corona_transition,mesh[top])
+        d=_mesh_corona!(scratch===nothing ? Matrix{Float64}(undef,3,length(top)) : view(scratch.d,:,1:length(top)),
+            model.eos,model.gravity,zc[1],a[1,1],a[6,1]*_LN10,model.corona_temperature,model.corona_transition,view(mesh,top))
         for (i,m) in enumerate(top)
             f[1,m]=exp(d[1,i]); f[2,m]=a[2,1]; f[3,m]=a[3,1]; f[4,m]=a[4,1]; f[5,m]=d[2,i]; f[6,m]=d[3,i]
         end
     end
     if !isempty(deep)
-        nz=length(zc); d=_mesh_deep!(Matrix{Float64}(undef,3,length(deep)),model.eos,model.gravity,model.nabla,
-            zc[nz],a[1,nz],a[6,nz]*_LN10,mesh[deep])
+        nz=length(zc); d=_mesh_deep!(scratch===nothing ? Matrix{Float64}(undef,3,length(deep)) : view(scratch.d,:,1:length(deep)),
+            model.eos,model.gravity,model.nabla,zc[nz],a[1,nz],a[6,nz]*_LN10,view(mesh,deep))
         for (i,m) in enumerate(deep)
             f[1,m]=exp(d[1,i]); f[2,m]=a[2,nz]; f[3,m]=a[3,nz]; f[4,m]=a[4,nz]; f[5,m]=d[2,i]; f[6,m]=d[3,i]
         end
@@ -338,6 +355,31 @@ function _cached_mesh_atmosphere(model,atmosphere,f)
     m=_mesh_atmosphere(model,atmosphere,f); model.mesh_atmosphere=(f,atmosphere.grid,m)
     m
 end
+"""
+Scratch objects of one kind that a model keeps for its threaded column loops (`_each_index`): `_pooled(model, key, make)`
+is a `make` for one call's tasks that hands out kept objects, one per task, making new ones only when a call has more
+tasks than any before. The column loops then allocate no scratch per call.
+"""
+mutable struct ScratchPool{S}
+    items::Vector{S}
+    next::Threads.Atomic{Int}
+    lock::ReentrantLock
+end
+function _pooled(model,key,make)
+    pool=get!(()->(first=make(); ScratchPool([first],Threads.Atomic{Int}(0),ReentrantLock())),model.buffers,key)
+    _pool_make(pool,make)
+end
+function _pool_make(pool::ScratchPool{S},make) where S
+    pool.next[]=0
+    ()->begin
+        i=Threads.atomic_add!(pool.next,1)+1
+        lock(pool.lock) do
+            while length(pool.items)<i; push!(pool.items,make()::S); end
+            pool.items[i]
+        end
+    end
+end
+
 """A kept work array of the model (`zeros` when new): its contents are the caller's to overwrite."""
 function _mesh_buffer(model,key,::Type{T},dims...) where T
     b=get(model.buffers,key,nothing)
@@ -345,11 +387,14 @@ function _mesh_buffer(model,key,::Type{T},dims...) where T
     model.buffers[key]=zeros(T,dims...)
 end
 
-function _mesh_features(model,atmosphere)
-    nz,nx,ny=size(atmosphere.temperature); f=Array{Float64}(undef,6,length(model.mesh),nx,ny)
-    Threads.@threads for I in CartesianIndices((nx,ny))
-        x,y=Tuple(I)
-        _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y)
+_mesh_features(model,atmosphere)=_mesh_features!(Array{Float64}(undef,6,length(model.mesh),size(atmosphere.temperature,2),
+    size(atmosphere.temperature,3)),model,atmosphere)
+"""The mesh features of every column into `f` (6, nmesh, nx, ny); one column scratch per task."""
+function _mesh_features!(f,model,atmosphere)
+    nz,nx,ny=size(atmosphere.temperature); nm=length(model.mesh)
+    _each_index(nx*ny,_pooled(model,(:column_scratch,nz,nm),()->MeshColumnScratch(nz,nm));chunk=1) do s,i
+        x=mod1(i,nx); y=cld(i,nx)
+        _mesh_column!(@view(f[:,:,x,y]),model,atmosphere,x,y;scratch=s)
     end
     f
 end
@@ -454,7 +499,8 @@ _grid(grid::Grid3D)=grid
 """Predict the mesh populations of the features `f` and cache them; `atmosphere` may be the global grid alone."""
 function _mesh_predict!(model,atmosphere,f,::Type{T},levels) where T
     grid=_grid(atmosphere); nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y)
-    pm=zeros(T,nm,nx,ny,levels); set_population_inputs_key!(model.inner,f)
+    # the mesh populations of the current state: one kept array, overwritten by each new prediction (`last_populations`)
+    pm=fill!(_mesh_buffer(model,:mesh_populations,T,nm,nx,ny,levels),zero(T)); set_population_inputs_key!(model.inner,f)
     predict_populations!(pm,model.inner,_mesh_atmosphere(model,atmosphere,f))
     model.last_features=f; model.last_populations=pm
 end
@@ -463,7 +509,13 @@ end
 function _mesh_bracket(mesh,zeta)
     zeta>=mesh[1] && return 1,1,0.0
     zeta<=mesh[end] && return length(mesh),length(mesh),0.0
-    j=searchsortedlast(mesh,zeta;rev=true)
+    # the last j with mesh[j] >= zeta, by bisection on the decreasing mesh (searchsortedlast(...; rev=true) allocated)
+    lo=1; hi=length(mesh)
+    @inbounds while hi-lo>1
+        mid=(lo+hi)>>>1
+        mesh[mid]>=zeta ? (lo=mid) : (hi=mid)
+    end
+    j=lo
     j,j+1,(mesh[j]-zeta)/(mesh[j]-mesh[j+1])
 end
 
@@ -476,15 +528,18 @@ function predict_populations!(out::AbstractArray{T,4},model::MeshPopulationModel
     f=_mesh_features(model,atmosphere)
     nz,nx,ny=size(atmosphere.temperature); levels=size(out,4)
     pm=_mesh_predict!(model,atmosphere,f,T,levels)
-    _mesh_to_columns!(out,model.mesh,pm,atmosphere.z,model.interpolation===:cubic)
+    _mesh_to_columns!(out,model.mesh,pm,atmosphere.z,model.interpolation===:cubic;make=_spline_pool(model,levels,nz))
 end
+"""The model's pooled spline scratch of the back-map (`_population_spline_scratch`)."""
+_spline_pool(model,levels,nz)=(nm=length(model.mesh); _pooled(model,(:spline,levels,nm,nz),()->_population_spline_scratch(levels,nm,nz)))
 
 """The populations at the column heights `z` (nz, nx, ny) from the mesh populations `pm` (nmesh, nx, ny, levels): ln n
 linear or a natural cubic spline in height."""
-function _mesh_to_columns!(out,mesh,pm,z,cubic)
+function _mesh_to_columns!(out,mesh,pm,z,cubic;make=()->_population_spline_scratch(size(out,4),length(mesh),size(z,1)))
     nz,nx,ny=size(z); levels=size(out,4)
-    # one spline scratch per task, reused across its columns (a new one per column was ~5 GB per call on a full map)
-    _each_index(nx*ny,()->_population_spline_scratch(levels,length(mesh),nz);chunk=1) do s,i
+    # one spline scratch per task, reused across its columns (a new one per column was ~5 GB per call on a full map);
+    # `make`: the model's pooled ones (`_spline_pool`)
+    _each_index(nx*ny,make;chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
         L,M=cubic ? _mesh_log_spline!(s,mesh,pm,x,y) : (nothing,nothing)
         for k in 1:nz
@@ -538,7 +593,7 @@ function _mesh_back_map_vjp!(pm_bar,z_bar,model,atmosphere,pm,population_bar)
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_bar,4); mesh=model.mesh; nm=length(mesh)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1]
     # one scratch per task, reused across its columns
-    _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
+    _each_index(nx*ny,_spline_pool(model,levels,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
         if model.interpolation===:cubic          # ln p(z_k) = s_l(z_k), the spline through ln pm over the mesh
             L,M=_mesh_log_spline!(s,mesh,pm,x,y); points=empty!(s.points)
@@ -574,7 +629,7 @@ cotangents `fm_bar` (6, nmesh, nx, ny) at the mesh features `f` to `feature_bar`
 function _mesh_columns_vjp!(feature_bar,z_bar,model,atmosphere,f,fm_bar)
     nz,nx,ny=size(atmosphere.temperature)
     # one scratch per task, reused across its columns
-    _each_index(nx*ny,()->ColumnVJPScratch(model,nz);chunk=1) do s,i
+    _each_index(nx*ny,_pooled(model,(:column_vjp,length(model.mesh),nz),()->ColumnVJPScratch(model,nz));chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
         _mesh_column_vjp!(@view(feature_bar[:,:,x,y]),@view(z_bar[:,x,y]),model,atmosphere,x,y,
             @view(f[:,:,x,y]),@view(fm_bar[:,:,x,y]),s)
@@ -607,10 +662,11 @@ end
 """The mesh-feature tangents `fm_dot` (6, nmesh, nx, ny) of every column, from its feature tangents `feature_dot`
 (6, nz, nx, ny) and height tangents `z_direction` at the mesh features `f`."""
 function _mesh_tangents!(fm_dot,model,atmosphere,f,feature_dot,z_direction)
-    fill!(fm_dot,0); nz,nx,ny=size(atmosphere.temperature)
-    _each_index(nx*ny,()->nothing;chunk=1) do _,i
+    fill!(fm_dot,0); nz,nx,ny=size(atmosphere.temperature); nm=length(model.mesh)
+    _each_index(nx*ny,_pooled(model,(:column_jvp,nm,nz),()->MeshTangentScratch(nz,nm));chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
-        _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),@view(z_direction[:,x,y]))
+        _mesh_column_geometry_jvp!(@view(fm_dot[:,:,x,y]),model,atmosphere,x,y,@view(f[:,:,x,y]),@view(feature_dot[:,:,x,y]),
+            @view(z_direction[:,x,y]);scratch=s)
     end
     fm_dot
 end
@@ -621,7 +677,7 @@ function _mesh_back_map_jvp!(population_dot,model,atmosphere,pm,pm_dot,z_directi
     nz,nx,ny=size(atmosphere.temperature); levels=size(population_dot,4); mesh=model.mesh; nm=length(mesh)
     # back-map: ln p(z_k) = (1-u) ln pm[j0] + u ln pm[j1] (cubic: the spline through ln pm), heights fixed
     cubic=model.interpolation===:cubic
-    _each_index(nx*ny,()->_population_spline_scratch(levels,nm,nz);chunk=1) do s,i
+    _each_index(nx*ny,_spline_pool(model,levels,nz);chunk=1) do s,i
         x=mod1(i,nx); y=cld(i,nx)
         if cubic
             L,M=_mesh_log_spline!(s,mesh,pm,x,y)
@@ -727,18 +783,26 @@ function _mesh_column_vjp!(feature_bar,z_bar,model,atmosphere,x,y,f,fb,
     feature_bar
 end
 
-"""Population-mesh settings of a run, or `nothing` when FFNO runs on the native grid (the default for native z, or disabled)."""
+"""Population-mesh settings of a run, or `nothing` when FFNO runs on the native grid (the default for native z, or
+disabled). `slant`: that of the columns' view (`column_view`), nonzero when the columns are an inclined main view's
+lines of sight; `dx`, `dy` the grid spacings."""
 function population_mesh_options(config)
     config.population_mesh===nothing && return nothing
+    columns=column_view(config.multi_camera,config.atmosphere.vertical_coordinate)
     (config=config.population_mesh,eos_table_file=config.equilibrium.eos_table_file,eos_model=config.equilibrium.eos_model,
-     gravity=config.equilibrium.gravity_m_s2,native_z=config.atmosphere.vertical_coordinate===:z_m)
+     gravity=config.equilibrium.gravity_m_s2,native_z=config.atmosphere.vertical_coordinate===:z_m,
+     slant=slant(columns),dx=config.synthesis.dx_m,dy=config.synthesis.dy_m)
 end
 
 """Wrap `model` for prediction on the population mesh (`options` from `population_mesh_options`; `eos` the loaded
-HSEMHS table, shared between species)."""
+HSEMHS table, shared between species). Columns along an inclined view's lines of sight (`options.slant`) reach the
+model through `ShearedPopulationModel`, which moves the mesh levels to vertical columns and back."""
 wrap_population_mesh(model,::Nothing,eos=nothing;log::Bool=true)=model
-wrap_population_mesh(model,options,eos=WittBifrostEOS.load_table(options.eos_table_file;model=options.eos_model);log::Bool=true)=
-    MeshPopulationModel(model,options.config,eos,options.gravity;native_z=options.native_z,log=log)
+function wrap_population_mesh(model,options,eos=WittBifrostEOS.load_table(options.eos_table_file;model=options.eos_model);log::Bool=true)
+    t=get(options,:slant,(0.0,0.0))
+    inner=model isa MeshFeaturesOnly || t==(0.0,0.0) ? model : ShearedPopulationModel(model,t,options.dx,options.dy)
+    MeshPopulationModel(inner,options.config,eos,options.gravity;native_z=options.native_z,log=log)
+end
 
 _unwrap_population_model(model)=model
 _unwrap_population_model(model::MeshPopulationModel)=_unwrap_population_model(model.inner)

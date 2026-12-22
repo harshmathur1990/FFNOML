@@ -161,6 +161,17 @@ end
 
 isdefined(Main,:_test_view) || include("spherical_view_fixtures.jl")
 
+@testset "Camera Stokes: one of Q, U alone when the roll or flip does not mix them" begin
+    F=FFNOInversion
+    data()=reshape(collect(1.0:2*2*3),2,2,3,1)
+    for (roll,flip,stokes,factor) in ((90.0,:none,(:I,:Q),-1.0),(90.0,:none,(:I,:U),-1.0),(0.0,:x,(:I,:U),-1.0),
+            (0.0,:x,(:I,:Q),1.0),(180.0,:none,(:I,:Q),1.0))
+        d=data(); F._turn_stokes!(d,StokesSet(stokes),F.camera_stokes_matrix(CameraGeometry(pixel_m=1.0,roll_deg=roll,flip=flip)))
+        @test d[:,1,:,:]==data()[:,1,:,:] && d[:,2,:,:]≈factor.*data()[:,2,:,:]
+    end
+    @test_throws ArgumentError F._turn_stokes!(data(),StokesSet((:I,:Q)),F.camera_stokes_matrix(CameraGeometry(pixel_m=1.0,roll_deg=30.0)))
+end
+
 @testset "Spherical views: Stokes rays through the engine" begin
     rng=MersenneTwister(9)
     box=SG.SphericalBox(deg2rad(40),0.0;dx_m=4e5,dy_m=4e5,nx=16,ny=16)

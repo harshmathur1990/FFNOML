@@ -19,7 +19,9 @@ import YAML
 
 include("Types.jl")
 include("ViewAngle.jl")
+include("ObserverFrame.jl")
 include("SolarGeometry.jl")
+include("ObservedGeometry.jl")
 include("SphericalRays.jl")
 include("FieldGeometry.jl")
 include("Parallel.jl")
@@ -29,6 +31,7 @@ include("EOS.jl")
 include("ContinuumOpacity.jl")
 include("PopulationModels.jl")
 include("PopulationMesh.jl")
+include("MainViewMesh.jl")
 include("Barklem.jl")
 include("Zeeman.jl")
 include("LinePhysics.jl")
@@ -75,7 +78,9 @@ include("SphericalPlanning.jl")
 
 export Grid3D, MagneticField3D, Atmosphere3D
 export SolarObserver, SphericalBox, SolarRay, RaySamples, ZenithalWCS, RayWorkspace, SphericalMeshAtmosphere
-export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes
+export ViewGeometry, is_vertical, is_slanted, view_direction, slant, los_velocity, view_attributes, primary_view, column_view
+export observer_axes, observer_velocity, observer_field_component, VELOCITY_CONTROLS, FIELD_CONTROLS
+export ShearedPopulationModel, ObservationGeometry, ImageResampling, pointing_geometry, footprint_spacing, resample_image, resample_image!
 export VerticalAxis, VERTICAL_KINDS, vertical_unit, vertical_coordinate, native_depth, nlevels
 export log_tau500_axis, z_axis, log10m_axis, check_coordinate_consistency
 export GivenAtmosphereBackend, set_given_inputs!, set_given_state!, set_given_density!, given_geometry!, given_column_mass, MuspelContinuumModel, build_muspel_continuum_model

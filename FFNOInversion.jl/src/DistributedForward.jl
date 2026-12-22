@@ -37,7 +37,7 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
         MagneticField3D(bx,by,bz)
     else nothing end
     local_grid=Grid3D(metadata.grid.vertical,copy(metadata.grid.x[tile.xrange]),copy(metadata.grid.y[tile.yrange]),
-        metadata.grid.view)
+        metadata.grid.view,metadata.grid.frame)
     local_atmos=Atmosphere3D(local_grid,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
         logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=metadata.column_heights)
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
@@ -184,7 +184,8 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     nx,ny=length(grid.x),length(grid.y); levels=backend.levels
     started=time()
     _distributed_mesh_for!(model,a,context)
-    f=_mesh_features(model,a)
+    # this rank's mesh features (kept between forwards; the gathered copy is the state's own array, the FFNO request key)
+    f=_mesh_features!(_mesh_buffer(model,:rank_features,Float64,6,length(model.mesh),size(a.temperature,2),size(a.temperature,3)),model,a)
     features=allreduce_max(time()-started,context)
     built=time(); nm=length(model.mesh)
     global_features=gather_field(_field(f,distributed.tile,(6,nm,nx,ny)),context;tag=351)
@@ -201,10 +202,10 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     pm=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
     predicted=time()
-    local_pm=Array{eltype(out)}(undef,nm,size(a.temperature,2),size(a.temperature,3),levels)
+    local_pm=_mesh_buffer(model,:rank_populations,eltype(out),nm,size(a.temperature,2),size(a.temperature,3),levels)
     _distribute_levels!(local_pm,pm,backend,distributed.tile,context;tag=352)
     scattered=time()
-    _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic)
+    _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic;make=_spline_pool(model,levels,size(a.z,1)))
     columns=allreduce_max(time()-scattered,context)
     r(t)=round(t;digits=1)
     _forward_stage(context,"populations rank-mesh seconds features=$(r(features)) gather=$(r(gathered-built)) "*
@@ -509,27 +510,126 @@ function distributed_chi2(synthetic::SpectralCube,observation::ObservationCube,c
     allreduce_sum(local_chi2,context)
 end
 
-function distributed_regularization_penalty(distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context)
+"""The penalty of `spec` on the atmosphere (collective). `work`: the `RegularizationWork` whose buffers hold the derived
+variables, their scaled copies and the halos (the problem's derivative buffers: nothing that grows with the atmosphere
+is allocated per call); a new one by default."""
+function distributed_regularization_penalty(distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context;
+        work=RegularizationWork(eltype(distributed.local_atmosphere.temperature),distributed.local_atmosphere))
     a=distributed.local_atmosphere; terms=Dict{Symbol,Float64}()
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; typ==0 && continue
-        values=_atmospheric_variable(a,var); scale=get(spec.scales,var,one(eltype(values)))
-        localpen=var===:pgas_boundary && typ==1 ? _mean_square(values./scale.-1) : _vertical_penalty(values./scale,_vertical_spacing_axis(a.grid,spec),typ)
+        values=_regularized_field!(work.values,a,var); scale=get(spec.scales,var,one(eltype(values)))
+        localpen=var===:pgas_boundary && typ==1 ? _boundary_penalty(values,scale) :
+            _vertical_penalty_loop(values,scale,_vertical_spacing_axis(a.grid,spec),typ)
         weight=length(values); globalpen=allreduce_sum(localpen*weight,context)/allreduce_sum(weight,context)
         terms[var]=spec.vertical.regularize*spec.vertical.weights[i]*globalpen
     end
     # Horizontal terms use a root-free global reduction over uniquely owned forward differences.
     for (var,weight) in spec.horizontal
-        values=_atmospheric_variable(a,var)./get(spec.scales,var,one(eltype(a.temperature)))
-        order=spec.horizontal_order; halo=exchange_halos(_field(values,distributed.tile,
-            (size(values,1),length(distributed.global_grid.x),length(distributed.global_grid.y))),context,order)
-        sx,sy,cx,cy=_horizontal_sums(halo,size(values),distributed.tile,length(distributed.global_grid.x),
+        order=spec.horizontal_order
+        halo=exchange_halos!(_halo_work(work,order),_scaled_field!(work,a,var,get(spec.scales,var,one(eltype(a.temperature)))),
+            distributed.tile,context)
+        sx,sy,cx,cy=_horizontal_sums(halo,size(work.values),distributed.tile,length(distributed.global_grid.x),
             length(distributed.global_grid.y),order,dx,dy)
         gx=allreduce_sum(sx,context)/max(allreduce_sum(cx,context),1)
         gy=allreduce_sum(sy,context)/max(allreduce_sum(cy,context),1)
         terms[var]=get(terms,var,0.0)+weight*(gx+gy)
     end
     (total=sum(values(terms);init=0.0),terms=terms)
+end
+
+"""The regularized variable `var` of `a` (`_atmospheric_variable`): a stored field itself, or a derived one computed
+into `out`."""
+function _regularized_field!(out,a,var::Symbol)
+    var in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:pgas_boundary) && return _atmospheric_variable(a,var)
+    if var in VELOCITY_CONTROLS
+        u=velocity_axis(a.grid.frame,var); u==(0.0,0.0,1.0) && return a.vz
+        out.=u[1].*a.vx.+u[2].*a.vy.+u[3].*a.vz; return out
+    end
+    B=a.magnetic_field; B===nothing && throw(ArgumentError("$var requested but B is unavailable"))
+    var in (:Bx,:By,:Bz) && return getfield(B,var)
+    var===:B && (out.=sqrt.(B.Bx.^2 .+B.By.^2 .+B.Bz.^2); return out)
+    var in (:inc,:azi,:Blos,:Bhor) && return observer_field_component!(out,a,var)
+    throw(ArgumentError("unsupported regularized variable $var"))
+end
+"""`work.values` = the regularized variable `var` divided by `scale`."""
+function _scaled_field!(work,a,var,scale)
+    values=_regularized_field!(work.values,a,var)
+    work.values.=values./scale
+end
+"""Mean of (P/scale − 1)² over the top level (`pgas_boundary`, type 1)."""
+function _boundary_penalty(values,scale)
+    s=0.0; @inbounds for v in values; s+=(v/scale-1)^2; end
+    s/length(values)
+end
+"""`_vertical_penalty(v ./ scale, axis, typ)` without temporaries (a function barrier: `v`'s type is known at run time)."""
+function _vertical_penalty_loop(v,scale,axis,typ)
+    (typ==0 || isempty(v)) && return 0.0
+    nz=size(v,1); s=0.0
+    if typ==3
+        @inbounds for x in v; s+=(x/scale)^2; end
+        return s/length(v)
+    elseif typ==2
+        @inbounds for j in axes(v,3),i in axes(v,2)
+            m=0.0; for k in 1:nz; m+=v[k,i,j]/scale; end; m/=nz
+            for k in 1:nz; s+=(v[k,i,j]/scale-m)^2; end
+        end
+        return s/length(v)
+    end
+    axis===nothing && throw(ArgumentError(
+        "vertical regularization types 1 and 4 on a height grid need regularization.vertical.length_scale_m"))
+    nz>=2 || return 0.0
+    typ==4 && nz<3 && return 0.0
+    @inbounds for j in axes(v,3),i in axes(v,2)
+        if typ==1
+            for k in 1:nz-1; d=(v[k+1,i,j]/scale-v[k,i,j]/scale)/(axis[k+1]-axis[k]); s+=d*d; end
+        else
+            for k in 1:nz-2
+                s0=(v[k+1,i,j]/scale-v[k,i,j]/scale)/(axis[k+1]-axis[k])
+                s1=(v[k+2,i,j]/scale-v[k+1,i,j]/scale)/(axis[k+2]-axis[k+1])
+                c=(s1-s0)/((axis[k+1]+axis[k+2])/2-(axis[k]+axis[k+1])/2); s+=c*c
+            end
+        end
+    end
+    s/((typ==1 ? nz-1 : nz-2)*size(v,2)*size(v,3))
+end
+"""`G` = the gradient of `_vertical_penalty_loop(v, scale, axis, typ)` with respect to v/scale, times `factor`; `col`: a
+scratch of length nz."""
+function _vertical_penalty_grad!(G,col,v,scale,axis,typ,factor)
+    fill!(G,0); (typ==0 || isempty(v)) && return G
+    nz=size(v,1); n=length(v)
+    if typ==3
+        @inbounds for i in eachindex(v); G[i]=factor*2*(v[i]/scale)/n; end
+        return G
+    elseif typ==2
+        @inbounds for j in axes(v,3),i in axes(v,2)
+            m=0.0; for k in 1:nz; m+=v[k,i,j]/scale; end; m/=nz
+            for k in 1:nz; G[k,i,j]=factor*2*(v[k,i,j]/scale-m)/n; end
+        end
+        return G
+    end
+    axis===nothing && throw(ArgumentError(
+        "vertical regularization types 1 and 4 on a height grid need regularization.vertical.length_scale_m"))
+    nz>=2 || return G
+    typ==4 && nz<3 && return G
+    L=(typ==1 ? nz-1 : nz-2)*size(v,2)*size(v,3)
+    @inbounds for j in axes(v,3),i in axes(v,2)
+        for k in 1:nz-1; col[k]=0.0; end
+        if typ==1
+            for k in 1:nz-1; d=(v[k+1,i,j]/scale-v[k,i,j]/scale)/(axis[k+1]-axis[k]); col[k]=2d/L; end
+        else
+            for k in 1:nz-2
+                s0=(v[k+1,i,j]/scale-v[k,i,j]/scale)/(axis[k+1]-axis[k])
+                s1=(v[k+2,i,j]/scale-v[k+1,i,j]/scale)/(axis[k+2]-axis[k+1])
+                dc=(axis[k+1]+axis[k+2])/2-(axis[k]+axis[k+1])/2
+                cb=2*((s1-s0)/dc)/L/dc; col[k]-=cb; col[k+1]+=cb
+            end
+        end
+        for k in 1:nz-1
+            sb=factor*col[k]/(axis[k+1]-axis[k]); G[k,i,j]-=sb; G[k+1,i,j]+=sb
+        end
+    end
+    G
 end
 
 # a function barrier: the variable's array type is known only at run time (`_atmospheric_variable`), and inline every
@@ -583,32 +683,41 @@ end
 function _add_variable_cotangent!(bar,atmosphere,variable::Symbol,g)
     if variable===:temperature || variable in (:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z)
         getfield(bar,variable).+=g
-    elseif variable===:vlos
-        v=atmosphere.grid.view
-        if is_vertical(v)
+    elseif variable in VELOCITY_CONTROLS
+        u=velocity_axis(atmosphere.grid.frame,variable)
+        if u==(0.0,0.0,1.0)
             bar.vz.+=g
         else
-            n=view_direction(v); bar.vx.+=n[1].*g; bar.vy.+=n[2].*g; bar.vz.+=n[3].*g
+            bar.vx.+=u[1].*g; bar.vy.+=u[2].*g; bar.vz.+=u[3].*g
         end
     elseif variable===:pgas_boundary
         @views bar.pgas[1:1,:,:].+=g
     elseif variable in (:Bx,:By,:Bz)
         getfield(bar.magnetic_field,variable).+=g
-    elseif variable in (:B,:inc,:azi)
-        B=atmosphere.magnetic_field; mb=bar.magnetic_field
+    elseif variable in (:B,:inc,:azi,:Blos,:Bhor)
+        # in the observer's frame: (b1, b2, bl) along e1, e2, n; the cotangent goes back along the same axes
+        B=atmosphere.magnetic_field; mb=bar.magnetic_field; n,e1,e2=observer_axes(atmosphere.grid.frame)
         @inbounds for i in eachindex(g)
-            bx=B.Bx[i]; by=B.By[i]; bz=B.Bz[i]; b2=bx^2+by^2+bz^2; b=sqrt(b2)
-            if variable===:B
-                b>0 || continue
-                mb.Bx[i]+=g[i]*bx/b; mb.By[i]+=g[i]*by/b; mb.Bz[i]+=g[i]*bz/b
-            elseif variable===:inc                     # inc = acos(Bz/|B|)
-                (b>0 && abs(bz/b)<1) || continue
-                w=-g[i]/sqrt(1-(bz/b)^2)/(b2*b)
-                mb.Bx[i]+=w*(-bz*bx); mb.By[i]+=w*(-bz*by); mb.Bz[i]+=w*(bx^2+by^2)
-            else                                        # azi = atan(By, Bx)
-                h2=bx^2+by^2; h2>0 || continue
-                mb.Bx[i]+=-g[i]*by/h2; mb.By[i]+=g[i]*bx/h2
+            x=B.Bx[i]; y=B.By[i]; z=B.Bz[i]
+            b1=e1[1]*x+e1[2]*y+e1[3]*z; b2=e2[1]*x+e2[2]*y+e2[3]*z; bl=n[1]*x+n[2]*y+n[3]*z
+            s2=b1^2+b2^2+bl^2; s=sqrt(s2); h2=b1^2+b2^2
+            g1,g2,gl=if variable===:B
+                s>0 || continue
+                (g[i]*b1/s,g[i]*b2/s,g[i]*bl/s)
+            elseif variable===:inc                     # inc = acos(bl/|B|)
+                (s>0 && abs(bl/s)<1) || continue
+                w=-g[i]/sqrt(1-(bl/s)^2)/(s2*s)
+                (w*(-bl*b1),w*(-bl*b2),w*h2)
+            elseif variable===:azi                     # azi = atan(b2, b1)
+                h2>0 || continue
+                (-g[i]*b2/h2,g[i]*b1/h2,0.0)
+            elseif variable===:Blos
+                (0.0,0.0,g[i])
+            else                                        # Bhor = √(b1² + b2²)
+                h2>0 || continue
+                h=sqrt(h2); (g[i]*b1/h,g[i]*b2/h,0.0)
             end
+            mb.Bx[i]+=g1*e1[1]+g2*e2[1]+gl*n[1]; mb.By[i]+=g1*e1[2]+g2*e2[2]+gl*n[2]; mb.Bz[i]+=g1*e1[3]+g2*e2[3]+gl*n[3]
         end
     else
         throw(ArgumentError("unsupported regularized variable $variable"))
@@ -623,51 +732,69 @@ Adds the gradient of `distributed_regularization_penalty(...).total` with respec
 `AtmosphereCotangent` bar (temperature, velocities, vturb, B, and pgas for `pgas_boundary` or a horizontal pgas term).
 Collective (the horizontal terms send their halo cotangents back to their owners).
 """
-function distributed_regularization_vjp!(bar,distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context)
+function distributed_regularization_vjp!(bar,distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context;
+        work=RegularizationWork(eltype(distributed.local_atmosphere.temperature),distributed.local_atmosphere))
     a=distributed.local_atmosphere
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; typ==0 && continue
-        values=_atmospheric_variable(a,var); scale=get(spec.scales,var,one(eltype(values)))
+        values=_regularized_field!(work.values,a,var); scale=get(spec.scales,var,one(eltype(values)))
         factor=spec.vertical.regularize*spec.vertical.weights[i]*length(values)/allreduce_sum(length(values),context)
-        g=var===:pgas_boundary && typ==1 ? 2 .* (values./scale.-1)./length(values) :
-            _vertical_penalty_grad(values./scale,_vertical_spacing_axis(a.grid,spec),typ)
-        _add_variable_cotangent!(bar,a,var,(factor/scale).*g)
+        if var===:pgas_boundary && typ==1
+            @views bar.pgas[1:1,:,:].+=(factor/scale).*(2 .*(values./scale.-1)./length(values))
+        else
+            G=_vertical_penalty_grad!(work.field,work.column,values,scale,_vertical_spacing_axis(a.grid,spec),typ,factor/scale)
+            _add_variable_cotangent!(bar,a,var,G)
+        end
     end
     nxg=length(distributed.global_grid.x); nyg=length(distributed.global_grid.y)
     for (var,weight) in spec.horizontal
         scale=get(spec.scales,var,one(eltype(a.temperature)))
-        values=_atmospheric_variable(a,var)./scale
         order=spec.horizontal_order
-        halo=exchange_halos(_field(values,distributed.tile,(size(values,1),nxg,nyg)),context,order)
-        cx=cy=0
-        for k in axes(values,1),i in axes(values,2),j in axes(values,3)
-            gi=first(distributed.tile.xrange)+i-1; gj=first(distributed.tile.yrange)+j-1
-            gi<=nxg-order && (cx+=1); gj<=nyg-order && (cy+=1)
-        end
+        halo=exchange_halos!(_halo_work(work,order),_scaled_field!(work,a,var,scale),distributed.tile,context)
+        cx,cy=_horizontal_counts(size(work.values),distributed.tile,nxg,nyg,order)
         Cx=max(allreduce_sum(cx,context),1); Cy=max(allreduce_sum(cy,context),1)
-        hb=zero(halo); o=order
-        for k in axes(values,1),i in axes(values,2),j in axes(values,3)
-            gi=first(distributed.tile.xrange)+i-1; gj=first(distributed.tile.yrange)+j-1
-            if gi<=nxg-o
-                if o==1
-                    d=(halo[k,i+2,j+1]-halo[k,i+1,j+1])/dx; w=weight*2d/Cx/dx
-                    hb[k,i+2,j+1]+=w; hb[k,i+1,j+1]-=w
-                else
-                    d=(halo[k,i+4,j+2]-2halo[k,i+3,j+2]+halo[k,i+2,j+2])/dx^2; w=weight*2d/Cx/dx^2
-                    hb[k,i+4,j+2]+=w; hb[k,i+3,j+2]-=2w; hb[k,i+2,j+2]+=w
-                end
-            end
-            if gj<=nyg-o
-                if o==1
-                    d=(halo[k,i+1,j+2]-halo[k,i+1,j+1])/dy; w=weight*2d/Cy/dy
-                    hb[k,i+1,j+2]+=w; hb[k,i+1,j+1]-=w
-                else
-                    d=(halo[k,i+2,j+4]-2halo[k,i+2,j+3]+halo[k,i+2,j+2])/dy^2; w=weight*2d/Cy/dy^2
-                    hb[k,i+2,j+4]+=w; hb[k,i+2,j+3]-=2w; hb[k,i+2,j+2]+=w
-                end
-            end
-        end
-        _add_variable_cotangent!(bar,a,var,exchange_halos_vjp(hb,distributed.tile,context,order)./scale)
+        hw=_halo_work(work,-order); fill!(hw.padded,0)
+        _horizontal_vjp!(hw.padded,halo,size(work.values),distributed.tile,nxg,nyg,order,dx,dy,weight,Cx,Cy)
+        cotangent=exchange_halos_vjp!(hw,distributed.tile,context)
+        cotangent./=scale
+        _add_variable_cotangent!(bar,a,var,cotangent)
     end
     bar
+end
+
+"""The cells this rank owns that start a difference along x and along y (order 1 or 2)."""
+function _horizontal_counts(shape,tile,nxg,nyg,order)
+    cx=cy=0
+    for k in 1:shape[1],i in 1:shape[2],j in 1:shape[3]
+        gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
+        gi<=nxg-order && (cx+=1); gj<=nyg-order && (cy+=1)
+    end
+    cx,cy
+end
+
+"""`hb` += the cotangent of the haloed tile `halo` of the horizontal penalty `weight` (Σ d²/C over x and y); a function
+barrier, as `_horizontal_sums`."""
+function _horizontal_vjp!(hb,halo,shape,tile,nxg,nyg,o,dx,dy,weight,Cx,Cy)
+    @inbounds for k in 1:shape[1],i in 1:shape[2],j in 1:shape[3]
+        gi=first(tile.xrange)+i-1; gj=first(tile.yrange)+j-1
+        if gi<=nxg-o
+            if o==1
+                d=(halo[k,i+2,j+1]-halo[k,i+1,j+1])/dx; w=weight*2d/Cx/dx
+                hb[k,i+2,j+1]+=w; hb[k,i+1,j+1]-=w
+            else
+                d=(halo[k,i+4,j+2]-2halo[k,i+3,j+2]+halo[k,i+2,j+2])/dx^2; w=weight*2d/Cx/dx^2
+                hb[k,i+4,j+2]+=w; hb[k,i+3,j+2]-=2w; hb[k,i+2,j+2]+=w
+            end
+        end
+        if gj<=nyg-o
+            if o==1
+                d=(halo[k,i+1,j+2]-halo[k,i+1,j+1])/dy; w=weight*2d/Cy/dy
+                hb[k,i+1,j+2]+=w; hb[k,i+1,j+1]-=w
+            else
+                d=(halo[k,i+2,j+4]-2halo[k,i+2,j+3]+halo[k,i+2,j+2])/dy^2; w=weight*2d/Cy/dy^2
+                hb[k,i+2,j+4]+=w; hb[k,i+2,j+3]-=2w; hb[k,i+2,j+2]+=w
+            end
+        end
+    end
+    hb
 end

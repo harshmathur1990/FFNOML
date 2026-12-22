@@ -248,11 +248,11 @@ set from `parameters`; pgas and the other derived fields held). Collective."""
 function _regularization_gradient(problem,layout::ControlMapLayout{T},parameters,context) where T
     apply_control_maps!(problem,layout,parameters)
     bar=AtmosphereCotangent(problem.distributed.local_atmosphere)
-    distributed_regularization_vjp!(bar,problem.distributed,problem.regularization,problem.dx_m,problem.dy_m,context)
+    distributed_regularization_vjp!(bar,problem.distributed,problem.regularization,problem.dx_m,problem.dy_m,context;
+        work=_regularization_work(problem,context))
     gradient=zeros(T,layout.parameter_count)
     for spec in layout.specs
-        cotangent=_direct_bar(bar,spec.variable,problem.distributed.global_grid.view)
-        isempty(problem.control_reference) || (cotangent=cotangent.*_control_clamp_mask(problem,layout,spec,parameters))
+        cotangent=_masked_control_bar(bar,spec,problem,layout,parameters)
         accumulate_control_vjp!(gradient,layout,spec.variable,cotangent,problem.distributed,context;parameters)
     end
     gradient

@@ -101,6 +101,10 @@ applied. Internal axes are `(z,x,y)` and `(wavelength,Stokes,x,y)`.
 """
 function read_inversion_inputs(config::RunConfig{T}) where T
     model_format=config.atmosphere.model_format
+    fitted=config.mode===:inversion && !(config.multi_camera!==nothing && !isempty(config.multi_camera.datasets))
+    observed=fitted ? _read_observation_file(config) : nothing
+    # rotated here ([observation] rotation = "ffno"): the detector is the observation's, or a forward run's atmosphere
+    detector=observed===nothing ? nothing : size(observed.intensity)[3:4]
     atmosphere_data=model_format===:iris ? (atmosphere=read_iris_atmosphere(config),) : model_format===:multi3d ? (atmosphere=read_multi3d_atmosphere(config),) : h5open(config.atmosphere.file,"r") do file
         storage_order=config.atmosphere.storage_order; kind=config.atmosphere.vertical_coordinate
         vertical_raw=_from_atmosphere_storage(
@@ -111,12 +115,13 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         temperature=_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
             _read_dataset(file,config.atmosphere.temperature_dataset),storage_order),
             config.time_index,3,"temperature"))
-        vx=_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
-            _read_dataset(file,config.atmosphere.vx_dataset),storage_order),config.time_index,3,"vx"))
-        vy=_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
-            _read_dataset(file,config.atmosphere.vy_dataset),storage_order),config.time_index,3,"vy"))
-        vz=_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
-            _read_dataset(file,config.atmosphere.vz_dataset),storage_order),config.time_index,3,"vz"))
+        read_velocity(name,label)=isempty(name) ? zero(temperature) : _zyx_to_zxy(_time_slice(_from_atmosphere_storage(
+            _read_dataset(file,name),storage_order),config.time_index,3,label))
+        observer_v=config.atmosphere.observer_velocity; observer_b=config.atmosphere.observer_field
+        # in the observer's frame (vx, vy, vz hold vx_sky, vy_sky, vlos until they are turned into the local frame below)
+        vx=read_velocity(config.atmosphere.vx_dataset,observer_v ? "vx_sky" : "vx")
+        vy=read_velocity(config.atmosphere.vy_dataset,observer_v ? "vy_sky" : "vy")
+        vz=read_velocity(config.atmosphere.vz_dataset,observer_v ? "vlos" : "vz")
         size(temperature)==size(vx)==size(vy)==size(vz) || throw(DimensionMismatch(
             "initial-atmosphere parameter arrays differ"))
         nz,nx,ny=size(temperature); length(vertical)==nz || throw(DimensionMismatch(
@@ -150,15 +155,46 @@ function read_inversion_inputs(config::RunConfig{T}) where T
             _read_dataset(file,config.atmosphere.pgas_dataset),storage_order),config.time_index,3,"gas pressure")))
         pgas===nothing || (size(pgas)==(nz,nx,ny) && all(>(0),pgas)) || throw(ArgumentError(
             "gas pressure $(config.atmosphere.pgas_dataset) must have the atmosphere's shape and be positive"))
-        config.vz_positive===:down && (vz=-vz)   # the file's vz sign; nothing else differs
+        config.vz_positive===:down && !observer_v && (vz=-vz)   # the file's vz sign (vlos is toward the observer); nothing else differs
+        # the observer-frame field as its sky vector (Bhor cos azi, Bhor sin azi) while the image may turn
+        if observer_b && magnetic!==nothing
+            l,h,az=magnetic.Bx,magnetic.By,magnetic.Bz
+            magnetic=MagneticField3D(h.*cos.(az),h.*sin.(az),l)
+        end
+        rotation=_image_rotation(config,something(detector,(nx,ny)),(nx,ny))
+        if rotation!==nothing
+            config.atmosphere.column_z_dataset===nothing || throw(ArgumentError("column heights are not rotated: give them on the rotated grid"))
+            # turning the image turns the sky vectors by β about the line of sight; a local horizontal vector of a box
+            # aligned with the unrotated detector has no such meaning (the footprints are foreshortened along the tilt)
+            (observer_v || (all(iszero,vx) && all(iszero,vy))) && (observer_b || magnetic===nothing ||
+                (all(iszero,magnetic.Bx) && all(iszero,magnetic.By))) || throw(ArgumentError("an atmosphere rotated here "*
+                "gives its horizontal velocity and field in the observer's frame: datasets vlos, vx_sky, vy_sky and Blos, "*
+                "Bhor, azi (or zero vx, vy, Bx, By)"))
+            β=rotation.rotation_deg; rot(f;log=false)=f===nothing ? nothing : resample_image(T.(f),rotation;logarithmic=log)
+            temperature=rot(temperature;log=true); vx=rot(vx); vy=rot(vy); vz=rot(vz); vturb=max.(rot(vturb),zero(T))
+            observer_v && rotate_horizontal!(vx,vy,β)
+            if magnetic!==nothing
+                bx,by,bz=rot(magnetic.Bx),rot(magnetic.By),rot(magnetic.Bz); observer_b && rotate_horizontal!(bx,by,β)
+                magnetic=MagneticField3D(bx,by,bz)
+            end
+            ne=rot(ne;log=true); rho=rot(rho;log=true); pgas=rot(pgas;log=true)
+            hydrogen===nothing || (hydrogen=permutedims(rot(permutedims(hydrogen,(1,4,2,3));log=true),(1,3,4,2)))
+            nx,ny=rotation.target; x,y=T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m
+        end
+        # the observer's frame into the local one: v = vlos n + vx_sky e1 + vy_sky e2, B = Blos n + B_sky
+        if observer_v || observer_b
+            n,e1,e2=observer_axes(primary_view(config.multi_camera))
+            local3(a,b,c)=(T.(a.*e1[1].+b.*e2[1].+c.*n[1]),T.(a.*e1[2].+b.*e2[2].+c.*n[2]),T.(a.*e1[3].+b.*e2[3].+c.*n[3]))
+            observer_v && ((vx,vy,vz)=local3(vx,vy,vz))
+            observer_b && magnetic!==nothing && (magnetic=MagneticField3D(local3(magnetic.Bx,magnetic.By,magnetic.Bz)...))
+        end
         # canonical order is top first; reverse the axis and every 3-D field together
         bottom_first=kind===:z_m ? vertical[1]<vertical[end] : vertical[1]>vertical[end]
         flip(a)=bottom_first ? reverse(a;dims=1) : a
         bottom_first && (vertical=reverse(vertical))
-        haskey(HDF5.attributes(file),"view_mu") && Float64(read(HDF5.attributes(file)["view_mu"]))!=1 && throw(ArgumentError(
-            "$(config.atmosphere.file) holds an atmosphere along the line of sight of a view with mu = "*
-            "$(read(HDF5.attributes(file)["view_mu"])); the input is always vertical columns (views are [[views]])"))
-        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y)
+        columns=column_view(config.multi_camera,kind)
+        _check_input_view(file,config.atmosphere.file,columns)
+        grid=Grid3D(VerticalAxis(kind,T.(vertical)),x,y,columns,primary_view(config.multi_camera))
         magnetic=magnetic===nothing ? nothing : MagneticField3D(flip(magnetic.Bx),flip(magnetic.By),flip(magnetic.Bz))
         # a native height axis is also the atmosphere's (column-independent) z field
         column_heights=config.atmosphere.column_z_dataset!==nothing
@@ -176,7 +212,31 @@ function read_inversion_inputs(config::RunConfig{T}) where T
     if config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)
         return InversionInputBundle(atmosphere_data.atmosphere,_read_camera_observations(config))
     end
-    observation=h5open(config.observed.file,"r") do file
+    observation=_observation_cube(config,observed)
+    size(observation.spectrum.data)[3:4]==size(atmosphere_data.atmosphere.temperature)[2:3] ||
+        throw(DimensionMismatch("observation and initial atmosphere spatial grids differ"))
+    InversionInputBundle(atmosphere_data.atmosphere,observation)
+end
+
+"""An input file written along the lines of sight of a view (its `view_mu`, `view_azimuth_deg`, `view_geometry`
+attributes) must have the columns' view (`column_view`); a file without them is read as columns of that view."""
+function _check_input_view(file,path,columns::ViewGeometry)
+    attrs=HDF5.attributes(file)
+    haskey(attrs,"view_mu") || return nothing
+    mu=Float64(read(attrs["view_mu"]))
+    stored=mu==1 ? ViewGeometry() : ViewGeometry(mu,haskey(attrs,"view_azimuth_deg") ? Float64(read(attrs["view_azimuth_deg"])) : 0.0,
+        Symbol(haskey(attrs,"view_geometry") ? read(attrs["view_geometry"]) : "inclined"))
+    is_vertical(stored) && is_vertical(columns) && return nothing
+    stored==columns || throw(ArgumentError("$path holds columns along the line of sight of the view mu = $(stored.mu), "*
+        "azimuth_deg = $(stored.azimuth_deg); this run's columns are along mu = $(columns.mu), azimuth_deg = "*
+        "$(columns.azimuth_deg) (the main view, [observation] view, on a log tau500 or log m axis; vertical on z)"))
+    nothing
+end
+
+"""The observation file on the detector: intensity and sigma (wavelength, Stokes, x, y) in the synthesis unit, and the
+wavelength and spatial weights."""
+function _read_observation_file(config::RunConfig{T}) where T
+    h5open(config.observed.file,"r") do file
         intensity=T.(_slyx_to_lsxy(_time_slice(_read_dataset(file,config.observed.intensity_dataset),
             config.time_index,4,"observed intensity")))
         sigma=T.(_slyx_to_lsxy(_time_slice(_read_dataset(file,config.observed.sigma_dataset),
@@ -193,15 +253,34 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         # the file holds [outputs] intensity_units divided by the region normalization; the objective works in the
         # synthesis unit (chi-square is the same in either, sigma scales with the intensity)
         scale=T.(output_intensity_scale(config.regions,config.outputs.intensity_units))
-        intensity=intensity./scale; sigma=sigma./scale
-        weights=build_inversion_weights(wavelength_weights,spatial_weights)
-        size(weights)==size(intensity) || throw(DimensionMismatch(
-            "wavelength/spatial weights do not span the observed cube"))
-        ObservationCube(SpectralCube(intensity,T.(config.synthesis.wavelength_m),config.stokes),sigma,weights)
+        (intensity=intensity./scale,sigma=sigma./scale,wavelength_weights=wavelength_weights,spatial_weights=spatial_weights)
     end
-    size(observation.spectrum.data)[3:4]==size(atmosphere_data.atmosphere.temperature)[2:3] ||
-        throw(DimensionMismatch("observation and initial atmosphere spatial grids differ"))
-    InversionInputBundle(atmosphere_data.atmosphere,observation)
+end
+
+"""The observation of an inversion, on the atmosphere's grid: the file as it is, or turned with the main view's image
+rotation (the Stokes frame with it; pixels whose stencil leaves the detector get no weight)."""
+function _observation_cube(config::RunConfig{T},o) where T
+    intensity,sigma,spatial=o.intensity,o.sigma,o.spatial_weights
+    rotation=_image_rotation(config,size(intensity)[3:4],size(intensity)[3:4])
+    if rotation!==nothing
+        β=rotation.rotation_deg
+        intensity=rotate_stokes_frame!(resample_image(intensity,rotation),config.stokes,β)
+        sigma=rotate_stokes_frame!(resample_image(sigma,rotation;logarithmic=all(>(0),sigma)),config.stokes,β;sigma=true)
+        spatial=resample_image(spatial,rotation).*T.(reshape(rotation.inside,rotation.target))
+    end
+    weights=build_inversion_weights(o.wavelength_weights,spatial)
+    size(weights)==size(intensity) || throw(DimensionMismatch("wavelength/spatial weights do not span the observed cube"))
+    ObservationCube(SpectralCube(intensity,T.(config.synthesis.wavelength_m),config.stokes),sigma,weights)
+end
+
+"""The rotation of an image of size `shape` (on a detector of size `detector`) onto the main view's aligned grid, or
+`nothing`: no rotation, or `shape` is already the rotated grid (the outputs of a rotated run)."""
+function _image_rotation(config,detector,shape)
+    g=config.observation_geometry; rotates_image(g) || return nothing
+    target=rotated_shape(detector...,g.rotation_deg)
+    shape==detector && return ImageResampling(Tuple(detector),target,g.rotation_deg,g.interpolation)
+    shape==target && return nothing
+    throw(DimensionMismatch("an image of size $shape is neither the detector's $(Tuple(detector)) nor the rotated grid's $target"))
 end
 
 function _with_time_zyx(value)
@@ -224,9 +303,10 @@ formal solver."""
 _synthesis_capabilities(config)=config.stokes.components==(:I,) && config.formal_solver isa ScalarFormalSolver ?
     ["intensity"] : ["stokes="*join(config.stokes.components,","),"formal_solver="*_formal_solver_name(config.formal_solver)]
 
-"""Write exactly the configured synthesis and atmosphere products on rank 0, with `vz` in the input's sign. The normal
-view (the vertical columns) is at the root of both files when it is written (`MultiCameraConfig.normal_output`); each
-inclined view is in `views/<name>`, each camera dataset in `datasets/<name>` of the synthesis file."""
+"""Write exactly the configured synthesis and atmosphere products on rank 0, with `vz` in the input's sign. The main
+view's spectra and the atmosphere's columns are at the root of the files when they are written
+(`MultiCameraConfig.normal_output`); each other view is in `views/<name>` (the normal view too when the main view is
+inclined), each camera dataset in `datasets/<name>` of the synthesis file."""
 function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     result.synthesis===nothing && return nothing
     mkpath(dirname(abspath(config.outputs.synthesis_file)))
@@ -235,7 +315,7 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     h5open(config.outputs.synthesis_file,"w") do file
         if normal
             # every Stokes parameter in the configured per-frequency unit, divided by its region's normalization; with
-            # datasets the observation is the cameras', so the normal view is its intrinsic spectra
+            # datasets the observation is the cameras', so the main view is its intrinsic spectra
             nλ=length(config.synthesis.wavelength_m)
             spectra=has_datasets(mc) ? result.views.intrinsic.data[1:nλ,:,:,:] : result.synthesis.data
             scale=output_intensity_scale(config.regions,config.outputs.intensity_units)
@@ -245,10 +325,15 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
             attributes(file["intensity"])["normalization"]="divided by the region normalization (dataset normalization)"
             file["normalization"]=reduce(vcat,[fill(region.normalization,region.count) for region in config.regions])
             file["wavelength_m"]=_output_wavelength(config.synthesis.wavelength_m,config.outputs.wavelength_frame)
-            for (key,value) in _output_view_attributes(config,ViewGeometry(),"vertical"); attributes(file)[key]=value; end
+            main=primary_view(mc)
+            for (key,value) in _output_view_attributes(config,main,_view_columns(main,atmosphere_view(config)))
+                attributes(file)[key]=value
+            end
+            back=_detector_resampling(config)
+            back===nothing || _write_detector_spectra(file,config,back,spectra.*scale)
         end
         attributes(file)["normal_view_written"]=Int(normal)
-        mc===nothing || (attributes(file)["views"]=join(mc.view_names,","))
+        mc===nothing || (attributes(file)["views"]=join(mc.view_names,","); attributes(file)["main_view"]=mc.view_names[1])
         _write_view_spectra(file,config,result)
         has_datasets(mc) && _write_camera_datasets(file,config,result)
         if result.objective!==nothing
@@ -272,6 +357,8 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
         attributes(file)["normal_view_written"]=Int(normal)
         _write_view_atmospheres(file,config,result)
         normal && _write_normal_atmosphere(file,config,result)
+        back=normal ? _detector_resampling(config) : nothing
+        back===nothing || _write_detector_atmosphere(file,config,back,result.atmosphere)
         # spherical views: where on the Sun the columns stand, so that the output can start the next run
         if has_spherical_views(mc)
             write_spherical_box!(file,first(d for d in result.views.observation.datasets if d isa SphericalCameraDataset).view.box)
@@ -288,7 +375,93 @@ function write_inversion_outputs(config::RunConfig,result::InversionRunResult)
     (synthesis=config.outputs.synthesis_file,atmosphere=config.outputs.atmosphere_file)
 end
 
-"""The normal view's atmosphere: the vertical columns, the root of the atmosphere file."""
+"""The resampling from the rotated grid back onto the detector of a run rotated here (`[observation] rotation = "ffno"`),
+or `nothing`. The detector is the observation file's (an inversion) or the input atmosphere's (a forward run; none when
+that is already on the rotated grid)."""
+function _detector_resampling(config::RunConfig{T}) where T
+    g=config.observation_geometry; rotates_image(g) || return nothing
+    detector=if config.mode===:inversion && config.observed!==nothing
+        size(_read_observation_file(config).intensity)[3:4]
+    else
+        h5open(config.atmosphere.file,"r") do file
+            size(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(_read_dataset(file,config.atmosphere.temperature_dataset),
+                config.atmosphere.storage_order),config.time_index,3,"temperature")))[2:3]
+        end
+    end
+    rotated=rotated_shape(detector...,g.rotation_deg)
+    detector==rotated && return nothing
+    inv(ImageResampling(Tuple(detector),rotated,g.rotation_deg,g.interpolation))
+end
+
+"""Attributes of the products rotated back onto the detector."""
+function _detector_attributes!(group,config,back)
+    attributes(group)["rotation_deg"]=-back.rotation_deg
+    attributes(group)["interpolation"]=String(back.interpolation)
+    attributes(group)["note"]="the main view's products on the observed detector pixels: the rotated grid's turned back "*
+        "by rotation_deg (counterclockwise), the Stokes Q/U frame and the horizontal vectors with them"
+end
+
+"""The main view's spectra (wavelength, Stokes, x, y; already in the output unit) on the detector, `detector/` of the
+synthesis file."""
+function _write_detector_spectra(file,config,back,spectra)
+    group=create_group(file,"detector")
+    cube=rotate_stokes_frame!(resample_image(spectra,back),config.stokes,back.rotation_deg)
+    group["intensity"]=_with_time_slyx(cube)
+    attributes(group["intensity"])["units"]=first(INTENSITY_UNITS[config.outputs.intensity_units])
+    _detector_attributes!(group,config,back)
+end
+
+"""The velocity and the field in the observer's frame (ObserverFrame.jl) beside the local ones: vlos, vx_sky, vy_sky and
+Blos, Bhor, azi [rad], with the frame's attributes."""
+function _write_observer_frame(group,atmosphere)
+    for name in VELOCITY_CONTROLS; group[string(name)]=_with_time_zyx(Array(observer_velocity(atmosphere,name))); end
+    if atmosphere.magnetic_field!==nothing
+        for name in FIELD_CONTROLS; group[string(name)]=_with_time_zyx(observer_field_component(atmosphere,name)); end
+    end
+    n,e1,e2=observer_axes(atmosphere.grid.frame)
+    attributes(group)["observer_frame_mu"]=atmosphere.grid.frame.mu
+    attributes(group)["observer_frame_azimuth_deg"]=atmosphere.grid.frame.azimuth_deg
+    attributes(group)["observer_frame"]="vlos, Blos along n (toward the observer); vx_sky, vy_sky and azi (radians, from e1 "*
+        "toward e2) on the sky; n = $(collect(n)), e1 = $(collect(e1)) (the image of the local +x axis), e2 = $(collect(e2))"
+    nothing
+end
+
+"""The atmosphere's columns on the detector, `detector/` of the atmosphere file: every scalar field turned back
+(positive ones in log), vz and Bz, and the observer-frame velocity and field on the detector's own axes (the sky vectors
+turned back with the image, the azimuth from the turned transverse field)."""
+function _write_detector_atmosphere(file,config,back,atmosphere)
+    group=create_group(file,"detector"); β=back.rotation_deg
+    rot(v;log=false)=resample_image(Float64.(v),back;logarithmic=log)
+    for name in (:temperature,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
+        value=getfield(atmosphere,name); value===nothing && continue
+        positive=name in (:temperature,:pgas,:rho,:ne,:chi500,:h_neutral,:h_proton) && all(>(0),value)
+        out=rot(value;log=positive); name===:vz && config.vz_positive===:down && (out.=-out)
+        group[string(name)]=_with_time_zyx(out)
+    end
+    # the local horizontal components have no meaning on the detector (its pixels are no footprint grid): the
+    # velocity and the field are written in the observer's frame, turned back with the image
+    B=atmosphere.magnetic_field
+    if B!==nothing
+        group["Bz"]=_with_time_zyx(rot(B.Bz))
+        h,az=observer_field_component(atmosphere,:Bhor),observer_field_component(atmosphere,:azi)
+        h1,h2=rot(h.*cos.(az)),rot(h.*sin.(az)); rotate_horizontal!(h1,h2,β)
+        group["Blos"]=_with_time_zyx(rot(observer_field_component(atmosphere,:Blos)))
+        group["Bhor"]=_with_time_zyx(sqrt.(h1.^2 .+h2.^2)); group["azi"]=_with_time_zyx(atan.(h2,h1))
+    end
+    group["vlos"]=_with_time_zyx(rot(observer_velocity(atmosphere,:vlos)))
+    s1,s2=rot(observer_velocity(atmosphere,:vx_sky)),rot(observer_velocity(atmosphere,:vy_sky)); rotate_horizontal!(s1,s2,β)
+    group["vx_sky"]=_with_time_zyx(s1); group["vy_sky"]=_with_time_zyx(s2)
+    attributes(group)["axis_order"]="time,z,y,x"
+    _detector_attributes!(group,config,back)
+end
+
+"""The view label of the outputs: "vertical" for μ = 1, "columns" for the view the atmosphere's columns run along,
+"rays" for a view sampled through them."""
+_view_columns(view,columns)=is_vertical(view) ? "vertical" : view==columns ? "columns" : "rays"
+"""The view along which the run's atmosphere columns run (`column_view`)."""
+atmosphere_view(config)=column_view(config.multi_camera,config.atmosphere.vertical_coordinate)
+
+"""The atmosphere's columns (vertical, or along the main view's lines of sight), the root of the atmosphere file."""
 function _write_normal_atmosphere(file,config,result)
     atmosphere=result.atmosphere;kind=vertical_coordinate(atmosphere.grid)
     attributes(file)["column_heights"]=Int(atmosphere.column_heights)
@@ -302,6 +475,7 @@ function _write_normal_atmosphere(file,config,result)
             file[string(name)]=_with_time_zyx(getfield(atmosphere.magnetic_field,name))
         end
     end
+    _write_observer_frame(file,atmosphere)
     if result.populations isa AbstractDict
         group=create_group(file,"populations")
         for (species,value) in result.populations
@@ -319,7 +493,7 @@ function _write_normal_atmosphere(file,config,result)
     attributes(file)["vertical_unit"]=vertical_unit(kind)
     attributes(file)["vertical_order"]="top_first"
     attributes(file)["native_axis_dataset"]=_native_axis_dataset(kind)
-    for (key,value) in _output_view_attributes(config,ViewGeometry(),"vertical")
+    for (key,value) in _output_view_attributes(config,atmosphere.grid.view,_view_columns(atmosphere.grid.view,atmosphere.grid.view))
         attributes(file)[key]=value
     end
     nothing

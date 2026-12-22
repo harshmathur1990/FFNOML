@@ -50,15 +50,38 @@ struct EquilibriumConfig
     eos_table_file::String
     on_nonconvergence::Symbol
     column::Any                       # HSEMHS.ColumnZOptions or HSEMHS.ColumnTauOptions (= ColumnMassOptions)
-    poisson::Any                      # nothing in Phase 3 (mhs arrives in Phase 4)
+    poisson::Any                      # model = "mhs": HSEMHS.PoissonZOptions, PoissonTauOptions or PoissonMassOptions; else nothing
     eos_model::String                 # "lte" (Wittmann) or "nlte" (HSEMHS eos.model: hydrogen ionization of Bifrost hion runs); the table must be of it
     align_reference::Symbol           # τ and mass axes, align = "ptot": :initial (fixed at the initial atmosphere's median), :median (of each solve) or :fixed (given)
+    warm_start::Bool                  # model = "mhs" on τ and mass axes: each solve starts from the last valid one (HSEMHS start = :previous)
 end
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson)=EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,"lte")
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model)=
     EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,:median)
+EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference)=
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,false)
 
-const _EQ_KEYS = ("backend","model","gravity_m_s2","eos_table_file","eos_model","on_nonconvergence","column_z","column_ltau","column_logm")
+const _EQ_KEYS = ("backend","model","gravity_m_s2","eos_table_file","eos_model","on_nonconvergence","column_z","column_ltau","column_logm",
+    "poisson")
+# [equilibrium.poisson]: HSEMHS's Poisson options under their own names (PoissonZOptions on z, PoissonTauOptions on
+# log τ, PoissonMassOptions with logm_cut on log m); warm_start is FFNO's
+const _POISSON_SYMBOLS=(:cut_frame,:stop,:lm,:forcing,:precond,:damping)
+const _POISSON_INTEGERS=(:max_steps,:n_consec,:gn_consec,:cg_maxit,:cg_cap,:klow,:qual_maxit,:polish)
+
+"""`[equilibrium.poisson]` for the native axis: HSEMHS's options (unknown keys are HSEMHS's errors), `polish` 3 unless
+given (Newton steps to the stationary point the adjoint differentiates), and FFNO's `warm_start` (default false)."""
+function _poisson_options(raw,height::Bool,mass::Bool)
+    raw=Dict{String,Any}(raw); warm=Bool(pop!(raw,"warm_start",false))
+    height && warm && throw(ArgumentError("[equilibrium.poisson] warm_start applies to log tau and log m axes (HSEMHS start = :previous)"))
+    fields=height ? fieldnames(HSEMHS.PoissonZOptions) : (fieldnames(HSEMHS.PoissonTauOptions)...,:logm_cut)
+    unknown=[k for k in keys(raw) if !(Symbol(k) in fields) || (mass && k=="logtau_cut") || (!mass && k=="logm_cut")]
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [equilibrium.poisson]: $(join(sort(unknown),", "))"))
+    value(k,v)=k in _POISSON_SYMBOLS ? Symbol(lowercase(String(v))) : k in _POISSON_INTEGERS ? Int(v) : Float64(v)
+    options=Dict{Symbol,Any}(Symbol(k)=>value(Symbol(k),v) for (k,v) in raw)
+    haskey(options,:polish) || (options[:polish]=3)
+    o=height ? HSEMHS.PoissonZOptions(;options...) : mass ? HSEMHS.PoissonMassOptions(;options...) : HSEMHS.PoissonTauOptions(;options...)
+    o,warm
+end
 const EOS_MODELS = ("lte","nlte")
 
 """`[equilibrium] eos_model`: "lte" (default) or "nlte", HSEMHS's `eos.model`; the EOS table is checked to be of it when loaded."""
@@ -113,8 +136,9 @@ function _equilibrium_config(raw,vertical_coordinate::Symbol,base::AbstractStrin
     backend=="HSEMHS" || throw(ArgumentError("equilibrium.backend must be \"HSEMHS\" (the only equilibrium backend), got \"$backend\""))
     model=Symbol(lowercase(String(_required(raw,"model"))))
     model in (:column_hse,:mhs) || throw(ArgumentError("equilibrium.model must be \"column_hse\" or \"mhs\", got \"$model\""))
-    model===:mhs && throw(ArgumentError("equilibrium.model = \"mhs\" (mhs-poisson-z/-ltau/-logm) is not available yet (HSEMHS integration Phase 4)"))
     height=vertical_coordinate===:z_m; mass=vertical_coordinate===:log10m
+    model===:column_hse && haskey(raw,"poisson") && throw(ArgumentError("[equilibrium.poisson] needs model = \"mhs\""))
+    poisson,warm=model===:mhs ? _poisson_options(get(raw,"poisson",Dict{String,Any}()),height,mass) : (nothing,false)
     suffix=height ? "z" : mass ? "logm" : "ltau"
     mode=Symbol(model===:column_hse ? "column_hse_" : "mhs_poisson_",suffix)
     g=Float64(get(raw,"gravity_m_s2",274.0)); isfinite(g)&&g>0 || throw(ArgumentError("equilibrium.gravity_m_s2 must be positive"))
@@ -144,10 +168,12 @@ function _equilibrium_config(raw,vertical_coordinate::Symbol,base::AbstractStrin
     errors=column isa HSEMHS.ColumnTauOptions ? HSEMHS.option_errors(column,[0.0,1.0]) :
         filter(e->!occursin("z_ref",e),HSEMHS.option_errors(column,[1.0,0.0]))     # z_ref is checked against the axis at prepare
     isempty(errors) || throw(ArgumentError("[equilibrium] options: "*join(errors,"; ")))
-    EquilibriumConfig(backend,model,mode,g,table,policy,column,nothing,_eos_model(raw),height ? :median : align_reference)
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,_eos_model(raw),height ? :median : align_reference,warm)
 end
 
 hsemhs_mode_name(mode::Symbol) = replace(String(mode),"_"=>"-")
+"""The column-HSE mode on the axis of an HSEMHS mode."""
+_column_mode(mode::Symbol)=Symbol(replace(String(mode),"mhs_poisson_"=>"column_hse_"))
 
 # ---------------------------------------------------------------------------------------------------------------------
 # a given atmosphere: nₑ and hydrogen populations, no HSEMHS
@@ -478,7 +504,11 @@ mutable struct HSEMHSBackend <: AbstractEquilibriumBackend
     ne_given::Bool                    # the input supplies nₑ: HSEMHS derives P and rho from it on every reconstruction
     record::Bool                      # reconstructions keep what HSEMHS.adjoint_embedded! needs (set_equilibrium_record!)
     buffers::Dict{Symbol,Any}         # HSEMHS-layout inputs, cotangents and results reused by every call (`_hsemhs_buffer!`)
+    column_workspace::Any             # model = "mhs": the column-HSE workspace of a globally zero field (README rule 2), else nothing
+    active::Any                       # the workspace of the last reconstruction: its record is the one differentiated
 end
+HSEMHSBackend(config,workspace,provenance,closed,ne_given,record,buffers)=
+    HSEMHSBackend(config,workspace,provenance,closed,ne_given,record,buffers,nothing,workspace)
 
 function _backend_comm(context::ParallelContext)
     context.enabled && return context.comm
@@ -522,27 +552,41 @@ function prepare_equilibrium(config,distributed::DistributedAtmosphere,context::
         synthesis_eos=nothing)                                 # config::RunConfig (defined later, in IO.jl)
     eq=config.equilibrium
     eq===nothing && throw(ArgumentError("the configuration has no [equilibrium] section"))
-    prepare_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos)
+    # HSEMHS's view: on log τ and log m that of the columns (the main view's lines of sight, or vertical with
+    # [atmosphere] columns = "normal"); on z the main view, along which τ₅₀₀ is integrated
+    view=vertical_coordinate(distributed.global_grid)===:z_m ? primary_view(config.multi_camera) : distributed.global_grid.view
+    prepare_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
 end
 
+"""`view`: the main view, HSEMHS's viewing angle. On a log τ₅₀₀ or log m axis the columns are its lines of sight (it
+must be the grid's view: HSEMHS integrates τ and m along them, hydrostatic with μ g, and its Poisson modes balance the
+slanted columns); on a z axis HSEMHS solves on the vertical columns and τ₅₀₀ is the optical depth along the view's rays."""
 function prepare_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;
-        synthesis_eos=nothing)
+        synthesis_eos=nothing,view::ViewGeometry=distributed.global_grid.view)
     eq.backend=="given" && return GivenAtmosphereBackend(eq,distributed;synthesis_eos=synthesis_eos)
     try
-        _prepare_hsemhs(eq,distributed,context,synthesis_eos)
+        _prepare_hsemhs(eq,distributed,context,synthesis_eos,view)
     catch e
         # HSEMHS agrees on failures collectively, so every rank throws the same error here
         e isa WittBifrostEOS.InvalidInput ? throw(ArgumentError(e.msg)) : rethrow()
     end
 end
 
-function _prepare_hsemhs(eq,distributed,context,synthesis_eos)
+"""HSEMHS's viewing angle of a view (μ = 1: the vertical default)."""
+hsemhs_view(v::ViewGeometry)=is_vertical(v) ? HSEMHS.ViewOptions() :
+    HSEMHS.ViewOptions(mu=v.mu,azimuth_deg=v.azimuth_deg,geometry=v.geometry)
+
+function _prepare_hsemhs(eq,distributed,context,synthesis_eos,view=distributed.global_grid.view)
     _assert_mpi_thread(context)
     grid=distributed.global_grid; comm=_backend_comm(context)
     expected=eq.mode in (:column_hse_z,:mhs_poisson_z) ? :z_m : eq.mode in (:column_hse_logm,:mhs_poisson_logm) ? :log10m : :log10tau500
     local_state=HSEMHS.agree(comm,"prepare_equilibrium") do
         vertical_coordinate(grid)===expected || throw(ArgumentError(
             "equilibrium mode $(hsemhs_mode_name(eq.mode)) needs a native $expected grid, got $(vertical_coordinate(grid))"))
+        (expected===:z_m ? is_vertical(grid.view) : grid.view==view) || throw(ArgumentError(
+            "the atmosphere's columns run along mu = $(grid.view.mu), azimuth_deg = $(grid.view.azimuth_deg); HSEMHS's "*
+            "view is mu = $(view.mu), azimuth_deg = $(view.azimuth_deg) (log tau and log m columns are the view's lines "*
+            "of sight, z columns vertical)"))
         context.enabled && context.size>1 && context.options.decomposition!==:x_slabs && throw(ArgumentError(
             "the HSEMHS equilibrium needs parallel.decomposition = \"x_slabs\" (got $(context.options.decomposition))"))
         isfile(eq.eos_table_file) || throw(ArgumentError("EOS table not found: $(eq.eos_table_file)"))
@@ -552,17 +596,25 @@ function _prepare_hsemhs(eq,distributed,context,synthesis_eos)
     table,provenance=local_state
     column=eq.column
     ws=HSEMHS.prepare_embedded(comm,eq.mode;axis=native_depth(grid),x=grid.x,y=grid.y,eos=table,g=eq.gravity_m_s2,
-        column=column,poisson=eq.poisson,progress=isroot(context),eos_model=eq.eos_model)
+        column=column,poisson=eq.poisson,progress=isroot(context),eos_model=eq.eos_model,view=hsemhs_view(view))
     ok=HSEMHS.agree(comm,"equilibrium slab ownership") do
         HSEMHS.owned_columns(ws)==distributed.tile.xrange && distributed.tile.yrange==1:length(grid.y) ||
             throw(ArgumentError("HSEMHS owns x $(HSEMHS.owned_columns(ws)) but this rank's tile is x $(distributed.tile.xrange), y $(distributed.tile.yrange)"))
         true
     end
     provenance["mode"]=hsemhs_mode_name(eq.mode); provenance["gravity_m_s2"]=eq.gravity_m_s2
+    is_vertical(view) || for (key,value) in HSEMHS.view_attrs(ws.view); provenance[key]=value; end   # μ = 1: as before
     provenance["eos_table_file"]=abspath(eq.eos_table_file); provenance["hsemhs_version"]=string(pkgversion(HSEMHS))
     ne_given=distributed.local_atmosphere.ne!==nothing
     ne_given && (provenance["ne_given"]=true)
     backend=HSEMHSBackend(eq,ws,provenance,false,ne_given,false,Dict{Symbol,Any}())
+    if eq.model===:mhs
+        # a globally zero field selects the matching column HSE (README rule 2): its own workspace, prepared once
+        backend.column_workspace=HSEMHS.prepare_embedded(comm,_column_mode(eq.mode);axis=native_depth(grid),x=grid.x,y=grid.y,
+            eos=table,g=eq.gravity_m_s2,column=column,poisson=nothing,progress=false,eos_model=eq.eos_model,view=hsemhs_view(view))
+        provenance["column_mode_for_zero_field"]=hsemhs_mode_name(_column_mode(eq.mode))
+        provenance["poisson_warm_start"]=eq.warm_start
+    end
     _fix_alignment_reference!(backend,distributed,context)
     backend
 end
@@ -587,8 +639,9 @@ function _fix_alignment_reference!(backend::HSEMHSBackend,distributed,context)
     for (n,v) in zip(names,saved); setfield!(a,n,v); end
     outcome.valid || throw(ArgumentError("align_reference = \"initial\": the initial atmosphere has no valid equilibrium " *
         "($(outcome.reason); $(join(outcome.messages,"; ")))"))
-    reference=HSEMHS.alignment_reference(ws)
+    reference=HSEMHS.alignment_reference(backend.active)
     HSEMHS.set_alignment_reference!(ws,reference)
+    backend.column_workspace===nothing || HSEMHS.set_alignment_reference!(backend.column_workspace,reference)
     backend.provenance["align_reference_ln_pa"]=reference
     _log_line(context,"EQUILIBRIUM alignment reference fixed at the initial atmosphere's median: ln P_tot $(round(reference;digits=6)) " *
         "($(round(exp(reference);sigdigits=6)) Pa)")
@@ -676,29 +729,44 @@ function reconstruct_equilibrium!(backend::HSEMHSBackend,distributed::Distribute
     _forward_stage(context,"equilibrium begin mode=$(hsemhs_mode_name(backend.config.mode))")
     given=backend.ne_given ? (;lnne=_to_zyx!(_hsemhs_buffer!(backend,:lnne,dims),a.ne,log)) : (;)
     rec=backend.record && !backend.ne_given
+    # model = "mhs": a field that is zero on every rank selects the column HSE (decided collectively, README rule 2)
+    zero_field=backend.column_workspace!==nothing &&
+        allreduce_max(B===nothing ? 0.0 : max(maximum(abs,B.Bx;init=0.0),maximum(abs,B.By;init=0.0),maximum(abs,B.Bz;init=0.0)),context)==0
+    ws=zero_field ? backend.column_workspace : backend.workspace; mode=ws.mode
+    start=HSEMHS.gn_mode(mode) ? (;start=backend.config.warm_start ? :previous : :column_hse) : (;)
     res=try
         if B===nothing
             # no magnetic data means B = 0 (the τ- and m-grid alignment then uses the gas pressure alone)
             zero_B=fill!(_hsemhs_buffer!(backend,:zero_B,dims),0.0)
-            backend.config.mode===:column_hse_z ? HSEMHS.solve_embedded!(backend.workspace,lnT;given...,record=rec) :
-                HSEMHS.solve_embedded!(backend.workspace,lnT,zero_B,zero_B,zero_B;given...,record=rec)
+            mode===:column_hse_z ? HSEMHS.solve_embedded!(ws,lnT;given...,record=rec) :
+                HSEMHS.solve_embedded!(ws,lnT,zero_B,zero_B,zero_B;given...,start...,record=rec)
         else
-            HSEMHS.solve_embedded!(backend.workspace,lnT,_to_zyx!(_hsemhs_buffer!(backend,:Bx,dims),B.Bx),
-                _to_zyx!(_hsemhs_buffer!(backend,:By,dims),B.By),_to_zyx!(_hsemhs_buffer!(backend,:Bz,dims),B.Bz);given...,record=rec)
+            HSEMHS.solve_embedded!(ws,lnT,_to_zyx!(_hsemhs_buffer!(backend,:Bx,dims),B.Bx),
+                _to_zyx!(_hsemhs_buffer!(backend,:By,dims),B.By),_to_zyx!(_hsemhs_buffer!(backend,:Bz,dims),B.Bz);given...,start...,
+                record=rec)
         end
     catch e
         e isa WittBifrostEOS.InvalidInput ? throw(ArgumentError(e.msg)) : rethrow()
     end
+    backend.active=ws
     st=res.status
-    _forward_stage(context,"equilibrium done seconds=$(round(time()-started;digits=1)) valid=$(st.valid) reason=$(st.reason)")
-    if st.valid
+    _forward_stage(context,"equilibrium done seconds=$(round(time()-started;digits=1)) valid=$(st.valid) reason=$(st.reason)"*
+        (backend.column_workspace===nothing ? "" : " mode=$(hsemhs_mode_name(mode))$(zero_field ? " (zero field)" : "") steps=$(st.steps)"))
+    valid=st.valid; reason=st.reason; messages=copy(st.messages)
+    zero_field && push!(messages,"the field is zero everywhere: column HSE ($(hsemhs_mode_name(mode))) instead of $(hsemhs_mode_name(backend.config.mode))")
+    if valid && HSEMHS.poisson_mode(mode) && st.reason!==:converged
+        # a Poisson solve that did not converge: rejected as a trial, or the run stops ([equilibrium] on_nonconvergence)
+        msg="$(hsemhs_mode_name(mode)) did not converge ($(st.reason) after $(st.steps) steps)"
+        backend.config.on_nonconvergence===:abort && throw(ArgumentError(msg*"; [equilibrium] on_nonconvergence = \"abort\""))
+        valid=false; reason=:not_converged; push!(messages,msg)
+    end
+    if valid
         _set_field_zyx!(a,:pgas,res.Pgas); _set_field_zyx!(a,:rho,res.rho)
         _set_field_zyx!(a,:ne,res.ne); _set_field_zyx!(a,:z,res.z)
         _set_field_zyx!(a,:logtau500,res.logtau500); _set_field_zyx!(a,:chi500,res.chi500)
         check_coordinate_consistency(a)
     end
-    EquilibriumOutcome(st.valid,st.reason,backend.config.model,backend.config.mode,st.steps,st.seconds,copy(st.messages),
-        deepcopy(st))
+    EquilibriumOutcome(valid,reason,backend.config.model,mode,st.steps,st.seconds,messages,deepcopy(st))
 end
 
 """Whether reconstructions record what the equilibrium adjoint needs (HSEMHS backends; a no-op for the others)."""
@@ -728,12 +796,12 @@ function equilibrium_vjp!(bar,backend::HSEMHSBackend,distributed::DistributedAtm
     backend.closed && throw(ArgumentError("the equilibrium backend is closed"))
     a=distributed.local_atmosphere
     # the cotangent and the adjoint's arrays are the backend's (the cotangent's other fields stay zero)
-    hb=get!(()->HSEMHS.EquilibriumCotangent(backend.workspace),backend.buffers,:cotangent)::HSEMHS.EquilibriumCotangent
+    hb=get!(()->HSEMHS.EquilibriumCotangent(backend.active),backend.buffers,:cotangent)::HSEMHS.EquilibriumCotangent
     permutedims!(hb.Pgas,bar.pgas,(1,3,2)); permutedims!(hb.rho,bar.rho,(1,3,2)); permutedims!(hb.ne,bar.ne,(1,3,2))
     permutedims!(hb.chi500,bar.chi500,(1,3,2)); permutedims!(hb.z,bar.z,(1,3,2))
     out=get(backend.buffers,:adjoint,nothing)
     adj=try
-        HSEMHS.adjoint_embedded!(backend.workspace,hb;out=out)
+        HSEMHS.adjoint_embedded!(backend.active,hb;out=out)
     catch e
         e isa WittBifrostEOS.InvalidInput ? throw(ArgumentError(e.msg)) : rethrow()
     end
@@ -755,5 +823,6 @@ synthesis_hydrogen(backend)=nothing
 function close_equilibrium!(backend::HSEMHSBackend)
     backend.closed && return nothing
     HSEMHS.free_embedded!(backend.workspace); backend.closed=true
+    backend.column_workspace===nothing || HSEMHS.free_embedded!(backend.column_workspace)
     nothing
 end

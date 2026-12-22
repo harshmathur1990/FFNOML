@@ -77,14 +77,14 @@ end
     # error in the columns of each coverage class reported. The horizontal weight is per (gradient per metre)²:
     # 10⁹ ≈ dx² weighs a step of one scale between neighbours as one.
     mktempdir() do dir
-        # 72 controls (4 × 3 nodes, 3 heights, T and vz), 48 of them seen, against 336 data (8 × 6 pixels of 0.03″,
+        # 72 controls (4 × 3 nodes, 3 heights, T and vlos), 48 of them seen, against 336 data (8 × 6 pixels of 0.03″,
         # 7 wavelengths)
         kw = (controls=(4, 3), pixel=0.03, detector=(8, 6), measured=[6559.7, 6561.2, 6562.2, 6562.7, 6563.2, 6564.2, 6565.7],
             line=(6559.7, 0.5, 13))
         mkpath(joinpath(dir, "truth")); f0 = _spherical_inversion_problem(joinpath(dir, "truth"); kw...)
         p0 = SG.initial_parameters(f0.layout); δ = zero(p0); n = 3
         for (spec, range) in zip(f0.layout.specs, f0.layout.ranges), b in 1:3, a in 1:4, node in 1:n
-            spec.variable === :vz && node > 1 && continue
+            spec.variable === :vlos && node > 1 && continue
             amplitude = spec.variable === :temperature ? 150.0 : 600.0
             δ[range[node+(a-1)*n+(b-1)*n*4]] = amplitude * sin(2pi * a / 4 + node) * cos(2pi * b / 3 + 0.5)
         end
