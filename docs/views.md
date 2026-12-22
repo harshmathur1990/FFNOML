@@ -95,6 +95,12 @@ psf = {type = "airy", aperture_m = 0.97}
 | `pointing` | for a file without a WCS (La Palma cubes): `pixel_arcsec`, `roll_deg` (the image axes from solar west and north, counterclockwise), and `center_hpc_arcsec`, `date` or `observer_hgs` where the file does not have them |
 | `weight`, `integration_subpixels` | as for the camera datasets below |
 
+**The wavelength zero.** The wavelengths are used as the file gives them. When the data are read, the core of the field's
+mean profile is compared with the laboratory wavelength (H, Ca II, Fe I 6173, 6301, 6302), after the Sun's rotation at the
+pointing. More than 2 km/s gives a warning: the fitted `vlos` then holds the shift, and you subtract the zero from it
+afterwards (for example from the convective blueshift of Fe I 6173 at your μ). A second warning says when the lines of a run
+have different zeros, which no later subtraction removes.
+
 A line's grid (`start_angstrom`, `step_angstrom`, `count`) is optional: by default the step is a third of the smallest
 observed step, or finer, so that it is also at most a third of the response's FWHM, and the grid extends beyond the data
 by the response's half-width and 4 points. A response from a file (`"fpi"`, `"file"`) needs the grid it was made for.

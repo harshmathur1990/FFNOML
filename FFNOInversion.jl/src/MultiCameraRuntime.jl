@@ -651,7 +651,7 @@ function _camera_geometry(raw;shape=nothing)
         origin_m=haskey(raw,"origin_m") ? Tuple(Float64.(raw["origin_m"])) : nothing,flip=Symbol(get(raw,"flip","none")))
 end
 function _read_camera_observations(config)
-    [haskey(d,"observation") ? _read_observation_dataset(d,config.stokes) : h5open(d["file"],"r") do f
+    observations=[haskey(d,"observation") ? _read_observation_dataset(d,config.stokes) : h5open(d["file"],"r") do f
         storage=Symbol(get(d,"storage_order","python"));storage in (:python,:julia) || throw(ArgumentError("dataset storage_order must be python or julia"))
         readcube(key)=Float64.(_slyx_to_lsxy(_time_slice(_from_atmosphere_storage(read(f[key]),storage),config.time_index,4,key)))
         intensity=readcube(get(d,"intensity_dataset","intensity"));sigma=readcube(get(d,"sigma_dataset","sigma"))
@@ -669,6 +669,8 @@ function _read_camera_observations(config)
         intensity[.!valid].=0;sigma[.!valid].=1
         (intensity=intensity,sigma=sigma,mask=mask,wavelength=wave)
     end for d in config.multi_camera.datasets]
+    _check_line_shifts(config.multi_camera.datasets,observations)
+    observations
 end
 
 """The camera operator of a run's datasets, in dataset order. A spherical view's datasets are the run's own

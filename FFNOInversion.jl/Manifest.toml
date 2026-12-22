@@ -245,8 +245,8 @@ version = "2.1.2+0"
 
 [[deps.HSEMHS]]
 deps = ["Dates", "DelimitedFiles", "FFTW", "HDF5", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "OffsetArrays", "Printf", "ProgressMeter", "Random", "SHA", "Statistics", "TOML", "WittBifrostEOS"]
-git-tree-sha1 = "f6146d66f677beb0654729eff20156e4b4277ad0"
-repo-rev = "1055f5793e28f844017a9d2b76bdd0ace6ce2f86"
+git-tree-sha1 = "2bdbc1c5f49427f59826f6b0e3f48fe9db8c069c"
+repo-rev = "b7be7230e142ecfc0474a9cb4ae0d98dafbe774a"
 repo-subdir = "HSEMHS"
 repo-url = "https://github.com/harshmathur1990/1DHSE3dMHS.git"
 uuid = "3f8a2c4e-6b1d-4e7a-9c55-2d0f7e1a9b31"
