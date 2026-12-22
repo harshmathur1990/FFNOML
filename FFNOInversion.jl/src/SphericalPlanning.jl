@@ -469,7 +469,7 @@ PSF, measured samples), [spherical] (R, the ray step, the work-unit size, and th
 function plan_spherical_run(path::AbstractString; view=nothing, margin_cells::Integer=2, dx_m=nothing, dy_m=nothing,
                             nranks::Integer=1, threads::Integer=Threads.nthreads(), levels::Integer=0, weak_rays=nothing,
                             weak_height_m::Real=0.0, log=println)
-    cfg = TOML.parsefile(path); base = dirname(abspath(path)); r = _spherical_run_view(cfg, base, view)
+    cfg, _ = _read_run_toml(path); base = dirname(abspath(path)); r = _spherical_run_view(cfg, base, view)
     mc = r.mc; s = mc.spherical; observer = r.observer
     lines = Dict(String(l["name"]) => l for l in get(cfg, "lines", Any[]))
     detectors = SphericalDetector[]; kernels = Matrix{Float64}[]; measured = Int[]; nλ = 0; periodic = Bool[]
@@ -509,7 +509,8 @@ _to_atmosphere_storage(value, storage_order::Symbol) = _from_atmosphere_storage(
 
 Writes the initial atmosphere of a spherical run into its box, and records the box (group `spherical_box`; §10;
 tools/map_to_box.jl). The box comes from the run configuration `path`: [spherical.box] with its centre, rotation, nx
-and ny, and [grid] dx_m and dy_m, as the planner writes them. The datasets are those [atmosphere.datasets] names, in its
+and ny, and [grid] dx_m and dy_m, as the planner writes them; with [[observations]] it is planned here from their
+footprints unless [spherical.box] gives it. The datasets are those [atmosphere.datasets] names, in its
 storage order, the columns (z, y, x), and x_m, y_m the cell centres in box coordinates. Exactly one source:
 - `prior`: an HDF5 file of one column (the vertical axis and every field, 1-D), the same in every column;
 - `maps`: an HDF5 file of observer-frame columns (z, y, x) on the detector pixels of `maps_wcs` (a FITS header; by
@@ -522,7 +523,10 @@ Nothing else is read: no truth enters.
 function map_to_box(path::AbstractString, out::AbstractString; prior=nothing, maps=nothing, maps_wcs=nothing,
                     maps_hdu::Integer=1, reference_height_m::Real=0.0, velocity_projection::Symbol=:los, view=nothing)
     (prior === nothing) == (maps === nothing) && throw(ArgumentError("give exactly one source: prior or maps"))
-    cfg = TOML.parsefile(path); base = dirname(abspath(path)); atmos = _required(cfg, "atmosphere")
+    cfg, observed = _read_run_toml(path); base = dirname(abspath(path)); atmos = _required(cfg, "atmosphere")
+    if observed                             # the box from the observations' footprints, the maps on the first one's pixels
+        _plan_observation_box!(cfg, base); view = something(view, cfg["views"][1]["name"])
+    end
     datasets = _required(atmos, "datasets"); order = Symbol(lowercase(String(get(atmos, "storage_order", "julia"))))
     sign = _vz_positive(atmos) === :down ? -1.0 : 1.0
     r = _spherical_run_view(cfg, base, view); s = r.mc.spherical; grid = _required(cfg, "grid")

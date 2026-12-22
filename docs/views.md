@@ -62,6 +62,56 @@ image of the local +x axis, and e2 = n × e1. The controls, the vertical regular
 line of sight) and azimuth, the input datasets and the outputs use them; HSEMHS, the networks and the synthesis use the
 local Bx, By, Bz and vx, vy, vz. At μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x.
 
+## Observations
+
+`[[observations]]` describes a run by its data files. What a file knows (wavelengths, Stokes components, pointing,
+observer, date) is read from it; you give the noise, the spectral response and the PSF. The geometry is spherical.
+
+```toml
+[[lines]]
+name = "ca8542"
+
+[[observations]]
+name = "crisp"
+file = "crisp_8542_im.fits"
+line = "ca8542"
+scan = 52                                        # of a time series (default 1)
+crop = {x = [601, 640], y = [601, 640]}          # detector pixels, 1-based (default: all)
+stokes = ["I"]                                   # default: what the file holds; the same in every observation
+noise = 0.005                                    # fraction of the continuum, or one value per Stokes component
+noise_at = [{angstrom = [8541.9, 8542.3], noise = 0.002}]   # smaller: these wavelengths count more
+spectral_response = {type = "sst_fpi"}
+psf = {type = "airy", aperture_m = 0.97}
+```
+
+| Key | Meaning |
+|---|---|
+| `file` | FITS: SOLARNET cubes (SSTRED's `_im.fits`), Solar Orbiter/PHI level-2 Stokes files, SDO/HMI `hmi.S_720s` (any file of the set); HDF5: `intensity` (time, Stokes, wavelength, y, x), `wavelength_m`, optional `sigma`, the WCS and observer keys and `BUNIT` as root attributes; La Palma `.icube`/`.fcube` |
+| `noise`, `noise_at` | the standard deviation in units of the line's continuum. Required in an inversion unless the HDF5 file has `sigma` |
+| `continuum` | the quiet Sun's continuum in the file's unit, for data that are neither absolute (per Hz) nor in units of it (`I_CONT`) |
+| `spectral_response` | required: as for the camera datasets below, or `"none"`. `sst_fpi` takes the date from the file |
+| `psf` | required: `{type = "gaussian", fwhm_arcsec = ...}` (or `fwhm_x_arcsec`, `fwhm_y_arcsec`, `psf_angle_deg`), `{type = "airy", aperture_m = ...}`, `{type = "file", file = ...}`, or `"none"` |
+| `offset_arcsec` | [x, y] added to the file's pointing, to align the observations with each other. `FFNOInversion.suggest_offset(reference, target)` finds it from the magnetograms (or the continua) of two observations |
+| `pointing` | for a file without a WCS (La Palma cubes): `pixel_arcsec`, `roll_deg` (the image axes from solar west and north, counterclockwise), and `center_hpc_arcsec`, `date` or `observer_hgs` where the file does not have them |
+| `weight`, `integration_subpixels` | as for the camera datasets below |
+
+A line's grid (`start_angstrom`, `step_angstrom`, `count`) is optional: by default the step is a third of the smallest
+observed step, or finer, so that it is also at most a third of the response's FWHM, and the grid extends beyond the data
+by the response's half-width and 4 points. A response from a file (`"fpi"`, `"file"`) needs the grid it was made for.
+`sources` defaults to the FFNO lines and `normalization` to the observed continuum: the highest mean intensity over the
+central 128 × 128 pixels of the first absolute observation of the line. Give it when that is not quiet Sun (a sunspot),
+and for relative data.
+
+The initial atmosphere stands on a box on the Sun, which is planned from the observations' footprints:
+
+```bash
+julia --project=FFNOInversion.jl FFNOInversion.jl/tools/map_to_box.jl run.toml box.h5 --prior falc_column.h5
+```
+
+`box.h5` is the run's `initial_atmosphere_file`; it records the box, so `[grid]` and `[spherical.box]` are not needed.
+Make it again when the observations, their crop or their offsets change. Toward the limb the box is much longer than the
+field of view, because the rays cross the whole height of the population mesh.
+
 ## Camera datasets
 
 To fit images on an instrument's own pixels, replace `[[regions]]` by named `[[lines]]` and add `[[datasets]]`:

@@ -536,7 +536,8 @@ function _horizontal_spacing(grid,file,x_dataset,y_dataset;derived=nothing)
 end
 
 function load_config(path::AbstractString)
-    cfg = TOML.parsefile(path)
+    cfg,observed_files = _read_run_toml(path)
+    observed_files && _observation_grid!(cfg)
     requested_mode=Symbol(get(cfg,"mode","inversion"))
     requested_mode in (:forward,:inversion) || throw(ArgumentError("mode must be forward or inversion"))
     solver_raw=get(cfg,"solver",Dict{String,Any}())
