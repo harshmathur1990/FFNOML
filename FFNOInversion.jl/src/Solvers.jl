@@ -460,6 +460,10 @@ differ."""
 function _check_checkpoint_mapping(payload,problem;observations::Bool=true)
     hasproperty(payload,:control_mapping) || throw(ArgumentError("checkpoint has no control mapping; old checkpoints require a fresh run"))
     saved=payload.control_mapping;now=_checkpoint_mapping(problem)
+    # a camera checkpoint of before camera_operator keeps its operator in one hash with the data: it cannot be checked alone
+    !observations && hasproperty(now,:camera_operator) && !hasproperty(saved,:camera_operator) && throw(ArgumentError(
+        "the checkpoint was written before observations and the camera operator were told apart: its operator cannot be "*
+        "checked; start without initial_controls_checkpoint"))
     without(m)=Base.structdiff(m,NamedTuple{(:camera,)})
     (observations ? saved==now : without(saved)==without(now)) || throw(ArgumentError(observations ?
         "checkpoint atmosphere reference, control representation, camera operator or observed data differ; old checkpoints require a fresh run" :

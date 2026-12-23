@@ -277,23 +277,27 @@ _local_field(a,n)=n in (:Bx,:By,:Bz) ? getfield(a.magnetic_field,n) : getfield(a
 _bar_field(bar,n)=n in (:Bx,:By,:Bz) ? getfield(bar.magnetic_field,n) : getfield(bar,n)
 
 """
-A collective identity of the state the rays were built from: a hash (FNV-1a over the bits, point by point) of every field
-they sample, the magnetic field and the populations included, so that a change of any value, or values moved between
-points, gives another one. A Float64 of 53 bits, the same on every rank.
+A collective identity of the state the rays were built from: a hash of every field they sample (the magnetic field,
+neutral hydrogen and protons, and the populations included), point by point and seeded with each rank's tile, so that a
+change of any value, values moved between points or tiles, or signs reversed in pairs give another one. A Float64 of 53
+bits, the same on every rank.
 """
 function _ray_fingerprint(m,a,p)
-    h=0xcbf29ce484222325
-    for n in (:temperature,:vx,:vy,:vz,:vturb,:z,:pgas,:rho,:ne)
-        v=getfield(a,n);v===nothing || (h=_fnv(v,h))
+    tile=hasproperty(m,:distributed) ? m.distributed.tile : nothing
+    h=hash(tile===nothing ? nothing : (tile.xrange,tile.yrange),0x9e3779b97f4a7c15)
+    for n in (:temperature,:vx,:vy,:vz,:vturb,:z,:pgas,:rho,:ne,:h_neutral,:h_proton)
+        v=getfield(a,n);v===nothing || (h=_mix_field(v,hash(n,h)))
     end
-    B=a.magnetic_field;B===nothing || (h=_fnv(B.Bz,_fnv(B.By,_fnv(B.Bx,h))))
-    for (k,v) in _population_pairs(p);h=_fnv(v,hash(k,h));end
+    B=a.magnetic_field;B===nothing || (h=_mix_field(B.Bz,_mix_field(B.By,_mix_field(B.Bx,h))))
+    for (k,v) in _population_pairs(p);h=_mix_field(v,hash(k,h));end
     h=m.context.enabled ? MPI.Allreduce(h,+,m.context.comm) : h
     Float64(h>>11)
 end
-function _fnv(v::AbstractArray,h::UInt64)
+"""`h` mixed with every value of `v` in order: xor, an odd multiply and a shift, so that a change in any bit, the sign's
+included, reaches the bits the next multiply spreads."""
+function _mix_field(v::AbstractArray,h::UInt64)
     @inbounds for x in v
-        h=(h⊻reinterpret(UInt64,Float64(x)))*0x00000100000001b3
+        h=(h⊻reinterpret(UInt64,Float64(x)))*0x9e3779b97f4a7c15; h⊻=h>>32
     end
     h
 end
@@ -1028,6 +1032,11 @@ function _camera_checkpoint_signature(model;data::Bool=true)
     bytes2hex(sha256(take!(io)))
 end
 
+"""The identity of the data a camera run fits: the observed arrays, and the datasets' weights and periodic fill, which
+set the inversion weights. Not where the files lie: a run moved to another directory keeps it (the operator has its own,
+`_camera_checkpoint_signature`)."""
 function _camera_data_signature(config,observations)
-    io=IOBuffer();serialize(io,(config=config,observations=observations));bytes2hex(sha256(take!(io)))
+    sets=config.datasets
+    io=IOBuffer();serialize(io,(observations=observations,weights=[Float64(get(d,"weight",1.0)) for d in sets],
+        periodic=[Bool(get(d,"include_periodic_fill",false)) for d in sets]));bytes2hex(sha256(take!(io)))
 end

@@ -106,6 +106,13 @@ end
         @test SG._ray_fingerprint(m, make(), p) == f0
         a1 = make(); a1.magnetic_field.Bz[3, 2, 2] += 1e-6; @test SG._ray_fingerprint(m, a1, p) != f0
         a2 = make(); a2.temperature[[1, 2]] .= a2.temperature[[2, 1]]; @test SG._ray_fingerprint(m, a2, p) != f0
+        # signs reversed in pairs, and neutral hydrogen alone
+        a3 = make(); a3.magnetic_field.Bx[1:2] .*= -1; @test SG._ray_fingerprint(m, a3, p) != f0
+        a4 = make(); a4.h_neutral = ones(size(a4.temperature)); f4 = SG._ray_fingerprint(m, a4, p); a4.h_neutral[7] = 2.0
+        @test f4 != f0 && SG._ray_fingerprint(m, a4, p) != f4
+        # the tile seeds the hash: the same values on another tile give another one
+        tile(x) = (context=SG.serial_context(), distributed=(tile=(xrange=x, yrange=1:3),))
+        @test SG._ray_fingerprint(tile(1:4), a0, p) != SG._ray_fingerprint(tile(5:8), a0, p)
         # the continuum outside the mask: a masked hot pixel does not raise it
         wave = [6562.6, 6562.7, 6562.8] .* 1e-10; I = ones(10, 10, 3, 1); I[5, 5, :, 1] .= 100.0; path = joinpath(dir, "c.h5")
         _observation_file(path, _detector_header((0.0, 0.0), 10, 10), wave, I); keep = ones(10, 10); keep[5, 5] = 0
@@ -126,6 +133,9 @@ end
     @test SG._check_checkpoint_mapping(saved, problem("a"))
     @test_throws "observed data differ" SG._check_checkpoint_mapping(saved, problem("b"))
     @test SG._check_checkpoint_mapping(saved, problem("b"); observations=false)
+    # a camera checkpoint of before the operator's own signature is refused for a fresh start, with the reason
+    old = (control_mapping=Base.structdiff(saved.control_mapping, NamedTuple{(:camera_operator,)}),)
+    @test_throws "written before" SG._check_checkpoint_mapping(old, problem("a"); observations=false)
 end
 
 @testset "observation masks" begin
