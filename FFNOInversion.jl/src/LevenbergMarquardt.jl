@@ -204,7 +204,7 @@ function _restore_lm(options,layout,manifest,context,problem)
     _checkpoint_read_collectively(context) do
         payload=restore_checkpoint(options.checkpoint_path;expected=manifest).state
         payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") || throw(ArgumentError("checkpoint is not an analytic LM state"))
-        payload.layout_signature==_layout_signature(layout) || throw(ArgumentError("LM checkpoint control layout differs"))
+        _same_layout(payload.layout_signature,layout,problem) || throw(ArgumentError("LM checkpoint control layout differs"))
         _check_checkpoint_mapping(payload,problem)
         saved=payload.schema_version==v"1.1.0"
         (state=payload.state,step_limit_policy=saved ? payload.step_limit_policy : :fixed,step_radius=saved ? payload.step_radius : nothing)
@@ -219,7 +219,7 @@ function _lm_initial_controls(path,layout,problem,context)
         payload=restore_checkpoint(path).state
         hasproperty(payload,:kind) && payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") ||
             throw(ArgumentError("initial controls checkpoint is not an LM checkpoint: $path"))
-        payload.layout_signature==_layout_signature(layout) || throw(ArgumentError("initial controls checkpoint control layout differs: $path"))
+        _same_layout(payload.layout_signature,layout,problem) || throw(ArgumentError("initial controls checkpoint control layout differs: $path"))
         _check_checkpoint_mapping(payload,problem;observations=false)          # a fresh fit: the data may be new
         (parameters=payload.state.parameters,iteration=payload.state.iteration,objective=payload.state.objective)
     end

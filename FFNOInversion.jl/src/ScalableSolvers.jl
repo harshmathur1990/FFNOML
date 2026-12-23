@@ -161,7 +161,7 @@ function _restore_lbfgs_checkpoint(path,layout,manifest,history_length,context,p
         restored=restore_checkpoint(path;expected=manifest); state_payload=restored.state
         _check_checkpoint_mapping(state_payload,problem)
         state_payload.kind===:phase6_lbfgs || throw(ArgumentError("checkpoint is not a Phase 6 L-BFGS state"))
-        state_payload.layout_signature==_layout_signature(layout) || throw(ArgumentError(
+        _same_layout(state_payload.layout_signature,layout,problem) || throw(ArgumentError(
             "checkpoint control-map layout differs from requested layout"))
         state_payload.history_length==history_length || throw(ArgumentError(
             "checkpoint L-BFGS history length differs from requested solver"))

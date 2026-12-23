@@ -456,10 +456,13 @@ function _checkpoint_mapping(problem)
 end
 """Refuses a checkpoint of another atmosphere reference, control representation or camera operator, and with `observations`
 (a restart) of other observed data; without (a fresh start from its controls, `initial_controls_checkpoint`) the data may
-differ."""
+differ. A checkpoint of a run without camera datasets (an observation file of the old form) records neither: it is
+checked, as by the run that wrote it, for its atmosphere reference and control representation alone."""
 function _check_checkpoint_mapping(payload,problem;observations::Bool=true)
     hasproperty(payload,:control_mapping) || throw(ArgumentError("checkpoint has no control mapping; old checkpoints require a fresh run"))
     saved=payload.control_mapping;now=_checkpoint_mapping(problem)
+    hasproperty(saved,:mapping) && (saved=merge(saved,(mapping=_present_velocity_names(saved.mapping,_problem_frame(problem)),)))
+    hasproperty(saved,:camera) || (now=Base.structdiff(now,NamedTuple{(:camera,:camera_operator)}))
     # a camera checkpoint of before camera_operator keeps its operator in one hash with the data: it cannot be checked alone
     !observations && hasproperty(now,:camera_operator) && !hasproperty(saved,:camera_operator) && throw(ArgumentError(
         "the checkpoint was written before observations and the camera operator were told apart: its operator cannot be "*
@@ -627,6 +630,17 @@ function _layout_signature(layout::ControlMapLayout)
     join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
         "|",repr(spec.lower),"|",repr(spec.upper),"|",repr(spec.scale),"|",join(repr.(vec(spec.initial)),",")) for spec in layout.specs),";")
 end
+"""A checkpoint's layout (or correction-mapping) signature in the present control names. Checkpoints written before the
+observer-frame controls name the velocity controls vz, vx, vy; on an observer frame of the box's own axes (ẑ, x̂, ŷ: μ = 1)
+those are vlos, vx_sky, vy_sky exactly and are read as such. On any other frame the signature is left as it is."""
+function _present_velocity_names(signature::AbstractString,frame)
+    frame isa ViewGeometry && observer_axes(frame)==((0.0,0.0,1.0),(1.0,0.0,0.0),(0.0,1.0,0.0)) || return String(signature)
+    # a variable name begins a control's entry (after ";", or "corrections-v1:") and ends at its "|"
+    replace(signature,r"(^|;|:)vz\|"=>s"\1vlos|",r"(^|;|:)vx\|"=>s"\1vx_sky|",r"(^|;|:)vy\|"=>s"\1vy_sky|")
+end
+_problem_frame(problem)=hasproperty(problem,:distributed) ? problem.distributed.global_grid.frame : nothing
+"""Whether a checkpoint's control layout is `layout` (read in the present control names on the problem's frame)."""
+_same_layout(saved::AbstractString,layout,problem)=_present_velocity_names(saved,_problem_frame(problem))==_layout_signature(layout)
 
 function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
@@ -645,7 +659,7 @@ function _restore_prototype_checkpoint(path,layout,manifest,context,problem)
         state_payload=restored.state
         _check_checkpoint_mapping(state_payload,problem)
         state_payload.kind===:phase5_prototype || throw(ArgumentError("checkpoint is not a Phase 5 prototype state"))
-        state_payload.layout_signature==_layout_signature(layout) || throw(ArgumentError(
+        _same_layout(state_payload.layout_signature,layout,problem) || throw(ArgumentError(
             "checkpoint control-map layout differs from requested layout"))
         state_payload.state
     end
