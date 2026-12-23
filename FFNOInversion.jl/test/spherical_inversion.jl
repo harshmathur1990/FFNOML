@@ -56,6 +56,11 @@ end
         # the objective of such a trial is Inf, and the next one is not affected
         p = SG.initial_parameters(layout); J = SG.evaluate_objective!(problem, layout, p, context).components.total
         @test isfinite(J) && SG.evaluate_objective!(problem, layout, p, context).components.total == J
+        # a checkpoint's operator identity holds a spherical dataset's spectral response
+        sub = mkpath(joinpath(dir, "narrow"))
+        other, _, _, _ = _spherical_inversion_problem(sub; edit! = d -> (d["datasets"][1]["spectral_response"] =
+            Dict{String,Any}("type" => "gaussian", "fwhm_angstrom" => 0.02)))
+        @test SG._camera_checkpoint_signature(problem.model; data=false) != SG._camera_checkpoint_signature(other.model; data=false)
     end
 end
 

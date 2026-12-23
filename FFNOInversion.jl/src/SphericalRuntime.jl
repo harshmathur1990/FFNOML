@@ -618,16 +618,18 @@ struct SphericalCameraDataset <: AbstractCameraDataset
     stokes::StokesSet
     turn::NTuple{4,Float64}       # Q and U from the rays' axes (+Tx, +Ty) to the detector's (`detector_stokes_matrix`)
     seed::Array{Float64,4}        # the adjoint's detector cotangent, turned back
+    spectral::Tuple               # the rays' synthesis wavelengths, spectral response, output scale and Stokes (a checkpoint's)
 end
 _dataset_shape(d::SphericalCameraDataset) = (length(d.measured_m), size(d.op.image, 1) ÷ length(d.measured_m),
     d.op.detector.nx, d.op.detector.ny)
 _detector_coverage(d::SphericalCameraDataset) = d.op.validity
 _dataset_valid(d::SphericalCameraDataset) = .!d.op.mask
 _dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image) + sizeof(d.seed)
-"""What a checkpoint must match of a spherical dataset: its place in the planes, PSF, wavelengths, pointing and box."""
+"""What a checkpoint must match of a spherical dataset: its place in the planes, PSF, wavelengths and spectral response,
+pointing, box and the detector's masked pixels."""
 _dataset_signature(d::SphericalCameraDataset) = (d.name, d.view_index, d.first_plane, d.planes, d.offset, d.op.kernel,
     d.measured_m, d.op.detector.wcs, d.op.detector.nx, d.op.detector.ny, d.op.detector.integration, d.view.observer,
-    d.view.box, d.view.z, d.view.max_step_m)
+    d.view.box, d.view.z, d.view.max_step_m, d.spectral, d.op.mask)
 
 """A spherical dataset away from the root, where the camera operator does not run: its name, view and image shape."""
 struct SphericalDatasetShape <: AbstractCameraDataset
@@ -761,8 +763,10 @@ function _prepare_spherical_views(config, model, distributed, context, observati
         push!(engines, e); o = Int[]
         for (d, i) in enumerate(byview[v])
             push!(o, total); n = measured_length(rays[d]) * prod(fine_shape(detectors[d]))
+            r = rays[d]
             prepared[i] = (engine=length(engines), detector=d, offset=total, kernel=kernels[d], measured=measured[d],
-                shape=(length(measured[d]), S, detectors[d].nx, detectors[d].ny))
+                shape=(length(measured[d]), S, detectors[d].nx, detectors[d].ny),
+                spectral=(r.wavelength_vacuum_m, r.response, r.scale, r.stokes))
             total += n
         end
         push!(offsets, o)
@@ -778,7 +782,7 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             datasets[i] = SphericalCameraDataset(String(mc.datasets[i]["name"]),
                 only(findall(==(mc.datasets[i]["view"]), mc.view_names)), nλ_planes + 1, P, q.offset, op, q.measured,
                 zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t, config.stokes, detector_stokes_matrix(det.wcs),
-                zeros(size(op.image)))
+                zeros(size(op.image)), q.spectral)
             _log_line(context, "SPHERICAL dataset=$(mc.datasets[i]["name"]) detector=$(det.nx)x$(det.ny) subpixels=" *
                 "$(det.integration) rays=$(prod(fine_shape(det))) solved=$(count(valid)) masked_pixels=$(count(op.mask)) " *
                 "psf_lost_weight=0 (normalised on the subpixel grid)")
