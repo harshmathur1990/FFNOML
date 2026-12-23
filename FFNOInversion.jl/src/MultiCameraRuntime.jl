@@ -1023,7 +1023,7 @@ function _camera_checkpoint_signature(model;data::Bool=true)
     io=IOBuffer();m=model.synthesizer
     # the operator's definition only: its work buffers change at every evaluation
     o=model.observation
-    datasets=[d isa CameraDataset ? (d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.coverage,d.camera.output_shape,
+    datasets=[d isa CameraDataset ? (d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.coverage,camera_stokes_matrix(d.camera.geometry),d.camera.output_shape,
         d.kernel,d.integration,d.measured_m,d.scale,d.halo) : _dataset_signature(d) for d in o.datasets]
     m isa SphericalViewsSynthesizer && (m=m.inner)
     views=m isa MultiViewSynthesizer ? (m.views,m.zaxis,m.wavelength) : ([ViewGeometry()],nothing,nothing)
