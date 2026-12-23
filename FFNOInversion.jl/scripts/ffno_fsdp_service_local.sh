@@ -12,7 +12,7 @@ set -o nounset
 set -o pipefail
 
 manifest=$(realpath "${1:?usage: ffno_fsdp_service_local.sh MANIFEST.toml}")
-repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)        # FFNOML: the ffno package
+repository=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)        # FFNOML: the ffno package
 python=${FFNO_FSDP_PYTHON:-python3}
 nproc=${FFNO_FSDP_NPROC:-1}
 port=${FFNO_FSDP_MASTER_PORT:-$((29500 + $$ % 1000))}

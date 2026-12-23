@@ -7,7 +7,17 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-manifest=${1:?usage: ffno_fsdp_service.sh MANIFEST.toml}
+# -P: the physical directory. Julia reaches this script through a run's julia-environment/scripts link, and a logical
+# ../.. there is the run directory (job 3399338)
+repository=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)        # FFNOML: the ffno package
+service_script="${repository}/ffno/service/fsdp_service.py"
+if [[ "${1:-}" == --check ]]; then        # the submission preflight: the service script this launcher would run
+    [[ -f "${service_script}" ]] || { echo "FFNO service script not found: ${service_script}" >&2; exit 2; }
+    echo "${service_script}"
+    exit 0
+fi
+
+manifest=${1:?usage: ffno_fsdp_service.sh MANIFEST.toml | --check}
 : "${SLURM_JOB_ID:?must run inside a Slurm allocation}"
 : "${SLURM_NNODES:?SLURM_NNODES is not set}"
 : "${SLURM_JOB_NODELIST:?SLURM_JOB_NODELIST is not set}"
@@ -24,9 +34,7 @@ python_executable=${FFNO_FSDP_PYTHON:-${FFNO_FSDP_PYTHON:-python3}}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((26000 + SLURM_JOB_ID % 20000))
 rendezvous_id="${SLURM_JOB_ID}-ffno-fsdp-service"
-repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)        # FFNOML: the ffno package
 read -r -a srun_extra <<< "${FFNO_FSDP_SRUN_ARGS:-}"
-service_script="${repository}/ffno/service/fsdp_service.py"
 manifest=$(realpath "${manifest}")
 
 echo "Launching persistent FFNO FSDP service nodes=${SLURM_NNODES} gpus_per_node=${gpus_per_node}"
