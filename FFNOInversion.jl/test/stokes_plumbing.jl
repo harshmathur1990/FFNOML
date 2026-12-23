@@ -13,7 +13,7 @@ const _P6=FFNOInversion
         solver===nothing || (doc["physics"]["formal_solver"]=solver)
         path=joinpath(@__DIR__,"configs","_stokes_plumbing_$(getpid()).toml")
         try
-            open(io->TOML.print(io,doc),path,"w"); load_config(path)
+            open(io->TOML.print(io,doc),path,"w"); FFNOInversion.load_expanded_config(path)
         finally
             rm(path;force=true)
         end
@@ -98,68 +98,20 @@ end
     end
 end
 
-# A Zeeman test line with its polarized terms' tangent and pullback in dual numbers: Gaussian absorption profile
-# (Faraday part u e^{-u²}), opacity `strength` ρ, source function 1.2 T, Doppler shifted by the line-of-sight velocity.
-struct _ZeemanViewLine <: _P6.AbstractLineOpacityModel
-    center_m::Float64; width_m::Float64; strength::Float64
-end
-const _VIEW_PATTERN=ZeemanPattern(1.0,2.5,0.0,0.0)
-_gauss(a,u)=(exp(-u^2),u*exp(-u^2))
-function _P6.add_opacity_emissivity!(χ,η,m::_ZeemanViewLine,wavelength,a,x,y,populations=nothing)
-    for k in axes(χ,1), l in axes(χ,2)
-        u=(wavelength[l]*(1+_P6.los_velocity(a,k,x,y)/299792458.0)-m.center_m)/m.width_m
-        c=m.strength*a.rho[k,x,y]*exp(-u^2); χ[k,l]+=c; η[k,l]+=c*1.2a.temperature[k,x,y]
-    end
-end
-"""The terms at level k and wavelength λ from (ρ, T, v_los, b1, b2, b3), generic over Real."""
-function _view_terms(m,λ,rho,T,v,b1,b2,b3)
-    g=ray_field(b1,b2,b3); absorb=m.strength*rho
-    p=zeeman_profiles(_gauss,_VIEW_PATTERN,0.0,(λ*(1+v/299792458.0)-m.center_m)/m.width_m,
-        LARMOR_COEFFICIENT*m.center_m^2/m.width_m*g.B,g)
-    absorb,absorb*1.2T,p
-end
-_view_values(a,k,x,y,b)=(a.rho[k,x,y],a.temperature[k,x,y],_P6.los_velocity(a,k,x,y),b[1],b[2],b[3])
-function _P6.add_polarized_opacity!(P,zl::ZeemanLine{_ZeemanViewLine},wavelength,a,x,y,populations,field;work=nothing)
-    for k in axes(P,2)
-        g=field[k]
-        for l in eachindex(wavelength)
-            u=(wavelength[l]*(1+_P6.los_velocity(a,k,x,y)/299792458.0)-zl.model.center_m)/zl.model.width_m
-            absorb=zl.model.strength*a.rho[k,x,y]
-            _P6._add_polarized_terms!(P,k,l,absorb,absorb*1.2a.temperature[k,x,y],
-                zeeman_profiles(_gauss,_VIEW_PATTERN,0.0,u,LARMOR_COEFFICIENT*zl.model.center_m^2/zl.model.width_m*g.B,g))
-        end
-    end
-end
-function _P6.add_polarized_opacity_jvp!(Pd,zl::ZeemanLine{_ZeemanViewLine},wavelength,a,p,d,pd,x,y,lookup,b,bd;work=nothing)
-    n=_P6.view_direction(a.grid.view); D=_P6.Differential{1}
-    for k in axes(Pd,2)
-        vd=n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y]
-        dots=(d.rho[k,x,y],d.temperature[k,x,y],vd,bd[1,k],bd[2,k],bd[3,k]); vals=_view_values(a,k,x,y,b[:,k])
-        args=ntuple(i->D(Float64(vals[i]),(Float64(dots[i]),)),6)
-        for l in eachindex(wavelength)
-            absorb,emit,ph=_view_terms(zl.model,wavelength[l],args...)
-            terms=(absorb .* ph[1:7]...,emit .* ph[1:4]...)
-            for j in 1:11; Pd[j,k,l]+=terms[j].partials[1]; end
-        end
-    end
-end
-function _P6.add_polarized_opacity_vjp!(bar,pbar,lookup,Pbar,zl::ZeemanLine{_ZeemanViewLine},wavelength,a,x,y,populations,b,bbar;
-        work=nothing)
-    for k in axes(Pbar,2)
-        vals=_view_values(a,k,x,y,b[:,k]); args=ntuple(i->_P6._seed(vals[i],Val(6),i),Val(6))
-        total=zero(args[1])
-        for l in eachindex(wavelength)
-            absorb,emit,ph=_view_terms(zl.model,wavelength[l],args...)
-            terms=(absorb .* ph[1:7]...,emit .* ph[1:4]...)
-            for j in 1:11; total+=Pbar[j,k,l]*terms[j]; end
-        end
-        g=total.partials
-        bar.rho[k,x,y]+=g[1]; bar.temperature[k,x,y]+=g[2]; _P6.add_los_cotangent!(bar,a,k,x,y,g[3])
-        bbar[1,k]+=g[4]; bbar[2,k]+=g[5]; bbar[3,k]+=g[6]
-    end
-end
+isdefined(Main,:_ZeemanViewLine) || include("zeeman_view_line.jl")
 
 isdefined(Main,:_test_view) || include("spherical_view_fixtures.jl")
+
+@testset "Camera Stokes: one of Q, U alone when the roll or flip does not mix them" begin
+    F=FFNOInversion
+    data()=reshape(collect(1.0:2*2*3),2,2,3,1)
+    for (roll,flip,stokes,factor) in ((90.0,:none,(:I,:Q),-1.0),(90.0,:none,(:I,:U),-1.0),(0.0,:x,(:I,:U),-1.0),
+            (0.0,:x,(:I,:Q),1.0),(180.0,:none,(:I,:Q),1.0))
+        d=data(); F._turn_stokes!(d,StokesSet(stokes),F.camera_stokes_matrix(CameraGeometry(pixel_m=1.0,roll_deg=roll,flip=flip)))
+        @test d[:,1,:,:]==data()[:,1,:,:] && d[:,2,:,:]≈factor.*data()[:,2,:,:]
+    end
+    @test_throws ArgumentError F._turn_stokes!(data(),StokesSet((:I,:Q)),F.camera_stokes_matrix(CameraGeometry(pixel_m=1.0,roll_deg=30.0)))
+end
 
 @testset "Spherical views: Stokes rays through the engine" begin
     rng=MersenneTwister(9)

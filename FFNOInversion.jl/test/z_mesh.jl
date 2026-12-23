@@ -16,13 +16,13 @@ FFNOInversion.predict_populations!(out,m::RecordingHeights,atmosphere,cache=noth
 @testset "Population mesh on a native z atmosphere" begin
     mktempdir() do dir
         path=joinpath(dir,"z.h5"); write_native_z_file(path)
-        @test load_config(native_z_config(dir,path)).population_mesh isa PopulationMeshConfig
-        @test population_mesh_options(load_config(native_z_config(dir,path))).native_z===true
-        on=load_config(native_z_config(dir,path;extra="[population.mesh]\nenabled = true\nspacing_m = 5.0e4"))
+        @test FFNOInversion.load_expanded_config(native_z_config(dir,path)).population_mesh isa PopulationMeshConfig
+        @test population_mesh_options(FFNOInversion.load_expanded_config(native_z_config(dir,path))).native_z===true
+        on=FFNOInversion.load_expanded_config(native_z_config(dir,path;extra="[population.mesh]\nenabled = true\nspacing_m = 5.0e4"))
         @test on.population_mesh.spacing_m==5.0e4
         options=population_mesh_options(on)
         @test options.native_z===true
-        @test load_config(native_z_config(dir,path;extra="[population.mesh]\nenabled = false")).population_mesh===nothing
+        @test FFNOInversion.load_expanded_config(native_z_config(dir,path;extra="[population.mesh]\nenabled = false")).population_mesh===nothing
 
         # the model on heights: T(z) for two identical columns on 7 uneven levels
         nz,nx,ny=7,2,2; z=collect(range(2.0e6,-0.1e6;length=nz)); z[2]-=2e5; T=[5000.0+1000.0*abs(zk)/1e6 for zk in z]

@@ -39,17 +39,19 @@ Replace `inputs/falc_21x21.h5` and edit the TOML file:
 - `[atmosphere] vertical_coordinate`: `"log10tau500"`, `"log10m"` or `"z"`, with the matching dataset and, on z,
   `[equilibrium.column_z]`;
 - `[grid] dx_m, dy_m`;
-- `[[regions]]`: air wavelengths in Å. An `"ffno"` source synthesizes every H and Ca II line in the region, a
+- `[[lines]]`: spectral windows, air wavelengths in Å. An `"ffno"` source synthesizes every H and Ca II line in the window, a
   `"kurucz_lte"` source the lines of a Kurucz list;
-- `[observation.gaussian_psf]`: 0 for unblurred spectra.
+- `[[observations]]` without a file, for the images of an instrument (its pixels, PSF and spectral response) instead of the
+  spectra of every column.
 
 A simulation's own nₑ, ρ and pressure can be given instead of the equilibrium, and MULTI3D or MURaM snapshots read
 directly ([Inputs and outputs](io.md)).
 
 ## Inversion
 
-Add observations on the same pixels and wavelengths (`intensity`, positive `sigma`, `wavelength_weights`,
-`spatial_weights`), set the control nodes and bounds, and choose the solver: `"lm"` (Levenberg–Marquardt with the
+Describe the data in `[[observations]]`: the file, its line, the noise, the spectral response and the PSF. For real data
+`tools/map_to_box.jl` then plans the box on the Sun and writes the start atmosphere in it; start from an atmosphere with a
+transition region ([Observations](views.md#observations)). Then set the control nodes and bounds, and choose the solver: `"lm"` (Levenberg–Marquardt with the
 analytic Jacobian, matrix-free for full maps) or `"lbfgs"`. The inversion example is a working setup; the
 [solver page](solvers.md) explains the options, checkpoints and the log.
 

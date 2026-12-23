@@ -6,7 +6,7 @@ length(files) >= 2 || error("need at least two runs of mpi_spherical_inversion_w
 reference = deserialize(joinpath(ARGS[1], files[1])); worst = 0.0
 for f in files[2:end]
     r = deserialize(joinpath(ARGS[1], f))
-    for kind in (:spherical, :mixed), part in (:objective, :gradient, :gauss_newton, :jv_norm)
+    for kind in (:spherical, :mixed, :framed), part in (:objective, :gradient, :gauss_newton, :jv_norm)
         a = getfield(r[kind], part); b = getfield(reference[kind], part)
         difference = norm(a .- b) / norm(b); global worst = max(worst, difference)
         difference <= 1e-10 || error("spherical inversion $kind $part of $f differs from $(files[1]) by $difference")

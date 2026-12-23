@@ -2,7 +2,7 @@ using TOML
 
 @testset "configuration and checkpoints" begin
     path = joinpath(@__DIR__,"configs","example_intensity_nonprd.toml")
-    cfg = load_config(path)
+    cfg = FFNOInversion.load_expanded_config(path)
     @test cfg.stokes.components == (:I,)
     summary = dry_run_summary(cfg)
     @test occursin("equilibrium=HSEMHS:column-hse-ltau",summary)
@@ -38,7 +38,7 @@ using TOML
         p = joinpath(dir,"noregularize.toml")
         write(p,replace(read(path,String),"regularize = 0.1\n"=>"","types = [4, 1, 3, 0, 0, 0, 1]\n"=>"",
             "weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]\n"=>""))
-        v = load_config(p).regularization.vertical
+        v = FFNOInversion.load_expanded_config(p).regularization.vertical
         @test v.regularize == 0.1 && v.types == (4,1,3,0,0,0,1) && v.weights == (1.0,1.0,1.0,0.1,0.1,0.1,1.0)
     end
     @test cfg.parallel.decomposition == :x_slabs
@@ -47,15 +47,15 @@ using TOML
     @test cfg.parallel.gpu_status_timeout_seconds == 0.0
     @test cfg.parallel.gpu_diagnostic_interval_seconds == 30.0
     withenv("FFNO_THREADS_PER_RANK"=>"7") do
-        @test load_config(path).parallel.threads_per_rank == 7
+        @test FFNOInversion.load_expanded_config(path).parallel.threads_per_rank == 7
     end
     withenv("FFNO_THREADS_PER_RANK"=>"not-an-integer") do
-        @test_throws ArgumentError load_config(path)
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(path)
     end
     withenv("FFNO_THREADS_PER_RANK"=>"0") do
-        @test_throws ArgumentError load_config(path)
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(path)
     end
-    @test getfield.(cfg.controls,:variable) == [:temperature,:vz]
+    @test getfield.(cfg.controls,:variable) == [:temperature,:vlos]       # velocity nodes in the observer frame
     @test cfg.controls[1].control_nx == 8
     @test cfg.controls[2].lower == -30000.0
     @test cfg.solver isa LBFGSSolverOptions
@@ -65,7 +65,7 @@ using TOML
     @test occursin("solver=bounded_lbfgs",summary)
     @test occursin("atmosphere_storage_order=julia",summary)
     @test FFNOInversion._solver(Dict{String,Any}("method"=>"prototype_pattern_search")) isa PrototypeSolverOptions
-    @test occursin("controls=temperature,vz",summary)
+    @test occursin("controls=temperature,vlos",summary)
     mktempdir() do directory
         document=TOML.parsefile(path)
         document["atmosphere"]["storage_order"]="invalid"
@@ -73,7 +73,7 @@ using TOML
         open(invalid_path,"w") do io
             TOML.print(io,document)
         end
-        @test_throws ArgumentError load_config(invalid_path)
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(invalid_path)
     end
     control_atmosphere=test_atmosphere()
     control_layout=build_control_layout(control_atmosphere,[ControlMapConfig(:temperature,[-5.0,-1.0],2,2,3000.0,8000.0,1000.0)])
@@ -81,7 +81,7 @@ using TOML
     mktemp() do path, io
         write(io,"[grid]\nnz=4\nnx=2\nny=2\n[observation]\nnlambda=3\nstokes=[\"I\",\"Q\"]\n[physics]\nredistribution=\"non_prd\"\n")
         close(io)
-        @test_throws ArgumentError load_config(path)
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(path)
     end
     mktempdir() do dir
         checkpoint = joinpath(dir,"restart.bin")

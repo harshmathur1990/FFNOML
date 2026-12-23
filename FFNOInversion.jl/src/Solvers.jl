@@ -1,4 +1,6 @@
-const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vturb,:Bx,:By,:Bz)
+const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vx_sky,:vy_sky,:vturb,:Bx,:By,:Bz,:Blos,:Bhor,:azi)
+"""Velocity and field controls in the observer's frame (ObserverFrame.jl): each sets one component and keeps the others."""
+_observer_control(variable::Symbol)=variable in VELOCITY_CONTROLS || variable in FIELD_CONTROLS
 
 """One bounded atmospheric control map.
 
@@ -27,6 +29,7 @@ function ControlMapSpec(variable::Symbol,field::NodeField{T};lower::Real,upper::
     all(v->lo<=v<=hi,field.values) || throw(ArgumentError("initial $variable controls violate bounds [$lo,$hi]"))
     variable===:temperature && lo<=0 && throw(ArgumentError("temperature lower bound must be positive"))
     variable===:vturb && lo<0 && throw(ArgumentError("vturb lower bound must be non-negative"))
+    variable===:Bhor && lo<0 && throw(ArgumentError("Bhor lower bound must be non-negative"))
     ControlMapSpec{T}(variable,Array(field.values),copy(field.nodes),field.kind,lo,hi,s,field.interpolation)
 end
 
@@ -155,38 +158,102 @@ function _control_destination(atmosphere::Atmosphere3D,variable::Symbol)
     throw(ArgumentError("unsupported control variable $variable"))
 end
 
-"""Values of a control variable: n·v for `vlos` off the vertical (design §4), else the stored field itself."""
-_control_values(atmosphere::Atmosphere3D,variable::Symbol)=
-    variable===:vlos ? los_velocity_field(atmosphere) : _control_destination(atmosphere,variable)
-
-"""Set n·v to `vlos` keeping the velocity component perpendicular to n: v ← v + (vlos − n·v) n."""
-function _set_vlos!(atmosphere::Atmosphere3D,vlos)
-    is_vertical(atmosphere.grid.view) && return copyto!(atmosphere.vz,vlos)
-    n=view_direction(atmosphere.grid.view); delta=vlos.-los_velocity_field(atmosphere)
-    atmosphere.vx.+=n[1].*delta; atmosphere.vy.+=n[2].*delta; atmosphere.vz.+=n[3].*delta
-    atmosphere
+"""Values of a control variable: an observer-frame velocity or field component (ObserverFrame.jl), else the stored
+field itself."""
+function _control_values(atmosphere::Atmosphere3D,variable::Symbol)
+    variable in VELOCITY_CONTROLS && return observer_velocity(atmosphere,variable)
+    variable in FIELD_CONTROLS && return observer_field_component(atmosphere,variable)
+    _control_destination(atmosphere,variable)
 end
 
-"""`vlos` and a Cartesian velocity component describe the same velocity twice: reject the pair (design §4)."""
+"""The local velocity component an observer-frame component lies along exactly (μ = 1: vlos is vz), or `nothing`."""
+function _aligned_velocity(atmosphere,variable)
+    u=velocity_axis(atmosphere.grid.frame,variable)
+    u==(1.0,0.0,0.0) ? atmosphere.vx : u==(0.0,1.0,0.0) ? atmosphere.vy : u==(0.0,0.0,1.0) ? atmosphere.vz : nothing
+end
+
+"""Set an observer-frame velocity component to `values`, keeping the others: v ← v + (values − u·v) u (in place)."""
+function _set_vlos!(atmosphere::Atmosphere3D,values,variable::Symbol=:vlos)
+    aligned=_aligned_velocity(atmosphere,variable); aligned===nothing || return copyto!(aligned,values)
+    _add_along!(atmosphere,velocity_axis(atmosphere.grid.frame,variable),values,true)
+    atmosphere
+end
+"""v += (values − u·v) u when `replace`, else v += values u, point by point (`u`'s components numbers, or (1, nx, ny) per
+column)."""
+function _add_along!(a,u,values,replace::Bool)
+    vx,vy,vz=a.vx,a.vy,a.vz
+    @inbounds for i in CartesianIndices(vx)
+        e1=_component_at(u[1],i); e2=_component_at(u[2],i); e3=_component_at(u[3],i)
+        d=replace ? values[i]-(e1*vx[i]+e2*vy[i]+e3*vz[i]) : values[i]
+        vx[i]+=e1*d; vy[i]+=e2*d; vz[i]+=e3*d
+    end
+    a
+end
+@inline _component_at(x::Real,i)=x
+@inline _component_at(x::AbstractArray,i::CartesianIndex{3})=@inbounds x[1,i[2],i[3]]
+
+"""The local field of the observer-frame components: those in `values` (a Dict of fields) replace the field's own,
+point by point; `prior` (Blos, Bhor, azi fields), when given, takes the field's place. Records the components in `state`
+(the derivatives' Bhor and azi), when given."""
+function _set_observer_field!(atmosphere::Atmosphere3D,values;prior=nothing,state=nothing)
+    B=atmosphere.magnetic_field; B===nothing && throw(ArgumentError("field controls requested but B is unavailable"))
+    _set_field_components!(B,observer_axes(atmosphere.grid.frame),get(values,:Blos,nothing),get(values,:Bhor,nothing),
+        get(values,:azi,nothing),prior,state)
+    atmosphere
+end
+"""`_set_observer_field!` of the components given apart (`nothing`: the field's own), without a container for them."""
+function _set_observer_field!(atmosphere::Atmosphere3D,l0,h0,a0;prior=nothing,state=nothing)
+    B=atmosphere.magnetic_field; B===nothing && throw(ArgumentError("field controls requested but B is unavailable"))
+    _set_field_components!(B,observer_axes(atmosphere.grid.frame),l0,h0,a0,prior,state)
+    atmosphere
+end
+function _set_field_components!(B,frame_axes,l0,h0,a0,prior,state)
+    @inbounds for i in CartesianIndices(B.Bx)
+        axes=_axes_at(frame_axes,i)
+        l,h,az=prior===nothing ? observer_field(axes,B.Bx[i],B.By[i],B.Bz[i]) : (prior[1][i],prior[2][i],prior[3][i])
+        l0===nothing || (l=l0[i]); h0===nothing || (h=h0[i]); a0===nothing || (az=a0[i])
+        B.Bx[i],B.By[i],B.Bz[i]=local_field(axes,l,h,az)
+        state===nothing || (state[1][i]=h; state[2][i]=az)
+    end
+    nothing
+end
+
+"""A control and a local component describe one vector twice: reject vlos, vx_sky, vy_sky with vx, vy, vz, and Blos,
+Bhor, azi with Bx, By, Bz (design §4)."""
 function _check_velocity_controls(variables)
-    :vlos in variables && any(v->v in variables,(:vx,:vy,:vz)) && throw(ArgumentError(
-        "the vlos control overlaps the vx/vy/vz controls; control either vlos or Cartesian velocities"))
+    any(v->v in variables,VELOCITY_CONTROLS) && any(v->v in variables,(:vx,:vy,:vz)) && throw(ArgumentError(
+        "observer-frame velocity controls (vlos, vx_sky, vy_sky) overlap the vx/vy/vz controls; control one set"))
+    any(v->v in variables,FIELD_CONTROLS) && any(v->v in variables,(:Bx,:By,:Bz)) && throw(ArgumentError(
+        "observer-frame field controls (Blos, Bhor, azi) overlap the Bx/By/Bz controls; control one set"))
     nothing
 end
 
 """Apply global coarse controls directly to the current rank-owned tile."""
 function apply_control_maps!(distributed::DistributedAtmosphere,layout::ControlMapLayout,
-                             parameters::AbstractVector)
+                             parameters::AbstractVector;work=nothing,field_reference=nothing)
     _check_parameter_length(layout,parameters)
+    l0=h0=a0=nothing
     for spec in layout.specs
         field=parameter_nodefield(layout,parameters,spec.variable)
-        expanded=expand_nodes(field,distributed.global_grid,distributed.tile)
-        if spec.variable===:vlos
-            _set_vlos!(distributed.local_atmosphere,expanded)
+        # `work(variable)`: a tile-sized field to expand into (the problem's), else a new one
+        expanded=work===nothing ? expand_nodes(field,distributed.global_grid,distributed.tile) :
+            expand_nodes!(work(spec.variable),field,distributed.global_grid,distributed.tile)
+        if spec.variable in VELOCITY_CONTROLS
+            _set_vlos!(distributed.local_atmosphere,expanded,spec.variable)
+        elseif spec.variable===:Blos
+            l0=expanded
+        elseif spec.variable===:Bhor
+            h0=expanded
+        elseif spec.variable===:azi
+            a0=expanded
         else
             copyto!(_control_destination(distributed.local_atmosphere,spec.variable),expanded)
         end
     end
+    ref=field_reference
+    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(distributed.local_atmosphere,l0,h0,a0;
+        prior=ref===nothing ? nothing : (ref[:Blos_prior],ref[:Bhor_prior],ref[:azi_prior]),
+        state=ref===nothing ? nothing : (ref[:Bhor_state],ref[:azi_state]))
     all(isfinite,distributed.local_atmosphere.temperature) || throw(ArgumentError("control expansion produced invalid temperature"))
     minimum(distributed.local_atmosphere.temperature)>0 || throw(ArgumentError("control expansion produced non-positive temperature"))
     distributed
@@ -215,7 +282,13 @@ struct DistributedInversionProblem{M,W,D,O,R,T,A}
     # what the workspace holds: the parameters of the last complete `evaluate_objective!`, whether the equilibrium
     # recorded, and that evaluation; cleared by every change of the controls (`apply_control_maps!`)
     evaluated::Base.RefValue{Any}
+    # tile-sized fields of the control maps (expanded values, clamp masks, masked cotangents, tangents), by role and
+    # variable (`_control_work`): made by the first use and reused, so that no control step allocates them
+    control_work::Dict{Tuple{Symbol,Symbol},Array{T,3}}
 end
+"""The problem's tile-sized work field for (`role`, `variable`), made by its first use (contents: the caller's)."""
+_control_work(problem::DistributedInversionProblem,role::Symbol,variable::Symbol)=
+    get!(()->similar(problem.distributed.local_atmosphere.temperature),problem.control_work,(role,variable))
 
 function DistributedInversionProblem(model,workspace,distributed::DistributedAtmosphere,
         observation::ObservationCube,regularization::RegularizationSpec,dx_m::Real,dy_m::Real,
@@ -235,10 +308,16 @@ function DistributedInversionProblem(model,workspace,distributed::DistributedAtm
         _check_velocity_controls([spec.variable for spec in control_layout.specs])
         for spec in control_layout.specs
             controls[spec.variable]=copy(_control_values(a,spec.variable))
-            if spec.variable===:vlos && !is_vertical(a.grid.view)
-                # immutable prior of every component: each trial is v_prior + δ n (design §4)
+            if spec.variable in VELOCITY_CONTROLS && _aligned_velocity(a,spec.variable)===nothing
+                # immutable prior of every component: each trial is v_prior + Σ δ_c u_c (design §4)
                 controls[:vlos_prior_vx]=copy(a.vx); controls[:vlos_prior_vy]=copy(a.vy); controls[:vlos_prior_vz]=copy(a.vz)
             end
+        end
+        if any(spec->spec.variable in FIELD_CONTROLS,control_layout.specs)
+            # the start's field in the observer's frame: the components no control sets stay at it; Bhor and azi of the
+            # current state for the derivatives
+            for q in FIELD_CONTROLS; controls[Symbol(q,:_prior)]=_control_values(a,q); end
+            controls[:Bhor_state]=copy(controls[:Bhor_prior]); controls[:azi_state]=copy(controls[:azi_prior])
         end
         valid=all(all(v->isfinite(v)&&spec.lower<=v<=spec.upper,controls[spec.variable]) for spec in control_layout.specs)
         allreduce_sum(valid ? 1 : 0,context)==context.size || throw(ArgumentError(
@@ -250,7 +329,7 @@ function DistributedInversionProblem(model,workspace,distributed::DistributedAtm
         typeof(regularization),T,typeof(reference)}(model,workspace,distributed,observation,regularization,
         T(dx_m),T(dy_m),reference,active,controls,String(reference_id),signature,
         Ref(control_layout!==nothing && hasproperty(model,:prepared_equilibrium) &&
-            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing))
+            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing),Dict{Tuple{Symbol,Symbol},Array{T,3}}())
 end
 
 """The evaluation the workspace still holds at `parameters`: that of the last complete `evaluate_objective!`, when no
@@ -275,6 +354,23 @@ function _restore_trial_reference!(problem::DistributedInversionProblem)
     atmosphere
 end
 
+"""Whether the problem's controls are corrections to the start (`node_model = "correction"`) rather than the values."""
+_correction_model(problem)=startswith(problem.correction_signature,"corrections")
+
+"""
+The value model's field state when it has field controls: the start's components in the observer's frame (the components
+no control sets stay at them, so that a zero Bhor does not lose the azimuth) and the state's Bhor and azi (the derivatives'),
+made at the first control step, on the start atmosphere, and kept in `control_reference`. `nothing` without field controls.
+"""
+function _field_reference!(problem,layout)
+    any(spec->spec.variable in FIELD_CONTROLS,layout.specs) || return nothing
+    ref=problem.control_reference; haskey(ref,:Bhor_state) && return ref
+    a=problem.distributed.local_atmosphere
+    for q in FIELD_CONTROLS; ref[Symbol(q,:_prior)]=_control_values(a,q); end
+    ref[:Bhor_state]=copy(ref[:Bhor_prior]); ref[:azi_state]=copy(ref[:azi_prior])
+    ref
+end
+
 """Apply node *increments* to an immutable rank-owned starting field.
 
 The packed coordinates retain physical node units for solver scaling/bounds;
@@ -287,58 +383,95 @@ bound never blocks the step of every other control.
 """
 function apply_control_maps!(problem::DistributedInversionProblem,layout::ControlMapLayout,parameters)
     problem.evaluated[]=nothing
-    isempty(problem.control_reference) && return apply_control_maps!(problem.distributed,layout,parameters)
+    !_correction_model(problem) && return apply_control_maps!(problem.distributed,layout,parameters;
+        work=v->_control_work(problem,:values,v),field_reference=_field_reference!(problem,layout))
     problem.correction_signature=="corrections-v1:" * _layout_signature(layout) || throw(ArgumentError(
         "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
     _check_parameter_length(layout,parameters)
+    a=problem.distributed.local_atmosphere; ref=problem.control_reference
+    haskey(ref,:vlos_prior_vx) && (a.vx.=ref[:vlos_prior_vx]; a.vy.=ref[:vlos_prior_vy]; a.vz.=ref[:vlos_prior_vz])
+    l0=h0=a0=nothing                                   # the field components controlled, if any
     for (spec,indices) in zip(layout.specs,layout.ranges)
-        a=problem.distributed.local_atmosphere; ref=problem.control_reference
         values=clamp!(_unclamped_control_values(problem,spec,indices,parameters),spec.lower,spec.upper)
-        if spec.variable===:vlos && !is_vertical(a.grid.view)
-            n=view_direction(a.grid.view); correction=values.-ref[:vlos]
-            a.vx.=ref[:vlos_prior_vx].+n[1].*correction
-            a.vy.=ref[:vlos_prior_vy].+n[2].*correction
-            a.vz.=ref[:vlos_prior_vz].+n[3].*correction
+        if spec.variable in VELOCITY_CONTROLS && _aligned_velocity(a,spec.variable)===nothing
+            values.-=ref[spec.variable]                # the correction, in the control's own work field
+            _add_along!(a,velocity_axis(a.grid.frame,spec.variable),values,false)
+        elseif spec.variable in VELOCITY_CONTROLS
+            copyto!(_aligned_velocity(a,spec.variable),values)
+        elseif spec.variable===:Blos
+            l0=values
+        elseif spec.variable===:Bhor
+            h0=values
+        elseif spec.variable===:azi
+            a0=values
         else
             copyto!(_control_destination(a,spec.variable),values)
         end
     end
+    (l0===nothing && h0===nothing && a0===nothing) || _set_observer_field!(a,l0,h0,a0;
+        prior=(ref[:Blos_prior],ref[:Bhor_prior],ref[:azi_prior]),state=(ref[:Bhor_state],ref[:azi_state]))
     problem.distributed
 end
 
-"""The rank-local field of control `spec` (packed at `indices` of `parameters`) before the bounds: start plus correction."""
-function _unclamped_control_values(problem::DistributedInversionProblem,spec,indices,parameters)
+"""The rank-local field of control `spec` (packed at `indices` of `parameters`) before the bounds: start plus correction,
+into `out` (by default the problem's work field of this control's values)."""
+function _unclamped_control_values(problem::DistributedInversionProblem,spec,indices,parameters;
+        out=_control_work(problem,:values,spec.variable))
     delta=reshape(parameters[indices],size(spec.initial)).-spec.initial
-    problem.control_reference[spec.variable].+
-        expand_nodes(NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
+    expand_nodes!(out,NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
+    out.+=problem.control_reference[spec.variable]
 end
 
 """1 where control `spec`'s field is inside its bounds before clamping, 0 where `apply_control_maps!` holds it at a
-bound: the derivative of the clamp, applied to the field cotangent."""
+bound: the derivative of the clamp, applied to the field cotangent (the problem's work field of this control's mask)."""
 function _control_clamp_mask(problem::DistributedInversionProblem,layout::ControlMapLayout,spec,parameters)
     index=findfirst(s->s===spec,layout.specs)
-    values=_unclamped_control_values(problem,spec,layout.ranges[index],parameters)
+    values=_unclamped_control_values(problem,spec,layout.ranges[index],parameters;out=_control_work(problem,:mask,spec.variable))
     T=eltype(values)
-    map(v->spec.lower<=v<=spec.upper ? one(T) : zero(T),values)
+    map!(v->spec.lower<=v<=spec.upper ? one(T) : zero(T),values,values)
+end
+
+"""The cotangent of control `spec`'s field from the atmosphere cotangent `bar`, times its clamp mask in the correction
+model, in the problem's work field (`bar`'s own fields are never changed)."""
+function _masked_control_bar(bar,spec,problem,layout,parameters)
+    out=_control_work(problem,:bar,spec.variable)
+    field=_control_bar(bar,spec.variable,problem;out)
+    !_correction_model(problem) && return field
+    out.=field.*_control_clamp_mask(problem,layout,spec,parameters)
 end
 
 function _physical_controls_valid(problem,layout,context)
-    isempty(problem.control_reference) && return true
+    !_correction_model(problem) && return true
     valid=all(all(v->isfinite(v)&&spec.lower<=v<=spec.upper,
         _control_values(problem.distributed.local_atmosphere,spec.variable)) for spec in layout.specs)
     allreduce_sum(valid ? 1 : 0,context)==context.size
 end
 
-# Camera datasets are part of the mapping, so a restart with other datasets or views is rejected.
+# Camera datasets are part of the mapping, so a restart with other datasets, views or data is rejected: `camera` holds the
+# operator and the data, `camera_operator` the operator alone.
 function _checkpoint_mapping(problem)
-    if problem.model.observation isa CameraObservation
-        return (mapping=problem.correction_signature,reference_id=problem.reference_id,camera=_camera_checkpoint_signature(problem.model))
-    end
-    (mapping=problem.correction_signature,reference_id=problem.reference_id)
+    m=(mapping=problem.correction_signature,reference_id=problem.reference_id)
+    problem.model.observation isa CameraObservation || return m
+    merge(m,(camera=_camera_checkpoint_signature(problem.model),camera_operator=_camera_checkpoint_signature(problem.model;data=false)))
 end
-function _check_checkpoint_mapping(payload,problem)
-    hasproperty(payload,:control_mapping) && payload.control_mapping==_checkpoint_mapping(problem) ||
-        throw(ArgumentError("checkpoint atmosphere reference or control representation differs; old checkpoints require a fresh run"))
+"""Refuses a checkpoint of another atmosphere reference, control representation or camera operator, and with `observations`
+(a restart) of other observed data; without (a fresh start from its controls, `initial_controls_checkpoint`) the data may
+differ. A checkpoint of a run without camera datasets (an observation file of the old form) records neither: it is
+checked, as by the run that wrote it, for its atmosphere reference and control representation alone."""
+function _check_checkpoint_mapping(payload,problem;observations::Bool=true)
+    hasproperty(payload,:control_mapping) || throw(ArgumentError("checkpoint has no control mapping; old checkpoints require a fresh run"))
+    saved=payload.control_mapping;now=_checkpoint_mapping(problem)
+    hasproperty(saved,:mapping) && saved.mapping!=now.mapping &&
+        (saved=merge(saved,(mapping=_present_velocity_names(saved.mapping,_problem_frame(problem)),)))
+    hasproperty(saved,:camera) || (now=Base.structdiff(now,NamedTuple{(:camera,:camera_operator)}))
+    # a camera checkpoint of before camera_operator keeps its operator in one hash with the data: it cannot be checked alone
+    !observations && hasproperty(now,:camera_operator) && !hasproperty(saved,:camera_operator) && throw(ArgumentError(
+        "the checkpoint was written before observations and the camera operator were told apart: its operator cannot be "*
+        "checked; start without initial_controls_checkpoint"))
+    without(m)=Base.structdiff(m,NamedTuple{(:camera,)})
+    (observations ? saved==now : without(saved)==without(now)) || throw(ArgumentError(observations ?
+        "checkpoint atmosphere reference, control representation, camera operator or observed data differ; old checkpoints require a fresh run" :
+        "checkpoint atmosphere reference, control representation or camera operator differ"))
 end
 
 struct ObjectiveComponents{T<:AbstractFloat}
@@ -381,17 +514,30 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)
     end
-    # Phase 3: an invalid equilibrium is a collective error (the reject-trial policy arrives in Phase 4)
+    # an MHS solve that did not converge ([equilibrium] on_nonconvergence = "reject_trial"): an infeasible trial
+    if !forward_result.valid && forward_result.reason===:equilibrium && forward_result.equilibrium.reason===:not_converged
+        T=eltype(parameters)
+        return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
+            forward_result.timings)
+    end
+    # any other invalid equilibrium is a collective error
     forward_result.valid || throw(ArgumentError("equilibrium reconstruction failed: $(forward_result.equilibrium.reason); "*
         join(forward_result.equilibrium.messages,"; ")))
     data=distributed_chi2(forward_result.spectrum,problem.observation,context)/problem.active_residual_count
     reg=distributed_regularization_penalty(problem.distributed,problem.regularization,
-        problem.dx_m,problem.dy_m,context)
+        problem.dx_m,problem.dy_m,context;work=_regularization_work(problem,context))
     T=promote_type(typeof(data),typeof(reg.total))
     terms=Dict{Symbol,T}(key=>T(value) for (key,value) in reg.terms)
     components=ObjectiveComponents(T(data+reg.total),T(data),T(reg.total),terms)
-    all(isfinite,(components.total,components.data,components.regularization)) ||
-        throw(ErrorException("objective contains NaN or Inf"))
+    # a trial whose synthesis or penalty is not finite (a degenerate formal solution, a pathological atmosphere) is
+    # infeasible: Inf, which every line search rejects; the sums are global, so every rank agrees
+    if !all(isfinite,(components.total,components.data,components.regularization))
+        _forward_stage(context,"event=nonfinite_objective data=$(components.data) regularization=$(components.regularization)")
+        return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
+            forward_result.timings)
+    end
+    _log_dataset_chi2(problem.model.observation,forward_result.spectrum.data,problem.observation,problem.distributed,
+        problem.active_residual_count,context)
     evaluation=ObjectiveEvaluation(components,forward_result.equilibrium,forward_result.timings)
     problem.evaluated[]=(parameters=copy(trial),recorded=equilibrium_recorded(problem.model.equilibrium),
         evaluation=evaluation)
@@ -485,6 +631,19 @@ function _layout_signature(layout::ControlMapLayout)
     join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
         "|",repr(spec.lower),"|",repr(spec.upper),"|",repr(spec.scale),"|",join(repr.(vec(spec.initial)),",")) for spec in layout.specs),";")
 end
+"""A checkpoint's layout (or correction-mapping) signature in the present control names. Checkpoints written before the
+observer-frame controls name the velocity controls vz, vx, vy; on an observer frame of the box's own axes (ẑ, x̂, ŷ: μ = 1)
+those are vlos, vx_sky, vy_sky exactly and are read as such. On any other frame the signature is left as it is."""
+function _present_velocity_names(signature::AbstractString,frame)
+    frame isa ViewGeometry && observer_axes(frame)==((0.0,0.0,1.0),(1.0,0.0,0.0),(0.0,1.0,0.0)) || return String(signature)
+    # a variable name begins a control's entry (after ";", or "corrections-v1:") and ends at its "|"
+    replace(signature,r"(^|;|:)vz\|"=>s"\1vlos|",r"(^|;|:)vx\|"=>s"\1vx_sky|",r"(^|;|:)vy\|"=>s"\1vy_sky|")
+end
+_problem_frame(problem)=hasproperty(problem,:distributed) ? problem.distributed.global_grid.frame : nothing
+"""Whether a checkpoint's control layout is `layout`, as written or read in the present control names on the problem's
+frame (a layout that still names vz, vx, vy compares as written)."""
+_same_layout(saved::AbstractString,layout,problem)=(now=_layout_signature(layout);
+    saved==now || _present_velocity_names(saved,_problem_frame(problem))==now)
 
 function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
@@ -503,7 +662,7 @@ function _restore_prototype_checkpoint(path,layout,manifest,context,problem)
         state_payload=restored.state
         _check_checkpoint_mapping(state_payload,problem)
         state_payload.kind===:phase5_prototype || throw(ArgumentError("checkpoint is not a Phase 5 prototype state"))
-        state_payload.layout_signature==_layout_signature(layout) || throw(ArgumentError(
+        _same_layout(state_payload.layout_signature,layout,problem) || throw(ArgumentError(
             "checkpoint control-map layout differs from requested layout"))
         state_payload.state
     end
@@ -651,7 +810,7 @@ into a fresh solver; optimizer history and old checkpoints are not transferable.
 """
 function refine_control_maps(problem::DistributedInversionProblem,layout::ControlMapLayout,
         parameters::AbstractVector,context::ParallelContext;kwargs...)
-    isempty(problem.control_reference) && throw(ArgumentError("refinement stage requires a correction-based problem"))
+    !_correction_model(problem) && throw(ArgumentError("refinement stage requires a correction-based problem"))
     accepted=evaluate_objective!(problem,layout,parameters,context)
     isfinite(accepted.components.total) || throw(ArgumentError("cannot refine an infeasible atmosphere"))
     refined=refine_control_maps(layout,parameters;kwargs...)

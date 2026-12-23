@@ -6,8 +6,8 @@
 
 """The state of one linearization for the rank-mesh derivative products of one species: the local atmosphere fields it
 belongs to (copies), its mesh features and mesh populations on this rank's columns, and on rank 0 the global mesh
-features (the FFNO request key, the root model's `last_features`) with their request atmosphere; and the products' work
-arrays, kept between products and linearizations. W: the element type of the FFNO's mesh tangents and cotangents
+features with their FFNO request key (the root model's `last_version` when they were predicted) and request atmosphere;
+and the products' work arrays, all kept between products and linearizations (a new state overwrites them). W: the element type of the FFNO's mesh tangents and cotangents
 across MPI (`_population_wire_type`): Float32 for the FSDP service, whose values cross its socket as Float32 anyway, so
 half the bytes give the same bits."""
 mutable struct RankMeshDerivatives{T,W}
@@ -22,8 +22,9 @@ mutable struct RankMeshDerivatives{T,W}
     scratch32::Vector{Float32}          # one tile of the mesh features (gather_field!, distribute_field!)
     scratch64::Vector{Float64}
     scratch::Vector{W}
-    global_f::Any                       # rank 0: 6×nm×nx×ny global mesh features
-    request::Any                        # rank 0: (global_f, the FFNO request atmosphere of global_f)
+    global_f::Any                       # rank 0: 6×nm×nx×ny global mesh features (the forward's gather array)
+    version::Int                        # rank 0: their FFNO request key
+    request::Any                        # rank 0: (version, the FFNO request atmosphere of global_f)
     global_fm_dot::Array{Float32,4}     # rank 0: 6×nm×nx×ny
     global_fm_bar::Array{W,4}           # rank 0: 6×nm×nx×ny
     global_zm_bar::Array{W,3}           # rank 0: nm×nx×ny (fixed mesh heights: unused)
@@ -63,28 +64,34 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
         pm_d=zeros(T,nm,lx,ly,levels)
         s=RankMeshDerivatives{T,W}(nothing,Float64[],zeros(6,nm,lx,ly),zeros(T,nm,lx,ly,levels),zeros(Float32,6,nm,lx,ly),
             zeros(W,6,nm,lx,ly),pm_d,W===T ? pm_d : zeros(W,nm,lx,ly,levels),zeros(Float32,6nm*tilemax),zeros(6nm*tilemax),
-            zeros(W,6nm*tilemax),nothing,nothing,
+            zeros(W,6nm*tilemax),nothing,0,nothing,
             zeros(Float32,g(6,nm,nx,ny)...),zeros(W,g(6,nm,nx,ny)...),zeros(W,g(nm,nx,ny)...),zeros(W,g(nm,nx,ny,levels)...))
         model.buffers[:rank_mesh]=s
         _log_line(context,"DERIVATIVE buffers (allocated once): rank-mesh products, $nm mesh heights, $levels levels")
     end
-    s.f.=_mesh_features(model,a)
-    global_f=root ? zeros(6,nm,nx,ny) : nothing     # a new array: the FFNO request key of the new state
-    gather_field!(root ? global_f : s.f,s.f,tile,context,s.scratch64;tag=870)
+    _mesh_features!(s.f,model,a)
+    s.mesh==model.mesh || (s.request=nothing)        # new mesh heights: a new request atmosphere
+    # rank 0 gathers into the forward's kept array (`_predict_from_rank_meshes!`) and builds the request atmosphere at
+    # once, so that a later forward may overwrite it
+    root && (s.global_f=_mesh_buffer(model,:global_features,Float64,6,nm,nx,ny))
+    gather_field!(root ? s.global_f : s.f,s.f,tile,context,s.scratch64;tag=870)
     pm=launch_gpu!(RootGPUCoordinator(() -> begin
-        p=_mesh_populations(backend.root_model,grid,global_f,T,levels)
-        s.global_f=backend.root_model.last_features  # the last forward's array when equal: its key, SAME_INPUTS
+        p=_mesh_populations(backend.root_model,grid,s.global_f,T,levels)
+        s.version=backend.root_model.last_version   # the last forward's key when the features are its own: SAME_INPUTS
+        _rank_mesh_request(s,backend,grid)
         p
     end;launcher_rank=context.root),context)
     distribute_levels!(s.pm,root ? pm : nothing,tile,context,_packed_buffer!(backend.packed,T,root ? length(pm) : 0);tag=869)
-    s.key=map(copy,inputs); s.mesh=copy(model.mesh)
+    key=_copy_fields!(s.key===nothing ? nothing : (s.mesh,s.key),model.mesh,inputs); s.mesh=key[1]; s.key=key[2]
     s
 end
 
-"""Rank 0's FFNO request atmosphere of the state's global mesh features, built once per state."""
+"""Rank 0's FFNO request atmosphere of the state's global mesh features: built with the state (in place after the first
+state), kept for its products."""
 function _rank_mesh_request(s,backend,grid)
-    s.request!==nothing && s.request[1]===s.global_f && return s.request[2]
-    m=_mesh_atmosphere(backend.root_model,grid,s.global_f); s.request=(s.global_f,m)
+    s.request!==nothing && s.request[1]==s.version && return s.request[2]
+    m=s.request===nothing ? _mesh_atmosphere(backend.root_model,grid,s.global_f) : _mesh_atmosphere!(s.request[2],s.global_f)
+    s.request=(s.version,m)
     m
 end
 
@@ -96,7 +103,7 @@ function _rank_mesh_jvp!(out,backend,distributed,d,context,e)
     gather_field!(root ? s.global_fm_dot : s.fm_dot,s.fm_dot,tile,context,s.scratch32;tag=874)
     launch_gpu!(RootGPUCoordinator(() -> begin
         inner=backend.root_model.inner; fill!(s.global_pm_d,0)
-        set_population_inputs_key!(inner,s.global_f)
+        set_population_inputs_key!(inner,s.version)
         population_jvp!(s.global_pm_d,inner,_rank_mesh_request(s,backend,grid),s.global_fm_dot)
         nothing
     end;launcher_rank=context.root),context)
@@ -115,7 +122,7 @@ function _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
         _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0);tag=876)
     launch_gpu!(RootGPUCoordinator(() -> begin
         inner=backend.root_model.inner; fill!(s.global_fm_bar,0); fill!(s.global_zm_bar,0)
-        set_population_inputs_key!(inner,s.global_f)
+        set_population_inputs_key!(inner,s.version)
         population_vjp_fixed_heights!(s.global_fm_bar,s.global_zm_bar,inner,_rank_mesh_request(s,backend,grid),s.global_pm_d)
         nothing
     end;launcher_rank=context.root),context)

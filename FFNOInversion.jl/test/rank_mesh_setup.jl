@@ -67,6 +67,9 @@ const RANK_MESH_CASES=[
     ("adaptive cubic",ViewGeometry(),(adaptive=true,interpolation=:cubic),RankMeshPopulations()),
     ("adaptive inside the columns",ViewGeometry(),(adaptive=true,extend=false),RankMeshPopulations()),
     ("adaptive cubic, Float32 service",ViewGeometry(),(adaptive=true,interpolation=:cubic),RankMeshPopulations32()),
+    # columns along an inclined main view: the FFNO sees the mesh levels moved to vertical columns
+    ("fixed, inclined columns",ViewGeometry(0.6,30.0,:inclined),(;),RankMeshPopulations()),
+    ("fixed, inclined columns, Float32 service",ViewGeometry(0.5,250.0,:inclined),(;),RankMeshPopulations32()),
 ]
 
 """Each case: populations from per-rank mesh features equal, bit for bit, those of rank 0 building them all; so do
@@ -77,7 +80,8 @@ function rank_mesh_checks(context)
         config=PopulationMeshConfig(;RANK_MESH_SETTINGS...,settings...)
         root=isroot(context) ? rank_mesh_atmosphere(view) : nothing
         distributed=distribute_atmosphere(Float64,root,context)
-        mesh_model()=MeshPopulationModel(inner,config,eos,274.0;log=false)
+        wrapped=is_slanted(view) ? ShearedPopulationModel(inner,slant(view),4.8e4,4.8e4) : inner
+        mesh_model()=MeshPopulationModel(wrapped,config,eos,274.0;log=false)
         old_root=isroot(context) ? mesh_model() : nothing; new_root=isroot(context) ? mesh_model() : nothing
         old=RootDistributedPopulationModel(old_root,2)
         new=RootDistributedPopulationModel(new_root,2,isroot(context) ? new_root :

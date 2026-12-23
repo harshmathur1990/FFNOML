@@ -13,7 +13,7 @@ layout, as the camera route's packed output); the observation reads them back as
 # Configuration (§9)
 # ---------------------------------------------------------------------------------------------------------------------
 
-const _SPHERICAL_KEYS = ("rsun_m", "max_step_m", "max_ray_memory_gib", "work_unit_cells", "box")
+const _SPHERICAL_KEYS = ("rsun_m", "max_step_m", "max_ray_memory_gib", "work_unit_cells", "box", "reference")
 const _SPHERICAL_BOX_KEYS = ("center_hgs_deg", "center_hpc_arcsec", "center_view", "rotation_deg", "nx", "ny")
 const _SPHERICAL_VIEW_KEYS = ("name", "geometry", "observer_hgs")
 const _SPHERICAL_SPATIAL_KEYS = ("wcs_fits", "wcs_hdu", "wcs", "nx", "ny", "integration_subpixels", "psf", "fwhm_arcsec",
@@ -56,6 +56,8 @@ function _spherical_config(raw, spherical_names, outputs=Dict{String,Any}())
             "[spherical.box] center_hpc_arcsec is seen from a spherical view: set center_view to one of $(join(spherical_names, ", "))"))
         f, (x[1], x[2]), v
     end
+    reference = get(raw, "reference", nothing); reference === nothing || reference in spherical_names || throw(ArgumentError(
+        "[spherical] reference = \"$reference\" is not a spherical view ($(join(spherical_names, ", ")))"))
     n(key) = haskey(box, key) ? (Int(box[key]) >= 1 ? Int(box[key]) : throw(ArgumentError("[spherical.box] $key >= 1"))) : nothing
     step = get(raw, "max_step_m", nothing); step === nothing || Float64(step) > 0 || throw(ArgumentError(
         "[spherical] max_step_m must be positive"))
@@ -66,12 +68,12 @@ function _spherical_config(raw, spherical_names, outputs=Dict{String,Any}())
         "[outputs] max_sample_output_gib must be positive"))
     SphericalConfig(Float64(get(raw, "rsun_m", SOLAR_RADIUS_M)), step === nothing ? nothing : Float64(step),
         Float64(get(raw, "max_ray_memory_gib", 64.0)), cells, frame, c, view, Float64(get(box, "rotation_deg", 0.0)),
-        n("nx"), n("ny"), nothing, samples, limit)
+        n("nx"), n("ny"), nothing, samples, limit, reference)
 end
 
 """The spherical configuration with the box its initial atmosphere file records (§10)."""
 _with_file_box(s::SphericalConfig, box) = SphericalConfig(s.rsun_m, s.max_step_m, s.max_ray_memory_gib, s.work_unit_cells,
-    s.center_frame, s.center, s.center_view, s.rotation_deg, s.nx, s.ny, box, s.samples, s.max_sample_output_gib)
+    s.center_frame, s.center, s.center_view, s.rotation_deg, s.nx, s.ny, box, s.samples, s.max_sample_output_gib, s.reference)
 
 """
 The box of a spherical run's initial atmosphere (§10): an HDF5 file must record it (`spherical_box`, written by
@@ -295,15 +297,24 @@ function _spherical_state_mesh!(s, a, p)
     end
     a.h_neutral === nothing && a.h_proton === nothing || throw(ArgumentError(_SPHERICAL_HYDROGEN_REFUSAL))
     f = s.features = _mesh_features(model, a); held = _mesh_held(model, a); nm = length(model.mesh); _, lx, ly = size(a.temperature)
-    local_fields = s.local_fields
+    local_fields = s.local_fields; outside = Threads.Atomic{Int}(0)
     Threads.@threads for I in CartesianIndices((lx, ly))
         x, y = Tuple(I)
         for k in 1:nm
             for c in 1:6; local_fields[c, k, x, y] = f[c, k, x, y]; end
             local_fields[7, k, x, y] = held[1, k, x, y]
-            local_fields[8, k, x, y] = exp(_mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)[1])
+            local_fields[8, k, x, y] = try
+                exp(_mesh_pressure(model.eos, log(f[1, k, x, y]), f[6, k, x, y] * _LN10)[1])
+            catch e
+                e isa NonFiniteFeaturesError || rethrow()
+                Threads.atomic_add!(outside, 1); NaN
+            end
+            for c in 2:size(held, 1); local_fields[7+c, k, x, y] = held[c, k, x, y]; end     # Bx, By, Bz
         end
     end
+    # an infeasible trial, decided identically on every rank; no mesh atmosphere is left for the state
+    n = allreduce_sum(outside[], ctx)
+    n > 0 && (s.fingerprint = NaN; throw(NonFiniteFeaturesError("spherical mesh: $n mesh points outside the EOS table")))
     gather_field!(s.global_fields, local_fields, tile, ctx, s.scratch; tag=2201)
     root || return nothing
     g = s.global_fields; nx = size(g, 3); ny = size(g, 4)
@@ -319,7 +330,7 @@ function _spherical_state_mesh!(s, a, p)
     up(c) = reverse(g[c, :, :, :]; dims=1)
     populations = p isa AbstractDict ? pops : only(values(pops))
     SphericalMeshAtmosphere(reverse(Float64.(model.mesh)), up(1), up(2), up(3), up(4), up(7), up(8), exp10.(up(6)),
-        exp10.(up(5)); populations)
+        exp10.(up(5)); magnetic=size(g, 1) > 8 ? (up(9), up(10), up(11)) : nothing, populations)
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -505,8 +516,8 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
     if root
         for (species, b) in _population_backends(m.populations)
             rm = b.root_model; lp = bar.log_populations isa AbstractDict ? bar.log_populations[species] : bar.log_populations
-            # the features of the state (compared, not copied: the population VJP of this same product takes them)
-            rm.mesh_population_bar = (rm.last_features, _ascending(lp) ./ rm.last_populations)
+            # the request key of the state's features (the population VJP of this same product checks it)
+            rm.mesh_population_bar = (rm.last_version, _ascending(lp) ./ rm.last_populations)
         end
         g = m.global_fields
         for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end
@@ -604,16 +615,21 @@ struct SphericalCameraDataset <: AbstractCameraDataset
     view::SphericalView
     detector::Int
     table::RayTable
+    stokes::StokesSet
+    turn::NTuple{4,Float64}       # Q and U from the rays' axes (+Tx, +Ty) to the detector's (`detector_stokes_matrix`)
+    seed::Array{Float64,4}        # the adjoint's detector cotangent, turned back
+    spectral::Tuple               # the rays' synthesis wavelengths, spectral response, output scale and Stokes (a checkpoint's)
 end
 _dataset_shape(d::SphericalCameraDataset) = (length(d.measured_m), size(d.op.image, 1) ÷ length(d.measured_m),
     d.op.detector.nx, d.op.detector.ny)
 _detector_coverage(d::SphericalCameraDataset) = d.op.validity
 _dataset_valid(d::SphericalCameraDataset) = .!d.op.mask
-_dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image)
-"""What a checkpoint must match of a spherical dataset: its place in the planes, PSF, wavelengths, pointing and box."""
+_dataset_bytes(d::SphericalCameraDataset) = sizeof(d.spectra) + sizeof(d.op.fine) + sizeof(d.op.psf) + sizeof(d.op.image) + sizeof(d.seed)
+"""What a checkpoint must match of a spherical dataset: its place in the planes, PSF, wavelengths and spectral response,
+pointing, box and the detector's masked pixels."""
 _dataset_signature(d::SphericalCameraDataset) = (d.name, d.view_index, d.first_plane, d.planes, d.offset, d.op.kernel,
     d.measured_m, d.op.detector.wcs, d.op.detector.nx, d.op.detector.ny, d.op.detector.integration, d.view.observer,
-    d.view.box, d.view.z, d.view.max_step_m)
+    d.view.box, d.view.z, d.view.max_step_m, d.spectral, d.op.mask)
 
 """A spherical dataset away from the root, where the camera operator does not run: its name, view and image shape."""
 struct SphericalDatasetShape <: AbstractCameraDataset
@@ -624,6 +640,8 @@ end
 _dataset_shape(d::SphericalDatasetShape) = d.shape
 _dataset_bytes(d::SphericalDatasetShape) = 0
 
+# Q and U leave the rays on the observer's helioprojective axes and are turned to the detector's after the image
+# operator, which acts on each parameter alone.
 # the detector image holds every Stokes component's measured samples one after the other along its first axis, as the
 # rays' spectra do: (measured × S, 1, nx, ny) is the image (measured, S, nx, ny) in memory
 function _dataset_forward!(d::SphericalCameraDataset, input)
@@ -631,10 +649,12 @@ function _dataset_forward!(d::SphericalCameraDataset, input)
     @inbounds for q in eachindex(s)
         l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); s[q] = input[d.first_plane-1+l, c, i, j]
     end
-    detector_image!(d.op, s)
+    image = detector_image!(d.op, s); _turn_stokes!(reshape(image, _dataset_shape(d)), d.stokes, d.turn); image
 end
 function _dataset_adjoint!(out, d::SphericalCameraDataset, seed)
-    S = size(out, 2); nx = size(out, 3); s = detector_image_adjoint!(d.spectra, d.op, reshape(seed, size(d.op.image)))
+    S = size(out, 2); nx = size(out, 3); m = d.turn
+    turned = copyto!(d.seed, seed); _turn_stokes!(reshape(turned, _dataset_shape(d)), d.stokes, (m[1], m[3], m[2], m[4]))
+    s = detector_image_adjoint!(d.spectra, d.op, turned)
     @inbounds for q in eachindex(s)
         l, c, i, j = _packed_index(d.offset + q, d.planes, S, nx); out[d.first_plane-1+l, c, i, j] += s[q]
     end
@@ -743,8 +763,10 @@ function _prepare_spherical_views(config, model, distributed, context, observati
         push!(engines, e); o = Int[]
         for (d, i) in enumerate(byview[v])
             push!(o, total); n = measured_length(rays[d]) * prod(fine_shape(detectors[d]))
+            r = rays[d]
             prepared[i] = (engine=length(engines), detector=d, offset=total, kernel=kernels[d], measured=measured[d],
-                shape=(length(measured[d]), S, detectors[d].nx, detectors[d].ny))
+                shape=(length(measured[d]), S, detectors[d].nx, detectors[d].ny),
+                spectral=(r.wavelength_vacuum_m, r.response, r.scale, r.stokes))
             total += n
         end
         push!(offsets, o)
@@ -759,7 +781,8 @@ function _prepare_spherical_views(config, model, distributed, context, observati
             op = SphericalDetectorImage(det, q.kernel, valid, length(q.measured) * S)
             datasets[i] = SphericalCameraDataset(String(mc.datasets[i]["name"]),
                 only(findall(==(mc.datasets[i]["view"]), mc.view_names)), nλ_planes + 1, P, q.offset, op, q.measured,
-                zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t)
+                zeros(length(q.measured) * S, prod(fine_shape(det))), v, q.detector, t, config.stokes, detector_stokes_matrix(det.wcs),
+                zeros(size(op.image)), q.spectral)
             _log_line(context, "SPHERICAL dataset=$(mc.datasets[i]["name"]) detector=$(det.nx)x$(det.ny) subpixels=" *
                 "$(det.integration) rays=$(prod(fine_shape(det))) solved=$(count(valid)) masked_pixels=$(count(op.mask)) " *
                 "psf_lost_weight=0 (normalised on the subpixel grid)")
@@ -842,16 +865,46 @@ function _population_levels_of(model, distributed, mesh_model)
         Dict(k => b.levels for (k, b) in pairs)
 end
 
+"""
+The response of `spectral_response = {type = "sst_fpi"}` for the wavelength grid `wave` [m] of a dataset's line: the SST
+instrument, its etalon profile at the middle of the window with the grid's step (`sst_profile`), and the prefilter in
+metres. Optional keys: `instrument` (crisp, crisp2, chromis; default from the wavelength and `date`), `date`
+(YYYY-MM-DD, for CRISP's filters and CRISP2), `prefilter` = [centre Å, FWHM Å, cavities], `erh`, `erl` (added to the
+reflectivities).
+"""
+function _sst_response(raw, wave)
+    response = raw["spectral_response"]; name = raw["name"]
+    unknown = setdiff(keys(response), ("type", "instrument", "date", "prefilter", "erh", "erl"))
+    isempty(unknown) || throw(ArgumentError("dataset $name: unknown sst_fpi key(s) $(join(sort(collect(unknown)), ", "))"))
+    length(wave) >= 2 || throw(ArgumentError("dataset $name: sst_fpi needs a line of more than one wavelength"))
+    d = get(response, "date", nothing); date = d === nothing ? nothing : d isa Date ? d : Date(first(string(d), 10))
+    lo, hi = first(wave) * 1e10, last(wave) * 1e10; w0 = (lo + hi) / 2
+    instrument = Symbol(lowercase(String(get(response, "instrument", sst_instrument(w0, date)))))
+    profile, fwhm = sst_profile(instrument, w0, (hi - lo) / (length(wave) - 1); erh=Float64(get(response, "erh", 0.0)),
+        erl=Float64(get(response, "erl", 0.0)))
+    p = haskey(response, "prefilter") ? Float64.(response["prefilter"]) : collect(sst_prefilter(instrument, lo, hi, date))
+    length(p) == 3 || throw(ArgumentError("dataset $name: prefilter is [centre, FWHM, cavities]"))
+    (; instrument, fwhm, w0, profile, prefilter=(p[1] * 1e-10, p[2] * 1e-10, p[3]))
+end
+
 """The spectral response of a dataset's window (`range` of the run's wavelengths) at the measured wavelengths, and the
 output intensity scale of the window."""
 function _dataset_response(config, raw, range, measured)
     wave = config.synthesis.wavelength_m[range]
-    response = get(raw, "spectral_response", Dict()); typ = Symbol(get(response, "type", "none")); transmission = nothing
-    if haskey(response, "file")
+    response = get(raw, "spectral_response", Dict()); typ = Symbol(get(response, "type", "none"))
+    transmission = profile = prefilter = nothing
+    if typ === :fpi
+        haskey(response, "file") || throw(ArgumentError("dataset $(raw["name"]): spectral_response type = \"fpi\" needs a STiC " *
+            "profile file (file = \"8542.nc\")"))
+        profile, prefilter = read_stic_profile(response["file"])
+    elseif typ === :sst_fpi
+        sst = _sst_response(raw, wave); profile, prefilter, typ = sst.profile, sst.prefilter, :fpi
+    elseif haskey(response, "file")
         transmission = h5open(response["file"], "r") do f
             axis = vec(Float64.(read(f["wavelength_m"]))); M = Float64.(read(f["transmission"]))
             get(response, "storage_order", "python") == "python" && (M = permutedims(M))
             size(M, 1) == length(measured) && size(M, 2) == length(axis) || throw(DimensionMismatch("response file dimensions differ"))
+            haskey(response, "row_order") && (M = M[Int.(response["row_order"]), :])   # the data's wavelength order
             out = zeros(length(measured), length(wave))
             for j in eachindex(wave)
                 first(axis) <= wave[j] <= last(axis) || continue
@@ -861,8 +914,7 @@ function _dataset_response(config, raw, range, measured)
         end
     end
     R = spectral_response(wave, measured; type=typ, fwhm_m=Float64(get(response, "fwhm_angstrom", 0.0)) * 1e-10, transmission,
-        finesse=Float64(get(response, "finesse", 0.0)),
-        free_spectral_range_m=Float64(get(response, "free_spectral_range_angstrom", 0.0)) * 1e-10)
+        profile, prefilter)
     R, output_intensity_scale(config.regions, config.outputs.intensity_units)[range]
 end
 

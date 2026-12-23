@@ -8,20 +8,24 @@ end
 """Linear map from intrinsic intensities to instrument wavelength samples.
 
 `transmission` is (measured wavelength, intrinsic wavelength), before wavelength
-quadrature and row normalisation. FPI/filters/file use measured transmissions;
-FPI can alternatively use finesse and free_spectral_range_m. No instrument is
+quadrature and row normalisation: filters/file use it. `:fpi` takes the instrument
+`profile` and `prefilter` of a STiC profile file (`stic_response`). No instrument is
 associated with a particular opacity source.
 """
-function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission=nothing,
-        finesse=0.0,free_spectral_range_m=0.0)
+function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission=nothing,profile=nothing,prefilter=nothing)
     type in (:none,:gaussian,:fpi,:filters,:file) || throw(ArgumentError("unsupported spectral response $type"))
     all(isfinite,intrinsic) && all(isfinite,measured) && all(>(0),intrinsic) && all(>(0),measured) || throw(ArgumentError("invalid spectral coordinates"))
+    if type===:fpi
+        profile===nothing && throw(ArgumentError("the fpi response needs a STiC profile file (iprof, pref)"))
+        return stic_response(intrinsic,measured,profile,prefilter)
+    end
     q=_spectral_quadrature(intrinsic);m=length(measured);n=length(intrinsic);R=zeros(m,n)
     if type===:none
         for i in 1:m
-            intrinsic[1]<=measured[i]<=intrinsic[end] || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
+            # (data on the grid itself: its ends may differ by the rounding of the two axes)
+            intrinsic[1]*(1-1e-12)<=measured[i]<=intrinsic[end]*(1+1e-12) || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
             if n==1;R[i,1]=1;continue;end
-            j=clamp(searchsortedlast(intrinsic,measured[i]),1,n-1);w=(measured[i]-intrinsic[j])/(intrinsic[j+1]-intrinsic[j])
+            j=clamp(searchsortedlast(intrinsic,measured[i]),1,n-1);w=clamp((measured[i]-intrinsic[j])/(intrinsic[j+1]-intrinsic[j]),0,1)
             R[i,j]=1-w;R[i,j+1]=w
         end
         return R
@@ -31,9 +35,6 @@ function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission
     elseif type===:gaussian
         isfinite(fwhm_m) && fwhm_m>0 || throw(ArgumentError("Gaussian response needs positive fwhm_m"))
         R.=exp.(-4log(2).*((reshape(intrinsic,1,:).-measured)./fwhm_m).^2)
-    elseif type===:fpi
-        finesse>0 && free_spectral_range_m>0 || throw(ArgumentError("FPI requires transmission or finesse and free_spectral_range_m"))
-        R.=1 ./ (1 .+(2finesse/pi)^2 .* sinpi.((reshape(intrinsic,1,:).-measured)./free_spectral_range_m).^2)
     else
         throw(ArgumentError("$type response requires tabulated transmission"))
     end
@@ -41,6 +42,51 @@ function spectral_response(intrinsic,measured;type=:none,fwhm_m=0.0,transmission
     R .*=transpose(q);s=sum(R;dims=2)
     all(>(0),s) || throw(ArgumentError("response has no support on the intrinsic window"))
     R./s
+end
+
+"""
+STiC's `fpi` response (its src/fpi.cc) as a (measured, intrinsic) matrix: the spectrum times the prefilter, convolved
+with the tabulated instrument profile, divided by the prefilter again. `profile` is sampled with the step of the
+(uniform) intrinsic grid, centred, its last point dropped when their number is even, and normalised to unit sum; it ends
+where its table does. Beyond the window the first and last points are repeated. `prefilter` = (centre [m], FWHM [m],
+number of cavities): 1 / (1 + (2 (λ - centre) / FWHM)^(2 cavities)). A measured wavelength between two grid points takes
+the linear interpolation of their responses (STiC's are on the grid).
+"""
+function stic_response(intrinsic,measured,profile,prefilter)
+    n=length(intrinsic);n>=2 || throw(ArgumentError("the fpi response needs a grid of wavelengths"))
+    step=(intrinsic[end]-intrinsic[1])/(n-1)
+    all(i->abs(intrinsic[i]-intrinsic[1]-(i-1)*step)<=1e-3step,1:n) ||
+        throw(ArgumentError("the fpi response convolves on a uniform wavelength grid"))
+    all(isfinite,profile) && all(>=(0),profile) && !isempty(profile) || throw(ArgumentError("the fpi profile must be finite and nonnegative"))
+    np=length(profile)-iseven(length(profile));total=sum(@view profile[1:np])
+    total>0 || throw(ArgumentError("the fpi profile is empty"))
+    centre,fwhm,cavities=prefilter
+    isfinite(centre) && isfinite(cavities) && fwhm>0 && cavities>0 || throw(ArgumentError("invalid prefilter (centre, FWHM, cavities) = $prefilter"))
+    pref=[1/(1+((2(λ-centre)/fwhm)^2)^cavities) for λ in intrinsic];c=np÷2
+    R=zeros(length(measured),n)
+    for (i,λ) in enumerate(measured)
+        x=(λ-intrinsic[1])/step;-1e-3<=x<=n-1+1e-3 || throw(ArgumentError("measured wavelength is outside the intrinsic window"))
+        x=abs(x-round(x))<=1e-3 ? round(x) : x
+        k0=clamp(floor(Int,x),0,n-2)
+        for (k,w) in ((k0,1-(x-k0)),(k0+1,x-k0))
+            w==0 && continue
+            for j in 0:np-1                            # the convolution: profile point j weights the grid point k - (j - c)
+                l=clamp(k-(j-c),0,n-1)
+                R[i,l+1]+=w*profile[j+1]/total*pref[l+1]/pref[k+1]
+            end
+        end
+    end
+    R
+end
+
+"""The instrument profile and the prefilter (centre [m, air], FWHM [m], cavities) of a STiC profile file (NetCDF-4:
+`iprof`, and `pref` = centre [Å, air], FWHM [Å], cavities), as its `region` lines name them."""
+function read_stic_profile(path)
+    h5open(path,"r") do f
+        haskey(f,"iprof") && haskey(f,"pref") || throw(ArgumentError("$path: a STiC fpi profile file holds iprof and pref"))
+        p=vec(Float64.(read(f["pref"])));length(p)==3 || throw(ArgumentError("$path: pref must be (centre, FWHM, cavities)"))
+        vec(Float64.(read(f["iprof"]))),(p[1]*1e-10,p[2]*1e-10,p[3])
+    end
 end
 
 """A normalised 2-D sky-plane PSF; file kernels may be nonseparable."""
@@ -204,8 +250,9 @@ struct CameraObservation <: AbstractObservationModel
     packed_shape::NTuple{4,Int}
     input_shape::NTuple{4,Int}
     work::CameraObservationWork
+    data_signature::String        # of the observed data the datasets fit (`_camera_data_signature`): part of a checkpoint's identity
 end
-function CameraObservation(datasets,input_shape)
+function CameraObservation(datasets,input_shape;data_signature::AbstractString="")
     offset=0;ranges=UnitRange{Int}[]
     for d in datasets
         n=prod(_dataset_shape(d));push!(ranges,offset+1:offset+n);offset+=n
@@ -214,7 +261,7 @@ function CameraObservation(datasets,input_shape)
     # the packed cube is a transport layout: its Stokes axis is the input's so that it carries the run's Stokes set
     S=input_shape[2]
     CameraObservation(datasets,ranges,(cld(offset,S*nx*ny),S,nx,ny),input_shape,
-        CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]))
+        CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]),String(data_signature))
 end
 function _camera_forward!(out,model::CameraObservation,input)
     fill!(out,0)
@@ -235,7 +282,8 @@ _camera_transpose(model::CameraObservation,seed)=_camera_transpose!(zeros(eltype
 the work-unit size, and the box centre (HGS [deg], or HPC [arcsec] seen from the view `center_view`; `center_frame`
 nothing when the TOML gives no box), rotation and, optionally, nx and ny. `file_box` is the box the initial atmosphere
 file records (`load_config`); the two must agree where both are given. `samples`: `[outputs] spherical_samples`, every
-ray sample written, refused above `max_sample_output_gib`."""
+ray sample written, refused above `max_sample_output_gib`. `reference`: the spherical view whose observer's frame the
+velocity and field controls, inputs and outputs use (nothing: the main view's, the box's own axes when vertical)."""
 struct SphericalConfig
     rsun_m::Float64
     max_step_m::Union{Nothing,Float64}
@@ -250,6 +298,7 @@ struct SphericalConfig
     file_box::Union{Nothing,SphericalBox}
     samples::Bool
     max_sample_output_gib::Float64
+    reference::Union{Nothing,String}
 end
 
 """A spherical view's observer from the TOML (`observer_hgs`: lon_deg, lat_deg, distance_au or distance_m), or nothing
@@ -258,27 +307,40 @@ struct SphericalViewConfig
     observer::Union{Nothing,NTuple{3,Float64}}       # lon [deg], lat [deg], distance [m]
 end
 
-"""The views of a run: `views[1]` is the normal view (μ = 1, the vertical columns themselves, always computed), then the
-Cartesian `[[views]]` (μ < 1, sampled along rays through the columns), then the spherical ones (`spherical_views`, rays
-from an observer, docs/views.md; `spherical` is `[spherical]`); the `[[datasets]]` fitted to them;
-`normal_output`: the normal view's spectra and atmosphere are written (always when the calculation uses it, else when
-`[outputs] normal_view = true`)."""
+"""The views of a run: `views[1]` is the main view (`[observation] view`, by default the normal view, μ = 1): the
+observation file is fitted on it and the outputs' root holds it. Then the other Cartesian views (the normal view among
+them when it is fitted or written), then the spherical ones (`spherical_views`, rays from an observer, docs/views.md;
+`spherical` is `[spherical]`); the `[[datasets]]` fitted to them; `normal_output`: the main view's spectra and atmosphere
+are written at the root (always for an inclined main view; for the normal view when the calculation uses it, else when
+`[outputs] normal_view = true`); `main_columns`: on a log τ₅₀₀ or log m axis the columns run along the main view's
+lines of sight (`[atmosphere] columns = "main"`, the default), else they stay vertical (`"normal"`)."""
 struct MultiCameraConfig
     line_names::Vector{String}
-    view_names::Vector{String}          # the normal view, the Cartesian [[views]], then the spherical ones
-    views::Vector{ViewGeometry}         # the normal and Cartesian views (view_names[1:length(views)])
+    view_names::Vector{String}          # the main view, the other Cartesian views, then the spherical ones
+    views::Vector{ViewGeometry}         # the main and the other Cartesian views (view_names[1:length(views)])
     datasets::Vector{Dict{String,Any}}
     ray_z_m::Union{Nothing,Vector{Float64}}
     base_directory::String
     normal_output::Bool
     spherical_views::Vector{SphericalViewConfig}   # view_names[length(views)+1:end]
     spherical::Union{Nothing,SphericalConfig}
+    main_columns::Bool
+    geometry::Union{Nothing,ObservationGeometry}   # the observation file's pixels and rotation (`_main_view_geometry`)
 end
 """The configuration with another `[spherical]` (with the box of the initial atmosphere file, `_spherical_file_box`)."""
 _with_spherical(mc::MultiCameraConfig,spherical)=MultiCameraConfig(mc.line_names,mc.view_names,mc.views,mc.datasets,
-    mc.ray_z_m,mc.base_directory,mc.normal_output,mc.spherical_views,spherical)
+    mc.ray_z_m,mc.base_directory,mc.normal_output,mc.spherical_views,spherical,mc.main_columns,mc.geometry)
 const NORMAL_VIEW="normal"
-"""True when the run computes views along rays (μ < 1) besides the normal view."""
+"""The main view of a run (`[observation] view`): the normal view without `[[views]]`."""
+primary_view(mc)=mc===nothing ? ViewGeometry() : mc.views[1]
+"""The view along which the atmosphere's columns run: the main view on a log τ₅₀₀ or log m axis (the nodes and the
+equilibrium then follow its lines of sight, as HSEMHS's footprint grid) unless `[atmosphere] columns = "normal"`, else
+vertical (a z axis: HSEMHS's height modes solve on (x, y, z) whatever the view)."""
+column_view(mc,vertical_coordinate::Symbol)=vertical_coordinate===:z_m || mc===nothing || !mc.main_columns ? ViewGeometry() :
+    primary_view(mc)
+"""True when some view is sampled along rays through the columns (any view but the columns' own)."""
+has_ray_views(mc,vertical_coordinate::Symbol)=mc!==nothing && any(!=(column_view(mc,vertical_coordinate)),mc.views)
+"""True when the run computes views besides its main view."""
 has_inclined_views(mc)=mc!==nothing && length(mc.views)>1
 """True when the run has spherical views (docs/views.md)."""
 has_spherical_views(mc)=mc!==nothing && !isempty(mc.spherical_views)

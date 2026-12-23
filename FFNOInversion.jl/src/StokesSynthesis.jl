@@ -10,7 +10,8 @@
 #
 # Its sub-steps are the scalar solver's (`_substeps`): χ_I and ε_I log-linear, the reduced terms K' and ε_{Q,U,V}/χ_I
 # linear in between. Without polarization every step is the scalar one operation for operation, so I is bit for bit
-# `ScalarFormalSolver`'s. DELO-Bezier (below) is the third-order alternative. The functions are generic over `Real`: the
+# `ScalarFormalSolver`'s. DELO-Bezier (below) is the higher-order alternative (fourth order on smooth columns,
+# test/stokes_solver.jl). The functions are generic over `Real`: the
 # JVP comes through dual numbers.
 
 """The Stokes solvers by their configuration name."""
@@ -28,10 +29,10 @@ end
 
 """The reduced propagation terms (η_Q, η_U, η_V, ρ_Q, ρ_U, ρ_V)/χ_I of level k and wavelength l."""
 @inline function _reduced_matrix(P,k,l,c)
-    @inbounds (P[2,k,l]/c,P[3,k,l]/c,P[4,k,l]/c,P[5,k,l]/c,P[6,k,l]/c,P[7,k,l]/c)
+    @inbounds (P[ETA_Q,k,l]/c,P[ETA_U,k,l]/c,P[ETA_V,k,l]/c,P[RHO_Q,k,l]/c,P[RHO_U,k,l]/c,P[RHO_V,k,l]/c)
 end
 """The reduced emission (ε_Q, ε_U, ε_V)/χ_I of level k and wavelength l."""
-@inline _reduced_emission(P,k,l,c)=@inbounds (P[9,k,l]/c,P[10,k,l]/c,P[11,k,l]/c)
+@inline _reduced_emission(P,k,l,c)=@inbounds (P[EPS_Q,k,l]/c,P[EPS_U,k,l]/c,P[EPS_V,k,l]/c)
 @inline _lerp(a::Tuple,b::Tuple,t)=map((x,y)->(1-t)*x+t*y,a,b)
 
 """K' I for the reduced terms K = (kQ, kU, kV, rQ, rU, rV)."""
@@ -81,14 +82,14 @@ function formal_solve_stokes!(out,::DELOLinearSolver,χ,η,P,z;incident=nothing)
         throw(DimensionMismatch("polarized opacity buffer is not terms × levels × wavelengths"))
     size(out,1)>=nλ && size(out,2)==4 || throw(DimensionMismatch("Stokes output is not wavelengths × 4"))
     @inbounds for l in 1:nλ
-        cb=χ[nz,l]+P[1,nz,l]; eb=η[nz,l]+P[8,nz,l]
+        cb=χ[nz,l]+P[ETA_I,nz,l]; eb=η[nz,l]+P[EPS_I,nz,l]
         K=_reduced_matrix(P,nz,l,cb); E=_reduced_emission(P,nz,l,cb)
         source=(eb/cb,E...)
         I=incident===nothing ? _propagation_solve(one(cb),K,source) :
             (oftype(source[1],incident),zero(source[1]),zero(source[1]),zero(source[1]))
         for k in nz-1:-1:1
             ca=cb; ea=eb; Ka=K; Ea=E
-            cb=χ[k,l]+P[1,k,l]; eb=η[k,l]+P[8,k,l]
+            cb=χ[k,l]+P[ETA_I,k,l]; eb=η[k,l]+P[EPS_I,k,l]
             Kb=_reduced_matrix(P,k,l,cb); Eb=_reduced_emission(P,k,l,cb)
             m=_substeps(ca,cb,ea,eb)
             h=abs(z[k+1]-z[k])/m; chi_prev=ca
@@ -123,9 +124,13 @@ end
 #        + (α + γ) S_u - γd K'_u S_u + (β + θ) S_0 + θd K'_0 S_0 + γd Ṡ_u - θd Ṡ_0,
 #
 # dots the derivatives along x. Each control point takes its own end's derivative: RH's code pairs the source
-# derivatives with the other end and flips the sign of K̇'_0, which is first order where K' varies (this form is third
-# order). Derivatives: Steffen (1990) at interior points, one-sided at the two ends; Δτ the integral of a cubic Bezier
-# of χ_I along the path with Steffen derivatives in path length. No sub-steps: the scheme stays monotone through jumps.
+# derivatives with the other end and flips the sign of K̇'_0, which is first order where K' varies. Derivatives:
+# Steffen's (1990) monotone one at interior points, term by term, one-sided at the two ends; Δτ the integral of a cubic
+# Bezier of χ_I along the path with Steffen derivatives in path length. No sub-steps: the scheme stays monotone through
+# jumps. The limiter keeps the control points within their neighbours on uneven steps (a centred derivative overshoots
+# on a coarse spherical ray by 70 times DELO-linear's difference); its price is a kink where a term's slopes change
+# sign, at zero field for every polarized term (the derivative there is the zero branch's, not the directional one; the
+# term-by-term limiting also depends slightly on the Q/U frame). Order on smooth columns: test/stokes_solver.jl.
 
 """Taylor coefficients (x⁰ … x¹⁷) of (p(x) + q(x) e^(-x)) / x³ for the polynomial coefficients `p` and `q` (x⁰ first),
 exact in rationals: the Bezier coefficients for x <= 1, where the closed forms lose up to 5 digits to cancellation (at
@@ -145,8 +150,9 @@ const _BEZIER_GAMMA_SERIES=_bezier_series((-18,6),(18,12,3))
 const _BEZIER_THETA_SERIES=_bezier_series((18,-12,3),(-18,-6))
 
 """p[1] + x p[2] + ... by Horner's rule without fused multiply-adds (`evalpoly` fuses them for floats, not for dual
-numbers), so that a solution in dual numbers has the float solution's values bit for bit."""
-@inline _horner(x,p::NTuple{N}) where N=(acc=zero(x)+p[N]; for i in N-1:-1:1; acc=acc*x+p[i]; end; acc)
+numbers), so that a solution in dual numbers has the float solution's values bit for bit. The coefficients are
+converted to x's precision (a Float32 solve stays Float32; dual numbers keep their partials)."""
+@inline _horner(x,p::NTuple{N}) where N=(acc=oftype(x,p[N]); for i in N-1:-1:1; acc=acc*x+oftype(x,p[i]); end; acc)
 
 """Integration coefficients of a cubic Bezier source over a step Δτ = `x`: ε = e^(-x) for the incoming intensity,
 α and β for the upwind and downwind end points, γ and θ for the control points next to them (each x/4 for small x)."""
@@ -161,16 +167,23 @@ numbers), so that a solution in dual numbers has the float solution's values bit
 end
 
 @inline _sgn(x)=x>0 ? 1 : x<0 ? -1 : 0
+"""The branch of Steffen's derivative for the slopes `su`, `sd` and their weighted mean `w`: 0 (an extremum: zero),
+1 (2 s_u), 2 (2 s_d) or 3 (w). Chosen on primal values (dual numbers compare by them), shared by the forward solution and
+its pullback (`_steffen_vjp`)."""
+@inline function _steffen_branch(su,sd,w)
+    _sgn(su)+_sgn(sd)==0 && return 0
+    au=abs(su); ad=abs(sd); aw=abs(w)/2
+    au<=ad && au<=aw && return 1
+    ad<=aw && return 2
+    3
+end
 """Steffen's (1990) derivative at the middle of three points (`yu` upwind, `y0`, `yd` downwind) spaced `hu` and `hd`:
 the slope of the monotone cubic, 0 at an extremum. Its value is one of 0, 2 s_u, 2 s_d and the weighted mean w of the
-two slopes; the branch is chosen on primal values, so dual numbers differentiate the branch taken."""
+two slopes (`_steffen_branch`); dual numbers differentiate the branch taken."""
 @inline function _steffen(hu,hd,yu,y0,yd)
     su=(y0-yu)/hu; sd=(yd-y0)/hd; w=(su*hd+sd*hu)/(hu+hd)   # w first: its type is every branch's
-    _sgn(su)+_sgn(sd)==0 && return zero(w)
-    au=abs(su); ad=abs(sd); aw=abs(w)/2
-    au<=ad && au<=aw && return oftype(w,2su)
-    ad<=aw && return oftype(w,2sd)
-    w
+    branch=_steffen_branch(su,sd,w)
+    branch==0 ? zero(w) : branch==1 ? oftype(w,2su) : branch==2 ? oftype(w,2sd) : w
 end
 @inline _steffen(hu,hd,yu::Tuple,y0::Tuple,yd::Tuple)=map((a,b,c)->_steffen(hu,hd,a,b,c),yu,y0,yd)
 @inline _slope(h,ya::Tuple,yb::Tuple)=map((a,b)->(b-a)/h,ya,yb)
@@ -178,10 +191,21 @@ end
 """Δτ over a step of path length `h` from a to b: the integral of the cubic Bezier of χ with slopes `da`, `db` along it."""
 @inline _bezier_dtau(h,ca,cb,da,db)=h/4*(2ca+2cb+h/3*(da-db))
 
+"""The input contract of DELO-Bezier's path: strictly monotone (no repeated points: the steps, the slopes of χ_I and the
+derivatives in τ divide by the step lengths). Ray builders merge coincident samples; a column has strictly decreasing
+heights. The same check guards the forward solution, its tangent and its pullback. A χ_I that is not positive (no
+continuum) gives no finite S and K' at all: the solution is then not finite, and the objective rejects the trial."""
+function _bezier_path_contract(z)
+    @inbounds for k in 1:length(z)-1
+        z[k+1]!=z[k] || throw(ArgumentError("DELO-Bezier needs distinct path points; points $k and $(k+1) coincide"))
+    end
+    nothing
+end
+
 """χ_I, the source vector (ε_I/χ_I, ε_{Q,U,V}/χ_I) and the reduced terms K' of point k at wavelength l."""
 @inline function _bezier_point(χ,η,P,k,l)
-    c=χ[k,l]+P[1,k,l]
-    c,((η[k,l]+P[8,k,l])/c,_reduced_emission(P,k,l,c)...),_reduced_matrix(P,k,l,c)
+    c=χ[k,l]+P[ETA_I,k,l]
+    c,((η[k,l]+P[EPS_I,k,l])/c,_reduced_emission(P,k,l,c)...),_reduced_matrix(P,k,l,c)
 end
 
 """Solution x of the 4 x 4 system A x = r (A row-major as 16 numbers), Gaussian elimination with partial pivoting:
@@ -252,18 +276,19 @@ function formal_solve_stokes!(out,::DELOBezierSolver,χ,η,P,z;incident=nothing)
         throw(DimensionMismatch("polarized opacity buffer is not terms × levels × wavelengths"))
     size(out,1)>=nλ && size(out,2)==4 || throw(DimensionMismatch("Stokes output is not wavelengths × 4"))
     nz>=2 || throw(ArgumentError("DELO-Bezier needs at least two points"))
+    _bezier_path_contract(z)
     for l in 1:nλ
         cu,Su,Ku=_bezier_point(χ,η,P,nz,l); c0,S0,K0=_bezier_point(χ,η,P,nz-1,l)
         hu=abs(z[nz]-z[nz-1])
         chu=(c0-cu)/hu
-        ch0=nz==2 ? chu : _steffen(hu,abs(z[nz-1]-z[nz-2]),cu,c0,χ[nz-2,l]+P[1,nz-2,l])
+        ch0=nz==2 ? chu : _steffen(hu,abs(z[nz-1]-z[nz-2]),cu,c0,χ[nz-2,l]+P[ETA_I,nz-2,l])
         Δu=_bezier_dtau(hu,cu,c0,chu,ch0)
         dKu=_slope(Δu,Ku,K0); dSu=_slope(Δu,Su,S0)
         I=incident===nothing ? _propagation_solve(one(cu),Ku,Su) : (oftype(cu,incident),zero(cu),zero(cu),zero(cu))
         for k in nz-1:-1:1
             if k>1
                 cd,Sd,Kd=_bezier_point(χ,η,P,k-1,l); hd=abs(z[k]-z[k-1])
-                chd=k==2 ? (cd-c0)/hd : _steffen(hd,abs(z[k-1]-z[k-2]),c0,cd,χ[k-2,l]+P[1,k-2,l])
+                chd=k==2 ? (cd-c0)/hd : _steffen(hd,abs(z[k-1]-z[k-2]),c0,cd,χ[k-2,l]+P[ETA_I,k-2,l])
                 Δd=_bezier_dtau(hd,c0,cd,ch0,chd)
                 dK0=_steffen(Δu,Δd,Ku,K0,Kd); dS0=_steffen(Δu,Δd,Su,S0,Sd)
             else

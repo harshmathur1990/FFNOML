@@ -14,7 +14,7 @@ synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/forward_atmosphere.h5"
 intensity_units = "cgs"                # "si": J s^-1 m^-2 Hz^-1 sr^-1; "cgs": erg s^-1 cm^-2 Hz^-1 sr^-1 (per frequency)
 # wavelength_frame = "air"             # "vacuum": frame of the written wavelength_m (synthesis is always on vacuum)
-# normal_view = true                   # also write the mu = 1 view when only [[views]] are needed
+# views = ["normal", {name = "limb", mu = 0.5, azimuth_deg = 0.0}]   # other views, written to views/<name>/ ("normal": mu = 1, at the root)
 
 [atmosphere]
 vertical_coordinate = "log10tau500"    # "log10m" (column mass, kg m^-2) or "z" (height, m)
@@ -41,13 +41,6 @@ vturb = "vturb"                        # optional; zero when absent
 # rho = "rho"                          # kg m^-3
 # pgas = "pgas"                        # Pa
 # hydrogen_populations = "hydrogen_populations"   # m^-3, (level, z, y, x), the last level the protons
-
-# Inclined views, sampled along rays from the vertical columns; written to views/<name>/ of both outputs.
-# [[views]]
-# name = "inclined"
-# mu = 0.8                             # cos(theta), 0 < mu < 1
-# azimuth_deg = 0.0                    # from +x toward +y
-# geometry = "inclined"                # "spherical": the box on the curved Sun ([spherical.box], an observer)
 
 [equilibrium]                          # HSEMHS: pressure, density, electron density and heights from T (and B)
 backend = "HSEMHS"                     # the only backend
@@ -78,81 +71,63 @@ align = "ptot"                         # "none": columns not aligned on total pr
 dx_m = 95238.1                         # horizontal spacing (m); optional when the file has x_m, y_m
 dy_m = 95238.1
 
-# Spectral regions: air wavelengths (Angstrom).
-[[regions]]                            # H-alpha +- 1.5 A
+# Spectral windows: air wavelengths (Angstrom).
+[[lines]]                            # H-alpha +- 1.5 A
+name = "halpha"
 start_angstrom = 6561.46
 step_angstrom = 0.03
 count = 101
 normalization = 4.32306e-05            # written spectra are in intensity_units divided by this
-psf_type = "none"                      # "fpi", "file" (with psf_file): checked, not yet applied
 
-[[regions.sources]]
-mode = "ffno"                          # NLTE lines from the FFNO populations: every H and Ca II line in the region
+[[lines.sources]]
+mode = "ffno"                          # NLTE lines from the FFNO populations: every H and Ca II line in the window
 
-[[regions]]                            # Ca II 8542 +- 2 A
+[[lines]]                            # Ca II 8542 +- 2 A
+name = "ca8542"
 start_angstrom = 8540.10
 step_angstrom = 0.04
 count = 101
 normalization = 3.0e-05
-psf_type = "none"
 
-[[regions.sources]]
+[[lines.sources]]
 mode = "ffno"
 
-# An LTE region from a Kurucz line list (here Fe I 6301/6302; the list is in the repository's inputs/):
-# [[regions]]
+# A window of LTE lines from a Kurucz list (here Fe I 6301/6302; the list is in the repository's inputs/):
+# [[lines]]
+# name = "fe6302"
 # start_angstrom = 6301.24942
 # step_angstrom = 0.01007
 # count = 46
 # normalization = 4.054384e-05
-# psf_type = "none"
-# [[regions.sources]]
-# mode = "kurucz_lte"
-# linelist_file = "inputs/kurucz_6302.list"
+# sources = [{mode = "kurucz_lte", linelist_file = "inputs/kurucz_6302.list"}]
 
-# ---- Camera images of a view ---------------------------------------------------------------------------------------
-# Images on a detector's own pixels, written to datasets/<name>/ of the synthesis file. Uncomment the tables below and
-# remove the regions tables above (named lines replace them).
-# [[lines]]                            # spectral windows by name (the keys of [[regions]]); replace [[regions]]
-# name = "halpha"
-# start_angstrom = 6556.96
-# step_angstrom = 0.05
-# count = 241
-# normalization = 4.32306e-05
-# sources = [{mode = "ffno"}]          # and/or {mode = "kurucz_lte", linelist_file = "..."}
-# [[lines]]
-# name = "ca8542"
-# start_angstrom = 8534.1
-# step_angstrom = 0.05
-# count = 321
-# normalization = 4.227725e-05
-# sources = [{mode = "ffno"}]
-# [[views]]
-# name = "mu05"
-# mu = 0.5
-# azimuth_deg = 0.0
-# [[datasets]]
-# name = "halpha"
-# view = "mu05"                        # "normal" or a [[views]] name
-# lines = ["halpha"]                   # one line per dataset
-# wavelength_angstrom = [6561.96, 6562.46, 6562.96, 6563.46, 6563.96]   # the measured wavelengths
-# wavelength_frame = "air"             # "vacuum"
-# spectral_response = {type = "none"}  # "gaussian" (fwhm_angstrom), "fpi" (finesse, free_spectral_range_angstrom), or a file
-# spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", integration_subpixels = 1, psf = "none"}
-#   spatial: pixel_arcsec (with observer_distance_au or observer_distance_m) or pixel_m; origin_m, the lower edge of
-#   the first pixel (default: the box's projected corner); nx, ny (default: the data's); roll_deg, offset_m;
-#   flip = "x", "y" or "none"; integration_subpixels; psf = "none", "gaussian" (fwhm_m, or fwhm_x_m, fwhm_y_m,
-#   psf_angle_deg), "file" (psf_file, an odd 2-D kernel) or "airy" (wavelength_m, aperture_m, observer_distance_m,
-#   airy_radius_lambdad)
-# include_periodic_fill = false        # true: also fit pixels whose rays see periodic copies of the box
+# ---- The images of an instrument -------------------------------------------------------------------------------------
+# What a camera records of this atmosphere, on its own pixels and wavelengths, through its PSF and spectral response:
+# datasets/<name>/ of the synthesis file. Without a file an observation says what to synthesize; with one (file = ...,
+# noise not needed) it takes the wavelengths, detector and pointing of real data.
+# geometry = "cartesian"               # top level, above the first table: flat views; default "spherical", below
+# [[observations]]
+# name = "camera"
+# line = "halpha"
+# wavelength_angstrom = [6561.96, 6562.46, 6562.96, 6563.46, 6563.96]
+# view = {mu = 0.5, azimuth_deg = 0.0, pixel_m = 4.28e4}   # also roll_deg, offset_m = [x, y], flip = "x" or "y"
+# nx = 32                              # detector pixels, centred on the box (default: the box's whole image)
+# ny = 32
+# stokes = ["I"]                       # then remove stokes from the physics table
+# spectral_response = "none"           # {type = "gaussian", fwhm_angstrom = 0.1}, {type = "sst_fpi"} (CRISP, CHROMIS), {type = "fpi", file = a STiC profile}, {type = "file", ...}
+# psf = "none"                         # {type = "gaussian", fwhm_arcsec = 0.1} (or fwhm_m), {type = "airy", aperture_m = 0.97}, {type = "file", file = ...}
+# integration_subpixels = 1
+# include_periodic_fill = false        # true: also pixels whose rays see periodic copies of the box
+# [frame]
+# reference = "sun"                    # keep the columns vertical (default: along the first observation's line of sight)
 # [camera_rays]
 # z_m = [...]                          # ray height mesh, top first (default: the mean height of each level)
 
-# ---- Spherical geometry: the box on the curved Sun, seen from an observer -------------------------------------------
-# Needs the fixed population mesh (or a z input). An HDF5 atmosphere must record where its box sits on the Sun
-# (FFNOInversion.jl/tools/map_to_box.jl writes it); the box table below places a MULTI3D or MURaM snapshot. Each
-# dataset of a spherical view gives its pointing as a FITS WCS.
-# geometry = "cartesian"               # top level: the default geometry of [[views]]
+# ---- Spherical geometry: the box on the curved Sun, seen from an observer (the default of observations) --------------
+# Needs the fixed population mesh (or a z input). An HDF5 atmosphere must record where its box sits on the Sun:
+# FFNOInversion.jl/tools/map_to_box.jl plans the box from the observations and writes it with one column everywhere; the
+# box table below places a MULTI3D or MURaM snapshot. A file's pointing is used; without a file give it instead of view:
+# pointing = {center_hpc_arcsec = [-830.72, 0.0], pixel_arcsec = 0.059, roll_deg = 0.0, observer_hgs = {lon_deg = 59.77, lat_deg = 0.0, distance_au = 1.0}}
 # [spherical]
 # work_unit_cells = 32                 # least width of a work unit
 # max_step_m = 95238.1                 # largest horizontal step along a ray (default: one column)
@@ -160,23 +135,8 @@ mode = "ffno"
 # rsun_m = 6.957e8
 # [spherical.box]
 # center_hgs_deg = [0.0, 0.0]          # box centre, heliographic Stonyhurst lon, lat; or center_hpc_arcsec = [x, y]
-# # center_view = "sun"                # with center_hpc_arcsec: the view whose observer defines it
+# # center_view = "camera"             # with center_hpc_arcsec: the observation whose observer defines it
 # rotation_deg = 0.0                   # x from heliographic west
-# [[views]]
-# name = "sun"
-# geometry = "spherical"
-# observer_hgs = {lon_deg = 59.77, lat_deg = 0.0, distance_au = 1.0}   # or HGLN_OBS, HGLT_OBS, DSUN_OBS in the WCS
-# [[datasets]]
-# name = "halpha_sun"
-# view = "sun"
-# lines = ["halpha"]
-# wavelength_angstrom = [6562.46, 6562.96, 6563.46]
-# spectral_response = {type = "none"}
-# include_periodic_fill = true
-# spatial = {nx = 64, ny = 64, integration_subpixels = 1, psf = "none", wcs = {CTYPE1 = "HPLN-TAN", CTYPE2 = "HPLT-TAN", CUNIT1 = "arcsec", CUNIT2 = "arcsec", CRPIX1 = 32.5, CRPIX2 = 32.5, CRVAL1 = -830.72, CRVAL2 = 0.0, CDELT1 = 0.059, CDELT2 = 0.059}}
-#   spatial for spherical views: wcs or wcs_fits (a FITS file, wcs_hdu), nx, ny, integration_subpixels, psf
-#   ("gaussian": fwhm_arcsec or fwhm_x_arcsec, fwhm_y_arcsec, psf_angle_deg; "airy": aperture_m, wavelength_m,
-#   airy_radius_lambdad; or psf_file), storage_order
 #   (spherical_samples = true in the outputs table also writes every ray sample)
 
 [population.mesh]                      # FFNO predicts on a height mesh like its training grids
@@ -213,18 +173,11 @@ interpolation = "linear"               # "cubic": natural cubic splines column <
 
 [physics]
 redistribution = "non_prd"             # the only one
+stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
 line_center = "atom"                   # "reference": laboratory wavelengths (H-alpha 6562.80 A air)
 # ffno_population_limit = 1.09         # largest species total, as a multiple of what rho holds; 0: off
 # ffno_no_inversion = true             # cap the upper level where the line opacity would turn negative
 # continuum_populations = "eos"        # the only one
-
-[observation]
-stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
-
-[observation.gaussian_psf]             # spatial and spectral blur of the written spectra; 0 disables a direction
-spatial_fwhm_x_m = 0.0
-spatial_fwhm_y_m = 0.0
-# spectral_fwhm_nm = 0.0
 
 [parallel]
 enabled = true                         # MPI ranks; false: one Julia process (run_local.sh)

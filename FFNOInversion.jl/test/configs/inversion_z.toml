@@ -1,3 +1,5 @@
+# A test fixture in the internal form (FFNOInversion.load_expanded_config), which load_config refuses; to write a run, start
+# from examples/inversion.
 # L-BFGS example including production Kurucz LTE lines. Analytic LM rejects those opaque kernels.
 # For LM use examples/inversion/inversion.toml (H/Ca only, fixed cubic mesh).
 # Native-z input and z nodes remain supported here. Krylov LM currently requires column HSE
@@ -190,7 +192,7 @@ scale = 1000.0
 
 [[inversion.controls]]
 # "vlos" equals "vz" here (the normal view's line of sight is vertical); it is rejected with camera datasets.
-variable = "vz"
+variable = "vlos"                      # along the line of sight, positive toward the observer
 z_nodes_m = [-2.0e5, 0.0, 6.0e5, 1.5e6]   # node heights [m]
 control_nx = 8
 control_ny = 8

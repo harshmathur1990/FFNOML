@@ -21,11 +21,6 @@ end
             # the trapezoidal error of a 2 mÅ grid across a 70 mÅ FWHM (second order: see the convergence check below)
             @test (R*spectrum.(intrinsic))[i]≈reference rtol=1e-5
         end
-        finesse=9.0;fsr=3.2e-10;R=spectral_response(intrinsic,measured;type=:fpi,finesse,free_spectral_range_m=fsr)
-        for (i,m) in enumerate(measured)
-            airy(λ)=1/(1+(2finesse/pi)^2*sinpi((λ-m)/fsr)^2)
-            @test (R*spectrum.(intrinsic))[i]≈_independent_response(airy,spectrum,first(intrinsic),last(intrinsic)) rtol=1e-5
-        end
         # an asymmetric tabulated filter (as HMI's): the rows are the tabulated values with trapezoidal weights
         asym(λ,m)=max(0.0,1-abs(λ-m)/0.2e-10)*(1+5e9*(λ-m))
         table=[asym(λ,m) for m in measured,λ in intrinsic]
@@ -144,7 +139,7 @@ end
     grad=objective_gradient!(HybridAdjointObjectiveGradient(),base,f.layout,p,context).gradient
     views=[ViewGeometry(),ViewGeometry(0.6,30.0,:inclined)]
     synth=CG.MultiViewSynthesizer(base.model.synthesizer,dist,context,views,wave,[180e3,120e3,60e3,0.],40e3,40e3;active=[true,false])
-    obs=CG.NormalViewObservation(base.model.observation,n,SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),zeros(n,1,nx,ny))
+    obs=CG.PrimaryViewObservation(base.model.observation,n,SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),zeros(n,1,nx,ny))
     ws=HybridForwardWorkspace(base.workspace.populations,SpectralCube(zeros(2n,1,nx,ny),repeat(wave,2),StokesSet(:I)),
         SpectralCube(zeros(n,1,nx,ny),wave,StokesSet(:I)),base.workspace.synthesis_cache)
     model=HybridForwardModel(base.model.populations,NonPRD(),synth,obs,base.model.equilibrium,CapabilityManifest())
@@ -199,25 +194,35 @@ begin
         datasets=[Dict{String,Any}("name"=>"a","view"=>"earth","lines"=>["mock"],"weight"=>1.0,
                 "spectral_response"=>Dict("type"=>"gaussian","fwhm_angstrom"=>0.12),"spatial"=>Dict("pixel_m"=>40e3)),
             Dict{String,Any}("name"=>"b","view"=>"orbiter","lines"=>["mock"],"weight"=>0.5,
-                "spectral_response"=>Dict("type"=>"none"),
+                "spectral_response"=>Dict("type"=>"sst_fpi"),
                 "spatial"=>Dict("pixel_m"=>60e3,"roll_deg"=>25.0,"flip"=>"x","psf"=>"gaussian","fwhm_m"=>30e3,"integration_subpixels"=>2))]
         document["regularization"]=Dict("vertical"=>Dict("types"=>zeros(Int,7),"regularize"=>0.0))
         document["parallel"]=Dict("enabled"=>false,"threads_per_rank"=>Threads.nthreads())
         write_config(name,doc)=(path=joinpath(directory,name);open(io->F.TOML.print(io,doc),path,"w");path)
+
+        # sst_fpi through the TOML: the profile is made for the line's own grid
+        sst=deepcopy(document);sst["mode"]="forward";sst["outputs"]=Dict("synthesis_file"=>joinpath(directory,"sst","synthesis.h5"),
+            "atmosphere_file"=>joinpath(directory,"sst","atmosphere.h5"))
+        sst["datasets"]=[merge(datasets[1],Dict("wavelength_angstrom"=>[6562.75,6562.8],"spectral_response"=>Dict("type"=>"sst_fpi")))]
+        sst_config=FFNOInversion.load_expanded_config(write_config("sst.toml",sst));sst_wave=sst_config.synthesis.wavelength_m
+        chosen=F._sst_response(only(sst_config.multi_camera.datasets),sst_wave)
+        @test only(F._build_camera_operator(sst_config,grid).datasets).response≈spectral_response(sst_wave,
+            [6562.75e-10,6562.8e-10];type=:fpi,profile=chosen.profile,prefilter=chosen.prefilter)
+        @test chosen.instrument===:crisp && chosen.prefilter[1]≈6563.1e-10
 
         # forward: measured wavelengths given in the datasets, detector extent automatic
         forward=deepcopy(document);forward["mode"]="forward"
         forward["datasets"]=[merge(d,Dict("wavelength_angstrom"=>[6562.71,6562.83,6562.9])) for d in datasets]
         forward["outputs"]=Dict("synthesis_file"=>joinpath(directory,"forward","synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"forward","atmosphere.h5"))
-        config=load_config(write_config("forward.toml",forward))
+        config=FFNOInversion.load_expanded_config(write_config("forward.toml",forward))
         @test config.multi_camera!==nothing && length(config.multi_camera.datasets)==2
         # Fine detector sampling must warn at operator construction, then use the
         # same conservative map and its exact transpose without refining the cube.
         fine=deepcopy(forward)
         fine["datasets"]=fine["datasets"][1:1]
         fine["datasets"][1]["spatial"]["pixel_m"]=20e3
-        fine_config=load_config(write_config("fine.toml",fine))
+        fine_config=FFNOInversion.load_expanded_config(write_config("fine.toml",fine))
         fine_operator=@test_logs (:warn,r"Camera pixels are finer") F._build_camera_operator(fine_config,grid)
         @test only(fine_operator.datasets).camera.geometry.pixel_m==20e3
         server=Ref{Any}()
@@ -259,7 +264,7 @@ begin
         inversion["solver"]=Dict("method"=>"lm","max_iterations"=>1,"checkpoint_path"=>joinpath(directory,"lm.checkpoint"))
         inversion["outputs"]=Dict("synthesis_file"=>joinpath(directory,"inversion","synthesis.h5"),
             "atmosphere_file"=>joinpath(directory,"inversion","atmosphere.h5"))
-        config=load_config(write_config("inversion.toml",inversion))
+        config=FFNOInversion.load_expanded_config(write_config("inversion.toml",inversion))
         observations=F._read_camera_observations(config)
         @test observations[1].mask[2,1,mx,my]==0 && observations[1].intensity[2,1,mx,my]==0    # the NaN, zeroed under its mask
         result=run_inversion!(config,F.InversionInputBundle(atmosphere(),observations),factory(server),context;
@@ -277,8 +282,8 @@ begin
             @test count(mb)>0
             @test maximum(abs,read(a["residual_sigma"])[ma])<1e-8
             @test read(b["residual_sigma"])[mb]≈fill(-2.0,count(mb)) rtol=1e-10    # (I - 1.02 I)/(0.01 I)
-            # data term: weight 0.5 on b's squared residuals, over every active sample of both datasets
-            expected=0.5*sum(abs2,read(b["residual_sigma"])[mb])/(count(ma)+count(mb))
+            # data term: the weighted mean (weights 1 and 0.5) of the datasets' own mean squared residuals
+            expected=0.5/1.5*sum(abs2,read(b["residual_sigma"])[mb])/count(mb)
             @test read(out["objective_data"])≈expected rtol=1e-10
             @test read(a["objective_contribution"])+read(b["objective_contribution"])≈read(out["objective_data"]) rtol=1e-12
             @test read(b["chi2_unweighted"])≈sum(abs2,read(b["residual_sigma"])[mb]) rtol=1e-12
@@ -303,7 +308,7 @@ end
             normal===nothing || (doc["outputs"]["normal_view"]=normal)
             views===nothing || (doc["views"]=views; doc["camera_rays"]=Dict("z_m"=>[180e3,120e3,60e3,0.0]))
             path=joinpath(directory,"$name.toml");open(io->F.TOML.print(io,doc),path,"w")
-            config=load_config(path);server=Ref{Any}()
+            config=FFNOInversion.load_expanded_config(path);server=Ref{Any}()
             factory=InversionModelFactory(1,(cfg,dist,ws,ctx)->begin
                 backend,task=fake_fsdp_population_backend(value=1.0f0,temperature_scaled=true);server[]=task
                 HybridForwardModel(backend,NonPRD(),MockIntensitySynthesizer(),IdentityObservation(),AnalyticFixtureEquilibrium(),CapabilityManifest())

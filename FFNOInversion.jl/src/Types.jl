@@ -64,21 +64,46 @@ slant(v::ViewGeometry) = is_slanted(v) ? (s = sqrt(1 - v.mu^2) / v.mu; (s * cosd
     (0.0, 0.0)
 Base.:(==)(a::ViewGeometry, b::ViewGeometry) = a.mu == b.mu && a.azimuth_deg == b.azimuth_deg && a.geometry === b.geometry
 
+"""The frame of an observer whose direction differs from column to column (a spherical run's reference observer,
+`_reference_frame`): n toward the observer and the image axes e1, e2 at each column's photosphere, in the local box basis,
+their components as (1, nx, ny) arrays so that they broadcast over the fields; `log10mu`, log₁₀ of n's vertical component μ
+(at least `NODE_MU_FLOOR`), the shift between a depth along the line of sight and the column's own; `reference`, whose."""
+struct ColumnFrame
+    n::NTuple{3,Array{Float64,3}}
+    e1::NTuple{3,Array{Float64,3}}
+    e2::NTuple{3,Array{Float64,3}}
+    log10mu::Matrix{Float64}
+    reference::String
+end
+const ObserverFrame=Union{ViewGeometry,ColumnFrame}
+"""The part of a frame on the columns (`xrange`, `yrange`)."""
+tile_frame(v::ViewGeometry,xrange,yrange)=v
+function tile_frame(f::ColumnFrame,xrange,yrange)
+    cut(u)=map(a->a[:,xrange,yrange],u)
+    ColumnFrame(cut(f.n),cut(f.e1),cut(f.e2),f.log10mu[xrange,yrange],f.reference)
+end
+
 """Three-dimensional inversion grid: a native vertical axis plus horizontal pixel
 coordinates. x and y must be finite and strictly increasing (one point allowed).
-`view` is the viewing angle of the run (default: vertical)."""
+`view` is the direction the columns run along (default: vertical): the Doppler shift and the path of their formal
+solution. `frame` is the observer's: the main view (`[observation] view`), whose line of sight and sky axes the
+velocity and field controls, their regularization and the outputs use (`observer_axes`); by default `view`, and per column
+(`ColumnFrame`) in a spherical run."""
 struct Grid3D{T<:AbstractFloat}
     vertical::VerticalAxis{T}
     x::Vector{T}
     y::Vector{T}
     view::ViewGeometry
+    frame::ObserverFrame
     function Grid3D(vertical::VerticalAxis{T}, x::AbstractVector{T}, y::AbstractVector{T},
-                    view::ViewGeometry=ViewGeometry()) where {T<:AbstractFloat}
+                    view::ViewGeometry=ViewGeometry(), frame::ObserverFrame=view) where {T<:AbstractFloat}
         length(x) >= 1 && length(y) >= 1 || throw(ArgumentError("x and y cannot be empty"))
         all(isfinite, x) && all(isfinite, y) || throw(ArgumentError("grid values must be finite"))
         all(>(zero(T)), diff(x)) || throw(ArgumentError("x must be strictly increasing; decreasing horizontal axes are not normalized"))
         all(>(zero(T)), diff(y)) || throw(ArgumentError("y must be strictly increasing; decreasing horizontal axes are not normalized"))
-        new{T}(vertical, collect(x), collect(y), view)
+        frame isa ColumnFrame && size(frame.log10mu) != (length(x), length(y)) && throw(DimensionMismatch(
+            "the observer's frame has $(size(frame.log10mu)) columns, the grid $((length(x), length(y)))"))
+        new{T}(vertical, collect(x), collect(y), view, frame)
     end
 end
 

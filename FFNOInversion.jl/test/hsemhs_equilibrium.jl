@@ -42,7 +42,7 @@ else
         @test FFNOInversion._equilibrium_config(raw("column_hse"),:log10tau500,"/r").eos_table_file=="/r/t.h5"
         bad(msg,args...) = (err=try FFNOInversion._equilibrium_config(args...); "" catch e; sprint(showerror,e) end;
                             @test occursin(msg,err))
-        bad("Phase 4",raw("mhs"),:log10tau500,"/r")
+        @test FFNOInversion._equilibrium_config(raw("mhs"),:log10tau500,"/r").mode===:mhs_poisson_ltau   # mhs_equilibrium.jl
         bad("only equilibrium backend",merge(raw("column_hse"),Dict("backend"=>"legacy")),:log10tau500,"/r")
         bad("P_ref_pa is required",raw("column_hse"),:z_m,"/r")
         bad("does not apply to a native log-tau run",raw("column_hse";column_z=cz),:log10tau500,"/r")
@@ -80,15 +80,15 @@ logtau500 = "l"\ntemperature = "t"\nvx = "x"\nvy = "y"\nvz = "z"\n[grid]\ndx_m =
 [[regions]]\nstart_angstrom = 6563.0\nstep_angstrom = 0.1\ncount = 2\nnormalization = 1.0\npsf_type = "none"
 [physics]\nredistribution = "non_prd"\n[parallel]\nenabled = true\ndecomposition = "DECOMP"\n"""
             write(path,replace(base,"PTOP"=>"pressure_top_pa = 0.1","DECOMP"=>"x_slabs"))
-            err=try load_config(path); "" catch e; sprint(showerror,e) end
+            err=try FFNOInversion.load_expanded_config(path); "" catch e; sprint(showerror,e) end
             @test occursin("set by HSEMHS",err)
             write(path,replace(base,"PTOP"=>"","DECOMP"=>"cartesian_2d"))
-            err=try load_config(path); "" catch e; sprint(showerror,e) end
+            err=try FFNOInversion.load_expanded_config(path); "" catch e; sprint(showerror,e) end
             @test occursin("x_slabs",err)
             write(path,replace(base,"PTOP"=>"","DECOMP"=>"x_slabs"))
-            @test load_config(path).equilibrium.mode===:column_hse_ltau
+            @test FFNOInversion.load_expanded_config(path).equilibrium.mode===:column_hse_ltau
             write(path,replace(replace(base,"PTOP"=>"","DECOMP"=>"x_slabs"),r"\[equilibrium\][^\[]*"=>""))
-            err=try load_config(path); "" catch e; sprint(showerror,e) end
+            err=try FFNOInversion.load_expanded_config(path); "" catch e; sprint(showerror,e) end
             @test occursin("[equilibrium]",err)
         end
     end
@@ -179,7 +179,7 @@ logtau500 = "l"\ntemperature = "t"\nvx = "x"\nvy = "y"\nvz = "z"\n[grid]\ndx_m =
 [equilibrium]\nbackend = "HSEMHS"\nmodel = "column_hse"\neos_table_file = "$HSEMHS_TABLE"\n[equilibrium.column_z]\nanchor = "top"\nP_ref_pa = 0.3
 [atmosphere]\nvertical_coordinate = "z"\n[atmosphere.datasets]\nz_m = "z_m"\nx_m = "x_m"\ny_m = "y_m"\ntemperature = "temperature"\nvx = "vx"\nvy = "vy"\nvz = "vz"
 [[regions]]\nstart_angstrom = 6563.0\nstep_angstrom = 0.1\ncount = 2\nnormalization = 1.0\npsf_type = "none"\n[physics]\nredistribution = "non_prd"\n""")
-                cfg=load_config(cfgpath)
+                cfg=FFNOInversion.load_expanded_config(cfgpath)
                 d=distribute_atmosphere(Float64,read_inversion_inputs(cfg).atmosphere,context)
                 b=prepare_equilibrium(cfg,d,context); @test reconstruct_equilibrium!(b,d,context).valid
                 pgas[top]=copy(d.local_atmosphere.pgas); close_equilibrium!(b)

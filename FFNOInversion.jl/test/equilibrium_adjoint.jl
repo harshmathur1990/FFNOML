@@ -26,12 +26,15 @@ function FFNOInversion.population_vjp!(feature_bar,z_bar,model::AdjointTwoLevelP
     feature_bar,z_bar
 end
 
-"""Best relative error of a central difference of `f` along `d` against `pairing` over the steps `hs`."""
+"""Best relative error of a central difference of `f` along `d` against `pairing` over the steps `hs`, each also
+Richardson-extrapolated with the half step (its h² term removed: a weak transverse field makes the azimuth's curvature
+large, ~1/B⊥², and the plain difference then reaches the round-off floor before its truncation error is small)."""
 function adjoint_fd_error(f,pairing;hs=(1e-3,1e-4,1e-5,1e-6))
     best=Inf
+    err(d)=abs(d-pairing)/max(abs(d),abs(pairing),1e-300)
     for h in hs
-        d=(f(h)-f(-h))/2h
-        best=min(best,abs(d-pairing)/max(abs(d),abs(pairing),1e-300))
+        d=(f(h)-f(-h))/2h; d2=(f(h/2)-f(-h/2))/h
+        best=min(best,err(d),err((4d2-d)/3))
     end
     best
 end

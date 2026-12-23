@@ -75,8 +75,9 @@ function _node_expansion_vjp_local!(node_cotangent::AbstractArray{T,3},
     cy=ncy==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncy))
     xn=length(grid.x)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.x)))
     yn=length(grid.y)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.y)))
+    shift=_node_shift(grid)
     for iz in eachindex(depth),(ii,ix) in enumerate(tile.xrange),(jj,iy) in enumerate(tile.yrange)
-        z0,z1,wz=_bracket(spec.nodes,depth[iz])
+        z0,z1,wz=_bracket(spec.nodes,depth[iz]-T(_shift_at(shift,ix,iy)))
         x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _bracket(cx,xn[ix])
         y0,y1,wy=ncy==1 ? (1,1,zero(T)) : _bracket(cy,yn[iy])
         value=atmosphere_cotangent[iz,ii,jj]
@@ -278,7 +279,7 @@ end
 # Feasible one-coordinate finite-difference steps in scaled units. Physical
 # bounds apply to every affected voxel, including unresolved baseline structure.
 function _coordinate_step_limits(problem,layout,parameters,coordinate,context)
-    isempty(problem.control_reference) && return (Inf,Inf)
+    !_correction_model(problem) && return (Inf,Inf)
     index=findfirst(r->coordinate in r,layout.ranges)
     spec=layout.specs[index]; indices=layout.ranges[index]
     delta=reshape(parameters[indices],size(spec.initial)).-spec.initial

@@ -1,6 +1,6 @@
 # This file is machine-generated - editing it directly is not advised
 
-julia_version = "1.12.3"
+julia_version = "1.12.6"
 manifest_format = "2.0"
 project_hash = "518dd4c90d285816847023a77575f09b639785a4"
 
@@ -245,8 +245,8 @@ version = "2.1.2+0"
 
 [[deps.HSEMHS]]
 deps = ["Dates", "DelimitedFiles", "FFTW", "HDF5", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "OffsetArrays", "Printf", "ProgressMeter", "Random", "SHA", "Statistics", "TOML", "WittBifrostEOS"]
-git-tree-sha1 = "700cfdc52dfac213845e95e57c9388035f659b40"
-repo-rev = "c66c711943c42f33a81e3dffc4c48255863bef97"
+git-tree-sha1 = "2bdbc1c5f49427f59826f6b0e3f48fe9db8c069c"
+repo-rev = "b7be7230e142ecfc0474a9cb4ae0d98dafbe774a"
 repo-subdir = "HSEMHS"
 repo-url = "https://github.com/harshmathur1990/1DHSE3dMHS.git"
 uuid = "3f8a2c4e-6b1d-4e7a-9c55-2d0f7e1a9b31"
@@ -476,7 +476,7 @@ version = "1.11.0"
 
 [[deps.MozillaCACerts_jll]]
 uuid = "14a3606d-f60d-562e-9121-12d972cd8159"
-version = "2025.5.20"
+version = "2025.11.4"
 
 [[deps.Muspel]]
 deps = ["AtomicData", "DelimitedFiles", "FortranFiles", "HDF5", "Interpolations", "Mmap", "PeriodicTable", "PhysicalConstants", "ProgressMeter", "RomanNumerals", "SpecialFunctions", "StaticArrays", "Transparency", "Unitful", "YAML"]

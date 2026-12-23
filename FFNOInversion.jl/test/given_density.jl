@@ -63,7 +63,7 @@ import Muspel
             enabled = false
             threads_per_rank = 1
             """)
-            load_config(path)
+            FFNOInversion.load_expanded_config(path)
         end
         lib=joinpath(dir,"libwitt.$(Libdl.dlext)")
         run(`$(Base.julia_cmd()) --project=$(joinpath(@__DIR__,"..")) $(joinpath(@__DIR__,"..","scripts","build_wittmann_backend.jl")) $lib`)

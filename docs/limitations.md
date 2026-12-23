@@ -17,8 +17,6 @@
   which costs about three times the GPU memory of a VJP; on the fixed mesh the heights are constant and that derivative
   is not needed. The adaptive mesh is not used either: it changes with every trial atmosphere and breaks the gradient.
 * Reverse mode needs more host memory than forward prediction: size a crop first.
-* A region's `psf_type`/`psf_file` are checked but not applied; the instrument profile is `[observation.gaussian_psf]`
-  or a camera dataset's response.
 * Hα alone does not determine the atmosphere: on FAL-C, Hα-only fits reached χ² 0.13–3 with T off by 1–3 kK; Hα with
   Ca II 8542 recovered log τ₅₀₀ −5 … 0 to about 250 K.
 * bf16 in the services is for forward runs only; its derivatives are not validated for inversions.

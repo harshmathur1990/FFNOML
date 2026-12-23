@@ -22,8 +22,36 @@ struct AtmosphereInputConfig{T<:AbstractFloat}
     model_format::Symbol                   # :hdf5; :iris, FITS cubes in the directory `file` (IrisAtmosphere.jl); or :multi3d, mesh and atm3d in the directory `file` (Multi3dAtmosphere.jl); the last two forward only
     temperature_floor_k::T                 # :iris, :multi3d: colder cells are raised to this; 0 keeps the file's temperatures
     column_z_dataset::Union{Nothing,String}
+    # the velocity and the field in the observer's frame (ObserverFrame.jl): vz_dataset is vlos, vx_dataset and
+    # vy_dataset vx_sky and vy_sky ("" for zero); magnetic_datasets are Blos, Bhor, azi
+    observer_velocity::Bool
+    observer_field::Bool
 end
 AtmosphereInputConfig{T}(args::Vararg{Any,18}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,nothing)
+AtmosphereInputConfig{T}(args::Vararg{Any,19}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,false,false)
+
+"""The velocity and field datasets of `[atmosphere.datasets]`: the local vx, vy, vz and Bx, By, Bz, or the observer's
+vlos (with vx_sky, vy_sky, zero when absent) and Blos, Bhor, azi [radians from the image's +x axis]. Returns the three
+velocity names, the field names or `nothing`, and whether each set is in the observer's frame."""
+function _vector_datasets(datasets)
+    observer_v=haskey(datasets,"vlos"); local_v=any(k->haskey(datasets,k),("vx","vy","vz"))
+    observer_v && local_v && throw(ArgumentError("give the velocity as vx, vy, vz or as vlos (vx_sky, vy_sky), not both"))
+    !observer_v && any(k->haskey(datasets,k),("vx_sky","vy_sky")) && throw(ArgumentError("vx_sky and vy_sky need vlos"))
+    velocity=observer_v ? (String(get(datasets,"vx_sky","")),String(get(datasets,"vy_sky","")),String(datasets["vlos"])) :
+        (String(_required(datasets,"vx")),String(_required(datasets,"vy")),String(_required(datasets,"vz")))
+    observer_b=any(k->haskey(datasets,k),("Blos","Bhor","azi")); local_b=any(k->haskey(datasets,k),("Bx","By","Bz"))
+    observer_b && local_b && throw(ArgumentError("give the field as Bx, By, Bz or as Blos, Bhor, azi, not both"))
+    field=if observer_b
+        all(k->haskey(datasets,k),("Blos","Bhor","azi")) || throw(ArgumentError("provide all Blos, Bhor and azi datasets or none"))
+        (String(datasets["Blos"]),String(datasets["Bhor"]),String(datasets["azi"]))
+    elseif local_b
+        all(k->haskey(datasets,k),("Bx","By","Bz")) || throw(ArgumentError("provide all Bx, By and Bz datasets or none"))
+        (String(datasets["Bx"]),String(datasets["By"]),String(datasets["Bz"]))
+    else
+        nothing
+    end
+    velocity,field,observer_v,observer_b
+end
 
 struct ObservedDataConfig
     file::String
@@ -124,6 +152,7 @@ struct RunConfig{T<:AbstractFloat}
     given_populations::Union{Nothing,GivenPopulationsConfig}   # `[population.given]`, forward only (GivenPopulations.jl)
     multi_camera::Union{Nothing,MultiCameraConfig}
     initial_controls_checkpoint::Union{Nothing,String}         # `[inputs]`: LM start controls from another run's checkpoint
+    observation_geometry::Union{Nothing,ObservationGeometry}   # `[observation]` pixels and rotation (`_main_view_geometry`)
 end
 
 """
@@ -253,6 +282,8 @@ function _regularization(section)
         horizontal_order=Int(get(section,"horizontal_order",1)))
 end
 
+const _CONTROL_NAMES=Dict("bx"=>:Bx,"by"=>:By,"bz"=>:Bz,"blos"=>:Blos,"bhor"=>:Bhor,"azi"=>:azi,"vlos"=>:vlos,
+    "vx_sky"=>:vx_sky,"vy_sky"=>:vy_sky)
 const _NODE_KEYS = Dict(:z_m=>"z_nodes_m",:log10tau500=>"log_tau_nodes",:log10m=>"log_m_nodes")
 
 # [inversion] node_model / node_interpolation. The default is STiC's: the node values are the model (depth_model = 0),
@@ -274,7 +305,14 @@ function _controls(section,vertical_coordinate::Symbol=:log10tau500)
     controls=ControlMapConfig{Float64}[]
     for (i,raw) in enumerate(raw_controls)
         normalized=lowercase(String(_required(raw,"variable")))
-        variable=get(Dict("bx"=>:Bx,"by"=>:By,"bz"=>:Bz),normalized,Symbol(normalized))
+        variable=get(_CONTROL_NAMES,normalized,Symbol(normalized))
+        # the user works in the observer's frame: velocity and field nodes along the main view's line of sight and sky
+        variable in (:vx,:vy,:vz) && throw(ArgumentError("inversion.controls[$i].variable = \"$normalized\": velocity "*
+            "nodes are in the observer's frame, vlos (along the main view's line of sight, positive toward the observer), "*
+            "vx_sky and vy_sky (along the image axes)"))
+        variable in (:Bx,:By,:Bz) && throw(ArgumentError("inversion.controls[$i].variable = \"$normalized\": field "*
+            "nodes are in the observer's frame, Blos (along the line of sight), Bhor (transverse strength) and azi "*
+            "(its azimuth on the sky from the image's +x axis, radians)"))
         variable in PROTOTYPE_CONTROL_VARIABLES || throw(ArgumentError(
             "inversion.controls[$i].variable=$variable is unsupported"))
         for other in values(_NODE_KEYS)
@@ -296,6 +334,7 @@ function _controls(section,vertical_coordinate::Symbol=:log10tau500)
         scale>0 || throw(ArgumentError("inversion.controls[$i] scale must be positive"))
         variable===:temperature && lower<=0 && throw(ArgumentError("temperature lower bound must be positive"))
         variable===:vturb && lower<0 && throw(ArgumentError("vturb lower bound must be non-negative"))
+        variable===:Bhor && lower<0 && throw(ArgumentError("Bhor lower bound must be non-negative"))
         push!(controls,ControlMapConfig(variable,nodes,vertical_coordinate,nx,ny,lower,upper,scale,model,interpolation))
     end
     variables=getfield.(controls,:variable)
@@ -387,15 +426,21 @@ function _sample_control_field(atmosphere::Atmosphere3D{T},config::ControlMapCon
     xtarget=config.control_nx==1 ? T[0] : collect(range(zero(T),one(T),length=config.control_nx))
     ytarget=config.control_ny==1 ? T[0] : collect(range(zero(T),one(T),length=config.control_ny))
     values=Array{T}(undef,length(config.nodes),config.control_nx,config.control_ny)
+    shift=_node_shift(atmosphere.grid)
     for (k,node) in enumerate(config.nodes),(i,x) in enumerate(xtarget),(j,y) in enumerate(ytarget)
-        z0,z1,wz=_bracket(depth,node)
         x0,x1,wx=length(xsource)==1 ? (1,1,zero(T)) : _bracket(xsource,x)
         y0,y1,wy=length(ysource)==1 ? (1,1,zero(T)) : _bracket(ysource,y)
-        v0=(1-wx)*((1-wy)*source[z0,x0,y0]+wy*source[z0,x0,y1])+
-            wx*((1-wy)*source[z0,x1,y0]+wy*source[z0,x1,y1])
-        v1=(1-wx)*((1-wy)*source[z1,x0,y0]+wy*source[z1,x0,y1])+
-            wx*((1-wy)*source[z1,x1,y0]+wy*source[z1,x1,y1])
-        values[k,i,j]=(1-wz)*v0+wz*v1
+        if shift===nothing
+            z0,z1,wz=_bracket(depth,node)
+            v0=(1-wx)*((1-wy)*source[z0,x0,y0]+wy*source[z0,x0,y1])+
+                wx*((1-wy)*source[z0,x1,y0]+wy*source[z0,x1,y1])
+            v1=(1-wx)*((1-wy)*source[z1,x0,y0]+wy*source[z1,x0,y1])+
+                wx*((1-wy)*source[z1,x1,y0]+wy*source[z1,x1,y1])
+            values[k,i,j]=(1-wz)*v0+wz*v1
+        else                                            # each column at the node's place on its own axis
+            at(ix,iy)=((lo,hi,w)=_bracket(depth,node+T(shift[ix,iy]));(1-w)*source[lo,ix,iy]+w*source[hi,ix,iy])
+            values[k,i,j]=(1-wx)*((1-wy)*at(x0,y0)+wy*at(x0,y1))+wx*((1-wy)*at(x1,y0)+wy*at(x1,y1))
+        end
     end
     NodeField(values,config.nodes,config.kind)
 end
@@ -463,8 +508,16 @@ end
 
 """Pixel spacings: `[grid] dx_m/dy_m`, the spacing of explicit x/y datasets, or
 both (which must agree to 1e-9)."""
-function _horizontal_spacing(grid,file,x_dataset,y_dataset)
+function _horizontal_spacing(grid,file,x_dataset,y_dataset;derived=nothing)
     configured=(haskey(grid,"dx_m") ? Float64(grid["dx_m"]) : nothing,haskey(grid,"dy_m") ? Float64(grid["dy_m"]) : nothing)
+    # the footprints of the observed pixels ([observation] pixel_arcsec or pixel_m) give the spacing
+    if derived!==nothing
+        for (name,c,d) in zip(("dx_m","dy_m"),configured,derived)
+            c===nothing || abs(c-d)<=1e-6*d || throw(ArgumentError("grid.$name = $c differs from the footprint spacing $d of the "*
+                "observed pixels ([observation] pixel size, the main view's mu): leave it out"))
+        end
+        configured=derived
+    end
     for value in configured
         value===nothing || value>0 || throw(ArgumentError("dx_m and dy_m must be positive"))
     end
@@ -488,8 +541,22 @@ function _horizontal_spacing(grid,file,x_dataset,y_dataset)
     Float64(spacing[1]),Float64(spacing[2])
 end
 
-function load_config(path::AbstractString)
-    cfg = TOML.parsefile(path)
+"""
+    load_config(path) -> RunConfig
+
+The run configuration of a TOML file (docs/configuration.md).
+"""
+load_config(path::AbstractString)=_load_run_config(path,_read_run_toml(path)...)
+"""
+    load_expanded_config(path) -> RunConfig
+
+Internal: a TOML file in the form `[[observations]]` and `[outputs] views` expand into (`[[views]]`, `[[datasets]]`,
+`[[regions]]`, `[observation]`, ...), which `load_config` refuses from a user. The tests of the parts behind it use it.
+"""
+load_expanded_config(path::AbstractString)=_load_run_config(path,_read_run_toml(path;expanded=true)...)
+
+function _load_run_config(path,cfg,observed_files)
+    observed_files && _observation_grid!(cfg)
     requested_mode=Symbol(get(cfg,"mode","inversion"))
     requested_mode in (:forward,:inversion) || throw(ArgumentError("mode must be forward or inversion"))
     solver_raw=get(cfg,"solver",Dict{String,Any}())
@@ -522,15 +589,16 @@ function load_config(path::AbstractString)
         "atmosphere.storage_order must be julia or python"))
     snapshot && get(atmos,"vertical_coordinate","z")!="z" && throw(ArgumentError("atmosphere.atmos_model_format = \"$model_format\" is on heights: vertical_coordinate must be \"z\""))
     vertical_coordinate,vertical_dataset,x_dataset,y_dataset=iris ? (:z_m,"z-coordinate",nothing,nothing) : multi3d ? (:z_m,"mesh",nothing,nothing) : _vertical_input(atmos,datasets)
-    dx_m,dy_m = _horizontal_spacing(grid,atmosphere_source,x_dataset,y_dataset)
+    observation_geometry=multi_camera===nothing ? last(_main_view_geometry(Dict{String,Any}[],NORMAL_VIEW,get(cfg,"observation",Dict{String,Any}()))) :
+        multi_camera.geometry
+    dx_m,dy_m = _horizontal_spacing(grid,atmosphere_source,x_dataset,y_dataset;
+        derived=observation_geometry===nothing ? nothing : footprint_spacing(observation_geometry))
     regions = _regions(cfg)
     wavelength_m = reduce(vcat,wavelengths.(regions))
     !isempty(wavelength_m) && all(>(0),wavelength_m) || throw(ArgumentError("wavelength grid must be positive and non-empty"))
     length(unique(wavelength_m)) == length(wavelength_m) || throw(ArgumentError("spectral regions must not contain duplicate wavelengths"))
 
-    magnetic = all(haskey(datasets,k) for k in ("Bx","By","Bz")) ?
-        (String(datasets["Bx"]),String(datasets["By"]),String(datasets["Bz"])) : nothing
-    any(haskey(datasets,k) for k in ("Bx","By","Bz")) && magnetic === nothing && throw(ArgumentError("provide all Bx, By and Bz datasets or none"))
+    velocity,magnetic,observer_velocity,observer_field=_vector_datasets(datasets)
     for key in ("pressure_top_pa","pressure_top_dataset")
         haskey(atmos,key) && throw(ArgumentError(
             "atmosphere.$key is no longer accepted: the pressure boundary is set by HSEMHS; configure [equilibrium.column_z] anchor/P_ref_pa (native z) or nothing (native log tau, log m)"))
@@ -548,14 +616,14 @@ function load_config(path::AbstractString)
     end
     atmosphere = AtmosphereInputConfig{Float64}(atmosphere_source,storage_order,
         vertical_coordinate,vertical_dataset,x_dataset,y_dataset,
-        String(_required(datasets,"temperature")),String(_required(datasets,"vx")),String(_required(datasets,"vy")),
-        String(_required(datasets,"vz")),magnetic,
+        String(_required(datasets,"temperature")),velocity...,magnetic,
         haskey(datasets,"vturb") ? String(datasets["vturb"]) : nothing,
         haskey(datasets,"ne") ? String(datasets["ne"]) : nothing,
         haskey(datasets,"hydrogen_populations") ? String(datasets["hydrogen_populations"]) : nothing,
         haskey(datasets,"rho") ? String(datasets["rho"]) : nothing,
         haskey(datasets,"pgas") ? String(datasets["pgas"]) : nothing,
-        model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing)
+        model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing,
+        observer_velocity,observer_field)
 
     forward_only || !has_populations || throw(ArgumentError(
         "atmosphere.datasets.hydrogen_populations is for forward synthesis only: an inversion always takes the density from the EOS"))
@@ -583,6 +651,12 @@ function load_config(path::AbstractString)
 
     stokes = StokesSet(Tuple(Symbol.(get(obs,"stokes",["I"]))))
     formal_solver = _formal_solver(physics,stokes)
+    # the derivatives an inversion linearizes: DELO-Bezier's limiter has a kink where a term's slopes change sign, at
+    # zero field for every polarized term (StokesSynthesis.jl); DELO-linear has none
+    !forward_only && formal_solver isa DELOBezierSolver && @warn "[physics] formal_solver = \"delo-bezier\" in an "*
+        "inversion: its Steffen limiter has a kink where a term's slopes change sign (at zero field for every polarized "*
+        "term), where the derivative is the limiter's zero branch rather than the directional one; DELO-linear (the "*
+        "default) has exact derivatives" maxlog=1
     redistribution = Symbol(get(physics,"redistribution","non_prd"))
     redistribution == :non_prd || throw(ArgumentError("Release 1 supports redistribution=non_prd only"))
     vz_positive = _vz_positive(atmos)
@@ -592,7 +666,7 @@ function load_config(path::AbstractString)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
-    has_datasets(multi_camera) && !all(c->c.variable!==:vlos,controls) && throw(ArgumentError("camera datasets require Cartesian vx/vy/vz controls, not vlos"))
+    _check_main_view(multi_camera,vertical_coordinate,controls,population_raw=get(get(cfg,"population",Dict{String,Any}()),"mesh",Dict{String,Any}()))
     if solver isa LMSolverOptions && solver.preconditioner===:block_diagonal && solver.curvature_probes>0 &&
             (solver.linear_solver===:krylov || (solver.linear_solver===:auto &&
              sum(length(c.nodes)*c.control_nx*c.control_ny for c in controls)>solver.maximum_parameters))
@@ -642,7 +716,7 @@ function load_config(path::AbstractString)
             inversion=!forward_only,spherical=has_spherical_views(multi_camera)),vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
-        multi_camera,initial_controls_checkpoint)
+        multi_camera,initial_controls_checkpoint,observation_geometry)
 end
 
 _formal_solver_name(::ScalarFormalSolver)="scalar"
@@ -678,6 +752,21 @@ end
 
 const _POPULATION_MESH_KEYS=("enabled","bottom_m","top_m","spacing_m","uniform_top_m","stretch","max_spacing_m","nabla","corona_temperature_k","corona_transition_m",
     "heights_m","refinement","min_spacing_m","growth","lnT_step","log_ne_step","log_rho_step","velocity_step_m_s","extend","interpolation")
+
+"""What an inclined main view (`[observation] view`) needs. Columns along its lines of sight (a log τ₅₀₀ or log m axis,
+`[atmosphere] columns = "main"`) need the population mesh (its levels are moved to vertical columns and back) and no
+spherical views (they read the mesh as vertical columns)."""
+function _check_main_view(mc,vertical_coordinate,controls;population_raw=Dict{String,Any}())
+    main=primary_view(mc); is_vertical(main) && return nothing
+    name=mc.view_names[1]
+    if !is_vertical(column_view(mc,vertical_coordinate))
+        Bool(get(population_raw,"enabled",true)) || throw(ArgumentError("[observation] view = \"$name\": the columns run "*
+            "along its lines of sight, so the FFNO needs the population mesh ([population.mesh] enabled = true)"))
+        has_spherical_views(mc) && throw(ArgumentError("[observation] view = \"$name\" with columns along its lines of sight "*
+            "and spherical views: spherical views need vertical columns ([atmosphere] columns = \"normal\", or a z axis)"))
+    end
+    nothing
+end
 
 """`[population.mesh]`: the height mesh FFNO runs on, on every axis and in both modes, unless `enabled = false` feeds FFNO the native grid.
 `refinement = "adaptive"` (the forward default) builds it from each atmosphere (`adaptive_population_mesh`; `extend = false` keeps it

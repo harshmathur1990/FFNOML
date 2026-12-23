@@ -11,23 +11,30 @@ struct CoupledResidualLinearization{P,L,X,C,E,R}
 end
 
 function _variable_tangent(a,d,variable)
-    variable===:vlos && return view_direction(a.grid.view)[1].*d.vx.+
-        view_direction(a.grid.view)[2].*d.vy.+view_direction(a.grid.view)[3].*d.vz
+    if variable in VELOCITY_CONTROLS
+        u=velocity_axis(a.grid.frame,variable)
+        return u[1].*d.vx.+u[2].*d.vy.+u[3].*d.vz
+    end
     variable===:pgas_boundary && return @view(d.pgas[1:1,:,:])
     variable in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z) && return getfield(d,variable)
     variable in (:Bx,:By,:Bz) && return getfield(d.magnetic_field,variable)
-    if variable in (:B,:inc,:azi)
-        b=a.magnetic_field;bd=d.magnetic_field
-        magnitude=sqrt.(b.Bx.^2 .+b.By.^2 .+b.Bz.^2)
-        md=ifelse.(magnitude.>0,(b.Bx.*bd.Bx.+b.By.*bd.By.+b.Bz.*bd.Bz)./max.(magnitude,eps()),0.)
+    if variable in (:B,:inc,:azi,:Blos,:Bhor)
+        # in the observer's frame (ObserverFrame.jl): the field and its tangent along e1, e2 and n
+        b=a.magnetic_field;bd=d.magnetic_field;n,e1,e2=observer_axes(a.grid.frame)
+        along(u,f)=u[1].*f.Bx.+u[2].*f.By.+u[3].*f.Bz
+        b1,b2,bl=along(e1,b),along(e2,b),along(n,b); d1,d2,dl=along(e1,bd),along(e2,bd),along(n,bd)
+        variable===:Blos && return dl
+        magnitude=sqrt.(b1.^2 .+b2.^2 .+bl.^2)
+        md=ifelse.(magnitude.>0,(b1.*d1.+b2.*d2.+bl.*dl)./max.(magnitude,eps()),0.)
         variable===:B && return md
         if variable===:inc
-            cosine=b.Bz./max.(magnitude,eps())
+            cosine=bl./max.(magnitude,eps())
             return ifelse.((magnitude.>0).&(abs.(cosine).<1),
-                -(bd.Bz.-cosine.*md)./(max.(magnitude,eps()).*sqrt.(max.(1 .-cosine.^2,eps()))),0.)
+                -(dl.-cosine.*md)./(max.(magnitude,eps()).*sqrt.(max.(1 .-cosine.^2,eps()))),0.)
         end
-        horizontal=b.Bx.^2 .+b.By.^2
-        return ifelse.(horizontal.>0,(b.Bx.*bd.By.-b.By.*bd.Bx)./max.(horizontal,eps()),0.)
+        horizontal=b1.^2 .+b2.^2
+        variable===:Bhor && return ifelse.(horizontal.>0,(b1.*d1.+b2.*d2)./sqrt.(max.(horizontal,eps())),0.)
+        return ifelse.(horizontal.>0,(b1.*d2.-b2.*d1)./max.(horizontal,eps()),0.)
     end
     throw(ArgumentError("matrix-free regularization tangent is unavailable for $variable"))
 end
@@ -40,7 +47,7 @@ function _vertical_residual_map(v,typ,axis;boundary=false,linear=false)
     typ==1 ? slope : diff(slope,dims=1)./reshape(diff((axis[1:end-1].+axis[2:end])./2),:,1,1)
 end
 
-function _horizontal_residual_map(values,problem,context,dimension,order,spacing)
+function _horizontal_residual_map(values,problem,context,dimension,order,spacing,period=Inf)
     tile=problem.distributed.tile;grid=problem.distributed.global_grid
     nxg=length(grid.x);nyg=length(grid.y);nz,nx,ny=size(values)
     halo=exchange_halos(_field(values,tile,(nz,nxg,nyg)),context,order)
@@ -49,9 +56,10 @@ function _horizontal_residual_map(values,problem,context,dimension,order,spacing
         gi=first(tile.xrange)+i-1;gj=first(tile.yrange)+j-1
         (dimension==2 ? gi<=nxg-order : gj<=nyg-order) || continue
         ii=i+order;jj=j+order
-        value=dimension==2 ? (order==1 ? halo[k,ii+1,jj]-halo[k,ii,jj] :
-            halo[k,ii+2,jj]-2halo[k,ii+1,jj]+halo[k,ii,jj]) :
-            (order==1 ? halo[k,ii,jj+1]-halo[k,ii,jj] : halo[k,ii,jj+2]-2halo[k,ii,jj+1]+halo[k,ii,jj])
+        value=dimension==2 ? (order==1 ? _shortest(halo[k,ii+1,jj]-halo[k,ii,jj],period) :
+            _second_difference(halo[k,ii,jj],halo[k,ii+1,jj],halo[k,ii+2,jj],period)) :
+            (order==1 ? _shortest(halo[k,ii,jj+1]-halo[k,ii,jj],period) :
+            _second_difference(halo[k,ii,jj],halo[k,ii,jj+1],halo[k,ii,jj+2],period))
         result[k,i,j]=value/spacing^order;count+=1
     end
     result,max(allreduce_sum(count,context),1)
@@ -81,7 +89,7 @@ function _distributed_residual_blocks(problem,context)
     for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i];weight=spec.vertical.regularize*spec.vertical.weights[i]
         (typ==0 || weight==0) && continue
-        values=_atmospheric_variable(a,var)./get(spec.scales,var,1.0)
+        values=_vertical_values!(_atmospheric_variable(a,var),var,typ)./get(spec.scales,var,1.0)
         boundary=var===:pgas_boundary && typ==1
         !boundary && typ in (1,4) && size(values,1)<(typ==1 ? 2 : 3) && continue
         residual=_vertical_residual_map(values,typ,axis;boundary)
@@ -94,7 +102,8 @@ function _distributed_residual_blocks(problem,context)
         weight=spec.horizontal[var];weight==0 && continue
         scale=get(spec.scales,var,1.0);values=_atmospheric_variable(a,var)./scale
         for (dimension,spacing) in ((2,problem.dx_m),(3,problem.dy_m))
-            residual,count=_horizontal_residual_map(values,problem,context,dimension,spec.horizontal_order,spacing)
+            residual,count=_horizontal_residual_map(values,problem,context,dimension,spec.horizontal_order,spacing,
+                _difference_period(var,scale))
             factor=sqrt(weight/count)
             push!(blocks,(variable=var,kind=:horizontal,typ=0,boundary=false,axis=nothing,
                 shape=size(residual),field_shape=size(values),factor=factor,scale=scale,
@@ -115,16 +124,18 @@ function _block_jvp!(out,block,a,d,problem,context,work::RegularizationWork)
         P=exchange_halos!(_halo_work(work,block.order),v,problem.distributed.tile,context)
         _horizontal_jvp!(out,P,problem.distributed,block.dimension,block.order,block.spacing,s,f)
     elseif block.boundary || block.typ==3
-        for n in 1:length(out); out[n]=f*(v[n]/s); end
+        _scaled_jvp!(out,v,s,f)
     else
         _vertical_jvp!(out,v,block.axis,block.typ,s,f)
     end
     out
 end
+# a function barrier: the variable's array type is known only at run time
+_scaled_jvp!(out,v,s,f)=(for n in 1:length(out); out[n]=f*(v[n]/s); end; out)
 """The tangent of a regularized variable: a field of `d`, or written into `buffer` (vlos)."""
 function _variable_tangent!(buffer,a,d,variable)
-    variable===:vlos || return _variable_tangent(a,d,variable)
-    n=view_direction(a.grid.view)
+    variable in VELOCITY_CONTROLS || return _variable_tangent(a,d,variable)
+    n=velocity_axis(a.grid.frame,variable)
     buffer.=n[1].*d.vx.+n[2].*d.vy.+n[3].*d.vz
 end
 function _vertical_jvp!(out,v,axis,typ,s,f)

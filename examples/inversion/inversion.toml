@@ -3,10 +3,10 @@
 # Paths are relative to the run directory. The full reference is in the documentation ("Configuration reference").
 
 mode = "inversion"                     # "forward": synthesis only ([solver] max_iterations = 0 does the same)
+geometry = "cartesian"                 # flat views, for these synthetic data; default "spherical": real data on the curved Sun
 
 [inputs]
 initial_atmosphere_file = "inputs/falc_21x21.h5"
-observation_file = "inputs/observations_21x21.h5"
 time_index = 1                         # 1-based snapshot, when the datasets have a time axis
 # initial_controls_checkpoint = "outputs/previous.checkpoint"   # start the controls from another LM run's checkpoint
 
@@ -15,7 +15,7 @@ synthesis_file = "outputs/synthesis.h5"
 atmosphere_file = "outputs/inverted_atmosphere.h5"
 intensity_units = "cgs"                # "si": J s^-1 m^-2 Hz^-1 sr^-1; "cgs": erg s^-1 cm^-2 Hz^-1 sr^-1 (per frequency)
 # wavelength_frame = "air"             # "vacuum": frame of the written wavelength_m (synthesis is always on vacuum)
-# normal_view = true                   # also write the mu = 1 view when only [[views]] are needed
+# views = ["normal", {name = "limb", mu = 0.5, azimuth_deg = 0.0}]   # views no observation has, not fitted, to views/<name>/ ("normal": mu = 1)
 
 [atmosphere]
 vertical_coordinate = "log10tau500"    # "log10m" (column mass, kg m^-2) or "z" (height, m)
@@ -32,14 +32,6 @@ vturb = "vturb"                        # optional; zero when absent
 # Bx = "Bx"                            # tesla; all three or none
 # By = "By"
 # Bz = "Bz"
-
-# Inclined views, sampled along rays from the vertical columns; written to views/<name>/ of both outputs. Without
-# camera datasets the inversion fits the observation file on the normal view (mu = 1).
-# [[views]]
-# name = "inclined"
-# mu = 0.8                             # cos(theta), 0 < mu < 1
-# azimuth_deg = 0.0                    # from +x toward +y
-# geometry = "inclined"                # "spherical": the box on the curved Sun ([spherical.box], an observer)
 
 [equilibrium]                          # HSEMHS: pressure, density, electron density and heights from T (and B)
 backend = "HSEMHS"                     # the only backend
@@ -66,120 +58,83 @@ align = "ptot"                         # "none": columns not aligned on total pr
 # n_sub_max = 64
 # H_max_m = 5.0e6
 
-[grid]
-dx_m = 95238.1                         # horizontal spacing (m); optional when the file has x_m, y_m
-dy_m = 95238.1
+# The columns are the pixels of the first observation, so its pixel size sets their spacing. Otherwise:
+# [grid]
+# dx_m = 95238.1                       # horizontal spacing (m)
+# dy_m = 95238.1
 
-# Spectral regions: air wavelengths (Angstrom). Must match the observation file's wavelengths.
-[[regions]]                            # H-alpha +- 1.5 A
+# Spectral windows: air wavelengths (Angstrom). They may be finer and wider than the data; without start, step and count
+# they are made from the data (a third of the observed step or finer, padded).
+[[lines]]                            # H-alpha +- 1.5 A
+name = "halpha"
 start_angstrom = 6561.46
 step_angstrom = 0.03
 count = 101
 normalization = 4.32306e-05            # spectra (written and observed) are in intensity_units divided by this
-psf_type = "none"                      # "fpi", "file" (with psf_file): checked, not yet applied
 
-[[regions.sources]]
-mode = "ffno"                          # NLTE lines from the FFNO populations: every H and Ca II line in the region
+[[lines.sources]]
+mode = "ffno"                          # NLTE lines from the FFNO populations: every H and Ca II line in the window
 
-[[regions]]                            # Ca II 8542 +- 2 A
+[[lines]]                            # Ca II 8542 +- 2 A
+name = "ca8542"
 start_angstrom = 8540.10
 step_angstrom = 0.04
 count = 101
 normalization = 3.0e-05
-psf_type = "none"
 
-[[regions.sources]]
+[[lines.sources]]
 mode = "ffno"
-# [[regions.sources]]                  # LTE lines of a Kurucz list, in the same formal solution
+# [[lines.sources]]                    # LTE lines of a Kurucz list, in the same formal solution
 # mode = "kurucz_lte"
 # linelist_file = "inputs/kurucz_6302.list"
 
-# ---- Camera images instead of the observation file ---------------------------------------------------------------
-# inputs/camera_mu05.h5: H-alpha and Ca II 8542 at mu = 0.5 on 0.059" pixels (1 AU), a 32 x 32 pixel window over a
-# 252 x 252 box. To fit it: set initial_atmosphere_file = "inputs/falc_252x252.h5", remove the two regions tables and
-# the observation.datasets table (observation_file is then not read), and uncomment the tables below. Camera fits need
-# vx, vy, vz controls, not vlos. Dataset file paths are relative to this file.
-# [[lines]]                            # spectral windows by name (the keys of [[regions]]); replace [[regions]]
-# name = "halpha"
-# start_angstrom = 6556.96
-# step_angstrom = 0.05
-# count = 241
-# normalization = 4.32306e-05
-# sources = [{mode = "ffno"}]          # and/or {mode = "kurucz_lte", linelist_file = "..."}
-# [[lines]]
-# name = "ca8542"
-# start_angstrom = 8534.1
-# step_angstrom = 0.05
-# count = 321
-# normalization = 4.227725e-05
-# sources = [{mode = "ffno"}]
-# [[views]]
-# name = "mu05"
-# mu = 0.5
-# azimuth_deg = 0.0
-# [[datasets]]
-# name = "halpha"
-# view = "mu05"                        # "normal" or a [[views]] name
-# lines = ["halpha"]                   # one line per dataset
+# The data: one table per file (here per group of one file) and line. Paths are relative to this file.
+[[observations]]
+name = "halpha"                        # datasets/halpha/ of the synthesis file holds the fit and its residuals
+file = "inputs/observations_21x21.h5"  # HDF5: intensity (Stokes, wavelength, y, x), or with time first; wavelength_m (m, air); optional sigma
+group = "halpha"                       # the group of the HDF5 file (default: its root)
+line = "halpha"
+view = {mu = 1.0, pixel_m = 95238.1}   # synthetic data have no pointing: mu, azimuth_deg (from +x toward +y), pixel_m
+continuum = 1.0                        # the file's unit of the line's normalization
+spectral_response = "none"             # {type = "gaussian", fwhm_angstrom = 0.1}, {type = "sst_fpi"} (CRISP, CHROMIS), {type = "fpi", file = a STiC profile}, {type = "file", ...}
+psf = "none"                           # {type = "gaussian", fwhm_arcsec = 0.1} (or fwhm_m), {type = "airy", aperture_m = 0.97}, {type = "file", file = ...}
+# noise = 0.005                        # instead of the file's sigma: fraction of the continuum, or one value per Stokes component
+# noise_at = [{angstrom = [6562.6, 6563.0], noise = 0.002}]   # these wavelengths count more
+# mask = "mask"                        # a dataset beside the intensity, of its shape or (y, x): 0 excludes a sample
+# weight = 1.0                         # of the whole observation: equal weights count equally
+# crop = {x = [1, 21], y = [1, 21]}    # pixels, 1-based
+# scan = 1                             # the time step
+# stokes = ["I"]                       # default: what the file holds; the same in every observation
+
+[[observations]]
+name = "ca8542"
+file = "inputs/observations_21x21.h5"
+group = "ca8542"
+line = "ca8542"
+view = {mu = 1.0, pixel_m = 95238.1}
+continuum = 1.0
+spectral_response = "none"
+psf = "none"
+
+# Images of a camera at mu = 0.5: inputs/camera_mu05.h5, H-alpha and Ca II 8542 on 0.059" pixels (1 AU), a 32 x 32 pixel
+# window over a 252 x 252 box. To fit them set initial_atmosphere_file = "inputs/falc_252x252.h5", uncomment the grid
+# table above, give the lines the grids start 6556.96, step 0.05, count 241 and start 8534.1, step 0.05, count 321, set the
+# normalization of ca8542 to 4.227725e-05, and replace the file and view of both observations by
 # file = "inputs/camera_mu05.h5"
-# intensity_dataset = "halpha/intensity"     # (Stokes, wavelength, y, x), or with time first
-# sigma_dataset = "halpha/sigma"
-# wavelength_dataset = "halpha/wavelength_m" # may be non-uniform
-# # mask_dataset = "halpha/mask"       # 0 excludes a sample
-# wavelength_frame = "air"             # "vacuum"
-# storage_order = "python"             # "julia"
-# weight = 1.0
-# spectral_response = {type = "none"}  # "gaussian" (fwhm_angstrom), "fpi" (finesse, free_spectral_range_angstrom), or a file
-# spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, origin_m = [5325063.35, 11291991.49], nx = 32, ny = 32, roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", integration_subpixels = 1, psf = "none"}
-#   spatial: pixel_arcsec (with observer_distance_au or observer_distance_m) or pixel_m; origin_m, the lower edge of
-#   the first pixel (default: the box's projected corner); nx, ny (default: the data's); roll_deg, offset_m;
-#   flip = "x", "y" or "none"; integration_subpixels; psf = "none", "gaussian" (fwhm_m, or fwhm_x_m, fwhm_y_m,
-#   psf_angle_deg), "file" (psf_file, an odd 2-D kernel) or "airy" (wavelength_m, aperture_m, observer_distance_m,
-#   airy_radius_lambdad)
-# include_periodic_fill = false        # true: also fit pixels whose rays see periodic copies of the box
-# [[datasets]]
-# name = "ca8542"
-# view = "mu05"
-# lines = ["ca8542"]
-# file = "inputs/camera_mu05.h5"
-# intensity_dataset = "ca8542/intensity"
-# sigma_dataset = "ca8542/sigma"
-# wavelength_dataset = "ca8542/wavelength_m"
-# spectral_response = {type = "none"}
-# spatial = {pixel_arcsec = 0.059, observer_distance_au = 1.0, origin_m = [5325063.35, 11291991.49], nx = 32, ny = 32, roll_deg = 0.0, offset_m = [0.0, 0.0], flip = "none", integration_subpixels = 1, psf = "none"}
+# view = {mu = 0.5, azimuth_deg = 0.0, pixel_m = 42790.985684, offset_m = [33528.346, 24265.711]}   # also roll_deg, flip
+# with, below, the columns kept vertical:
+# [frame]
+# reference = "sun"                    # default: the first observation, whose lines of sight the columns then follow
 # [camera_rays]
 # z_m = [...]                          # ray height mesh, top first (default: the mean height of each level)
 
-# ---- Spherical geometry: the box on the curved Sun, seen from an observer -------------------------------------------
-# Needs the fixed population mesh (or a z input). An HDF5 atmosphere must record where its box sits on the Sun
-# (FFNOInversion.jl/tools/map_to_box.jl writes it); the box table below places a MULTI3D or MURaM snapshot. Each
-# dataset of a spherical view gives its pointing as a FITS WCS.
-# geometry = "cartesian"               # top level: the default geometry of [[views]]
+# Real data (SST, Solar Orbiter/PHI, SDO/HMI) need no view: wavelengths, pointing and observer come from the file, the
+# geometry is spherical, and FFNOInversion.jl/tools/map_to_box.jl plans the box and writes the start atmosphere in it
+# (documentation: "Views, cameras and spherical geometry").
 # [spherical]
 # work_unit_cells = 32                 # least width of a work unit
 # max_step_m = 95238.1                 # largest horizontal step along a ray (default: one column)
 # max_ray_memory_gib = 8.0             # ceiling per rank
-# rsun_m = 6.957e8
-# [spherical.box]
-# center_hgs_deg = [0.0, 0.0]          # box centre, heliographic Stonyhurst lon, lat; or center_hpc_arcsec = [x, y]
-# # center_view = "sun"                # with center_hpc_arcsec: the view whose observer defines it
-# rotation_deg = 0.0                   # x from heliographic west
-# [[views]]
-# name = "sun"
-# geometry = "spherical"
-# observer_hgs = {lon_deg = 59.77, lat_deg = 0.0, distance_au = 1.0}   # or HGLN_OBS, HGLT_OBS, DSUN_OBS in the WCS
-# [[datasets]]
-# name = "halpha_sun"
-# view = "sun"
-# lines = ["halpha"]
-# wavelength_angstrom = [6562.46, 6562.96, 6563.46]
-# spectral_response = {type = "none"}
-# include_periodic_fill = true
-# spatial = {nx = 64, ny = 64, integration_subpixels = 1, psf = "none", wcs = {CTYPE1 = "HPLN-TAN", CTYPE2 = "HPLT-TAN", CUNIT1 = "arcsec", CUNIT2 = "arcsec", CRPIX1 = 32.5, CRPIX2 = 32.5, CRVAL1 = -830.72, CRVAL2 = 0.0, CDELT1 = 0.059, CDELT2 = 0.059}}
-#   spatial for spherical views: wcs or wcs_fits (a FITS file, wcs_hdu), nx, ny, integration_subpixels, psf
-#   ("gaussian": fwhm_arcsec or fwhm_x_arcsec, fwhm_y_arcsec, psf_angle_deg; "airy": aperture_m, wavelength_m,
-#   airy_radius_lambdad; or psf_file), storage_order
-#   (spherical_samples = true in the outputs table also writes every ray sample)
 
 [population.mesh]                      # FFNO predicts on a height mesh like its training grids
 refinement = "fixed"                   # an inversion needs the fixed mesh ("adaptive" is for forward runs)
@@ -201,20 +156,6 @@ line_center = "atom"                   # "reference": laboratory wavelengths (H-
 # ffno_population_limit = 1.09         # largest species total, as a multiple of what rho holds; 0: off
 # ffno_no_inversion = true             # cap the upper level where the line opacity would turn negative
 # continuum_populations = "eos"        # the only one
-
-[observation]
-stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
-
-[observation.datasets]
-intensity = "intensity"                # (time, Stokes, wavelength, y, x) or without time
-sigma = "sigma"                        # same shape, positive
-wavelength_weights = "wavelength_weights"   # (wavelength, Stokes); 0 excludes
-spatial_weights = "spatial_weights"         # (y, x); 0 excludes
-
-[observation.gaussian_psf]             # applied to the synthesis before comparing; 0 disables a direction
-spatial_fwhm_x_m = 0.0
-spatial_fwhm_y_m = 0.0
-# spectral_fwhm_nm = 0.0
 
 [regularization]
 horizontal_order = 1                   # 2: second derivative
@@ -262,7 +203,7 @@ upper = 150000.0
 scale = 1000.0                         # unit of the scaled control
 
 [[inversion.controls]]
-variable = "vz"
+variable = "vlos"                      # along the line of sight, positive toward the observer
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21
@@ -271,7 +212,7 @@ upper = 30000.0
 scale = 1000.0
 
 [[inversion.controls]]
-variable = "vx"
+variable = "vx_sky"                    # along the image x axis
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21
@@ -280,7 +221,7 @@ upper = 30000.0
 scale = 1000.0
 
 [[inversion.controls]]
-variable = "vy"
+variable = "vy_sky"                    # along the image y axis
 log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
 control_nx = 21
 control_ny = 21

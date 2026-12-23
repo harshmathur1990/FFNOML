@@ -71,7 +71,7 @@ function build_production_model(config, distributed, workspace, context)
         outcome = reconstruct_equilibrium!(equilibrium, distributed, context)
         outcome.valid || throw(ArgumentError(
             "the initial atmosphere has no valid equilibrium: $(outcome.reason); $(join(outcome.messages, "; "))"))
-        # The FFNO predicts on the vertical columns; inclined [[views]] are sampled from them by the run itself.
+        # The FFNO predicts on the vertical columns; other views are sampled from them by the run itself.
         predict_distributed_populations!(workspace.populations, populations, distributed, context)
         synthesizer = build_synthesis_setup(
             config,

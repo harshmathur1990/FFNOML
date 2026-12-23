@@ -117,7 +117,8 @@ function read_iris_atmosphere(config::RunConfig{T}) where T
     config.vz_positive===:down && (vz=-vz)
     rho,_=field("lgr",true); pgas,_=field("lgp",true)
     nz,nx,ny=size(temperature)
-    grid=Grid3D(VerticalAxis(:z_m,T.(z)),T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m)
+    grid=Grid3D(VerticalAxis(:z_m,T.(z)),T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m,
+        ViewGeometry(),_reference_frame(config,nx,ny))
     atmosphere=Atmosphere3D(grid,temperature,vx,vy,vz,zeros(T,nz,nx,ny);z=repeat(reshape(T.(z),:,1,1),1,nx,ny))
     set_given_inputs!(atmosphere;rho=rho,pgas=pgas)
 end

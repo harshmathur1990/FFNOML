@@ -39,6 +39,31 @@ isdefined(Main, :_spherical_inversion_problem) || include("spherical_inversion_f
     end
 end
 
+@testset "spherical inversion: a trial outside the EOS table is rejected" begin
+    mktempdir() do dir
+        problem, layout, context, _ = _spherical_inversion_problem(dir)
+        forward() = SG.forward!(problem.workspace, problem.model, problem.distributed, context)
+        a = problem.distributed.local_atmosphere; T0 = copy(a.temperature)
+        first_ = forward(); @test first_.valid; spectrum = copy(first_.spectrum.data)
+        table = SG.WittBifrostEOS.load_table(MESH_EOS_TABLE)
+        @test_throws SG.NonFiniteFeaturesError SG._mesh_lnP(table, log(300.0), log(3e-4))
+        cold = findfirst(>(-0.5), SG.native_depth(a.grid)); nz = size(T0, 1)
+        for k in (cold, nz)                         # inside a column (its P on the mesh), and at its bottom (the deep extension)
+            a.temperature .= T0; a.temperature[k, 3, 4] = 300.0
+            r = forward(); @test !r.valid && r.reason === :nonfinite_features
+            a.temperature .= T0; r = forward(); @test r.valid && r.spectrum.data == spectrum
+        end
+        # the objective of such a trial is Inf, and the next one is not affected
+        p = SG.initial_parameters(layout); J = SG.evaluate_objective!(problem, layout, p, context).components.total
+        @test isfinite(J) && SG.evaluate_objective!(problem, layout, p, context).components.total == J
+        # a checkpoint's operator identity holds a spherical dataset's spectral response
+        sub = mkpath(joinpath(dir, "narrow"))
+        other, _, _, _ = _spherical_inversion_problem(sub; edit! = d -> (d["datasets"][1]["spectral_response"] =
+            Dict{String,Any}("type" => "gaussian", "fwhm_angstrom" => 0.02)))
+        @test SG._camera_checkpoint_signature(problem.model; data=false) != SG._camera_checkpoint_signature(other.model; data=false)
+    end
+end
+
 @testset "spherical inversion: controls no valid sample reaches are held" begin
     mktempdir() do dir
         f = _spherical_inversion_problem(dir; hold=true, horizontal=1e-2, controls=(12, 10), pixel=0.02, detector=(6, 4))
@@ -77,14 +102,14 @@ end
     # error in the columns of each coverage class reported. The horizontal weight is per (gradient per metre)²:
     # 10⁹ ≈ dx² weighs a step of one scale between neighbours as one.
     mktempdir() do dir
-        # 72 controls (4 × 3 nodes, 3 heights, T and vz), 48 of them seen, against 336 data (8 × 6 pixels of 0.03″,
+        # 72 controls (4 × 3 nodes, 3 heights, T and vlos), 48 of them seen, against 336 data (8 × 6 pixels of 0.03″,
         # 7 wavelengths)
         kw = (controls=(4, 3), pixel=0.03, detector=(8, 6), measured=[6559.7, 6561.2, 6562.2, 6562.7, 6563.2, 6564.2, 6565.7],
             line=(6559.7, 0.5, 13))
         mkpath(joinpath(dir, "truth")); f0 = _spherical_inversion_problem(joinpath(dir, "truth"); kw...)
         p0 = SG.initial_parameters(f0.layout); δ = zero(p0); n = 3
         for (spec, range) in zip(f0.layout.specs, f0.layout.ranges), b in 1:3, a in 1:4, node in 1:n
-            spec.variable === :vz && node > 1 && continue
+            spec.variable === :vlos && node > 1 && continue
             amplitude = spec.variable === :temperature ? 150.0 : 600.0
             δ[range[node+(a-1)*n+(b-1)*n*4]] = amplitude * sin(2pi * a / 4 + node) * cos(2pi * b / 3 + 0.5)
         end

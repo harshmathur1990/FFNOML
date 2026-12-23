@@ -67,13 +67,13 @@ site file ([How a run works](https://ffnoml.readthedocs.io/en/latest/runtime/#su
 - `touch outputs/STOP` stops after the current iteration with the outputs written. A job that reaches its time limit
   does the same. Submit again to continue from `outputs/inversion.checkpoint` (`resume = "if_present"`).
 
-To fit your own data, replace the two input files and edit `[inputs]`, `[grid]`, `[[regions]]` (their wavelengths must
-be the observation file's) and the control maps. What each key does and how the run works:
+To fit your own data, describe them in `[[observations]]`, replace the start atmosphere and edit the control maps; for real
+data `tools/map_to_box.jl` plans the box and writes the start in it. What each key does and how the run works:
 [the documentation](https://ffnoml.readthedocs.io/). For one machine without Slurm, use `../inversion_local`.
 
 ## Camera images
 
 `inputs/camera_mu05.h5` holds Hα and Ca II 8542 images at μ = 0.5 on 0.059″ detector pixels (observer at 1 AU): a
-32 × 32 pixel window over a 252 × 252 box, with `inputs/falc_252x252.h5` as its FAL-C start. The commented camera
-block in `inversion.toml` fits them on the detector's own pixels; the comment above it lists the three changes to make.
+32 × 32 pixel window over a 252 × 252 box, with `inputs/falc_252x252.h5` as its FAL-C start. The comment below the
+observations in `inversion.toml` lists the changes that fit them on the detector's own pixels.
 That box has 252² columns, so it needs far more memory and time than the 21 × 21 crop.

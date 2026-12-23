@@ -5,6 +5,7 @@ Usage:
   julia --project=FFNOInversion.jl compare_global_solvers.jl CONFIG FACTORY OUTDIR self|observations [ITERATIONS] [FD_STEP]
 
 Uses the factory's persistent GPU service. One Julia rank and at most 128 controls; never a production dense solver.
+CONFIG is in the internal form (F.load_expanded_config), with its data on the model grid ([inputs] observation_file).
 The self target is generated from an exact control vector, with regularization disabled. The observations mode
 retains the configured data and regularization. A complete residual includes each regularization residual, not
 the square root of its aggregate penalty. No column coloring or per-column acceptance is used.
@@ -311,7 +312,7 @@ if abspath(PROGRAM_FILE)==@__FILE__
     using FFNOInversion
     config_path=abspath(ARGS[1]); factory_path=abspath(ARGS[2]); output_path=abspath(ARGS[3])
     cd(get(ENV,"FFNOML_RUN_DIR",dirname(config_path)))
-    config=load_config(config_path); include(factory_path)
+    config=F.load_expanded_config(config_path); include(factory_path)
     GlobalSolverComparison.run_comparison(config,FFNO_INVERSION_FACTORY,output_path;target=Symbol(ARGS[4]),
         iterations=length(ARGS)>=5 ? parse(Int,ARGS[5]) : 5,step=length(ARGS)>=6 ? parse(Float64,ARGS[6]) : 1e-2,
         interpolation=Symbol(get(ENV,"FFNO_BENCHMARK_NODE_INTERPOLATION","configured")),

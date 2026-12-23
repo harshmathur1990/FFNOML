@@ -817,8 +817,12 @@ function _task_buffers!(task::_RayTask, ds::SphericalRayDataset)
     resize!(task.intensity, length(ds.wavelength_vacuum_m)); resize!(task.measured, measured_length(ds))
     task.intensity, task.measured
 end
-"""The task's intrinsic (I, Q, U, V) buffer for `nλ` wavelengths."""
-_task_stokes!(task::_RayTask, nλ) = size(task.stokes, 1) == nλ ? task.stokes : (task.stokes = zeros(nλ, 4))
+"""The task's intrinsic (I, Q, U, V) buffer for `nλ` wavelengths: grown, never shrunk, and used through a view of its first rows, so that
+datasets of alternating wavelength counts allocate nothing."""
+function _task_stokes!(task::_RayTask, nλ)
+    size(task.stokes, 1) < nλ && (task.stokes = zeros(nλ, 4))
+    view(task.stokes, 1:nλ, :)
+end
 
 # A ray's measured spectrum (response × scaled intrinsic spectrum) and its tangent and pullback: Stokes I of the scalar
 # solver, or each of the dataset's components of the Stokes solver, one after the other

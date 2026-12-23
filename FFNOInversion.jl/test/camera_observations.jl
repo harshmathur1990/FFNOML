@@ -44,9 +44,9 @@ end
     wave=[1.,1.2,1.7,2.,2.1].*1e-6;measured=[1.3,1.8].*1e-6
     R=spectral_response(wave,measured)
     @test R*wave≈measured
-    for type in (:gaussian,:fpi,:file,:filters)
+    for type in (:gaussian,:file,:filters)
         trans=type in (:file,:filters) ? [1. 2 3 4 5;5 4 3 2 1] : nothing
-        R=spectral_response(wave,measured;type,fwhm_m=2e-7,finesse=12.,free_spectral_range_m=1e-6,transmission=trans)
+        R=spectral_response(wave,measured;type,fwhm_m=2e-7,transmission=trans)
         @test R*ones(5)≈ones(2)
         @test minimum(R)>=0
     end

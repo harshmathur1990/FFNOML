@@ -3,6 +3,7 @@ supports_analytic_derivatives(model)=false
 supports_analytic_derivatives(::MockPopulationModel)=true
 supports_analytic_derivatives(model::FSDPFFNOModel)=model.service.backend===:FFNO_PASSES
 supports_analytic_derivatives(model::MeshPopulationModel)=model.adaptive===nothing && supports_analytic_derivatives(model.inner)
+supports_analytic_derivatives(model::ShearedPopulationModel)=supports_analytic_derivatives(model.inner)
 supports_analytic_derivatives(model::LocalDistributedPopulationModel)=supports_analytic_derivatives(model.model)
 supports_analytic_derivatives(model::RootDistributedPopulationModel)=model.root_model===nothing || supports_analytic_derivatives(model.root_model)
 supports_analytic_derivatives(model::CompositeDistributedPopulationModel)=all(supports_analytic_derivatives,values(model.models))
@@ -32,8 +33,7 @@ function _controls_pullback(problem,layout,parameters,bar,context)
     status in (:exact,:stationary) || error("analytic equilibrium pullback is unavailable or not stationary: $status")
     gradient=zeros(eltype(parameters),layout.parameter_count)
     for spec in layout.specs
-        field=_direct_bar(bar,spec.variable,problem.distributed.global_grid.view)
-        isempty(problem.control_reference) || (field=field.*_control_clamp_mask(problem,layout,spec,parameters))
+        field=_masked_control_bar(bar,spec,problem,layout,parameters)
         accumulate_control_vjp!(gradient,layout,spec.variable,field,problem.distributed,context;parameters)
     end
     all(isfinite,gradient) || error("analytic residual pullback produced non-finite derivatives")
@@ -88,7 +88,7 @@ function regularization_residual_blocks(a,spec,dx,dy)
     for (i,variable) in enumerate(VERTICAL_PARAMETER_ORDER)
         typ=spec.vertical.types[i]; weight=spec.vertical.regularize*spec.vertical.weights[i]
         (typ==0 || weight==0) && continue
-        v=_atmospheric_variable(a,variable)./get(spec.scales,variable,1.0); shape=size(v)
+        v=_vertical_values!(_atmospheric_variable(a,variable),variable,typ)./get(spec.scales,variable,1.0); shape=size(v)
         if variable===:pgas_boundary && typ==1
             add(variable,v.-1,weight,shape,copy_into!)
         elseif typ==2
@@ -110,7 +110,7 @@ function regularization_residual_blocks(a,spec,dx,dy)
     for variable in sort!(collect(keys(spec.horizontal));by=string)
         v=_atmospheric_variable(a,variable)./get(spec.scales,variable,1.0); shape=size(v)
         for (dim,spacing) in ((2,dx),(3,dy))
-            first=diff(v,dims=dim)./spacing
+            first=_shortest.(diff(v,dims=dim),_difference_period(variable,get(spec.scales,variable,1.0)))./spacing
             if spec.horizontal_order==1
                 add(variable,first,spec.horizontal[variable],shape,(out,g)->_difference_transpose!(out,g,dim,spacing))
             else

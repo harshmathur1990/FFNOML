@@ -34,18 +34,18 @@ end
     F=FFNOInversion
     mktempdir() do directory
         document=_start_controls_document(directory)
-        @test load_config(_write_document(document,joinpath(directory,"plain.toml"))).initial_controls_checkpoint===nothing
+        @test FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"plain.toml"))).initial_controls_checkpoint===nothing
         document["inputs"]["initial_controls_checkpoint"]="../previous/outputs/inversion.checkpoint"
-        config=load_config(_write_document(document,joinpath(directory,"start.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"start.toml")))
         @test config.initial_controls_checkpoint=="../previous/outputs/inversion.checkpoint"
         @test occursin("initial_controls_checkpoint=../previous/outputs/inversion.checkpoint",dry_run_summary(config))
         document["inputs"]["initial_controls_checkpoint"]=" "
-        @test_throws ArgumentError load_config(_write_document(document,joinpath(directory,"empty.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"empty.toml")))
         document["inputs"]["initial_controls_checkpoint"]="previous.checkpoint"
         lbfgs=deepcopy(document);lbfgs["solver"]=Dict("method"=>"lbfgs","max_iterations"=>1)
-        @test_throws ArgumentError load_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
         forward=deepcopy(document);forward["mode"]="forward"
-        @test_throws ArgumentError load_config(_write_document(forward,joinpath(directory,"forward.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(forward,joinpath(directory,"forward.toml")))
     end
 end
 
@@ -53,7 +53,7 @@ end
     F=FFNOInversion
     mktempdir() do directory
         document=_start_controls_document(directory;solver=Dict{String,Any}("resume"=>"if_present"))
-        config=load_config(_write_document(document,joinpath(directory,"run.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"run.toml")))
         @test F._with_restart_segment(config,Dict{String,String}())===config
         segment=F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"/run/restart/s1.checkpoint",
             "FFNO_RESTART_FILE"=>"/run/outputs/RESTART"))
@@ -62,13 +62,13 @@ end
         @test segment.solver.checkpoint_path==config.solver.checkpoint_path
         # the batch script's file replaces the configured one; without a checkpoint_path it is refused
         document["solver"]["restart_file"]="RESTART"
-        configured=load_config(_write_document(document,joinpath(directory,"restart.toml")))
+        configured=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"restart.toml")))
         @test configured.solver.restart_file=="RESTART"
         @test F._with_restart_segment(configured,Dict("FFNO_RESTART_FILE"=>"/run/outputs/RESTART")).solver.restart_file=="/run/outputs/RESTART"
         delete!(document["solver"],"checkpoint_path")
-        @test_throws ArgumentError load_config(_write_document(document,joinpath(directory,"nocheckpoint.toml")))
+        @test_throws ArgumentError FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"nocheckpoint.toml")))
         lbfgs=deepcopy(document);lbfgs["solver"]=Dict("method"=>"lbfgs","max_iterations"=>1)
-        config=load_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
+        config=FFNOInversion.load_expanded_config(_write_document(lbfgs,joinpath(directory,"lbfgs.toml")))
         @test_throws ArgumentError F._with_restart_segment(config,Dict("FFNO_INITIAL_CONTROLS_CHECKPOINT"=>"x"))
     end
 end
@@ -114,7 +114,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
                 AnalyticFixtureEquilibrium(),CapabilityManifest())
         end)
         inputs=F.InversionInputBundle(f.problem.distributed.local_atmosphere,f.problem.observation)
-        first_config=load_config(_write_document(_start_controls_document(directory),joinpath(directory,"first.toml")))
+        first_config=FFNOInversion.load_expanded_config(_write_document(_start_controls_document(directory),joinpath(directory,"first.toml")))
         result=run_inversion!(first_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient())
         wait(server[])
         # move the saved controls, so that a second run starting from them is distinguishable from one that sampled the atmosphere
@@ -127,7 +127,7 @@ if isdefined(Main,:fake_fsdp_population_backend)
         F.checkpoint!(source,merge(payload.state,(state=state,));manifest=payload.manifest)
         document=_start_controls_document(directory;solver=Dict("checkpoint_path"=>joinpath(directory,"second.checkpoint")))
         document["inputs"]["initial_controls_checkpoint"]=source
-        second_config=load_config(_write_document(document,joinpath(directory,"second.toml")))
+        second_config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"second.toml")))
         second,text=_quiet(()->run_inversion!(second_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient()))
         wait(server[])
         @test occursin("LM start controls from $source",text)
@@ -137,11 +137,50 @@ if isdefined(Main,:fake_fsdp_population_backend)
         @test result.solver.state.parameters!=shifted
         # resuming its own checkpoint ignores the start controls, and says so
         document["solver"]["resume"]=true
-        resumed_config=load_config(_write_document(document,joinpath(directory,"resume.toml")))
+        resumed_config=FFNOInversion.load_expanded_config(_write_document(document,joinpath(directory,"resume.toml")))
         resumed,text=_quiet(()->run_inversion!(resumed_config,inputs,factory,f.context;gradient_backend=ForbiddenForwardGradient()))
         wait(server[])
         @test occursin("initial_controls_checkpoint $source is not used",text)
         @test resumed.solver.state.parameters==shifted
     end
 end
+end
+
+@testset "Checkpoints of the old velocity names and of runs without camera datasets" begin
+    F=FFNOInversion
+    nodes=NodeField(zeros(2,2,2),[-5.,-1.])
+    layout=ControlMapLayout(ControlMapSpec(:temperature,NodeField(fill(5000.,2,2,2),[-5.,-1.]);lower=3000.,upper=8000.,scale=1000.),
+        ControlMapSpec(:vlos,nodes;lower=-3e4,upper=3e4,scale=1000.),ControlMapSpec(:vx_sky,nodes;lower=-3e4,upper=3e4,scale=1000.),
+        ControlMapSpec(:vy_sky,nodes;lower=-3e4,upper=3e4,scale=1000.))
+    present=F._layout_signature(layout)
+    # the same layout as a checkpoint written before the observer-frame controls names it
+    legacy=replace(present,"vlos|"=>"vz|","vx_sky|"=>"vx|","vy_sky|"=>"vy|")
+    at(frame)=(distributed=(global_grid=(frame=frame,),),)
+    @test legacy!=present && F._same_layout(present,layout,at(ViewGeometry()))
+    # at mu = 1 vz, vx, vy are vlos, vx_sky, vy_sky; on an inclined observer's frame they are not
+    @test F._same_layout(legacy,layout,at(ViewGeometry()))
+    @test !F._same_layout(legacy,layout,at(ViewGeometry(0.8,30.0,:inclined)))
+    @test !F._same_layout(legacy,layout,(;))
+    # a layout that still names vz, vx, vy (a run's own restart) compares as written, also at mu = 1
+    named=ControlMapLayout(layout.specs[1],(ControlMapSpec(v,nodes;lower=-3e4,upper=3e4,scale=1000.) for v in (:vz,:vx,:vy))...)
+    @test F._layout_signature(named)==legacy && F._same_layout(legacy,named,at(ViewGeometry()))
+    # the correction mapping holds the layout signature: the same reading
+    corrections(frame,signature)=merge(at(frame),(model=(observation=nothing,),correction_signature="corrections-v1:"*signature,reference_id="r"))
+    old=(control_mapping=(mapping="corrections-v1:"*legacy,reference_id="r"),)
+    @test F._check_checkpoint_mapping(old,corrections(ViewGeometry(),present))
+    @test_throws ArgumentError F._check_checkpoint_mapping(old,corrections(ViewGeometry(0.8,30.0,:inclined),present))
+    @test F._check_checkpoint_mapping(old,corrections(ViewGeometry(),legacy))
+    # a checkpoint of a run without camera datasets (the old observation file) carries no data or operator record: a camera
+    # run takes it, for a restart and a fresh start, when the reference and the control representation agree
+    camera=(model=(synthesizer=nothing,observation=F.CameraObservation(F.AbstractCameraDataset[],(1,1,2,2);data_signature="d")),
+        correction_signature="absolute-v1",reference_id="r")
+    plain=(control_mapping=(mapping="absolute-v1",reference_id="r"),)
+    @test F._check_checkpoint_mapping(plain,camera)
+    @test F._check_checkpoint_mapping(plain,camera;observations=false)
+    @test_throws ArgumentError F._check_checkpoint_mapping((control_mapping=(mapping="absolute-v1",reference_id="other"),),camera)
+    # a camera checkpoint is still checked for its data and its operator
+    saved=(control_mapping=F._checkpoint_mapping(camera),)
+    other=merge(camera,(model=(synthesizer=nothing,observation=F.CameraObservation(F.AbstractCameraDataset[],(1,1,2,2);data_signature="e")),))
+    @test_throws ArgumentError F._check_checkpoint_mapping(saved,other)
+    @test F._check_checkpoint_mapping(saved,other;observations=false)
 end

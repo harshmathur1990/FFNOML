@@ -70,8 +70,14 @@ function _stokes_work!(s::StokesColumnWork,n::Int,nλ::Int)
     s.out=reshape(resize!(vout,4nλ),nλ,4); s.oj=reshape(resize!(voj,4nλ),nλ,4)
     s.b=reshape(resize!(vb,3n),3,n); s.bd=reshape(resize!(vbd,3n),3,n)
     resize!(s.field,n); resize!(s.before,n)
-    foreach(v->resize!(v,n),(s.bc,s.bch,s.bdt,s.bdK,s.bdS,s.bcb,s.bchb,s.bdtb,s.bKb,s.bSb,s.bdKb,s.bdSb,s.bhb))
     s.n=n; s.nλ=nλ
+    s
+end
+"""The DELO-Bezier pullback's per-point buffers of `s`, at least `n` long: grown by its first use only, so DELO-linear and
+scalar runs carry none."""
+function _bezier_work!(s::StokesColumnWork,n::Int)
+    length(s.bc)>=n && return s
+    foreach(v->resize!(v,n),(s.bc,s.bch,s.bdt,s.bdK,s.bdS,s.bcb,s.bchb,s.bdtb,s.bKb,s.bSb,s.bdKb,s.bdSb,s.bhb))
     s
 end
 

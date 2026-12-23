@@ -4,7 +4,8 @@ const NODE_INTERPOLATIONS = (:linear, :hermite)
 
 `nodes` may be given in either monotonic order and are in the unit of `kind`
 (`:z_m` metres, `:log10tau500` dex or `:log10m` dex of kg m^-2). Expanding onto a grid of another kind
-throws: node positions are never reinterpreted in another coordinate.
+throws: node positions are never reinterpreted in another coordinate. On a grid whose columns have their own observer
+directions (`ColumnFrame`) nodes in optical depth or column mass are along the line of sight (`_node_shift`).
 """
 struct NodeField{T<:AbstractFloat,A<:AbstractArray{T,3}}
     values::A                 # (nnode,ncx,ncy)
@@ -33,15 +34,20 @@ function _check_node_kind(field::NodeField, grid::Grid3D)
 end
 
 function _bracket(grid, x)
-    asc = grid[end] > grid[1]
-    g = asc ? grid : reverse(grid)
-    xx = clamp(x, g[1], g[end])
-    hi = clamp(searchsortedfirst(g, xx), 2, length(g))
-    lo = hi - 1
-    if asc
-        return lo, hi, (xx-g[lo])/(g[hi]-g[lo])
+    n = length(grid)
+    if grid[end] > grid[1]
+        xx = clamp(x, grid[1], grid[end])
+        hi = clamp(searchsortedfirst(grid, xx), 2, n)
+        lo = hi - 1
+        return lo, hi, (xx-grid[lo])/(grid[hi]-grid[lo])
     end
-    ilo, ihi = length(grid)-hi+1, length(grid)-lo+1
+    # descending (z nodes, top first): in the reversed order the first node ≥ x is n − m + 1, m the last node ≥ x (the
+    # nodes ≥ x are a prefix); no reversed copy, the same weights as before
+    xx = clamp(x, grid[end], grid[1])
+    m = 0
+    @inbounds for j in 1:n; grid[j] >= xx && (m = j); end
+    hi = clamp(n - m + 1, 2, n); lo = hi - 1
+    ilo, ihi = n-hi+1, n-lo+1
     return ilo, ihi, (x-grid[ilo])/(grid[ihi]-grid[ilo])
 end
 
@@ -56,8 +62,9 @@ function expand_nodes(field::NodeField{T}, grid::Grid3D{T}) where T
     cy = ncy == 1 ? T[zero(T)] : collect(range(zero(T), one(T), length=ncy))
     xn = length(grid.x) == 1 ? T[zero(T)] : collect(range(zero(T), one(T), length=length(grid.x)))
     yn = length(grid.y) == 1 ? T[zero(T)] : collect(range(zero(T), one(T), length=length(grid.y)))
+    shift = _node_shift(grid)
     for iz in eachindex(depth), ix in eachindex(xn), iy in eachindex(yn)
-        z0,z1,wz = _bracket(field.nodes, depth[iz])
+        z0,z1,wz = _bracket(field.nodes, depth[iz] - T(_shift_at(shift, ix, iy)))
         x0,x1,wx = ncx == 1 ? (1,1,zero(T)) : _bracket(cx, xn[ix])
         y0,y1,wy = ncy == 1 ? (1,1,zero(T)) : _bracket(cy, yn[iy])
         v0 = (1-wx)*((1-wy)*field.values[z0,x0,y0] + wy*field.values[z0,x0,y1]) + wx*((1-wy)*field.values[z0,x1,y0] + wy*field.values[z0,x1,y1])
@@ -69,20 +76,29 @@ end
 
 """Expand node maps directly onto one MPI-owned tile using global normalized coordinates."""
 function expand_nodes(field::NodeField{T},grid::Grid3D{T},tile::Tile2D) where T
+    expand_nodes!(Array{T}(undef,length(native_depth(grid)),length(tile.xrange),length(tile.yrange)),field,grid,tile)
+end
+"""`expand_nodes` onto the tile into `out` (nz, lx, ly): only node-sized scratch is allocated."""
+function expand_nodes!(out::AbstractArray{T,3},field::NodeField{T},grid::Grid3D{T},tile::Tile2D) where T
     _check_node_kind(field,grid)
-    field.interpolation===:hermite && return _expand_hermite(field,grid,tile.xrange,tile.yrange)
+    field.interpolation===:hermite && return _expand_hermite!(out,field,grid,tile.xrange,tile.yrange)
     nnode,ncx,ncy=size(field.values); depth=native_depth(grid); nz=length(depth)
-    out=Array{T}(undef,nz,length(tile.xrange),length(tile.yrange))
+    size(out)==(nz,length(tile.xrange),length(tile.yrange)) || throw(DimensionMismatch("expanded field size differs from the tile"))
     cx=ncx==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncx))
     cy=ncy==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncy))
     xn=length(grid.x)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.x)))
     yn=length(grid.y)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.y)))
-    for iz in 1:nz,(ii,ix) in enumerate(tile.xrange),(jj,iy) in enumerate(tile.yrange)
-        z0,z1,wz=_bracket(field.nodes,depth[iz])
+    _expand_linear!(out,field.values,field.nodes,depth,cx,cy,xn,yn,tile.xrange,tile.yrange,_node_shift(grid))
+end
+# a function barrier: the node values' array type is a parameter of NodeField
+function _expand_linear!(out::AbstractArray{T,3},values,nodes,depth,cx,cy,xn,yn,xrange,yrange,shift) where T
+    ncx=length(cx); ncy=length(cy)
+    for iz in eachindex(depth),(ii,ix) in enumerate(xrange),(jj,iy) in enumerate(yrange)
+        z0,z1,wz=_bracket(nodes,depth[iz]-T(_shift_at(shift,ix,iy)))
         x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _bracket(cx,xn[ix])
         y0,y1,wy=ncy==1 ? (1,1,zero(T)) : _bracket(cy,yn[iy])
-        v0=(1-wx)*((1-wy)*field.values[z0,x0,y0]+wy*field.values[z0,x0,y1])+wx*((1-wy)*field.values[z0,x1,y0]+wy*field.values[z0,x1,y1])
-        v1=(1-wx)*((1-wy)*field.values[z1,x0,y0]+wy*field.values[z1,x0,y1])+wx*((1-wy)*field.values[z1,x1,y0]+wy*field.values[z1,x1,y1])
+        v0=(1-wx)*((1-wy)*values[z0,x0,y0]+wy*values[z0,x0,y1])+wx*((1-wy)*values[z0,x1,y0]+wy*values[z0,x1,y1])
+        v1=(1-wx)*((1-wy)*values[z1,x0,y0]+wy*values[z1,x0,y1])+wx*((1-wy)*values[z1,x1,y0]+wy*values[z1,x1,y1])
         out[iz,ii,jj]=(1-wz)*v0+wz*v1
     end
     out
@@ -194,12 +210,14 @@ end
 
 _ascending(field::NodeField) = sortperm(field.nodes)
 
-function _expand_hermite(field::NodeField{T}, grid::Grid3D{T}, xrange, yrange) where T
-    depth = native_depth(grid); perm = _ascending(field); x = field.nodes[perm]; v = field.values
-    out = Array{T}(undef, length(depth), length(xrange), length(yrange))
+_expand_hermite(field::NodeField{T}, grid::Grid3D{T}, xrange, yrange) where T =
+    _expand_hermite!(Array{T}(undef, length(native_depth(grid)), length(xrange), length(yrange)), field, grid, xrange, yrange)
+function _expand_hermite!(out, field::NodeField{T}, grid::Grid3D{T}, xrange, yrange) where T
+    depth = native_depth(grid); perm = _ascending(field); own = field.nodes[perm]; x = copy(own); v = field.values
+    shift = _node_shift(grid)
     y = Vector{T}(undef, length(x)); d = similar(y)
     for (jj, iy) in enumerate(yrange), (ii, ix) in enumerate(xrange)
-        x0, x1, y0, y1, wx, wy = _pixel_weights(field, grid, ix, iy)
+        x0, x1, y0, y1, wx, wy = _pixel_weights(field, grid, ix, iy); x .= own .+ _shift_at(shift, ix, iy)
         for (k, p) in enumerate(perm)
             y[k] = (1-wx)*((1-wy)*v[p,x0,y0] + wy*v[p,x0,y1]) + wx*((1-wy)*v[p,x1,y0] + wy*v[p,x1,y1])
         end
@@ -211,10 +229,11 @@ end
 """Pullback of `_expand_hermite` onto the control map `node_cotangent` (rank-local, not reduced)."""
 function _hermite_expansion_vjp_local!(node_cotangent, atmosphere_cotangent, field::NodeField{T}, grid::Grid3D{T},
                                        xrange, yrange) where T
-    depth = native_depth(grid); perm = _ascending(field); x = field.nodes[perm]; v = field.values; n = length(x)
+    depth = native_depth(grid); perm = _ascending(field); own = field.nodes[perm]; x = copy(own); v = field.values
+    shift = _node_shift(grid); n = length(x)
     y = Vector{T}(undef, n); d = similar(y); ybar = similar(y); dbar = similar(y); partials = zeros(T, 3, n)
     for (jj, iy) in enumerate(yrange), (ii, ix) in enumerate(xrange)
-        x0, x1, y0, y1, wx, wy = _pixel_weights(field, grid, ix, iy)
+        x0, x1, y0, y1, wx, wy = _pixel_weights(field, grid, ix, iy); x .= own .+ _shift_at(shift, ix, iy)
         for (k, p) in enumerate(perm)
             y[k] = (1-wx)*((1-wy)*v[p,x0,y0] + wy*v[p,x0,y1]) + wx*((1-wy)*v[p,x1,y0] + wy*v[p,x1,y1])
         end

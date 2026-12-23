@@ -106,13 +106,15 @@ a block's field cotangent, or a control's expanded tangent), one column, and the
 struct RegularizationWork{T}
     field::Array{T,3}
     column::Vector{T}
-    halos::Dict{Int,HaloWork{T}}
+    halos::Dict{Int,HaloWork{T}}       # by halo width; −width: the padded cotangent of the gradient's horizontal terms
+    values::Array{T,3}                 # a regularized variable (derived, or scaled) of the penalty and its gradient
 end
 RegularizationWork(::Type{T},a::Atmosphere3D) where T=
-    RegularizationWork{T}(zeros(T,size(a.temperature)),zeros(T,size(a.temperature,1)),Dict{Int,HaloWork{T}}())
+    RegularizationWork{T}(zeros(T,size(a.temperature)),zeros(T,size(a.temperature,1)),Dict{Int,HaloWork{T}}(),
+        zeros(T,size(a.temperature)))
 function _halo_work(work::RegularizationWork{T},width) where T
     get!(work.halos,width) do
-        HaloWork(T,size(work.field)...,width)
+        HaloWork(T,size(work.field)...,abs(width))
     end
 end
 
@@ -146,6 +148,9 @@ function _derivative_buffers(problem,context)
         "$(round(bytes/2^20;digits=1)) MiB, plus the gathered atmosphere")
     workspace.derivatives=buffers
 end
+"""The problem's regularization buffers (those of its derivative buffers, made by the first call)."""
+_regularization_work(problem,context)=_derivative_buffers(problem,context).regularization
+
 """Start a product's population exchange: its first species regathers the atmosphere on rank 0."""
 _population_exchange(buffers::DerivativeBuffers)=(buffers.exchange.gathered=false; buffers.exchange)
 
@@ -701,7 +706,7 @@ function _force_regularization_vjp!(gradient,backend::HybridAdjointObjectiveGrad
         _reconstruct_trial!(problem,layout,physical,context)
         pairing=_derived_pairing(bar,problem.distributed.local_atmosphere,context)
         penalty=regularization ? distributed_regularization_penalty(problem.distributed,problem.regularization,
-            problem.dx_m,problem.dy_m,context).total : zero(T)
+            problem.dx_m,problem.dy_m,context;work=_regularization_work(problem,context)).total : zero(T)
         T(pairing+penalty)
     end
     f0=T(_derived_pairing(bar,problem.distributed.local_atmosphere,context)+
@@ -729,11 +734,28 @@ function _force_regularization_vjp!(gradient,backend::HybridAdjointObjectiveGrad
     gradient
 end
 
-function _direct_bar(bar::AtmosphereCotangent,variable::Symbol,view::ViewGeometry=ViewGeometry())
-    if variable===:vlos
-        is_vertical(view) && return bar.vz
-        n=view_direction(view)              # v = v_prior + δ n: ∂/∂δ = n·v̄
-        return n[1].*bar.vx.+n[2].*bar.vy.+n[3].*bar.vz
+"""The cotangent of control `variable`'s field from the atmosphere cotangent `bar`, at the problem's state."""
+_control_bar(bar,variable,problem;out=nothing)=_direct_bar(bar,variable,problem.distributed.local_atmosphere.grid.frame,
+    problem.distributed.local_atmosphere,problem.control_reference;out)
+
+"""
+The cotangent of a control's field. An observer-frame velocity component c (v = v_prior + Σ δ_c u_c): u_c·v̄ (the local
+component itself when u_c is a local axis). A field component (Blos, Bhor, azi): ∂B/∂q·B̄ at the state's Bhor and azi
+(`field_direction`; `ref` holds them after `apply_control_maps!`, else they come from the atmosphere's field).
+"""
+function _direct_bar(bar::AtmosphereCotangent,variable::Symbol,frame::ObserverFrame=ViewGeometry(),a=nothing,ref=nothing;
+        out=nothing)
+    # `out`: where a derived cotangent is written (else a new array); a stored field is returned itself
+    if variable in VELOCITY_CONTROLS
+        u=velocity_axis(frame,variable)
+        u==(1.0,0.0,0.0) && return bar.vx; u==(0.0,1.0,0.0) && return bar.vy; u==(0.0,0.0,1.0) && return bar.vz
+        out===nothing && return u[1].*bar.vx.+u[2].*bar.vy.+u[3].*bar.vz
+        return out.=u[1].*bar.vx.+u[2].*bar.vy.+u[3].*bar.vz
+    end
+    if variable in FIELD_CONTROLS
+        mb=bar.magnetic_field; mb===nothing && throw(ArgumentError("$variable gradient requested without B"))
+        h,az=_field_state(a,ref); out=out===nothing ? similar(mb.Bx) : out
+        return _field_control_bar!(out,observer_axes(frame),variable,h,az,mb.Bx,mb.By,mb.Bz)
     end
     variable in (:temperature,:vx,:vy,:vz,:vturb) && return getfield(bar,variable)
     if variable in (:Bx,:By,:Bz)
@@ -741,6 +763,20 @@ function _direct_bar(bar::AtmosphereCotangent,variable::Symbol,view::ViewGeometr
         return getfield(bar.magnetic_field,variable)
     end
     throw(ArgumentError("unsupported direct control cotangent $variable"))
+end
+
+function _field_control_bar!(out,axes,variable::Symbol,h,az,bx,by,bz)
+    @inbounds for i in CartesianIndices(out)
+        d=field_direction(_axes_at(axes,i),variable,h[i],az[i]); out[i]=d[1]*bx[i]+d[2]*by[i]+d[3]*bz[i]
+    end
+    out
+end
+
+"""Bhor and azi of the current field: those `apply_control_maps!` set (`ref`), else from the atmosphere's field."""
+function _field_state(a,ref)
+    ref!==nothing && haskey(ref,:azi_state) && return ref[:Bhor_state],ref[:azi_state]
+    a===nothing && throw(ArgumentError("field control derivatives need the atmosphere"))
+    observer_field_component(a,:Bhor),observer_field_component(a,:azi)
 end
 
 """The objective's gradient by the hybrid adjoint. With `probe = k` it is instead Jᵀz, J the Jacobian of the weighted
@@ -780,15 +816,14 @@ function objective_gradient!(backend::HybridAdjointObjectiveGradient,
         problem.distributed,population_bar,context;exchange=_population_exchange(buffers)); lap!(4)
     if adjoint                      # regularization and equilibrium pulled back onto the fields, then the controls
         probe===nothing && distributed_regularization_vjp!(atmosphere_bar,problem.distributed,problem.regularization,
-            problem.dx_m,problem.dy_m,context); lap!(5)
+            problem.dx_m,problem.dy_m,context;work=_regularization_work(problem,context)); lap!(5)
         status=equilibrium_vjp!(atmosphere_bar,problem.model.equilibrium,problem.distributed,context); lap!(6)
         _forward_stage(context,"gradient equilibrium adjoint status=$status")
     end
     gradient=zeros(T,layout.parameter_count)
     for spec in layout.specs
-        bar=_direct_bar(atmosphere_bar,spec.variable,problem.distributed.global_grid.view)
         # points held at a bound do not move with the controls (apply_control_maps!)
-        isempty(problem.control_reference) || (bar=bar.*_control_clamp_mask(problem,layout,spec,parameters))
+        bar=_masked_control_bar(atmosphere_bar,spec,problem,layout,parameters)
         accumulate_control_vjp!(gradient,layout,spec.variable,bar,problem.distributed,context;parameters)
     end
     adjoint || _force_regularization_vjp!(gradient,backend,atmosphere_bar,problem,layout,parameters,evaluation,context;

@@ -157,17 +157,17 @@ end
     @testset "configuration rules" begin
         mktempdir() do dir
             file=joinpath(dir,"atm.h5"); write_native_z_file(file)
-            cfg=load_config(native_z_config(dir,file))
+            cfg=FFNOInversion.load_expanded_config(native_z_config(dir,file))
             @test cfg.atmosphere.vertical_coordinate===:z_m && cfg.atmosphere.vertical_dataset=="z_m"
             @test cfg.synthesis.dx_m==48_000.0                                  # from the explicit x_m dataset
             @test occursin("vertical_coordinate=z_m",dry_run_summary(cfg)) && occursin("nodes_unit=m",dry_run_summary(cfg))
-            bad(msg;kw...) = (err=try load_config(native_z_config(dir,file;kw...)); "" catch e; sprint(showerror,e) end;
+            bad(msg;kw...) = (err=try FFNOInversion.load_expanded_config(native_z_config(dir,file;kw...)); "" catch e; sprint(showerror,e) end;
                               @test occursin(msg,err))
             p=native_z_config(dir,file); txt=read(p,String)
             write(p,replace(txt,"z_m = \"z_m\""=>"z_m = \"z_m\"\nlogtau500 = \"z_m\""))
-            @test_throws ArgumentError load_config(p)                            # z with a logtau dataset
+            @test_throws ArgumentError FFNOInversion.load_expanded_config(p)                            # z with a logtau dataset
             write(p,replace(txt,"x_m = \"x_m\"\n"=>""))
-            @test_throws ArgumentError load_config(p)                            # z without x_m
+            @test_throws ArgumentError FFNOInversion.load_expanded_config(p)                            # z without x_m
             bad("differs from the spacing";grid="[grid]\ndx_m = 50000.0\ndy_m = 48000.0")
             inv="""[solver]\nmethod = "lbfgs"\n"""
             ctl(key)="""[[inversion.controls]]\nvariable = "temperature"\n$key = [-2.0e5, 0.0, 7.0e5]\nlower = 1000.0\nupper = 20000.0\nscale = 1000.0"""
@@ -175,16 +175,16 @@ end
             t2=replace(read(p2,String),"mode = \"forward\""=>"mode = \"inversion\"")
             t2=replace(t2,"[outputs]"=>"[observation.datasets]\nintensity = \"i\"\nsigma = \"s\"\nwavelength_weights = \"ww\"\nspatial_weights = \"sw\"\n[outputs]")
             t2=replace(t2,"[inputs]"=>"[inputs]\nobservation_file = \"$(joinpath(dir,"obs.h5"))\"")
-            write(p2,t2); c2=load_config(p2)
+            write(p2,t2); c2=FFNOInversion.load_expanded_config(p2)
             @test c2.controls[1].kind===:z_m && c2.controls[1].nodes==[-2.0e5,0.0,7.0e5]
-            write(p2,replace(t2,"z_nodes_m"=>"log_tau_nodes")); @test_throws ArgumentError load_config(p2)
+            write(p2,replace(t2,"z_nodes_m"=>"log_tau_nodes")); @test_throws ArgumentError FFNOInversion.load_expanded_config(p2)
             @test c2.regularization.vertical.length_scale_m==1.0e5            # no [regularization]: the 100 km default
             write(p2,replace(t2,"[solver]"=>"[regularization.vertical]\ntypes = [1,0,0,0,0,0,0]\nregularize = 1.0\n[solver]"))
-            @test load_config(p2).regularization.vertical.length_scale_m==1.0e5
+            @test FFNOInversion.load_expanded_config(p2).regularization.vertical.length_scale_m==1.0e5
             write(p2,replace(t2,"[solver]"=>"[regularization.vertical]\ntypes = [1,0,0,0,0,0,0]\nregularize = 1.0\nlength_scale_m = 2.0e5\n[solver]"))
-            @test load_config(p2).regularization.vertical.length_scale_m==2.0e5
+            @test FFNOInversion.load_expanded_config(p2).regularization.vertical.length_scale_m==2.0e5
             write(p2,replace(t2,"[solver]"=>"[parallel]\ndecomposition = \"x_slabs\"\n[solver]"))
-            @test load_config(p2).parallel.decomposition===:x_slabs
+            @test FFNOInversion.load_expanded_config(p2).parallel.decomposition===:x_slabs
         end
         # the native-z example configurations parse (their x_m/y_m spacing is read from the atmosphere file)
         mktempdir() do dir
@@ -194,7 +194,7 @@ end
                 isfile(path) || continue
                 text=replace(read(path,String),"inputs/initial_atmosphere_z.h5"=>file)
                 copy=joinpath(dir,example); write(copy,text)
-                c=load_config(copy)
+                c=(startswith(example,"forward") ? load_config : FFNOInversion.load_expanded_config)(copy)
                 @test c.atmosphere.vertical_coordinate===:z_m && c.equilibrium.mode===:column_hse_z
                 @test c.equilibrium.column.anchor===:bottom && c.equilibrium.column.P_ref==1.035e5
                 example=="inversion_z.toml" && @test all(cc->cc.kind===:z_m,c.controls) &&
@@ -205,7 +205,7 @@ end
         for example in ("forward.toml","inversion.toml")
             path=joinpath(@__DIR__,"configs",example)
             isfile(path) || continue
-            c=load_config(path)
+            c=(startswith(example,"forward") ? load_config : FFNOInversion.load_expanded_config)(path)
             @test c.atmosphere.vertical_coordinate===:log10tau500 && c.atmosphere.vertical_dataset=="logtau_500"
             @test c.equilibrium.mode===:column_hse_ltau && c.parallel.decomposition===:x_slabs
             all(cc->cc.kind===:log10tau500,c.controls) && @test true
@@ -230,7 +230,7 @@ end
         mktempdir() do dir
             reads=map(((:julia,true),(:python,true),(:julia,false),(:python,false))) do (order,top)
                 file=joinpath(dir,"atm_$(order)_$top.h5"); ref=write_native_z_file(file;order=order,top_first=top)
-                cfg=load_config(native_z_config(dir,file;order=string(order)))
+                cfg=FFNOInversion.load_expanded_config(native_z_config(dir,file;order=string(order)))
                 (read_inversion_inputs(cfg).atmosphere,ref)
             end
             a0,ref=reads[1]
@@ -244,7 +244,7 @@ end
             # non-uniform x is rejected with the reason
             file=joinpath(dir,"nonuniform.h5"); write_native_z_file(file)
             h5open(file,"r+") do f; x=read(f["x_m"]); x[3]+=10.0; delete_object(f,"x_m"); f["x_m"]=x; end
-            err=try load_config(native_z_config(dir,file)); "" catch e; sprint(showerror,e) end
+            err=try FFNOInversion.load_expanded_config(native_z_config(dir,file)); "" catch e; sprint(showerror,e) end
             @test occursin("uniformly spaced",err)
         end
     end
@@ -252,7 +252,7 @@ end
     @testset "output round trip and fingerprints" begin
         mktempdir() do dir
             file=joinpath(dir,"atm.h5"); write_native_z_file(file)
-            cfg=load_config(native_z_config(dir,file))
+            cfg=FFNOInversion.load_expanded_config(native_z_config(dir,file))
             a=read_inversion_inputs(cfg).atmosphere
             a.logtau500=fill(-1.0,size(a.temperature))                          # a derived field next to the native axis
             result=InversionRunResult(nothing,SpectralCube(zeros(3,1,5,4),[1e-7,2e-7,3e-7],StokesSet(:I)),a,nothing,nothing,

@@ -35,7 +35,7 @@ struct PopulationMetadata
 end
 
 """A trial atmosphere whose FFNO input (on the population mesh: column, transition region and corona, deep extension)
-holds NaN or Inf. The forward model reports it as an infeasible trial (objective Inf, rejected by the line search),
+holds NaN or Inf, or a state outside the EOS table. The forward model reports it as an infeasible trial (objective Inf, rejected by the line search),
 not as an error."""
 struct NonFiniteFeaturesError <: Exception
     message::String
@@ -47,8 +47,8 @@ function population_features(atmosphere::Atmosphere3D)
     atmosphere.ne===nothing && throw(ArgumentError("FFNO inference requires electron density"))
     atmosphere.rho===nothing && throw(ArgumentError("FFNO inference requires mass density"))
     atmosphere.z===nothing && throw(ArgumentError("FFNO inference requires geometrical height"))
-    all(>(0),atmosphere.ne) || throw(ArgumentError("electron density must be positive"))
-    all(>(0),atmosphere.rho) || throw(ArgumentError("mass density must be positive"))
+    any(<=(0),atmosphere.ne) && throw(ArgumentError("electron density must be positive"))
+    any(<=(0),atmosphere.rho) && throw(ArgumentError("mass density must be positive"))
     shape=size(atmosphere.temperature); out=Array{Float32}(undef,6,shape...)
     @views out[1,:,:,:].=atmosphere.temperature
     @views out[2,:,:,:].=atmosphere.vx
