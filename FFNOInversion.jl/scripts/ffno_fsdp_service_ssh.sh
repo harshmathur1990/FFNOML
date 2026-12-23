@@ -12,7 +12,7 @@ set -o pipefail
 
 manifest=$(realpath "${1:?usage: ffno_fsdp_service_ssh.sh MANIFEST.toml}")
 host=${FFNO_FSDP_SERVICE_HOST:?set FFNO_FSDP_SERVICE_HOST to the GPU host}
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 exports=""
 for name in CUDA_VISIBLE_DEVICES FFNO_FSDP_PYTHON FFNO_FSDP_NPROC FFNO_FSDP_MASTER_PORT FFNO_FSDP_PRECISION \
         FFNO_FSDP_RELEASE_CACHE FFNO_FSDP_UNCHECKPOINTED_BLOCKS FFNO_FSDP_DEVICE FFNO_SERVICE_MODE FFNO_LINEARISATION FFNO_LINEARISATION_LOG \
