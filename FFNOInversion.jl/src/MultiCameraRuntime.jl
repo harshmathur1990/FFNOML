@@ -918,9 +918,9 @@ function _gather_views(config,model,workspace,distributed,context)
     (has_ray_views(mc,config.atmosphere.vertical_coordinate) || has_datasets(mc)) || return nothing
     intrinsic=gather_spectrum(workspace.intrinsic,distributed,context)
     m=model.synthesizer;rays=nothing
-    # the spherical views' mesh atmosphere of the last synthesis (the root's), for their per-sample outputs
-    # (a native grid's forward builds none: it is built here when the per-sample outputs ask for it, collectively)
-    mesh=m isa SphericalViewsSynthesizer ? (m.mesh===nothing && mc.spherical.samples ?
+    # the spherical views' mesh atmosphere of the state (the root's), for their per-sample outputs: `_state_mesh!` is
+    # collective and called on every rank alike (only the root holds a mesh), and rebuilds it only for another state
+    mesh=m isa SphericalViewsSynthesizer ? (mc.spherical.samples ?
         _state_mesh!(m,distributed.local_atmosphere,workspace.populations) : m.mesh) : nothing
     m isa SphericalViewsSynthesizer && (m=m.inner)
     if m isa MultiViewSynthesizer

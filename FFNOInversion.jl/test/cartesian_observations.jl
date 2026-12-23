@@ -123,6 +123,12 @@ end
             "scale" => 1.0, "noise" => [0.01], "noise_at" => [Dict{String,Any}("angstrom" => [6562.5, 6562.7], "noise" => [0.002])])
         σ = SG._read_observation_dataset(Dict{String,Any}("name" => "c", "observation" => e), SG.StokesSet(:I)).sigma
         @test σ[1:2, 1, 1, 1] == [0.002, 0.002] && σ[3, 1, 1, 1] == 0.01
+        # an upper limit whose sample comes back from metres above it (6173.3 Å → 6173.300000000001)
+        @test 1e10 * (6173.3 * 1e-10) > 6173.3
+        path2 = joinpath(dir, "c2.h5"); _observation_file(path2, _detector_header((0.0, 0.0), 10, 10), [6173.1, 6173.2, 6173.3] .* 1e-10, ones(10, 10, 3, 1))
+        e2 = merge(e, Dict{String,Any}("file" => path2, "noise_at" => [Dict{String,Any}("angstrom" => [6173.2, 6173.3], "noise" => [0.002])]))
+        σ2 = SG._read_observation_dataset(Dict{String,Any}("name" => "c2", "observation" => e2), SG.StokesSet(:I)).sigma
+        @test σ2[:, 1, 1, 1] == [0.01, 0.002, 0.002]
         # a sigma of another shape than the intensity is refused when the file is opened
         h5open(f -> (f["sigma"] = ones(1, 3, 10, 10)), path, "r+"); @test_throws "sigma has size" SG.open_observation(path)
     end
