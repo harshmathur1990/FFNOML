@@ -43,7 +43,7 @@ The repository has a Python half and a Julia half, and they meet at a checkpoint
 \code{scripts/}&Input builders (\code{build_input_ltau.py}, \code{build_input_logm.py}), Wittmann EOS (\code{witt_eos_cpp.cpp}, \code{witt.py})\\
 \code{inputs/}&Muspel atoms of the FFNO lines, Kurucz line lists\\
 \code{FFNOInversion.jl/}&Julia package: \code{src/}, \code{ext/}, \code{scripts/}, \code{test/}, \code{docs/}\\
-\code{examples/}&Run-directory templates: \code{inversion_run}, \code{python_run}, \code{runtime_test_run}\\
+\code{examples/}&Run-directory templates: \code{forward}, \code{inversion} (Slurm), \code{forward_local}, \code{inversion_local} (one machine)\\
 \code{tests/}&Python tests\\\bottomrule
 \end{longtable}
 
@@ -406,7 +406,7 @@ scripts/invert.jl CONFIG.toml MODEL_FACTORY.jl
 \code{forward!} runs on every rank in this order: equilibrium; populations; synthesis (the normal view on the vertical columns, then any inclined views along their rays); observation; each stage printing \code{FORWARD stage=...}. The first objective evaluation reuses the equilibrium and populations prepared by the factory (\code{reuse_prepared}).
 
 \subsection{The factory}
-A file defining \code{FFNO_INVERSION_FACTORY::InversionModelFactory}, or returning one when included, keeps deployment details out of the science inputs. \code{examples/inversion_run/model_factory.jl} is the template. On error it calls \code{abort_on_rank_failure}, since otherwise collective cleanup would block on the ranks that failed. It also returns asset lists for the preflight. It loads H and Ca even when only one is used.
+A file defining \code{FFNO_INVERSION_FACTORY::InversionModelFactory}, or returning one when included, keeps deployment details out of the science inputs. \code{model_factory.jl} of each run directory in \code{examples/} is the template. On error it calls \code{abort_on_rank_failure}, since otherwise collective cleanup would block on the ranks that failed. It also returns asset lists for the preflight. It loads H and Ca even when only one is used.
 
 \section{Run contract and configuration}
 
@@ -614,7 +614,7 @@ checkpoint_path = "outputs/lm.checkpoint"
 resume = false
 \end{lstlisting}
 
-Krylov currently supports column HSE on log tau and log column mass, with a fixed population mesh (cubic interpolation recommended). Native-$z$ and MHS equilibrium tangents are excluded. Both analytic LM backends reject adaptive meshes and opaque production Kurucz opacity kernels. The portable \code{examples/inversion_run/inversion_lm.toml} explicitly selects LTE EOS and H/Ca regions. The two \code{configs/bifrost_252*matrix_free_lm.toml} cases have ten nodes in each of $T,v_x,v_y,v_z,v_{\rm turb}$ at every pixel: 3,175,200 controls. These settings do not establish physical identifiability or convergence.
+Krylov currently supports column HSE on log tau and log column mass, with a fixed population mesh (cubic interpolation recommended). Native-$z$ and MHS equilibrium tangents are excluded. Both analytic LM backends reject adaptive meshes and opaque production Kurucz opacity kernels. The inversion examples (\code{examples/inversion}, \code{examples/inversion_local}) select the LTE EOS, the H$\alpha$ and Ca\,II 8542 lines, the fixed cubic mesh and Krylov LM. Ten nodes in each of $T,v_{\rm los},v_{x,\rm sky},v_{y,\rm sky},v_{\rm turb}$ at every pixel of a $252^2$ field are 3,175,200 controls. These settings do not establish physical identifiability or convergence.
 
 Logs distinguish data, already-weighted regularization and total objective (do not multiply the logged penalty by the strength again), damping trials/acceptance, CG residuals and JVP/adjoint/full-forward counts. A CG iteration limit can still give a globally accepted truncated step; it is not convergence. Only the projected-gradient tolerance marks convergence. Work limits, objective patience and soft stops terminate without that claim. LM checkpoints preserve accepted controls, damping and backend; they cannot be interchanged with L-BFGS or a different LM backend. \code{--finish} reconstructs outputs without further fitting.
 
@@ -698,7 +698,6 @@ These come from reading the source. Unless a measurement is mentioned, they have
 \textbf{Stale documents}&\code{docs/ffno_full_forward.*} shows checkpointing conditioned on training; it is conditioned on gradient mode. The \code{logb} variable names in the loss are historical.\\
 \textbf{Inert loss cost}&Source term computed each step with weight 0 (\code{lam_S=0}), and the line and stage ratios with \code{lam_ratio=lam_ion=0}.\\
 \textbf{Unused table in the line model}&\code{build_muspel_line_model} still builds a continuum table from FFNO hydrogen when \code{include_continuum=false}. It is not read, so this only costs setup time. Its default remains \code{include_continuum=true} for direct callers.\\
-\textbf{Region PSF}&\code{psf_type}, \code{psf_file} are validated but no per-region PSF is applied.\\
 \textbf{Composition differs}&Wittmann mass per H is 1.398\,$m_{\rm H}$; UQ measured $\rho/(n_{\rm H}m_{\rm H})=1.357$ in the MULTI3D data.\\\bottomrule
 \end{longtable}
 
