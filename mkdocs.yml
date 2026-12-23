@@ -50,6 +50,7 @@ nav:
       - Forward.jl: forward-jl.md
   - Synthesis and inversion (Julia):
       - How a run works: runtime.md
+      - Run directories and Slurm submission: run-directory.md
       - Configuration reference: configuration.md
       - Inputs and outputs: io.md
       - What a run computes: physics.md
