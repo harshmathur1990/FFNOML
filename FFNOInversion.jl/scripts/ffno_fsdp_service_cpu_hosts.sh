@@ -14,7 +14,7 @@ set -o pipefail
 
 manifest=$(realpath "${1:?usage: ffno_fsdp_service_cpu_hosts.sh MANIFEST.toml}")
 IFS=, read -r -a hosts <<< "${FFNO_FSDP_CPU_HOSTS:?set FFNO_FSDP_CPU_HOSTS to the service hosts}"
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+here=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repository=$(cd -- "${here}/../.." && pwd)        # FFNOML: the ffno package
 python=${FFNO_FSDP_PYTHON:-python3}
 setup=${FFNO_FSDP_REMOTE_SETUP:-true}

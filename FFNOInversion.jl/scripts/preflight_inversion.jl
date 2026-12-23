@@ -350,6 +350,20 @@ function _configuration_details(io,config,run_dir)
     println(io,"  Output units:   intensity=",config.outputs.intensity_units," wavelength_frame=",config.outputs.wavelength_frame)
 end
 
+"""The service script the GPU launcher will run in the job: the launcher reached, as in the job, through a run project's
+`scripts` link (prepare_environment.jl), so a path it derives from its own location is checked where it will be used."""
+function _service_script(package_dir)
+    mktempdir() do project
+        symlink(joinpath(package_dir,"scripts"),joinpath(project,"scripts"))
+        launcher=joinpath(project,"scripts","ffno_fsdp_service.sh")
+        output=IOBuffer()
+        success(pipeline(`bash $launcher --check`;stdout=output,stderr=output)) || throw(ArgumentError(
+            "the FFNO service launcher, reached through a run project's scripts link, fails: "*
+            strip(String(take!(output)))))
+        strip(String(take!(output)))
+    end
+end
+
 function run_submission_preflight(config_path::AbstractString,factory_path::AbstractString,
         run_dir::AbstractString,batch_script::AbstractString;io::IO=stdout)
     run_dir=abspath(run_dir)
@@ -392,6 +406,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         hasproperty(included_factory,:generated_assets) ? included_factory.generated_assets : nothing
     generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
     ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
+    service_script=_service_script(dirname(@__DIR__))
 
     for output in (config.outputs.synthesis_file,config.outputs.atmosphere_file)
         mkpath(dirname(_run_path(run_dir,output)))
@@ -416,6 +431,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
             println(io,"    ",label,": ",path)
         end
     end
+    println(io,"  FFNO service:   ",service_script)
     println(io,"  Mode:           ",uppercase(string(config.mode)))
     println(io,"  Atmosphere storage order: ",uppercase(string(config.atmosphere.storage_order)))
     println(io,"  Atmosphere:     ",atmosphere_path," shape=",atmosphere_shape," (z,y,x)")

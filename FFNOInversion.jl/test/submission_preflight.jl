@@ -116,6 +116,24 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         @test _eos_description("nlte")=="NLTE (HSEMHS eos.model = nlte: hydrogen ionization of Bifrost hion runs)"
         @test _short(collect(1.0:20.0))=="[1.0, 2.0, 3.0, … 19.0, 20.0] (20)"
         @test _short(nothing)=="none"
+        # the GPU service the job will start: its script found through the run project's scripts link
+        service=realpath(joinpath(@__DIR__,"..","..","ffno","service","fsdp_service.py"))
+        @test occursin("  FFNO service:   "*service*"\n",report)
+        mktempdir() do repository   # a launcher whose ../.. is logical lands in the run project, as in job 3399338
+            package=joinpath(repository,"FFNOInversion.jl")
+            mkpath(joinpath(package,"scripts"))
+            write(joinpath(package,"scripts","ffno_fsdp_service.sh"),"""
+            repository=\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")/../.." && pwd)
+            [[ -f "\${repository}/ffno/service/fsdp_service.py" ]] || exit 2
+            echo "\${repository}/ffno/service/fsdp_service.py"
+            """)
+            mkpath(joinpath(repository,"ffno","service"))
+            touch(joinpath(repository,"ffno","service","fsdp_service.py"))
+            @test_throws ArgumentError _service_script(package)
+            write(joinpath(package,"scripts","ffno_fsdp_service.sh"),replace(
+                read(joinpath(package,"scripts","ffno_fsdp_service.sh"),String),"cd --"=>"cd -P --"))
+            @test _service_script(package)==joinpath(realpath(repository),"ffno","service","fsdp_service.py")
+        end
 
         observation_path=joinpath(run_dir,"observations.h5")
         h5open(observation_path,"w") do file
