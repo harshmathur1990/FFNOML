@@ -107,7 +107,22 @@ SIMULATIONS = {
     # half-resolution (252 x 252) runs; s0957 is the test snapshot, never trained or validated on
     "cbh24": {
         "base_path": DATA_DIR + "bifrost_data/cbh24",
-        "snaps": ["s0910", "s0928", "s0957"]
+        "snaps": ["s0910", "s0928", "s0957", "s0955_half", "s0959_half"]
+    },
+    # the paper's out-of-family simulations, trained on for real inversions (not the paper model): H I from Viggo
+    # Hansteen's Multi3D runs (nw072100_alt 560, 700; sw072050 70 at every second column), Ca II from the
+    # subgrid runs of the paper (s481, 695sub3: every third column; 70sub5: every fifth)
+    "nw072100_alt": {
+        "base_path": DATA_DIR + "bifrost_data/nw072100_alt",
+        "snaps": ["560", "700"]
+    },
+    "nw072100": {
+        "base_path": DATA_DIR + "bifrost_data/nw072100",
+        "snaps": ["s481", "695sub3"]
+    },
+    "sw072050": {
+        "base_path": DATA_DIR + "bifrost_data/sw072050",
+        "snaps": ["70", "70sub5"]
     }
 }
 
