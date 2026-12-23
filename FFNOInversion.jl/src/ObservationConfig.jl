@@ -160,12 +160,15 @@ function _line_grid!(line,os,responses)
 end
 
 """The continuum of absolute data [W m⁻² Hz⁻¹ sr⁻¹]: the largest of the mean intensities at the observed wavelengths, over
-the central 128 × 128 pixels of the crop."""
-function _observed_continuum(o,xr,yr,si)
+the central 128 × 128 pixels of the crop that the observation's `mask` (a name, or `nothing`) does not exclude."""
+function _observed_continuum(o,xr,yr,si;mask=nothing)
     middle(r)=(n=min(length(r),128);a=first(r)+(length(r)-n)÷2;a:a+n-1)
-    d=read_observation(o;x=middle(xr),y=middle(yr));k=something(findfirst(==(:I),o.stokes),1)
-    c=maximum(x->isfinite(x) ? x : -Inf,(_nan_mean(@view d[:,:,l,k]) for l in axes(d,3)))
-    isfinite(c) && c>0 || throw(ArgumentError("$(o.path): no positive intensity to take the continuum from; give the line's normalization"))
+    x,y=middle(xr),middle(yr);d=read_observation(o;x,y);k=something(findfirst(==(:I),o.stokes),1)
+    keep=mask===nothing ? nothing : read_observation_mask(o,mask;x,y)
+    kept(l)=keep===nothing ? @view(d[:,:,l,k]) : ifelse.(@view(keep[:,:,l,k]).>0,@view(d[:,:,l,k]),NaN)
+    c=maximum(x->isfinite(x) ? x : -Inf,(_nan_mean(kept(l)) for l in axes(d,3)))
+    isfinite(c) && c>0 || throw(ArgumentError("$(o.path): no positive intensity outside the mask to take the continuum from; "*
+        "give the line's normalization"))
     c*si
 end
 
@@ -225,7 +228,8 @@ function _expand_observations!(cfg,base)
             "($(join(unique("\"$(os[i].unit)\"" for i in of),", "))): give normalization, the quiet Sun's continuum in "*
             "[outputs] intensity_units"))
         any(i->haskey(entries[i],"file"),of) || throw(ArgumentError("line $name: its observations have no file: give normalization"))
-        line["normalization"]=_observed_continuum(os[of[k]],crops[of[k]]...,si[of[k]])*INTENSITY_UNITS[units][2]
+        line["normalization"]=_observed_continuum(os[of[k]],crops[of[k]]...,si[of[k]];mask=get(entries[of[k]],"mask",nothing))*
+            INTENSITY_UNITS[units][2]
     end
     wcs=[_cropped_wcs(o,xr,yr) for (o,(xr,yr)) in zip(os,crops)]
     views,seen,spatials=flat ? _flat_geometry!(cfg,entries,os,wcs,crops) : _spherical_geometry(entries,os,wcs,crops)
@@ -357,7 +361,8 @@ function _read_observation_dataset(d,stokes::StokesSet)
     sigma=if haskey(e,"noise")
         σ=[e["noise"][k] for _ in wave,k in eachindex(s)]
         for n in e["noise_at"],(l,λ) in enumerate(wave)
-            n["angstrom"][1]<=1e10λ<=n["angstrom"][2] && (σ[l,:].=n["noise"])
+            # the limits inclusive to the round-off of metres to Å (6173.3e-10 m is 6173.300000000001 Å)
+            n["angstrom"][1]*(1-1e-12)<=1e10λ<=n["angstrom"][2]*(1+1e-12) && (σ[l,:].=n["noise"])
         end
         repeat(reshape(σ,size(σ)...,1,1),1,1,length(xr),length(yr))
     else

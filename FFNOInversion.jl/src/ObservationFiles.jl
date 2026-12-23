@@ -2,8 +2,9 @@
 # the data (wavelengths, Stokes components, scans), where the instrument pointed (a TAN WCS of the images) and who looked
 # (the observer), so that the user does not write any of it. Opening reads headers and tables only; `read_observation`
 # reads one scan on a pixel crop.
-#   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table), or an image
-#             WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis; Solar Orbiter/PHI's level-2 Stokes files;
+#   fits      SOLARNET cubes: SSTRED's `_im.fits` (the pointing, wavelengths and times in its WCS-TAB table; air wavelengths
+#             although the axis is called WAVE), or an image WCS (HPLN-TAN, HPLT-TAN) with a linear wavelength axis, WAVE
+#             (vacuum, as the FITS standard defines it) or AWAV (air); Solar Orbiter/PHI's level-2 Stokes files;
 #             SDO/HMI's hmi.S_720s, one file per filter position and Stokes component
 #   hdf5      intensity (time, Stokes, wavelength, y, x), or without time; wavelength_m, optional sigma; WCS keys as attributes;
 #             at the root of the file, or in a group of it
@@ -182,7 +183,11 @@ function _open_fits_observation(path,scan)
         nx,ny,nl,ns,nt=len(:x),len(:y),len(:wave),len(:stokes),len(:time);_check_scan(path,scan,nt)
         date=_iso_date(something(_header_get(h,"DATE-AVG"),_header_get(h,"DATE-OBS"),""));wave_axis=axis(:wave)
         tab=something(_header_get(h,"PS1_0"),"");wcs=Dict{String,Any}();wave=Float64[]
+        # the axis's frame: WAVE is vacuum and AWAV air (FITS standard), but SSTRED writes air wavelengths in its WAVE table
+        # (the line cores of its cubes lie at the laboratory air wavelengths)
+        vacuum=wave_axis!==nothing && startswith(uppercase(strip(string(_header_get(h,"CTYPE$wave_axis")))),"WAVE")
         if occursin("TAB",string(_header_get(h,"CTYPE1"))) && !isempty(tab)          # SSTRED: coordinates in a table
+            vacuum=false
             name=String(h["PS1_1"]);parts=split(name,'+');c=read(f[String(tab)],name)
             i(p)=(k=findfirst(==(p),parts);k===nothing ? throw(ArgumentError("$path: no $p in the coordinate table $name")) : k)
             length(c)==length(parts)*4*nl*nt || throw(ArgumentError("$path: coordinate table of size $(size(c)) for a "*
@@ -206,6 +211,7 @@ function _open_fits_observation(path,scan)
         scale=Dict("nm"=>1e-9,"Angstrom"=>1e-10,"angstrom"=>1e-10,"m"=>1.0,"um"=>1e-6)
         haskey(scale,strip(unit)) || throw(ArgumentError("$path: wavelength unit $(repr(unit))"))
         wave=wave.*scale[strip(unit)];all(isfinite,wave) && all(>(0),wave) || throw(ArgumentError("$path: the header gives no wavelengths"))
+        vacuum && (wave=_air_of_vacuum_nm.(wave.*1e9).*1e-9)                         # every observation's wavelengths are air
         s=axis(:stokes);components=if s===nothing
             [:I]
         else
@@ -238,6 +244,8 @@ function _open_hdf5_observation(path,scan,group,julia)
             "(time, Stokes, wavelength, y, x) or (Stokes, wavelength, y, x)"))
         _check_scan(path,scan,shape[5]);wave=vec(Float64.(read(f["wavelength_m"])))
         length(wave)==shape[3] || throw(DimensionMismatch("$path: $(length(wave)) wavelengths for $(shape[3]) samples"))
+        haskey(f,"sigma") && _hdf5_shape(f["sigma"],julia)!=shape && throw(DimensionMismatch("$path: sigma has size "*
+            "$(size(f["sigma"])), the intensity $(size(f["intensity"]))"))
         h=Dict{String,Any}(k=>read(a[k]) for a in (attributes(file),attributes(f)) for k in keys(a))
         # vacuum wavelengths (a synthesis written with wavelength_frame = "vacuum") into air, as every observation's
         lowercase(string(get(h,"wavelength_frame","air")))=="vacuum" && (wave=_air_of_vacuum_nm.(wave.*1e9).*1e-9)

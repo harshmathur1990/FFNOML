@@ -87,6 +87,47 @@ end
     @test_throws "offset_m" SG._flat_from_view(Dict{String,Any}("name" => "o", "view" => Dict{String,Any}("pixel_m" => 1e5, "offset_m" => [1e5, 0.0])), nothing)
 end
 
+@testset "PR review: FITS wavelength frames, the ray fingerprint, masked continua, noise_at limits, sigma, checkpoints" begin
+    mktempdir() do dir
+        # WAVE is vacuum and AWAV air (FITS standard): the same air wavelengths from both
+        F = SG.FITSIO; air = 6173.334e-10 .+ [0.0, 0.01e-10, 0.02e-10]; vac = SG._air_to_vacuum_nm.(air .* 1e9) .* 10
+        cube(name, ctype, w) = (path = joinpath(dir, name); F.FITS(path, "w") do f
+            keys_ = ["CTYPE1", "CTYPE2", "CTYPE3", "CUNIT1", "CUNIT2", "CUNIT3", "CRPIX3", "CRVAL3", "CDELT3", "TELESCOP", "DATE-OBS"]
+            write(f, ones(Float32, 4, 3, 3); header=F.FITSHeader(keys_, Any["HPLN-TAN", "HPLT-TAN", ctype, "arcsec", "arcsec", "Angstrom",
+                1.0, w[1], (w[3] - w[1]) / 2, "SDO", "2022-03-08T00:00:00"], fill("", 11)))
+        end; path)
+        a = SG.open_observation(cube("air.fits", "AWAV", air .* 1e10)).wavelength_m; v = SG.open_observation(cube("vac.fits", "WAVE", vac)).wavelength_m
+        @test maximum(abs.(a ./ air .- 1)) < 1e-14 && maximum(abs.(v ./ air .- 1)) < 1e-12
+        # the rays' fingerprint sees the magnetic field and values moved between points, whatever their sum
+        at = mesh_test_atmosphere(nx=4, ny=3); g(f) = [f(k, i, j) for k in axes(at.temperature, 1), i in 1:4, j in 1:3]
+        B() = SG.MagneticField3D(g((k, i, j) -> 0.01i), g((k, i, j) -> 0.02j), g((k, i, j) -> 0.05))
+        make() = SG.Atmosphere3D(at.grid, copy(at.temperature), at.vx, at.vy, at.vz, at.vturb; rho=at.rho, ne=at.ne, z=at.z, magnetic_field=B())
+        m = (context=SG.serial_context(),); p = ones(size(at.temperature)..., 2); a0 = make(); f0 = SG._ray_fingerprint(m, a0, p)
+        @test SG._ray_fingerprint(m, make(), p) == f0
+        a1 = make(); a1.magnetic_field.Bz[3, 2, 2] += 1e-6; @test SG._ray_fingerprint(m, a1, p) != f0
+        a2 = make(); a2.temperature[[1, 2]] .= a2.temperature[[2, 1]]; @test SG._ray_fingerprint(m, a2, p) != f0
+        # the continuum outside the mask: a masked hot pixel does not raise it
+        wave = [6562.6, 6562.7, 6562.8] .* 1e-10; I = ones(10, 10, 3, 1); I[5, 5, :, 1] .= 100.0; path = joinpath(dir, "c.h5")
+        _observation_file(path, _detector_header((0.0, 0.0), 10, 10), wave, I); keep = ones(10, 10); keep[5, 5] = 0
+        h5open(f -> (f["keep"] = keep), path, "r+"); o = SG.open_observation(path)
+        @test SG._observed_continuum(o, 1:10, 1:10, 1.0; mask="keep") ≈ 1.0 && SG._observed_continuum(o, 1:10, 1:10, 1.0) ≈ 1.99
+        # noise_at limits hold the sample on them, to the round-off of metres to Å
+        e = Dict{String,Any}("file" => path, "scan" => 1, "group" => "", "storage_order" => "python", "x" => [1, 10], "y" => [1, 10],
+            "scale" => 1.0, "noise" => [0.01], "noise_at" => [Dict{String,Any}("angstrom" => [6562.5, 6562.7], "noise" => [0.002])])
+        σ = SG._read_observation_dataset(Dict{String,Any}("name" => "c", "observation" => e), SG.StokesSet(:I)).sigma
+        @test σ[1:2, 1, 1, 1] == [0.002, 0.002] && σ[3, 1, 1, 1] == 0.01
+        # a sigma of another shape than the intensity is refused when the file is opened
+        h5open(f -> (f["sigma"] = ones(1, 3, 10, 10)), path, "r+"); @test_throws "sigma has size" SG.open_observation(path)
+    end
+    # a checkpoint's identity holds the observed data whatever the views; a fresh start from its controls may change them
+    model(data) = (synthesizer=nothing, observation=SG.CameraObservation(SG.AbstractCameraDataset[], (1, 1, 2, 2); data_signature=data))
+    problem(data) = (model=model(data), correction_signature="absolute-v1", reference_id="r")
+    saved = (control_mapping=SG._checkpoint_mapping(problem("a")),)
+    @test SG._check_checkpoint_mapping(saved, problem("a"))
+    @test_throws "observed data differ" SG._check_checkpoint_mapping(saved, problem("b"))
+    @test SG._check_checkpoint_mapping(saved, problem("b"); observations=false)
+end
+
 @testset "observation masks" begin
     mktempdir() do dir
         F = SG.FITSIO; path = joinpath(dir, "m.h5"); wave = [6562.6, 6562.7, 6562.8] .* 1e-10
@@ -98,7 +139,7 @@ end
         @test_throws "size" SG.read_observation_mask(o, "bad"); @test_throws "no mask dataset" SG.read_observation_mask(o, "none")
         fits = joinpath(dir, "m.fits"); keys_ = ["CTYPE1", "CTYPE2", "CTYPE3", "CUNIT1", "CUNIT2", "CUNIT3", "CRPIX3", "CRVAL3", "CDELT3", "TELESCOP", "DATE-OBS"]
         F.FITS(fits, "w") do f
-            write(f, ones(Float32, 5, 4, 3); header=F.FITSHeader(keys_, Any["HPLN-TAN", "HPLT-TAN", "WAVE", "arcsec", "arcsec", "Angstrom", 1.0, 6562.6, 0.1,
+            write(f, ones(Float32, 5, 4, 3); header=F.FITSHeader(keys_, Any["HPLN-TAN", "HPLT-TAN", "AWAV", "arcsec", "arcsec", "Angstrom", 1.0, 6562.6, 0.1,
                 "SST", "2022-06-24T09:00:00"], fill("", 11)))
             write(f, Float32.(image); name="IMAGE_MASK"); write(f, Float32.(cube[:, :, :, 1, 1]); name="CUBE_MASK")
         end

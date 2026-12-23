@@ -276,14 +276,26 @@ _has_ray_field(a,n)=n in (:Bx,:By,:Bz) ? a.magnetic_field!==nothing : getfield(a
 _local_field(a,n)=n in (:Bx,:By,:Bz) ? getfield(a.magnetic_field,n) : getfield(a,n)
 _bar_field(bar,n)=n in (:Bx,:By,:Bz) ? getfield(bar.magnetic_field,n) : getfield(bar,n)
 
-"""A cheap, collective identity of the state the rays were built from (heights, fields, populations)."""
+"""
+A collective identity of the state the rays were built from: a hash (FNV-1a over the bits, point by point) of every field
+they sample, the magnetic field and the populations included, so that a change of any value, or values moved between
+points, gives another one. A Float64 of 53 bits, the same on every rank.
+"""
 function _ray_fingerprint(m,a,p)
-    f=0.0
-    for (i,n) in enumerate((:temperature,:vx,:vy,:vz,:vturb,:z))
-        v=getfield(a,n);v===nothing || (f+=i*sum(v))
+    h=0xcbf29ce484222325
+    for n in (:temperature,:vx,:vy,:vz,:vturb,:z,:pgas,:rho,:ne)
+        v=getfield(a,n);v===nothing || (h=_fnv(v,h))
     end
-    for (k,v) in _population_pairs(p);f+=sum(v);end
-    m.context.enabled ? MPI.Allreduce(f,+,m.context.comm) : f
+    B=a.magnetic_field;B===nothing || (h=_fnv(B.Bz,_fnv(B.By,_fnv(B.Bx,h))))
+    for (k,v) in _population_pairs(p);h=_fnv(v,hash(k,h));end
+    h=m.context.enabled ? MPI.Allreduce(h,+,m.context.comm) : h
+    Float64(h>>11)
+end
+function _fnv(v::AbstractArray,h::UInt64)
+    @inbounds for x in v
+        h=(h⊻reinterpret(UInt64,Float64(x)))*0x00000100000001b3
+    end
+    h
 end
 
 """Sample every view's rays from the current state into the cache (collective). Allocation-free after the first call."""
@@ -683,7 +695,7 @@ end
 
 """The camera operator of a run's datasets, in dataset order. A spherical view's datasets are the run's own
 (`spherical`, from `_prepare_spherical_views`): their detector images on the root, their shapes elsewhere."""
-function _build_camera_operator(config,grid,observations=nothing;spherical=nothing)
+function _build_camera_operator(config,grid,observations=nothing;spherical=nothing,data_signature="")
     mc=config.multi_camera;nλ=length(config.synthesis.wavelength_m);nx=length(grid.x);ny=length(grid.y)
     starts=cumsum(vcat(0,[r.count for r in config.regions]));ds=AbstractCameraDataset[]
     for (i,raw) in enumerate(mc.datasets)
@@ -714,7 +726,8 @@ function _build_camera_operator(config,grid,observations=nothing;spherical=nothi
         push!(ds,CameraDataset(String(raw["name"]),vi,collect(range).+(vi-1)*nλ,R,camera,kernel,k,measured,scale,halo;
             stokes=config.stokes))
     end
-    CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),length(config.stokes.components),nx,ny))
+    CameraObservation(ds,(nλ*length(mc.views)+(spherical===nothing ? 0 : spherical.planes),length(config.stokes.components),nx,ny);
+        data_signature)
 end
 """
 Scales the masks of the datasets (`weights` on their `ranges`) so that the data term, the sum of squares over all fitted
@@ -840,8 +853,10 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
     obs=config.mode===:inversion && has_datasets(mc) ? mpi_broadcast(isroot(context) ? root_inputs.observation : nothing,context) : nothing
     nλ=length(config.synthesis.wavelength_m);nx,ny=size(workspace.intrinsic.data)[3:4]
     spherical=has_spherical_views(mc) ? _prepare_spherical_views(config,model,distributed,context,obs,nλ*length(mc.views)) : nothing
-    operator=has_datasets(mc) ? _build_camera_operator(config,distributed.global_grid,obs;spherical) : nothing
-    synthesizer=model.synthesizer;nv=1;signature=""
+    # the data the datasets fit, whatever the views: a checkpoint is of these data
+    signature=has_datasets(mc) ? mpi_broadcast(isroot(context) ? _camera_data_signature(mc,obs) : nothing,context) : ""
+    operator=has_datasets(mc) ? _build_camera_operator(config,distributed.global_grid,obs;spherical,data_signature=signature) : nothing
+    synthesizer=model.synthesizer;nv=1
     if rays
         global_a=gather_atmosphere(distributed,context)
         zaxis=mpi_broadcast(isroot(context) ? (mc.ray_z_m===nothing ? (vertical_coordinate(global_a.grid)===:z_m ? native_depth(global_a.grid) : vec(sum(global_a.z;dims=(2,3))./(size(global_a.z,2)*size(global_a.z,3)))) : mc.ray_z_m) : nothing,context)
@@ -850,7 +865,6 @@ function _prepare_multi_camera(config,model,workspace,distributed,root_inputs,co
             "bottom_m=$(last(zaxis)) endpoint_extension=constant")
         active=[operator===nothing ? (i==1 && config.mode===:inversion) : any(d->d.view_index==i,operator.datasets)
             for i in eachindex(mc.views)]
-        signature=mpi_broadcast(isroot(context) ? _camera_data_signature(mc,obs) : nothing,context)
         synthesizer=MultiViewSynthesizer(model.synthesizer,distributed,context,mc.views,config.synthesis.wavelength_m,
             Float64.(zaxis),config.synthesis.dx_m,config.synthesis.dy_m,signature;active,stokes=config.stokes)
         nv=length(mc.views)
@@ -999,16 +1013,18 @@ function _write_camera_datasets(file,config,result)
     for entry in metrics;entry.g["objective_contribution"]=entry.sum/active;end
     attributes(file)["dataset_configuration_toml"]=sprint(io->TOML.print(io,Dict("datasets"=>config.multi_camera.datasets)))
 end
-function _camera_checkpoint_signature(model)
+"""The identity of a run's camera operator for its checkpoints: datasets, views, ray mesh and wavelengths, and with `data`
+the observed data they fit (`CameraObservation.data_signature`, set whatever the views)."""
+function _camera_checkpoint_signature(model;data::Bool=true)
     io=IOBuffer();m=model.synthesizer
     # the operator's definition only: its work buffers change at every evaluation
     o=model.observation
     datasets=[d isa CameraDataset ? (d.name,d.view_index,d.wavelength_indices,d.response,d.camera.weights,d.camera.output_shape,
         d.kernel,d.integration,d.measured_m,d.scale,d.halo) : _dataset_signature(d) for d in o.datasets]
     m isa SphericalViewsSynthesizer && (m=m.inner)
-    views=m isa MultiViewSynthesizer ? (m.views,m.zaxis,m.wavelength,m.data_signature) : ([ViewGeometry()],nothing,nothing,"")
-    serialize(io,(version=2,views=views[1],z=views[2],wavelength=views[3],
-        observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=views[4]))
+    views=m isa MultiViewSynthesizer ? (m.views,m.zaxis,m.wavelength) : ([ViewGeometry()],nothing,nothing)
+    serialize(io,(version=3,views=views[1],z=views[2],wavelength=views[3],
+        observation=(datasets,o.ranges,o.packed_shape,o.input_shape),data=data ? o.data_signature : ""))
     bytes2hex(sha256(take!(io)))
 end
 

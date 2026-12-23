@@ -220,7 +220,7 @@ function _lm_initial_controls(path,layout,problem,context)
         hasproperty(payload,:kind) && payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") ||
             throw(ArgumentError("initial controls checkpoint is not an LM checkpoint: $path"))
         payload.layout_signature==_layout_signature(layout) || throw(ArgumentError("initial controls checkpoint control layout differs: $path"))
-        _check_checkpoint_mapping(payload,problem)
+        _check_checkpoint_mapping(payload,problem;observations=false)          # a fresh fit: the data may be new
         (parameters=payload.state.parameters,iteration=payload.state.iteration,objective=payload.state.objective)
     end
     _log_line(context,"LM start controls from $path (its iteration $(saved.iteration), objective $(saved.objective)); damping, step radius and history start afresh")

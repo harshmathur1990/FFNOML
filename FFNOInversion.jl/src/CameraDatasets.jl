@@ -250,8 +250,9 @@ struct CameraObservation <: AbstractObservationModel
     packed_shape::NTuple{4,Int}
     input_shape::NTuple{4,Int}
     work::CameraObservationWork
+    data_signature::String        # of the observed data the datasets fit (`_camera_data_signature`): part of a checkpoint's identity
 end
-function CameraObservation(datasets,input_shape)
+function CameraObservation(datasets,input_shape;data_signature::AbstractString="")
     offset=0;ranges=UnitRange{Int}[]
     for d in datasets
         n=prod(_dataset_shape(d));push!(ranges,offset+1:offset+n);offset+=n
@@ -260,7 +261,7 @@ function CameraObservation(datasets,input_shape)
     # the packed cube is a transport layout: its Stokes axis is the input's so that it carries the run's Stokes set
     S=input_shape[2]
     CameraObservation(datasets,ranges,(cld(offset,S*nx*ny),S,nx,ny),input_shape,
-        CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]))
+        CameraObservationWork(empty4(),empty4(),empty4(),empty4(),Float64[]),String(data_signature))
 end
 function _camera_forward!(out,model::CameraObservation,input)
     fill!(out,0)

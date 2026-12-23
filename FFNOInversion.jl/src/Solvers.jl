@@ -447,16 +447,23 @@ function _physical_controls_valid(problem,layout,context)
     allreduce_sum(valid ? 1 : 0,context)==context.size
 end
 
-# Camera datasets are part of the mapping, so a restart with other datasets or views is rejected.
+# Camera datasets are part of the mapping, so a restart with other datasets, views or data is rejected: `camera` holds the
+# operator and the data, `camera_operator` the operator alone.
 function _checkpoint_mapping(problem)
-    if problem.model.observation isa CameraObservation
-        return (mapping=problem.correction_signature,reference_id=problem.reference_id,camera=_camera_checkpoint_signature(problem.model))
-    end
-    (mapping=problem.correction_signature,reference_id=problem.reference_id)
+    m=(mapping=problem.correction_signature,reference_id=problem.reference_id)
+    problem.model.observation isa CameraObservation || return m
+    merge(m,(camera=_camera_checkpoint_signature(problem.model),camera_operator=_camera_checkpoint_signature(problem.model;data=false)))
 end
-function _check_checkpoint_mapping(payload,problem)
-    hasproperty(payload,:control_mapping) && payload.control_mapping==_checkpoint_mapping(problem) ||
-        throw(ArgumentError("checkpoint atmosphere reference or control representation differs; old checkpoints require a fresh run"))
+"""Refuses a checkpoint of another atmosphere reference, control representation or camera operator, and with `observations`
+(a restart) of other observed data; without (a fresh start from its controls, `initial_controls_checkpoint`) the data may
+differ."""
+function _check_checkpoint_mapping(payload,problem;observations::Bool=true)
+    hasproperty(payload,:control_mapping) || throw(ArgumentError("checkpoint has no control mapping; old checkpoints require a fresh run"))
+    saved=payload.control_mapping;now=_checkpoint_mapping(problem)
+    without(m)=Base.structdiff(m,NamedTuple{(:camera,)})
+    (observations ? saved==now : without(saved)==without(now)) || throw(ArgumentError(observations ?
+        "checkpoint atmosphere reference, control representation, camera operator or observed data differ; old checkpoints require a fresh run" :
+        "checkpoint atmosphere reference, control representation or camera operator differ"))
 end
 
 struct ObjectiveComponents{T<:AbstractFloat}
