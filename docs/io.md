@@ -21,9 +21,9 @@ Vertical columns on one of three axes, chosen by `[atmosphere] vertical_coordina
 | `log10m` | (z) | log₁₀ of kg m⁻² (g cm⁻² with a `units` attribute) | `"log10m"` runs |
 | `z_m`, `x_m`, `y_m` | (z), (x), (y) | m, z positive up | `"z"` runs; `x_m`, `y_m` optional otherwise |
 | `temperature` | (time, z, y, x) or (z, y, x) | K | required |
-| `vx`, `vy`, `vz` | as temperature | m s⁻¹ | required |
+| `vx`, `vy`, `vz`, or `vlos` with `vx_sky`, `vy_sky` | as temperature | m s⁻¹ | required: the local frame (z up, x and y the box axes) or [the observer's frame](views.md#the-observers-frame) (vlos positive toward the observer; vx_sky, vy_sky zero when absent) |
 | `vturb` | as temperature | m s⁻¹ | optional, zero when absent |
-| `Bx`, `By`, `Bz` | as temperature | T | optional, all three or none |
+| `Bx`, `By`, `Bz`, or `Blos`, `Bhor`, `azi` | as temperature | T (azi in radians) | optional, all three or none; local or the observer's frame |
 | `ne`, `rho`, `pgas` | as temperature | m⁻³, kg m⁻³, Pa | optional, forward only |
 | `hydrogen_populations` | (level, z, y, x), time optional first | m⁻³ | optional, forward only; the last level the protons |
 
@@ -104,7 +104,8 @@ regularization is added to it. `total = data + regularization` in the log.
 | Dataset / attribute | |
 |---|---|
 | the native axis (`logtau_500`, `log10m` or `z_m`), `x_m`, `y_m` | |
-| `temperature`, `vx`, `vy`, `vz`, `vturb`, `Bx`, `By`, `Bz` | the fitted (or input) atmosphere, (time, z, y, x) |
+| `temperature`, `vx`, `vy`, `vz`, `vturb`, `Bx`, `By`, `Bz` | the fitted (or input) atmosphere in the local frame, (time, z, y, x) |
+| `vlos`, `vx_sky`, `vy_sky`, `Blos`, `Bhor`, `azi` | the same velocity and field in the observer's frame (the controls' frame), with the frame in attributes |
 | `pgas`, `rho`, `ne`, `z`, `logtau500`, `chi500` | from the equilibrium or the given atmosphere |
 | `populations/<species>` | the network populations, (level, z, y, x), m⁻³, as predicted (before the [population limits](physics.md#population-limits)) |
 | `views/<name>/` | each inclined view along its rays |
