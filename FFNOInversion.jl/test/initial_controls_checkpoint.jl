@@ -161,11 +161,15 @@ end
     @test F._same_layout(legacy,layout,at(ViewGeometry()))
     @test !F._same_layout(legacy,layout,at(ViewGeometry(0.8,30.0,:inclined)))
     @test !F._same_layout(legacy,layout,(;))
+    # a layout that still names vz, vx, vy (a run's own restart) compares as written, also at mu = 1
+    named=ControlMapLayout(layout.specs[1],(ControlMapSpec(v,nodes;lower=-3e4,upper=3e4,scale=1000.) for v in (:vz,:vx,:vy))...)
+    @test F._layout_signature(named)==legacy && F._same_layout(legacy,named,at(ViewGeometry()))
     # the correction mapping holds the layout signature: the same reading
     corrections(frame,signature)=merge(at(frame),(model=(observation=nothing,),correction_signature="corrections-v1:"*signature,reference_id="r"))
     old=(control_mapping=(mapping="corrections-v1:"*legacy,reference_id="r"),)
     @test F._check_checkpoint_mapping(old,corrections(ViewGeometry(),present))
     @test_throws ArgumentError F._check_checkpoint_mapping(old,corrections(ViewGeometry(0.8,30.0,:inclined),present))
+    @test F._check_checkpoint_mapping(old,corrections(ViewGeometry(),legacy))
     # a checkpoint of a run without camera datasets (the old observation file) carries no data or operator record: a camera
     # run takes it, for a restart and a fresh start, when the reference and the control representation agree
     camera=(model=(synthesizer=nothing,observation=F.CameraObservation(F.AbstractCameraDataset[],(1,1,2,2);data_signature="d")),

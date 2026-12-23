@@ -461,7 +461,8 @@ checked, as by the run that wrote it, for its atmosphere reference and control r
 function _check_checkpoint_mapping(payload,problem;observations::Bool=true)
     hasproperty(payload,:control_mapping) || throw(ArgumentError("checkpoint has no control mapping; old checkpoints require a fresh run"))
     saved=payload.control_mapping;now=_checkpoint_mapping(problem)
-    hasproperty(saved,:mapping) && (saved=merge(saved,(mapping=_present_velocity_names(saved.mapping,_problem_frame(problem)),)))
+    hasproperty(saved,:mapping) && saved.mapping!=now.mapping &&
+        (saved=merge(saved,(mapping=_present_velocity_names(saved.mapping,_problem_frame(problem)),)))
     hasproperty(saved,:camera) || (now=Base.structdiff(now,NamedTuple{(:camera,:camera_operator)}))
     # a camera checkpoint of before camera_operator keeps its operator in one hash with the data: it cannot be checked alone
     !observations && hasproperty(now,:camera_operator) && !hasproperty(saved,:camera_operator) && throw(ArgumentError(
@@ -639,8 +640,10 @@ function _present_velocity_names(signature::AbstractString,frame)
     replace(signature,r"(^|;|:)vz\|"=>s"\1vlos|",r"(^|;|:)vx\|"=>s"\1vx_sky|",r"(^|;|:)vy\|"=>s"\1vy_sky|")
 end
 _problem_frame(problem)=hasproperty(problem,:distributed) ? problem.distributed.global_grid.frame : nothing
-"""Whether a checkpoint's control layout is `layout` (read in the present control names on the problem's frame)."""
-_same_layout(saved::AbstractString,layout,problem)=_present_velocity_names(saved,_problem_frame(problem))==_layout_signature(layout)
+"""Whether a checkpoint's control layout is `layout`, as written or read in the present control names on the problem's
+frame (a layout that still names vz, vx, vy compares as written)."""
+_same_layout(saved::AbstractString,layout,problem)=(now=_layout_signature(layout);
+    saved==now || _present_velocity_names(saved,_problem_frame(problem))==now)
 
 function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
