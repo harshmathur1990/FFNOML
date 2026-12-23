@@ -3,11 +3,12 @@
 # Paths are relative to the run directory. The full reference is in the documentation ("Configuration reference").
 
 mode = "forward"                       # "inversion": fit observations (see ../inversion)
-# The regularization, inversion and solver tables apply to inversions only: see ../inversion/inversion.toml
+# The regularization, inversion and solver tables apply to inversions only; they are listed, commented, before [parallel]
 
 [inputs]
 initial_atmosphere_file = "inputs/falc_21x21.h5"
 time_index = 1                         # 1-based snapshot, when the datasets have a time axis
+# initial_controls_checkpoint = "outputs/previous.checkpoint"   # LM inversions only
 
 [outputs]
 synthesis_file = "outputs/synthesis.h5"
@@ -15,6 +16,8 @@ atmosphere_file = "outputs/forward_atmosphere.h5"
 intensity_units = "cgs"                # "si": J s^-1 m^-2 Hz^-1 sr^-1; "cgs": erg s^-1 cm^-2 Hz^-1 sr^-1 (per frequency)
 # wavelength_frame = "air"             # "vacuum": frame of the written wavelength_m (synthesis is always on vacuum)
 # views = ["normal", {name = "limb", mu = 0.5, azimuth_deg = 0.0}]   # other views, written to views/<name>/ ("normal": mu = 1, at the root)
+# spherical_samples = false            # spherical geometry: true also writes every ray sample
+# max_sample_output_gib = 1.0          # the largest size of those samples
 
 [atmosphere]
 vertical_coordinate = "log10tau500"    # "log10m" (column mass, kg m^-2) or "z" (height, m)
@@ -35,21 +38,33 @@ vturb = "vturb"                        # optional; zero when absent
 # Bx = "Bx"                            # tesla; all three or none
 # By = "By"
 # Bz = "Bz"
+# The velocity and the field in the observer's frame instead: vlos (positive toward the observer) with vx_sky, vy_sky
+# in place of vx, vy, vz, and Blos, Bhor, azi (radians from the image's +x axis) in place of Bx, By, Bz:
+# vlos = "vlos"                        # m s^-1
+# vx_sky = "vx_sky"                    # optional with vlos; zero when absent
+# vy_sky = "vy_sky"
+# Blos = "Blos"                        # tesla; all three or none
+# Bhor = "Bhor"
+# azi = "azi"
+# x_m = "x_m"                          # horizontal coordinates (m), both or none (required on "z"); they set the spacing
+# y_m = "y_m"
 # Given thermodynamics (forward only), in any combination. Given any of them, HSEMHS is not used: what is given is
 # used as is, and the EOS supplies the rest. ne, rho and pgas together reproduce a simulation's own state.
 # ne = "ne"                            # m^-3
 # rho = "rho"                          # kg m^-3
 # pgas = "pgas"                        # Pa
 # hydrogen_populations = "hydrogen_populations"   # m^-3, (level, z, y, x), the last level the protons
+# z_columns_m = "z_columns_m"          # given thermodynamics on "z": every column's own heights (m)
 
 [equilibrium]                          # HSEMHS: pressure, density, electron density and heights from T (and B)
 backend = "HSEMHS"                     # the only backend
-model = "column_hse"                   # hydrostatic equilibrium per column ("mhs" is not available yet)
+model = "column_hse"                   # hydrostatic equilibrium per column; "mhs": magnetohydrostatic ([equilibrium.poisson])
 eos_model = "lte"                      # "nlte": HSEMHS's NLTE hydrogen EOS; needs a table built for it
 eos_table_file = "inputs/eos_table_fullz.h5"   # also needed by the population mesh with given thermodynamics
 gravity_m_s2 = 274.0
 on_nonconvergence = "abort"
-# (on_nonconvergence: "reject_trial" or "abort"; not acted on yet, a failed equilibrium stops the run)
+# (on_nonconvergence: an MHS solve that does not converge rejects the trial ("reject_trial") or stops the run ("abort");
+#  an equilibrium that fails outright, e.g. outside the EOS table, stops the run)
 
 [equilibrium.column_ltau]              # log10tau500 input; [equilibrium.column_logm] for "log10m" (same keys)
 align = "ptot"                         # "none": columns not aligned on total pressure
@@ -66,6 +81,39 @@ align = "ptot"                         # "none": columns not aligned on total pr
 # rk_tol = 1.0e-6
 # n_sub_max = 64
 # H_max_m = 5.0e6
+
+# For model = "mhs": HSEMHS's Poisson options under their own names (HSEMHS's [poisson] section), defaults shown, on log tau:
+# [equilibrium.poisson]
+# logtau_cut = -4.0                    # the solved region lies below it; logm_cut on "log10m", z_cut_m = 1.0e6 on "z"
+# polish = 3                           # Newton steps to the stationary point the derivatives use; keep >= 3 in inversions
+# layer_scales = "initial"             # layer weights of the initial atmosphere; "median": taken anew at every solve
+# warm_start = false                   # true (log axes): each solve starts from the last valid one
+# max_steps = 25
+# stop = "gn"
+# gn_tol = 0.001
+# gn_consec = 2
+# rtol = 1.0e-4
+# n_consec = 3
+# cg_tol = 0.001
+# cg_maxit = 80
+# cg_cap = 200
+# precond = "fourier"
+# klow = 8
+# forcing = "fixed"
+# eta_min = 0.005
+# eta_max = 0.1
+# lm = "alpha"
+# lm_mu0 = 0.0
+# damping = "reg"
+# dc_cap_m = 3.0e5
+# du_cap = 2.0
+# rms_atol = 0.0
+# qual_maxit = 400
+# horiz_weight = 1.0
+# lnp_bound = 0.0
+# cut_dlnp = 0.0
+# cut_frame = "vertical"
+# (on "z" only z_cut_m, max_steps (100), rtol, n_consec, anchor_w (1.0), cg_tol, cg_maxit, rms_atol and polish)
 
 [grid]
 dx_m = 95238.1                         # horizontal spacing (m); optional when the file has x_m, y_m
@@ -118,6 +166,22 @@ mode = "ffno"
 # psf = "none"                         # {type = "gaussian", fwhm_arcsec = 0.1} (or fwhm_m), {type = "airy", aperture_m = 0.97}, {type = "file", file = ...}
 # integration_subpixels = 1
 # include_periodic_fill = false        # true: also pixels whose rays see periodic copies of the box
+# (spectral_response "sst_fpi" also takes instrument = "crisp", "crisp2" or "chromis", date = "YYYY-MM-DD",
+#  prefilter = [centre A, FWHM A, cavities], erh and erl; "fpi" and "file" take file and storage_order)
+# (psf "gaussian" also takes fwhm_x_arcsec, fwhm_y_arcsec, psf_angle_deg, or with a view fwhm_m, fwhm_x_m, fwhm_y_m;
+#  "airy": wavelength_m (the line's) and airy_radius_lambdad (4.0); "file": file and storage_order)
+# With real data, file replaces wavelength_angstrom, nx and ny (and its pointing the view):
+# file = "inputs/observations.h5"      # FITS (SST, PHI, HMI), HDF5 or La Palma cubes
+# group = "halpha"                     # of an HDF5 file (default: its root)
+# storage_order = "python"             # "julia": axes stored reversed, as FFNOInversion writes them
+# scan = 1                             # the time step
+# crop = {x = [1, 32], y = [1, 32]}    # detector pixels, 1-based
+# continuum = 1.0                      # the quiet Sun's continuum in the file's unit
+# noise = 0.005                        # fraction of the continuum (inversions; or the file's sigma)
+# noise_at = [{angstrom = [6562.6, 6563.0], noise = 0.002}]
+# mask = "mask"                        # 0 excludes a sample
+# weight = 1.0                         # of the whole observation in the data term
+# offset_arcsec = [0.0, 0.0]           # added to the file's pointing, to align the observations
 # [frame]
 # reference = "sun"                    # keep the columns vertical (default: along the first observation's line of sight)
 # [camera_rays]
@@ -137,6 +201,8 @@ mode = "ffno"
 # center_hgs_deg = [0.0, 0.0]          # box centre, heliographic Stonyhurst lon, lat; or center_hpc_arcsec = [x, y]
 # # center_view = "camera"             # with center_hpc_arcsec: the observation whose observer defines it
 # rotation_deg = 0.0                   # x from heliographic west
+# nx = 252                             # optional: box size in columns
+# ny = 252
 #   (spherical_samples = true in the outputs table also writes every ray sample)
 
 [population.mesh]                      # FFNO predicts on a height mesh like its training grids
@@ -178,6 +244,170 @@ line_center = "atom"                   # "reference": laboratory wavelengths (H-
 # ffno_population_limit = 1.09         # largest species total, as a multiple of what rho holds; 0: off
 # ffno_no_inversion = true             # cap the upper level where the line opacity would turn negative
 # continuum_populations = "eos"        # the only one
+# formal_solver = "scalar"             # Stokes I; "delo-linear": polarized 4 x 4 (default with Q, U or V); "delo-bezier": cubic DELO-Bezier
+
+# ---- Inversions only (mode = "inversion"): the tables of ../inversion/inversion.toml -----------------------------------
+# [regularization]
+# horizontal_order = 1                   # 2: second derivative
+#
+# [regularization.vertical]
+# slots (temperature, vlos, vturb, B, inc, azi, pgas_boundary); types: 0 none, 1 first derivative,
+# 2 deviation from the depth mean, 3 deviation from zero, 4 second derivative
+# types = [4, 1, 3, 0, 0, 0, 1]
+# regularize = 0.1                       # overall strength; 0 turns it off
+# weights = [1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 1.0]
+# length_scale_dex = 1.0               # derivative unit on log tau / log m axes
+# length_scale_m = 1.0e5               # on z axes
+#
+# [regularization.horizontal]            # strength per variable, on differences between columns per metre: of order dx^2 to matter
+# temperature = 0.0
+# vx = 0.0
+# vy = 0.0
+# vz = 0.0
+# vturb = 0.0                          # also Bx, By, Bz, or Blos, Bhor, azi
+#
+# [regularization.scales]                # fields are divided by these before penalising
+# temperature = 1000.0
+# vlos = 1000.0
+# vturb = 1000.0
+# vx = 1000.0
+# vy = 1000.0
+# vz = 1000.0
+# B = 0.1
+# inc = 1.0
+# azi = 1.0
+# pgas_boundary = 0.1
+# Bx = 0.1                             # also By, Bz, Blos, Bhor (tesla)
+#
+# [inversion]
+# node_model = "value"                   # node values are the atmosphere; "correction": nodes add to the start
+# node_interpolation = "hermite"         # "linear" (the only choice with "correction")
+#
+# One table per inverted variable: temperature, vturb, and either the observer's frame (vlos, vx_sky, vy_sky; Blos, Bhor,
+# azi) or the box's (vx, vy, vz; Bx, By, Bz).
+# Nodes are log_tau_nodes here; log_m_nodes on "log10m", z_nodes_m on "z".
+# [[inversion.controls]]
+# variable = "temperature"
+# log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+# control_nx = 21                        # control map size; smaller than the grid is interpolated horizontally
+# control_ny = 21
+# lower = 2500.0                         # physical bounds
+# upper = 150000.0
+# scale = 1000.0                         # unit of the scaled control
+#
+# [[inversion.controls]]
+# variable = "vlos"                      # along the line of sight, positive toward the observer
+# log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+# control_nx = 21
+# control_ny = 21
+# lower = -30000.0
+# upper = 30000.0
+# scale = 1000.0
+#
+# [[inversion.controls]]
+# variable = "vx_sky"                    # along the image x axis
+# log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+# control_nx = 21
+# control_ny = 21
+# lower = -30000.0
+# upper = 30000.0
+# scale = 1000.0
+#
+# [[inversion.controls]]
+# variable = "vy_sky"                    # along the image y axis
+# log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+# control_nx = 21
+# control_ny = 21
+# lower = -30000.0
+# upper = 30000.0
+# scale = 1000.0
+#
+# [[inversion.controls]]
+# variable = "vturb"
+# log_tau_nodes = [-8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.5]
+# control_nx = 21
+# control_ny = 21
+# lower = 0.0
+# upper = 20000.0
+# scale = 1000.0
+#
+# [solver]
+# method = "lm"                          # "lbfgs": bounded L-BFGS (its own options, see the documentation)
+# jacobian = "analytic"                  # the only one
+# linear_solver = "krylov"               # "dense": exact normal equations (small problems); "auto": dense up to maximum_parameters
+# max_iterations = 30
+# stopping
+# gradient_tolerance = 1.0e-10           # converged when the largest projected gradient entry is below it
+# step_tolerance = 1.0e-10
+# objective_tolerance = 0.0              # relative change counted as stagnation; e.g. 1.0e-5
+# objective_patience = 1                 # consecutive stagnating iterations before stopping
+# maximum_forward_evaluations = 1000
+# conjugate gradients (Krylov)
+# cg_max_iterations = 20
+# cg_relative_tolerance = 0.1
+# curvature_probes = 2                   # VJP probes for the damping diagonal and the preconditioner; 0: identity
+# preconditioner = "block_diagonal"      # "diagonal": Jacobi
+# preconditioner_block_shape = [7, 7, 7] # x, y, depth node planes per block; [1, 1, 0]: whole columns
+# preconditioner_block_size = 2048       # largest block
+# preconditioner_shrinkage = 0.5         # off-diagonal weight, in [0, 1)
+# damping
+# initial_damping = 0.01
+# minimum_damping = 1.0e-12
+# maximum_damping = 1.0e12
+# damping_policy = "legacy"              # "cg_aware": halve only when CG met its tolerance
+# damping_floor_rule = "median"          # "max": floor at damping_floor x the largest entry
+# damping_floor = 1.0e-3
+# acceptance_ratio = 1.0e-3              # least actual/predicted decrease to accept a trial
+# maximum_damping_trials = 12
+# step length (scaled controls, infinity norm)
+# maximum_scaled_step = 1.0
+# step_limit_policy = "line_search"      # "fixed": maximum_scaled_step every trial; "adaptive": a radius that grows and shrinks
+# line_search_max_step = 8.0             # line_search: in units of maximum_scaled_step
+# line_search_min_step = 0.015625
+# line_search_min_gain = 0.01
+# maximum_step_radius = 4.0            # adaptive only
+# minimum_step_radius = 0.01
+# step_contractions = 2
+# dense LM limits
+# maximum_parameters = 256
+# maximum_jacobian_bytes = 1000000000
+# checkpoints and stopping
+# checkpoint_every = 1
+# checkpoint_path = "outputs/inversion.checkpoint"
+# resume = "if_present"                  # false: start afresh; true: the checkpoint must exist
+# stop_file = "outputs/STOP"             # touch it to stop cleanly after the current iteration
+# restart_file = "outputs/RESTART"     # touch it to restart from the checkpoint with the current code
+# deadline = 1.8e9                     # unix time by which outputs must be written (FFNO_JOB_END_EPOCH sets it)
+# walltime_margin = 1.5                # stop when less than this x the longest iteration is left
+# walltime_reserve_seconds = 600.0
+# debug_dump = "outputs/lm_debug"      # per-iteration HDF5 diagnostics (Krylov)
+#
+# With method = "lbfgs" these replace the LM-only keys above (cg_*, curvature_probes, preconditioner_block_*, damping,
+# step length); the stopping, checkpoint and resume keys are shared.
+# history_length = 10                  # L-BFGS pairs kept
+# initial_step = 1.0                   # backtracking Armijo line search
+# backtracking_factor = 0.5
+# armijo_coefficient = 1.0e-4
+# maximum_line_search_trials = 20
+# reset_history = true                 # retry a failed line search along the projected gradient
+# active_set_tolerance = 1.0e-3        # hold controls pushed against a bound within this (scaled) distance
+# curvature_tolerance = 1.0e-10
+# preconditioner = "none"              # "gauss_newton_diagonal", or "adaptive": switched on when plain L-BFGS stalls
+# preconditioner_grouping = "node"     # "parameter"
+# preconditioner_min_probes = 2
+# preconditioner_max_probes = 32
+# preconditioner_tolerance = 0.2
+# preconditioner_floor = 1.0e-3
+# preconditioner_max_step = 1.0
+# preconditioner_refresh = 0
+#
+# method = "prototype_pattern_search": a derivative-free pattern search for tests, with max_iterations, checkpoint_every,
+# checkpoint_path and
+# initial_step = 0.25
+# step_shrink = 0.5
+# minimum_step = 1.0e-3
+# improvement_tolerance = 1.0e-8
+# maximum_evaluations = 1000
 
 [parallel]
 enabled = true                         # MPI ranks; false: one Julia process (run_local.sh)
