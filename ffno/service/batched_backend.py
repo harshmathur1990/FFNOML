@@ -87,6 +87,8 @@ def on_devices(*values):
 def to_device(host, device):
     """host (any strides) on device without waiting for the copy, on a GPU worker: a pinned field's view in one strided
     DMA, anything else through the worker's pinned staging."""
+    if host.device == torch.device(device):
+        return host                 # a device field's batch (FFNO_BATCHED_DEVICE_FIELDS): the passes never write it
     staging = getattr(_WORKER, "staging", None)
     if staging is None or torch.device(device).type != "cuda":
         return host.to(device)
@@ -119,8 +121,11 @@ def to_host_many(pairs, small=()):
     # Every device allocation (dtype conversions, contiguous copies, the temporaries of copies into staging) before the
     # first write into a host field: a batch that runs out of memory is retried, and a VJP batch adds to cotangents it
     # reads from those fields. Staging buffers are disposable, so the staged copies go first, the direct DMAs last.
-    staged, direct = [], []        # direct: device values kept alive until their DMA into a pinned field has finished
+    staged, direct, on_device = [], [], []  # direct: values kept alive until their DMA into a pinned field has finished
     for destination, value in pairs:
+        if destination.device == value.device:
+            on_device.append((destination, value))      # a device field (FFNO_BATCHED_DEVICE_FIELDS)
+            continue
         plan = HOST.rows(destination) if value.device.type == "cuda" else None
         if plan is None:
             staged.append((destination, value))
@@ -129,6 +134,8 @@ def to_host_many(pairs, small=()):
     buffers = [staging.take(v.shape, v.dtype) for _, v in staged] + [staging.take(s.shape, s.dtype) for s in small]
     for buffer, value in zip(buffers, [v for _, v in staged] + list(small)):
         buffer.copy_(value, non_blocking=True)
+    for destination, value in on_device:
+        destination.copy_(value)
     out = getattr(_WORKER, "out", None)
     if direct and out is not None:
         ready = torch.cuda.Event()
@@ -417,6 +424,10 @@ class _GPUPool:
             queues[devices[owner(start, total, step, len(devices))]].put((start, min(start + step, total)))
         lock = threading.Lock()
         pending = [sum(q.qsize() for q in queues.values())]
+        # the work queued on each GPU's current stream before the run (device fields: uploads, zeroed or accumulated
+        # cotangents) comes before the workers' streams read it
+        queued = {device: torch.cuda.current_stream(device).record_event() for device in devices
+                  if torch.device(device).type == "cuda"}
 
         def take(device):
             for source in [device] + [d for d in devices if d != device]:
@@ -462,6 +473,8 @@ class _GPUPool:
                 # (compute stream, staging, copy-out stream: to_host_many)
                 self.slots[device, slot] = (torch.cuda.Stream(device), _Staging(), torch.cuda.Stream(device))
             stream, _WORKER.staging, _WORKER.out = self.slots[device, slot] if gpu else (None, None, None)
+            if gpu:
+                stream.wait_event(queued[device])
 
             def wait():
                 stream.synchronize()
@@ -567,6 +580,13 @@ class BatchedFFNOBackend:
         if self.chunk_depth < 1 or self.chunk_rows < 1:
             raise ValueError("batch sizes must be positive")
         self.precision = precision
+        # FFNO_BATCHED_DEVICE_FIELDS=1: the hidden fields in the memory of the one GPU (a rank of a multi-rank service
+        # holds its x-slab there), not in host RAM; block checkpoints and the kept VJP forward pass stay in host RAM
+        self.field_device = None
+        if os.environ.get("FFNO_BATCHED_DEVICE_FIELDS", "0").strip() not in ("", "0"):
+            if len(self.devices) != 1 or torch.device(self.devices[0]).type != "cuda":
+                raise ValueError("FFNO_BATCHED_DEVICE_FIELDS needs one CUDA device per backend")
+            self.field_device = torch.device(self.devices[0])
         # FFNO_BATCHED_STREAMS: worker threads (CUDA streams) per GPU
         self.pool = _GPUPool(model, self.devices, precision, int(os.environ.get("FFNO_BATCHED_STREAMS", "2")))
         HOST.place(self.chunk_depth, [gpu_node(device) for device in self.devices])
@@ -636,7 +656,7 @@ class BatchedFFNOBackend:
     def predict_log10(self, features, z_scale, dx, dy):
         """log10 populations (levels, D, H, W) from features in the training's units: (6, D, H, W) with log10 T, velocities
         in km/s, log10 ne, log10 rho, and z in Mm, (D, H, W). The passes of ffno_passes, streamed (no derivatives)."""
-        from ffno.service.batched_derivatives import _Stream, _Value
+        from ffno.service.batched_derivatives import _Stream, _Value, _placed
         started = time.time()
         features = torch.as_tensor(np.asarray(features, dtype=np.float32))
         z = torch.as_tensor(np.asarray(z_scale, dtype=np.float32))
@@ -648,9 +668,9 @@ class BatchedFFNOBackend:
         self.pool.splits = 0
         self.prepare_vertical_boxes(z, "PREDICT")
         done = lambda index, _: self.log(f"BATCHED block {index + 1}/{self.n_blocks} done {time.time() - started:.0f} s")
-        output = passes.network(_Stream(self, 'forward'), _Value((features - self.mean_x) / self.std_x), _Value(z[None]),
-                                _Value(depth_weights(z[None, None])[0]), float(dx), float(dy), linear=False,
-                                after_block=done).data
+        output = passes.network(_Stream(self, 'forward'), _Value(_placed(self, (features - self.mean_x) / self.std_x)),
+                                _Value(_placed(self, z[None])), _Value(_placed(self, depth_weights(z[None, None])[0])),
+                                float(dx), float(dy), linear=False, after_block=done).data.cpu()
         self.log(f"BATCHED prediction {rows}x{columns}x{depth}: {time.time() - started:.0f} s on {len(self.devices)} GPUs, "
                  f"{self.pool.splits} batches split")
         return output

@@ -180,6 +180,42 @@ class StreamingDerivatives(unittest.TestCase):
         self.assertGreater(backend.pool.splits,0)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "device fields need a GPU")
+class DeviceFields(unittest.TestCase):
+    """FFNO_BATCHED_DEVICE_FIELDS=1 keeps the hidden fields in the GPU's memory: the same batches and kernels as host
+    fields, so the same bits, including the kept forward pass of a later VJP and checkpoints in a directory."""
+    setUp = fixtures.BatchedBackendEqualsForward.setUp
+    tearDown = fixtures.BatchedBackendEqualsForward.tearDown
+
+    def test_device_fields_match_host_fields_exactly(self):
+        features = torch.randn_like(self.x)
+        features[0] = 5500 + 200*features[0]
+        features[1:4] *= 500
+        features[4] = 16 + 0.2*features[4]
+        features[5] = -7 + 0.2*features[5]
+        heights = (self.z*1e6).numpy()
+        direction = torch.randn_like(features).numpy()*0.01
+        features = features.numpy()
+        results = {}
+        for flag in ('0','1'):
+            with mock.patch.dict(os.environ,{'FFNO_BATCHED_DEVICE_FIELDS':flag}):
+                backend = BatchedFFNOBackend(self.path,lambda **_:FFNO3D(**CONFIG),devices=['cuda:0'],
+                                             chunk_depth=5,chunk_rows=3,log=lambda _:None)
+            self.assertEqual(backend.field_device is not None,flag=='1')
+            prediction = backend.predict_si(features,heights,48e3,48e3)
+            seed = (np.random.default_rng(3).standard_normal(prediction.shape)/np.maximum(prediction,1e-30)).astype(np.float32)
+            with tempfile.TemporaryDirectory() as directory:
+                in_directory = backend.vjp_si(features,heights,48e3,48e3,seed,checkpoint_directory=directory)
+            results[flag] = (prediction,backend.jvp_si(features,heights,48e3,48e3,direction),
+                             *(backend.vjp_si(features,heights,48e3,48e3,seed)[k] for k in ('features','z_scale')),
+                             backend.vjp_si(features,heights,48e3,48e3,seed,fixed_heights=True)['features'],
+                             in_directory['features'])
+        for name,host,device in zip(('predict','jvp','vjp features','vjp heights','vjp kept forward','vjp directory'),
+                                    results['0'],results['1']):
+            with self.subTest(name):
+                np.testing.assert_array_equal(device,host)
+
+
 if __name__=='__main__':
     torch.set_num_threads(2)
     unittest.main()

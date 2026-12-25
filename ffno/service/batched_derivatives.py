@@ -51,8 +51,13 @@ class _Stream:
             raise ValueError('a JVP stream needs the dual level of its request (torch.autograd.forward_ad.dual_level)')
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
         self.template = next(iter(backend.pool.replicas.values()))
-        # host fields pinned for direct DMA only when a GPU streams them
-        self.empty = HOST.empty if any(torch.device(d).type == 'cuda' for d in backend.pool.replicas) else torch.empty
+        # device fields (FFNO_BATCHED_DEVICE_FIELDS) in the GPU's memory; host fields pinned for direct DMA only when a
+        # GPU streams them
+        device = backend.field_device
+        if device is not None:
+            self.empty = lambda *shape: torch.empty(*shape, device=device)
+        else:
+            self.empty = HOST.empty if any(torch.device(d).type == 'cuda' for d in backend.pool.replicas) else torch.empty
         self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
         self.spectral_core = backend.spectral_core
         self.recompute = True       # ffno_passes: recompute cheap pointwise layers rather than store them in host RAM
@@ -220,12 +225,28 @@ class _Stream:
         return tuple(bars[value] if value in bars else torch.zeros_like(value.data) for value in inputs)
 
 
+def _placed(backend,tensor):
+    """A request's host tensor where the backend's fields are: on its GPU with FFNO_BATCHED_DEVICE_FIELDS, else as is."""
+    return tensor if backend.field_device is None else tensor.to(backend.field_device)
+
+
+def _in_host(tensor):
+    """A device field copied to a pinned host field (block checkpoints, the kept forward pass); a host field as is."""
+    if tensor.device.type == 'cpu':
+        return tensor
+    host=HOST.empty(*tensor.shape)
+    host.copy_(tensor)
+    return host
+
+
 class _Checkpoints:
-    """Block-boundary storage, optionally on a filesystem with sufficient scratch capacity."""
+    """Block-boundary storage, optionally on a filesystem with sufficient scratch capacity; in host RAM with device
+    fields (load returns the host tensor)."""
     def __init__(self,directory):
         self.directory=tempfile.TemporaryDirectory(prefix='ffno-ad-',dir=directory) if directory else None
         self.values=[]
     def save(self,tensor):
+        tensor=_in_host(tensor)
         if self.directory:
             path=Path(self.directory.name)/f'{len(self.values)}.npy'
             np.save(path,tensor.numpy(),allow_pickle=False)
@@ -273,16 +294,16 @@ def jvp_si(backend,features,z_m,dx,dy,direction):
     direction[0]/=original[0]*np.log(10.0)
     direction[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
     direction/=backend.std_x
-    features=_Value(normalized,direction)
-    heights=_Value(z[None])
-    weights=_Value(depth_weights(z[None,None])[0])
+    features=_Value(_placed(backend,normalized),_placed(backend,direction))
+    heights=_Value(_placed(backend,z[None]))
+    weights=_Value(_placed(backend,depth_weights(z[None,None])[0]))
     with fwAD.dual_level() as level:
         stream=_Stream(backend,'jvp',level)
         x=passes.lift(stream,features,weights)
         for index in range(backend.n_blocks):
             x=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             backend.log(f'BATCHED JVP block {index+1}/{backend.n_blocks}')
-        result=passes.head(stream,x,features).dot.permute(1,2,3,0).numpy()
+        result=passes.head(stream,x,features).dot.cpu().permute(1,2,3,0).numpy()
     if not np.isfinite(result).all():
         raise RuntimeError('non-finite batched JVP')
     return result
@@ -328,10 +349,10 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_hei
         seed=torch.as_tensor(np.asarray(seed,dtype=np.float32))
         if seed.shape!=(*z.shape,backend.levels) or not torch.isfinite(seed).all():
             raise ValueError('invalid population cotangent')
-        features=_Value(normalized);heights=_Value(z[None],constant=fixed_heights)
-        weights=_Value(depth_weights(z[None,None])[0],constant=fixed_heights)
+        features=_Value(_placed(backend,normalized));heights=_Value(_placed(backend,z[None]),constant=fixed_heights)
+        weights=_Value(_placed(backend,depth_weights(z[None,None])[0]),constant=fixed_heights)
         if reuse:
-            x=_Value(cache.last)
+            x=_Value(_placed(backend,cache.last))
             backend.log('BATCHED VJP forward pass reused (same inputs as the previous VJP)')
         else:
             stream=_Stream(backend,'forward')
@@ -340,15 +361,15 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_hei
                 checkpoints.save(x.data)
                 x=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             if keep:
-                backend._vjp_forward=_ForwardCache(features_in,z_m,float(dx),float(dy),checkpoints,x.data)
+                backend._vjp_forward=_ForwardCache(features_in,z_m,float(dx),float(dy),checkpoints,_in_host(x.data))
                 x=_Value(x.data)
         stream=_Stream(backend,'vjp')
         y=passes.head(stream,x,features)
-        xb,feature_bar=stream.backward(y,seed.permute(3,0,1,2),(x,features))
+        xb,feature_bar=stream.backward(y,_placed(backend,seed).permute(3,0,1,2),(x,features))
         del y,x,stream
         zb=torch.zeros_like(heights.data);wb=torch.zeros_like(weights.data)
         for index in reversed(range(backend.n_blocks)):
-            stream=_Stream(backend,'vjp');x=_Value(checkpoints.load(index))
+            stream=_Stream(backend,'vjp');x=_Value(_placed(backend,checkpoints.load(index)))
             y=passes.block(stream,x,heights,weights,float(dx),float(dy),index)
             xb,zd,wd=stream.backward(y,xb,(x,heights,weights))
             zb.add_(zd);wb.add_(wd)
@@ -356,6 +377,7 @@ def vjp_si(backend,features,z_m,dx,dy,seed,*,checkpoint_directory=None,fixed_hei
             backend.log(f'BATCHED VJP block {index+1}/{backend.n_blocks}')
         stream=_Stream(backend,'vjp');y=passes.lift(stream,features,weights)
         fb,wd=stream.backward(y,xb,(features,weights));feature_bar.add_(fb);wb.add_(wd)
+        feature_bar,zb,wb=feature_bar.cpu(),zb.cpu(),wb.cpu()
         if fixed_heights:
             zb=torch.zeros_like(z)
         else:
