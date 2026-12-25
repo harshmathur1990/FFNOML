@@ -17,11 +17,14 @@ GroupNorms); batched_derivatives runs it, for predictions too, with its streamin
 
 import contextlib
 import copy
+import ctypes
 import math
+import mmap
 import os
 import queue
 import threading
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -82,31 +85,223 @@ def on_devices(*values):
 
 
 def to_device(host, device):
-    """host (any strides) on device: on a GPU worker through its pinned staging, without waiting for the copy."""
+    """host (any strides) on device without waiting for the copy, on a GPU worker: a pinned field's view in one strided
+    DMA, anything else through the worker's pinned staging."""
     staging = getattr(_WORKER, "staging", None)
     if staging is None or torch.device(device).type != "cuda":
         return host.to(device)
+    plan = HOST.rows(host)
+    if plan is not None:
+        rows, width, pitch = plan
+        result = torch.empty(host.shape, dtype=host.dtype, device=device)
+        HOST.copy(result.data_ptr(), width, host.data_ptr(), pitch, width, rows, _HOST_TO_DEVICE,
+                  torch.cuda.current_stream(device))
+        return result
     buffer = staging.take(host.shape, host.dtype)
     buffer.copy_(host)
     return buffer.to(device, non_blocking=True)
 
 
 def to_host_many(pairs, small=()):
-    """destination[...] = value for every (destination, device value) of `pairs`, and host copies of the small device
-    tensors `small` (returned), with one wait for the device."""
+    """destination[...] = value for every (destination, device value) of `pairs` (into a pinned field by DMA, else
+    through staging), and host copies of the small device tensors `small` (returned), with one wait for the device."""
     staging = getattr(_WORKER, "staging", None)
     devices = [v.device for _, v in pairs] + [s.device for s in small]
     if staging is None or not any(d.type == "cuda" for d in devices):
         for destination, value in pairs:
             destination.copy_(value)
         return [s.cpu() for s in small]
-    buffers = [staging.take(v.shape, v.dtype) for _, v in pairs] + [staging.take(s.shape, s.dtype) for s in small]
-    for buffer, value in zip(buffers, [v for _, v in pairs] + list(small)):
+    stream = torch.cuda.current_stream(devices[0])
+    # Every device allocation (dtype conversions, contiguous copies, staging) before the first write into a host field:
+    # a batch that runs out of memory is retried, and a VJP batch adds to cotangents it reads from those fields.
+    staged, direct = [], []        # direct: device values kept alive until their DMA into a pinned field has finished
+    for destination, value in pairs:
+        plan = HOST.rows(destination) if value.device.type == "cuda" else None
+        if plan is None:
+            staged.append((destination, value))
+        else:
+            direct.append((destination, value.to(destination.dtype).contiguous(), plan))
+    buffers = [staging.take(v.shape, v.dtype) for _, v in staged] + [staging.take(s.shape, s.dtype) for s in small]
+    for destination, value, (rows, width, pitch) in direct:
+        HOST.copy(destination.data_ptr(), pitch, value.data_ptr(), width, width, rows, _DEVICE_TO_HOST, stream)
+    for buffer, value in zip(buffers, [v for _, v in staged] + list(small)):
         buffer.copy_(value, non_blocking=True)
-    torch.cuda.current_stream(devices[0]).synchronize()
-    for (destination, _), buffer in zip(pairs, buffers):
+    stream.synchronize()
+    for (destination, _), buffer in zip(staged, buffers):
         destination.copy_(buffer)
-    return [b.clone() for b in buffers[len(pairs):]]
+    return [b.clone() for b in buffers[len(staged):]]
+
+
+def _cpu_list(text):
+    """The CPUs of a sysfs cpulist ("0-7,64-71")."""
+    cpus = set()
+    for part in text.strip().split(","):
+        if part:
+            first, _, last = part.partition("-")
+            cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def _cpu_nodes():
+    """The NUMA nodes with CPUs (not a GPU's memory exposed as a node), from sysfs; empty if unknown."""
+    try:
+        with open("/sys/devices/system/node/online") as f:
+            nodes = sorted(_cpu_list(f.read()))
+        found = []
+        for node in nodes:
+            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+                if f.read().strip():
+                    found.append(node)
+        return found
+    except (OSError, ValueError):
+        return []
+
+
+def _interleave(address, size, nodes):
+    """Best effort: interleave the untouched pages of [address, address + size) over `nodes` (mbind)."""
+    number = {"x86_64": 237, "aarch64": 235}.get(os.uname().machine)
+    if number is None or len(nodes) < 2:
+        return
+    mask = (ctypes.c_ulong * (max(nodes) // 64 + 1))()
+    for node in nodes:
+        mask[node // 64] |= 1 << (node % 64)
+    ctypes.CDLL(None).syscall(ctypes.c_long(number), ctypes.c_void_p(address), ctypes.c_ulong(size), ctypes.c_int(3),
+                              mask, ctypes.c_ulong(len(mask) * 64 + 1), ctypes.c_uint(0))
+
+
+def _memory_limit():
+    """Bytes of RAM this process may use: the node's, or the lowest limit of its cgroup and the cgroup's ancestors (a
+    Slurm job's memory), cgroup v2 or v1."""
+    limit = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    try:
+        with open("/proc/self/cgroup") as f:
+            lines = [line.strip().split(":", 2) for line in f if line.strip()]
+    except OSError:
+        return limit
+    for _, controllers, path in lines:
+        if controllers == "":
+            root, name = "/sys/fs/cgroup", "memory.max"
+        elif "memory" in controllers.split(","):
+            root, name = "/sys/fs/cgroup/memory", "memory.limit_in_bytes"
+        else:
+            continue
+        parts = [p for p in path.split("/") if p]
+        for depth in range(len(parts) + 1):
+            try:
+                with open(os.path.join(root, *parts[:depth], name)) as f:
+                    limit = min(limit, int(f.read()))
+            except (OSError, ValueError):
+                pass
+    return limit
+
+
+def _use_count(tensor):
+    return torch._C._storage_Use_Count(tensor.untyped_storage()._cdata)
+
+
+_HOST_TO_DEVICE, _DEVICE_TO_HOST = 1, 2
+
+
+class _HostFields:
+    """Page-locked host RAM for the streamed passes' hidden fields, so the GPUs copy batches straight from and into the
+    fields (strided 2D DMA) instead of through a CPU copy into staging: with fast GPUs the CPU copy, not the PCIe link,
+    is the limit (four Betzy A100s at 7-10 GB/s each through staging; four T4s at 6 GB/s each staged, 13 direct).
+
+    A field is an anonymous mapping, its pages interleaved over the NUMA nodes with CPUs (every GPU reads every field)
+    and registered with CUDA once: a new block costs ~0.5 s per GB (faulting its pages in, pinning them), so blocks are
+    kept for the whole service. A block nothing else references is free and is handed out again for a field of its
+    size (or up to a quarter smaller). Free blocks are released only when the pool would exceed its budget,
+    FFNO_BATCHED_PINNED_GB (default half of the RAM this process may use, shared by the node's torchrun ranks); a field
+    that does not fit even then is pageable, copied through staging, as is every field with FFNO_BATCHED_PINNED=0,
+    without a CUDA runtime or on ROCm."""
+
+    MAX_PITCH = 2 ** 31 - 1
+
+    def __init__(self):
+        # blocks: pointer -> (tensor, its storage's use count when nothing else references it)
+        self.lock, self.blocks, self.cudart = threading.Lock(), {}, None
+        # NVIDIA builds only (torch.version.cuda is None under ROCm, whose GPUs keep the staged copies)
+        if (os.environ.get("FFNO_BATCHED_PINNED", "1").strip() not in ("", "0") and torch.cuda.is_available()
+                and torch.version.cuda):
+            try:
+                self.cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+            except OSError:
+                return
+            self.cudart.cudaMemcpy2DAsync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                                                      ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
+                                                      ctypes.c_void_p]
+        self.nodes = _cpu_nodes()
+        budget = os.environ.get("FFNO_BATCHED_PINNED_GB", "").strip()
+        ranks = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+        self.budget = float(budget) * 1e9 if budget else _memory_limit() / 2 / ranks
+
+    def empty(self, *shape):
+        """An uninitialized float32 host field."""
+        if self.cudart is None:
+            return torch.empty(*shape)
+        size = math.prod(shape) * 4
+        with self.lock:
+            free = sorted((self.blocks[p][0].numel() * 4, p) for p, (tensor, idle) in self.blocks.items()
+                          if _use_count(tensor) == idle)
+            for bytes_, pointer in free:
+                if size <= bytes_ <= size * 5 // 4:
+                    return self.blocks[pointer][0][:size // 4].view(shape)
+            held = sum(tensor.numel() * 4 for tensor, _ in self.blocks.values())
+            while free and held + size > self.budget:
+                bytes_, pointer = free.pop()
+                if torch.cuda.cudart().cudaHostUnregister(pointer) != 0:
+                    continue        # still registered: its mapping must stay
+                del self.blocks[pointer]
+                held -= bytes_
+            if held + size > self.budget:
+                return torch.empty(*shape)
+            tensor = torch.frombuffer(mmap.mmap(-1, size), dtype=torch.float32)
+            _interleave(tensor.data_ptr(), size, self.nodes)
+            tensor.zero_()      # faults the pages in on torch's CPU threads; registering then only pins them
+            code = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), size, 0)
+            if code != 0:
+                warnings.warn(f"cudaHostRegister of a {size / 1e9:.1f} GB host field failed ({code}): pageable")
+                return tensor.view(shape)
+            self.blocks[tensor.data_ptr()] = (tensor, _use_count(tensor))
+            return tensor.view(shape)
+
+    def __del__(self):
+        # a mapping must not be unmapped while registered: a later one at its address would fail to register (at
+        # interpreter exit the CUDA runtime may be gone already, and the process's mappings with it)
+        for pointer in list(getattr(self, "blocks", {})):
+            try:
+                torch.cuda.cudart().cudaHostUnregister(pointer)
+            except Exception:
+                pass
+
+    def rows(self, view):
+        """(rows, width, pitch) in bytes of `view` as equal rows of contiguous bytes in a pinned field, else None."""
+        if self.cudart is None or view.numel() == 0 or view.untyped_storage().data_ptr() not in self.blocks:
+            return None
+        size = view.element_size()
+        dims = [(n, s) for n, s in zip(view.shape, view.stride()) if n != 1]
+        width, i = size, len(dims)
+        while i and dims[i - 1][1] * size == width:
+            width *= dims[i - 1][0]
+            i -= 1
+        if not i:
+            return (1, width, width) if width <= self.MAX_PITCH else None
+        rows, pitch = dims[i - 1]
+        for n, s in reversed(dims[:i - 1]):
+            if s != pitch * rows:
+                return None
+            rows *= n
+        return (rows, width, pitch * size) if pitch * size <= self.MAX_PITCH else None
+
+    def copy(self, destination, destination_pitch, source, source_pitch, width, rows, kind, stream):
+        """cudaMemcpy2DAsync on `stream`."""
+        code = self.cudart.cudaMemcpy2DAsync(destination, destination_pitch, source, source_pitch, width, rows, kind,
+                                             ctypes.c_void_p(stream.cuda_stream))
+        if code != 0:
+            raise RuntimeError(f"cudaMemcpy2DAsync failed with CUDA error {code}")
+
+
+HOST = _HostFields()
 
 
 class _GPUPool:
@@ -154,6 +349,13 @@ class _GPUPool:
             except BaseException as exception:
                 with lock:
                     failures.append(exception)
+            finally:
+                # no copy into or out of a host field outlives the run (the pool hands out fields nothing references)
+                if (device, slot) in self.slots:
+                    try:
+                        self.slots[device, slot][0].synchronize()
+                    except RuntimeError:
+                        pass
 
         def serve(device, slot):
             replica = self.replicas[device]
@@ -196,6 +398,9 @@ class _GPUPool:
                                 failures.append(exception)
                             return
                         del exception
+                        if gpu:
+                            # the failed batch's copies into host fields finish before another worker takes its range
+                            stream.synchronize()
                         torch.cuda.empty_cache()
                         if b - a < 2:
                             with lock:
