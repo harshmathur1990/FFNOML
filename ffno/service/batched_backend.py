@@ -112,8 +112,9 @@ def to_host_many(pairs, small=()):
             destination.copy_(value)
         return [s.cpu() for s in small]
     stream = torch.cuda.current_stream(devices[0])
-    # Every device allocation (dtype conversions, contiguous copies, staging) before the first write into a host field:
-    # a batch that runs out of memory is retried, and a VJP batch adds to cotangents it reads from those fields.
+    # Every device allocation (dtype conversions, contiguous copies, the temporaries of copies into staging) before the
+    # first write into a host field: a batch that runs out of memory is retried, and a VJP batch adds to cotangents it
+    # reads from those fields. Staging buffers are disposable, so the staged copies go first, the direct DMAs last.
     staged, direct = [], []        # direct: device values kept alive until their DMA into a pinned field has finished
     for destination, value in pairs:
         plan = HOST.rows(destination) if value.device.type == "cuda" else None
@@ -122,10 +123,10 @@ def to_host_many(pairs, small=()):
         else:
             direct.append((destination, value.to(destination.dtype).contiguous(), plan))
     buffers = [staging.take(v.shape, v.dtype) for _, v in staged] + [staging.take(s.shape, s.dtype) for s in small]
-    for destination, value, (rows, width, pitch) in direct:
-        HOST.copy(destination.data_ptr(), pitch, value.data_ptr(), width, width, rows, _DEVICE_TO_HOST, stream)
     for buffer, value in zip(buffers, [v for _, v in staged] + list(small)):
         buffer.copy_(value, non_blocking=True)
+    for destination, value, (rows, width, pitch) in direct:
+        HOST.copy(destination.data_ptr(), pitch, value.data_ptr(), width, width, rows, _DEVICE_TO_HOST, stream)
     stream.synchronize()
     for (destination, _), buffer in zip(staged, buffers):
         destination.copy_(buffer)
@@ -213,19 +214,21 @@ class _HostFields:
     size (or up to a quarter smaller). Free blocks are released only when the pool would exceed its budget,
     FFNO_BATCHED_PINNED_GB (default half of the RAM this process may use, shared by the node's torchrun ranks); a field
     that does not fit even then is pageable, copied through staging, as is every field with FFNO_BATCHED_PINNED=0,
-    without a CUDA runtime or on ROCm."""
+    without a CUDA runtime, on ROCm, or with a torch lacking the storage use count that tells a free block (a private
+    API). After a block fails to register, new fields are pageable (the blocks already registered stay in use)."""
 
     MAX_PITCH = 2 ** 31 - 1
 
     def __init__(self):
         # blocks: pointer -> (tensor, its storage's use count when nothing else references it)
-        self.lock, self.blocks, self.cudart = threading.Lock(), {}, None
+        self.lock, self.blocks, self.cudart, self.registering = threading.Lock(), {}, None, True
         # NVIDIA builds only (torch.version.cuda is None under ROCm, whose GPUs keep the staged copies)
         if (os.environ.get("FFNO_BATCHED_PINNED", "1").strip() not in ("", "0") and torch.cuda.is_available()
                 and torch.version.cuda):
             try:
+                _use_count(torch.empty(1))
                 self.cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
-            except OSError:
+            except (AttributeError, RuntimeError, TypeError, OSError):
                 return
             self.cudart.cudaMemcpy2DAsync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                                                       ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
@@ -253,14 +256,16 @@ class _HostFields:
                     continue        # still registered: its mapping must stay
                 del self.blocks[pointer]
                 held -= bytes_
-            if held + size > self.budget:
+            if held + size > self.budget or not self.registering:
                 return torch.empty(*shape)
             tensor = torch.frombuffer(mmap.mmap(-1, size), dtype=torch.float32)
             _interleave(tensor.data_ptr(), size, self.nodes)
             tensor.zero_()      # faults the pages in on torch's CPU threads; registering then only pins them
             code = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), size, 0)
             if code != 0:
-                warnings.warn(f"cudaHostRegister of a {size / 1e9:.1f} GB host field failed ({code}): pageable")
+                self.registering = False
+                warnings.warn(f"cudaHostRegister of a {size / 1e9:.1f} GB host field failed ({code}): this field and "
+                              "every new one pageable")
                 return tensor.view(shape)
             self.blocks[tensor.data_ptr()] = (tensor, _use_count(tensor))
             return tensor.view(shape)

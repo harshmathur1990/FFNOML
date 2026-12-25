@@ -193,6 +193,45 @@ class PinnedHostFields(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertTrue(bool((first == 1).all()) and bool((second == 1).all()))
 
+    def test_out_of_memory_in_a_staged_copy_leaves_the_pinned_fields_unchanged(self):
+        # a batch with pinned and pageable destinations: copying a non-contiguous device value into staging may allocate
+        # a device temporary, so it must run out of memory before any DMA into a pinned field
+        pinned, pageable = self.host.empty(2, 6, 4, 4), torch.ones(2, 6, 4, 4)
+        pinned.fill_(1.0)
+        values = [torch.full((2, 3, 4, 4), 5.0, device="cuda"), torch.full((2, 4, 4, 3), 5.0, device="cuda")]
+        copy = torch.Tensor.copy_
+
+        def failing(tensor, source, *arguments, **keywords):
+            if tensor.device.type == "cpu" and source.device.type == "cuda":
+                raise torch.cuda.OutOfMemoryError("simulated")
+            return copy(tensor, source, *arguments, **keywords)
+        with mock.patch.object(torch.Tensor, "copy_", failing):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                self.module.to_host_many([(pinned[:, :3], values[0]),
+                                          (pageable[:, :3], values[1].transpose(1, 3).transpose(2, 3))])
+        torch.cuda.synchronize()
+        self.assertTrue(bool((pinned == 1).all()) and bool((pageable == 1).all()))
+
+    def test_a_surviving_view_keeps_its_block_from_reuse(self):
+        held = []                                   # every other block stays in use
+        for keep in (lambda f: f[1:], lambda f: f.numpy()):
+            field = self.host.empty(4, 8, 8, 8)
+            pointer, view = field.data_ptr(), keep(field)
+            del field
+            held.append(self.host.empty(4, 8, 8, 8))
+            self.assertNotEqual(held[-1].data_ptr(), pointer)
+            del view
+            held.append(self.host.empty(4, 8, 8, 8))
+            self.assertEqual(held[-1].data_ptr(), pointer)
+
+    def test_after_a_failed_registration_new_fields_are_pageable(self):
+        kept = self.host.empty(2, 4, 4, 4)
+        with mock.patch.object(torch.cuda.cudart(), "cudaHostRegister", return_value=1), \
+                self.assertWarns(UserWarning):
+            self.assertIsNone(self.host.rows(self.host.empty(3, 4, 4, 4)))
+        self.assertIsNone(self.host.rows(self.host.empty(5, 4, 4, 4)))
+        self.assertIsNotNone(self.host.rows(kept))
+
     def test_a_view_beyond_the_largest_pitch_goes_through_staging(self):
         field = self.host.empty(2, 4, 4, 4)
         self.assertIsNotNone(self.host.rows(field))
