@@ -124,6 +124,15 @@ class BatchedBackendEqualsForward(unittest.TestCase):
         self.assertTrue(done.wait(30), "the pass did not end")
         self.assertEqual([str(e) for e in errors], ["a batch's own error"])
 
+    def test_each_gpu_runs_one_run_of_consecutive_batches(self):
+        # the host fields' pages of a depth batch are on the NUMA node of the GPU that owns it (_HostFields.place)
+        from ffno.service.batched_backend import owner
+        for total, step, owners in ((452, 16, 4), (452, 16, 3), (24, 5, 2), (7, 16, 4)):
+            found = [owner(start, total, step, owners) for start in range(0, total, step)]
+            self.assertEqual(found, sorted(found))
+            counts = [found.count(o) for o in set(found)]
+            self.assertLessEqual(max(counts) - min(counts), 1)
+
     def test_populations_beyond_float32_are_limited(self):
         messages = []
         backend = BatchedFFNOBackend(self.path, lambda Cin, Cout, device: FFNO3D(**CONFIG), devices=["cpu"], log=messages.append)

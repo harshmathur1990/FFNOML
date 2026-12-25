@@ -158,16 +158,41 @@ def _cpu_nodes():
         return []
 
 
-def _interleave(address, size, nodes):
-    """Best effort: interleave the untouched pages of [address, address + size) over `nodes` (mbind)."""
+_MPOL_PREFERRED, _MPOL_INTERLEAVE = 1, 3
+
+
+def _mbind(address, size, nodes, mode):
+    """Best effort: the NUMA policy of the untouched pages of [address, address + size), page aligned (mbind)."""
     number = {"x86_64": 237, "aarch64": 235}.get(os.uname().machine)
-    if number is None or len(nodes) < 2:
+    if number is None or not nodes or size <= 0:
         return
     mask = (ctypes.c_ulong * (max(nodes) // 64 + 1))()
     for node in nodes:
         mask[node // 64] |= 1 << (node % 64)
-    ctypes.CDLL(None).syscall(ctypes.c_long(number), ctypes.c_void_p(address), ctypes.c_ulong(size), ctypes.c_int(3),
+    ctypes.CDLL(None).syscall(ctypes.c_long(number), ctypes.c_void_p(address), ctypes.c_ulong(size), ctypes.c_int(mode),
                               mask, ctypes.c_ulong(len(mask) * 64 + 1), ctypes.c_uint(0))
+
+
+def gpu_node(device):
+    """The NUMA node of a GPU, from sysfs; None for the CPU or if unknown."""
+    device = torch.device(device)
+    if device.type != "cuda":
+        return None
+    try:
+        properties = torch.cuda.get_device_properties(device)
+        address = f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:{properties.pci_device_id:02x}.0"
+        with open(f"/sys/bus/pci/devices/{address}/numa_node") as f:
+            node = int(f.read())
+        return node if node >= 0 else None
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def owner(start, total, step, owners):
+    """Which of `owners` GPUs runs the batch of a pass over [0, total) in steps of `step` that begins at `start`: equal
+    runs of consecutive batches (_GPUPool.run), and the host fields' pages of those indices on that GPU's NUMA node
+    (_HostFields)."""
+    return (start // step) * owners // -(-total // step)
 
 
 def _memory_limit():
@@ -208,8 +233,10 @@ class _HostFields:
     fields (strided 2D DMA) instead of through a CPU copy into staging: with fast GPUs the CPU copy, not the PCIe link,
     is the limit (four Betzy A100s at 7-10 GB/s each through staging; four T4s at 6 GB/s each staged, 13 direct).
 
-    A field is an anonymous mapping, its pages interleaved over the NUMA nodes with CPUs (every GPU reads every field)
-    and registered with CUDA once: a new block costs ~0.5 s per GB (faulting its pages in, pinning them), so blocks are
+    A field is an anonymous mapping, registered with CUDA once. Its pages are on the NUMA node of the GPU that copies
+    them in the depth passes (place: a [C, D, ...] field's depth batches run on fixed GPUs, see owner), else
+    interleaved over the nodes with CPUs; a GPU copies from its own node at ~26 GB/s, from the others' at ~15 (Betzy).
+    Registering: a new block costs ~0.5 s per GB (faulting its pages in, pinning them), so blocks are
     kept for the whole service. A block nothing else references is free and is handed out again for a field of its
     size (or up to a quarter smaller). Free blocks are released only when the pool would exceed its budget,
     FFNO_BATCHED_PINNED_GB (default half of the RAM this process may use, shared by the node's torchrun ranks); a field
@@ -234,6 +261,7 @@ class _HostFields:
                                                       ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
                                                       ctypes.c_void_p]
         self.nodes = _cpu_nodes()
+        self.layout = None      # (depth batch, the depth passes' GPUs' NUMA nodes): place
         budget = os.environ.get("FFNO_BATCHED_PINNED_GB", "").strip()
         ranks = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
         self.budget = float(budget) * 1e9 if budget else _memory_limit() / 2 / ranks
@@ -259,7 +287,7 @@ class _HostFields:
             if held + size > self.budget or not self.registering:
                 return torch.empty(*shape)
             tensor = torch.frombuffer(mmap.mmap(-1, size), dtype=torch.float32)
-            _interleave(tensor.data_ptr(), size, self.nodes)
+            self._place(tensor.data_ptr(), shape)
             tensor.zero_()      # faults the pages in on torch's CPU threads; registering then only pins them
             code = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), size, 0)
             if code != 0:
@@ -269,6 +297,31 @@ class _HostFields:
                 return tensor.view(shape)
             self.blocks[tensor.data_ptr()] = (tensor, _use_count(tensor))
             return tensor.view(shape)
+
+    def place(self, step, nodes):
+        """Put a new field's depth batches (of `step`) on the NUMA nodes of the GPUs that run them, `nodes` in the
+        pool's device order; interleaved if a node is unknown or all are the same."""
+        self.layout = (step, list(nodes)) if None not in nodes and len(set(nodes)) > 1 else None
+
+    def _place(self, address, shape):
+        size, page = math.prod(shape) * 4, mmap.PAGESIZE
+        if self.layout is None or len(shape) != 4:
+            _mbind(address, size, self.nodes, _MPOL_INTERLEAVE)
+            return
+        step, nodes = self.layout
+        channels, depth, plane = shape[0], shape[1], shape[2] * shape[3] * 4
+        starts = [d for d in range(0, depth, step)]
+        groups = []     # (first depth, node) where the owner changes
+        for d in starts:
+            node = nodes[owner(d, depth, step, len(nodes))]
+            if not groups or groups[-1][1] != node:
+                groups.append((d, node))
+        for c in range(channels):
+            for i, (d, node) in enumerate(groups):
+                end = groups[i + 1][0] if i + 1 < len(groups) else depth
+                first = (c * depth + d) * plane // page * page
+                last = (c * depth + end) * plane // page * page if (c, end) != (channels - 1, depth) else size
+                _mbind(address + first, last - first, [node], _MPOL_PREFERRED)
 
     def __del__(self):
         # a mapping must not be unmapped while registered: a later one at its address would fail to register (at
@@ -328,11 +381,22 @@ class _GPUPool:
         self.memory_limits = {}
 
     def run(self, total, step, work, ordered=False):
-        tasks = queue.Queue()
+        # each GPU its own equal run of consecutive batches (owner: the host fields' pages of a depth pass's batches are
+        # on its NUMA node), and a GPU whose queue is empty takes from the others
+        devices = list(self.replicas)
+        queues = {device: queue.Queue() for device in devices}
         for start in range(0, total, step):
-            tasks.put((start, min(start + step, total)))
+            queues[devices[owner(start, total, step, len(devices))]].put((start, min(start + step, total)))
         lock = threading.Lock()
-        pending = [tasks.qsize()]
+        pending = [sum(q.qsize() for q in queues.values())]
+
+        def take(device):
+            for source in [device] + [d for d in devices if d != device]:
+                try:
+                    return queues[source].get_nowait()
+                except queue.Empty:
+                    pass
+            return None
         failures = []
         context = self.context
         nested_codes = []
@@ -375,10 +439,12 @@ class _GPUPool:
                     with lock:
                         if failures or pending[0] == 0:
                             return
-                    try:
-                        a, b = tasks.get(timeout=0.05)
-                    except queue.Empty:
+                    task = take(device)
+                    if task is None:
+                        time.sleep(0.01)
                         continue
+                    a, b = task
+                    tasks = queues[device]
                     key = (device, context, code, nested_codes)
                     with lock:
                         limit = self.memory_limits.get(key) if context is not None and not ordered else None
@@ -471,6 +537,7 @@ class BatchedFFNOBackend:
         self.precision = precision
         # FFNO_BATCHED_STREAMS: worker threads (CUDA streams) per GPU
         self.pool = _GPUPool(model, self.devices, precision, int(os.environ.get("FFNO_BATCHED_STREAMS", "2")))
+        HOST.place(self.chunk_depth, [gpu_node(device) for device in self.devices])
         self.width = model.lift[0].out_channels
         self.n_blocks = len(model.blocks)
         self.log = log
