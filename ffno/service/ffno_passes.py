@@ -12,6 +12,9 @@ depth_weights, as DepthWeightedGroupNorm does; a block is six passes:
     mlp        x2 = x1 + b*norm(pw); mlp(x2), moments
     residual   x3 = x2 + c*norm(mlp)
 
+An executor that keeps the fields in host RAM (run.recompute) stores neither pw nor mlp: the next pass recomputes them
+from x1 and x2, which it reads anyway (four fewer field transfers per block, the same values).
+
 An executor runs them (`run` below): the streamed one (batched_derivatives._Stream) over batches of host fields, with
 its own forward-mode and reverse-mode bookkeeping; the eager one (Eager) on whole tensors, where autograd and
 forward-mode AD apply directly. `run` provides:
@@ -208,27 +211,35 @@ def block(run, x, z, weights, dx, dy, index, *, kept=None, keep=None):
     del spec, vert
     fused_statistics = norm('norm_fuse', sums)
 
+    # pw = pw(x1) and hidden = mlp(x2) are pointwise layers of the pass's own input: an executor that keeps fields in
+    # host RAM (run.recompute) recomputes them from x1 and x2 instead of storing and reading them back, four fewer
+    # field transfers per block; the same layers on the same inputs, so the same values.
+    recompute = getattr(run, 'recompute', False)
+
     def pointwise(r, f, c):
         b = layer(r)
         x = torch.add(f[0], b.act(normalized(b.norm_fuse, f[1], *c)), alpha=alpha['res_fused'])
         y = b.pw(x)
-        return (x, y), moments(y, f[2], groups('norm_pw'))
-    (x, pw), sums = run.segment(pointwise, (x, fused, weights), fused_statistics, channels=width * 2)
+        return ((x,) if recompute else (x, y)), moments(y, f[2], groups('norm_pw'))
+    (x, *pw), sums = run.segment(pointwise, (x, fused, weights), fused_statistics,
+                                 channels=width if recompute else width * 2)
     del fused
     pw_statistics = norm('norm_pw', sums)
 
     def mlp(r, f, c):
         b = layer(r)
-        x = torch.add(f[0], normalized(b.norm_pw, f[1], *c), alpha=alpha['res_pw'])
+        x = torch.add(f[0], normalized(b.norm_pw, b.pw(f[0]) if recompute else f[1], *c), alpha=alpha['res_pw'])
         y = b.mlp(x)
-        return (x, y), moments(y, f[2], groups('norm_mlp'))
-    (x, hidden), sums = run.segment(mlp, (x, pw, weights), pw_statistics, channels=width * 2)
+        return ((x,) if recompute else (x, y)), moments(y, f[-1], groups('norm_mlp'))
+    (x, *hidden), sums = run.segment(mlp, (x, *pw, weights), pw_statistics, channels=width if recompute else width * 2)
     del pw
     mlp_statistics = norm('norm_mlp', sums)
 
     def residual(r, f, c):
-        return (torch.add(f[0], normalized(layer(r).norm_mlp, f[1], *c), alpha=alpha['res_mlp']),), ()
-    (x,), _ = run.segment(residual, (x, hidden), mlp_statistics, channels=width)
+        b = layer(r)
+        y = b.mlp(f[0]) if recompute else f[1]
+        return (torch.add(f[0], normalized(b.norm_mlp, y, *c), alpha=alpha['res_mlp']),), ()
+    (x,), _ = run.segment(residual, (x, *hidden), mlp_statistics, channels=width)
     return x
 
 

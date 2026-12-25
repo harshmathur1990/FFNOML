@@ -55,6 +55,7 @@ class _Stream:
         self.empty = HOST.empty if any(torch.device(d).type == 'cuda' for d in backend.pool.replicas) else torch.empty
         self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
         self.spectral_core = backend.spectral_core
+        self.recompute = True       # ffno_passes: recompute cheap pointwise layers rather than store them in host RAM
 
     def vertical_core(self, replica, index, x, z):
         return replica.blocks[index].vertical.core(x, z[:, 0], box=self.backend.vertical_boxes[id(replica)][index],
