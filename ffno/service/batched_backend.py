@@ -184,6 +184,23 @@ def _mbind(address, size, nodes, mode):
                               mask, ctypes.c_ulong(len(mask) * 64 + 1), ctypes.c_uint(0))
 
 
+def interleave_process_memory():
+    """Best effort: the pages this thread and the threads it starts later fault in are interleaved over the NUMA nodes
+    with CPUs (set_mempolicy), so whole-request arrays are not all on one node: rearranging a 0.7 GB request with every
+    page on one node of a Betzy node (8 NUMA nodes) takes twice as long. Call it first, before torch starts its CPU
+    threads. Explicit placements (the pinned host fields) keep their own. Returns the nodes, or [] if unchanged."""
+    number = {"x86_64": 238, "aarch64": 237}.get(os.uname().machine)
+    nodes = _cpu_nodes()
+    if number is None or len(nodes) < 2:
+        return []
+    mask = (ctypes.c_ulong * (max(nodes) // 64 + 1))()
+    for node in nodes:
+        mask[node // 64] |= 1 << (node % 64)
+    code = ctypes.CDLL(None).syscall(ctypes.c_long(number), ctypes.c_int(_MPOL_INTERLEAVE), mask,
+                                     ctypes.c_ulong(len(mask) * 64 + 1))
+    return nodes if code == 0 else []
+
+
 def gpu_node(device):
     """The NUMA node of a GPU, from sysfs; None for the CPU or if unknown."""
     device = torch.device(device)

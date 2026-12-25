@@ -242,6 +242,13 @@ class _Checkpoints:
 
 
 def _inputs(backend,features,z_m,operation):
+    # The service passes the arrays it holds for SAME_INPUTS requests (every product of an LM iteration): checked and
+    # normalized once for them, the reference keeping them alive.
+    held=getattr(backend,'_held_inputs',None)
+    if held is not None and held[0] is features and held[1] is z_m:
+        x,normalized,z=held[2]
+        backend.prepare_vertical_boxes(z,operation)
+        return x,normalized,z
     x=torch.as_tensor(np.array(features,dtype=np.float32))
     z=torch.as_tensor(np.array(z_m,dtype=np.float32))/Z_METRES_PER_MODEL_UNIT
     if x.ndim!=4 or x.shape[0]!=6 or tuple(x.shape[1:])!=tuple(z.shape):
@@ -253,6 +260,7 @@ def _inputs(backend,features,z_m,operation):
     normalized[1:4]/=VELOCITY_M_S_PER_MODEL_UNIT
     normalized=(normalized-backend.mean_x)/backend.std_x
     backend.prepare_vertical_boxes(z,operation)
+    backend._held_inputs=(features,z_m,(x,normalized,z))
     return x,normalized,z
 
 

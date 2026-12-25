@@ -23,6 +23,7 @@ import torch
 import torch.distributed as dist
 
 from ffno.distributed_inference import partition_range
+from ffno.service.batched_backend import interleave_process_memory
 from ffno.service.fsdp_diagnostics import RankDiagnostics
 from ffno.service.fsdp_runtime import linearisation_enabled, linearisation_log_ranks, service_device_type
 from ffno.service.service_model import ServiceModel
@@ -389,6 +390,8 @@ def serve(configuration, backends, command_group, diagnostics):
 
 
 def main():
+    # FFNO_SERVICE_INTERLEAVE=0 keeps the default (local) page placement of the service's host arrays
+    interleaved = interleave_process_memory() if os.environ.get("FFNO_SERVICE_INTERLEAVE", "1").strip() != "0" else []
     parser = argparse.ArgumentParser()
     parser.add_argument("manifest")
     arguments = parser.parse_args()
@@ -427,7 +430,8 @@ def main():
             raise ValueError("FFNO_BATCHED_CPU_THREADS must be positive")
         torch.set_num_threads(threads)
     if dist.get_rank() == 0:
-        print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()}", flush=True)
+        print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()} FFNO_SERVICE_INTERLEAVE={interleaved or 'off'}",
+              flush=True)
         print(f"FFNO_LINEARISATION={int(linearisation_enabled())} FFNO_LINEARISATION_LOG={linearisation_log_ranks()}",
               flush=True)
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)
