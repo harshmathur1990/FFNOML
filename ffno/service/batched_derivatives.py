@@ -16,7 +16,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from ffno.service import ffno_passes as passes
-from ffno.service.batched_backend import on_devices, to_device, to_host_many
+from ffno.service.batched_backend import HOST, on_devices, to_device, to_host_many
 from ffno.service.fsdp_runtime import Z_METRES_PER_MODEL_UNIT, VELOCITY_M_S_PER_MODEL_UNIT
 from ffno.models.ffno_model import depth_weights
 
@@ -51,6 +51,8 @@ class _Stream:
             raise ValueError('a JVP stream needs the dual level of its request (torch.autograd.forward_ad.dual_level)')
         self.backend, self.mode, self.tape, self.level = backend, mode, [], level
         self.template = next(iter(backend.pool.replicas.values()))
+        # host fields pinned for direct DMA only when a GPU streams them
+        self.empty = HOST.empty if any(torch.device(d).type == 'cuda' for d in backend.pool.replicas) else torch.empty
         self.width, self.levels, self.std_y, self.mean_y = backend.width, backend.levels, backend.std_y, backend.mean_y
         self.spectral_core = backend.spectral_core
 
@@ -65,7 +67,7 @@ class _Stream:
         stored in host fields; reductions: small tensors summed over the batches in double. Returns both as _Value/_Small."""
         backend, jvp = self.backend, self.mode == 'jvp'
         base = fields[0].data.shape[1:]
-        outputs = [_Value(torch.empty(c, *base), torch.empty(c, *base) if jvp else None) for c in channels]
+        outputs = [_Value(self.empty(c, *base), self.empty(c, *base) if jvp else None) for c in channels]
         totals, lock = [], threading.Lock()
         if jvp:
             for s in smalls:
@@ -127,7 +129,7 @@ class _Stream:
                 new = {f: f not in bars for f in moving}
                 for f in moving:
                     if new[f]:
-                        bars[f] = torch.empty_like(f.data)
+                        bars[f] = self.empty(*f.data.shape)
                 small_totals = [torch.zeros_like(s.data) for s in smalls]
 
                 def work(replica, device, a, b):

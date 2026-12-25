@@ -140,6 +140,115 @@ class BatchedBackendEqualsForward(unittest.TestCase):
         self.assertTrue(any("3 predicted populations" in message for message in messages))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "pinned host fields need a GPU")
+class PinnedHostFields(unittest.TestCase):
+    """Batches of a pinned field go to and from a GPU by strided DMA, bit for bit; free blocks are reused."""
+
+    def setUp(self):
+        from ffno.service import batched_backend
+        self.module = batched_backend
+        self.host = batched_backend._HostFields()
+        if self.host.cudart is None:
+            self.skipTest("pinned host fields are off (FFNO_BATCHED_PINNED=0 or no CUDA runtime library)")
+        self.host.budget = 1e9
+        self.patch = mock.patch.object(batched_backend, "HOST", self.host)
+        self.patch.start()
+        batched_backend._WORKER.staging = batched_backend._Staging()
+
+    def tearDown(self):
+        self.patch.stop()
+        del self.module._WORKER.staging
+
+    def test_depth_and_row_batches_round_trip_exactly(self):
+        field = self.host.empty(5, 12, 7, 9)
+        field.copy_(torch.randn(5, 12, 7, 9))
+        copy = self.host.empty(5, 12, 7, 9)
+        for batch in ((slice(None), slice(3, 7)), (slice(None), slice(None), slice(2, 5)), (slice(None), slice(11, 12))):
+            view = field[batch]
+            self.assertIsNotNone(self.host.rows(view))
+            device = self.module.to_device(view, "cuda")
+            torch.cuda.current_stream().synchronize()
+            self.assertTrue(torch.equal(device.cpu(), view))
+            self.module.to_host_many([(copy[batch], device * 2)])
+            self.assertTrue(torch.equal(copy[batch], view * 2))
+        self.assertIsNone(self.host.rows(torch.empty(5, 12, 7, 9)[:, 3:7]))     # pageable: through staging
+
+    def test_out_of_memory_before_the_writes_leaves_the_fields_unchanged(self):
+        # a VJP batch adds to cotangents read from the fields and is retried after running out of memory: no field may
+        # be written before every device allocation of the batch's results has succeeded
+        first, second = self.host.empty(2, 6, 4, 4), self.host.empty(2, 6, 4, 4)
+        first.fill_(1.0)
+        second.fill_(1.0)
+        values = [torch.full((2, 3, 4, 4), 5.0, device="cuda") for _ in range(2)]
+        contiguous, calls = torch.Tensor.contiguous, []
+
+        def failing(tensor, *arguments, **keywords):
+            calls.append(1)
+            if len(calls) == 2:
+                raise torch.cuda.OutOfMemoryError("simulated")
+            return contiguous(tensor, *arguments, **keywords)
+        with mock.patch.object(torch.Tensor, "contiguous", failing):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                self.module.to_host_many([(first[:, :3], values[0]), (second[:, :3], values[1])])
+        torch.cuda.synchronize()
+        self.assertTrue(bool((first == 1).all()) and bool((second == 1).all()))
+
+    def test_out_of_memory_in_a_staged_copy_leaves_the_pinned_fields_unchanged(self):
+        # a batch with pinned and pageable destinations: copying a non-contiguous device value into staging may allocate
+        # a device temporary, so it must run out of memory before any DMA into a pinned field
+        pinned, pageable = self.host.empty(2, 6, 4, 4), torch.ones(2, 6, 4, 4)
+        pinned.fill_(1.0)
+        values = [torch.full((2, 3, 4, 4), 5.0, device="cuda"), torch.full((2, 4, 4, 3), 5.0, device="cuda")]
+        copy = torch.Tensor.copy_
+
+        def failing(tensor, source, *arguments, **keywords):
+            if tensor.device.type == "cpu" and source.device.type == "cuda":
+                raise torch.cuda.OutOfMemoryError("simulated")
+            return copy(tensor, source, *arguments, **keywords)
+        with mock.patch.object(torch.Tensor, "copy_", failing):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                self.module.to_host_many([(pinned[:, :3], values[0]),
+                                          (pageable[:, :3], values[1].transpose(1, 3).transpose(2, 3))])
+        torch.cuda.synchronize()
+        self.assertTrue(bool((pinned == 1).all()) and bool((pageable == 1).all()))
+
+    def test_a_surviving_view_keeps_its_block_from_reuse(self):
+        held = []                                   # every other block stays in use
+        for keep in (lambda f: f[1:], lambda f: f.numpy()):
+            field = self.host.empty(4, 8, 8, 8)
+            pointer, view = field.data_ptr(), keep(field)
+            del field
+            held.append(self.host.empty(4, 8, 8, 8))
+            self.assertNotEqual(held[-1].data_ptr(), pointer)
+            del view
+            held.append(self.host.empty(4, 8, 8, 8))
+            self.assertEqual(held[-1].data_ptr(), pointer)
+
+    def test_after_a_failed_registration_new_fields_are_pageable(self):
+        kept = self.host.empty(2, 4, 4, 4)
+        with mock.patch.object(torch.cuda.cudart(), "cudaHostRegister", return_value=1), \
+                self.assertWarns(UserWarning):
+            self.assertIsNone(self.host.rows(self.host.empty(3, 4, 4, 4)))
+        self.assertIsNone(self.host.rows(self.host.empty(5, 4, 4, 4)))
+        self.assertIsNotNone(self.host.rows(kept))
+
+    def test_a_view_beyond_the_largest_pitch_goes_through_staging(self):
+        field = self.host.empty(2, 4, 4, 4)
+        self.assertIsNotNone(self.host.rows(field))
+        self.host.MAX_PITCH = 64
+        self.assertIsNone(self.host.rows(field))
+
+    def test_free_blocks_are_reused_and_the_budget_holds(self):
+        field = self.host.empty(4, 8, 8, 8)
+        pointer = field.data_ptr()
+        held = self.host.empty(4, 8, 8, 8)
+        self.assertNotEqual(held.data_ptr(), pointer)
+        del field
+        self.assertEqual(self.host.empty(4, 8, 8, 8).data_ptr(), pointer)
+        self.host.budget = 2 * 4 * 8 ** 3 * 4               # the held field, and a free one to release
+        big = self.host.empty(4, 16, 8, 8)            # over budget even then: pageable
+        self.assertIsNone(self.host.rows(big))
+
 
 if __name__ == "__main__":
     unittest.main()
