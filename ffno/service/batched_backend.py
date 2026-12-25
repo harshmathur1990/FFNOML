@@ -104,7 +104,11 @@ def to_device(host, device):
 
 def to_host_many(pairs, small=()):
     """destination[...] = value for every (destination, device value) of `pairs` (into a pinned field by DMA, else
-    through staging), and host copies of the small device tensors `small` (returned), with one wait for the device."""
+    through staging), and host copies of the small device tensors `small` (returned), with one wait for the device.
+
+    On a GPU worker the DMAs into pinned fields run on the worker's copy-out stream and are not waited for: the worker
+    goes on to its next batch's copies in and kernels while they finish (the copy engines of each direction and the
+    kernels then work at once). Every wait of the pool (end of a run, before retrying a batch) includes that stream."""
     staging = getattr(_WORKER, "staging", None)
     devices = [v.device for _, v in pairs] + [s.device for s in small]
     if staging is None or not any(d.type == "cuda" for d in devices):
@@ -125,8 +129,15 @@ def to_host_many(pairs, small=()):
     buffers = [staging.take(v.shape, v.dtype) for _, v in staged] + [staging.take(s.shape, s.dtype) for s in small]
     for buffer, value in zip(buffers, [v for _, v in staged] + list(small)):
         buffer.copy_(value, non_blocking=True)
+    out = getattr(_WORKER, "out", None)
+    if direct and out is not None:
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        out.wait_event(ready)
     for destination, value, (rows, width, pitch) in direct:
-        HOST.copy(destination.data_ptr(), pitch, value.data_ptr(), width, width, rows, _DEVICE_TO_HOST, stream)
+        HOST.copy(destination.data_ptr(), pitch, value.data_ptr(), width, width, rows, _DEVICE_TO_HOST, out or stream)
+        if out is not None:
+            value.record_stream(out)        # its memory is not handed out again before the DMA has read it
     stream.synchronize()
     for (destination, _), buffer in zip(staged, buffers):
         destination.copy_(buffer)
@@ -421,17 +432,23 @@ class _GPUPool:
             finally:
                 # no copy into or out of a host field outlives the run (the pool hands out fields nothing references)
                 if (device, slot) in self.slots:
-                    try:
-                        self.slots[device, slot][0].synchronize()
-                    except RuntimeError:
-                        pass
+                    for stream in self.slots[device, slot][::2]:
+                        try:
+                            stream.synchronize()
+                        except RuntimeError:
+                            pass
 
         def serve(device, slot):
             replica = self.replicas[device]
             gpu = torch.device(device).type == "cuda"
             if gpu and (device, slot) not in self.slots:
-                self.slots[device, slot] = (torch.cuda.Stream(device), _Staging())
-            stream, _WORKER.staging = self.slots[device, slot] if gpu else (None, None)
+                # (compute stream, staging, copy-out stream: to_host_many)
+                self.slots[device, slot] = (torch.cuda.Stream(device), _Staging(), torch.cuda.Stream(device))
+            stream, _WORKER.staging, _WORKER.out = self.slots[device, slot] if gpu else (None, None, None)
+
+            def wait():
+                stream.synchronize()
+                _WORKER.out.synchronize()
             # grad and autocast modes are per thread
             with torch.no_grad(), precision_context(device, self.precision), \
                     (torch.cuda.stream(stream) if gpu else contextlib.nullcontext()):
@@ -458,11 +475,9 @@ class _GPUPool:
                         continue
                     try:
                         if gpu:
-                            stream.synchronize()      # copies of a batch that failed may still be in flight
+                            stream.synchronize()      # the staged inputs of its last batch are free
                             _WORKER.staging.next = 0
                         work(replica, device, a, b)
-                        if gpu:
-                            stream.synchronize()      # its staged inputs are free for the next batch
                     except RuntimeError as exception:
                         if not _is_out_of_memory(exception) or ordered:
                             with lock:
@@ -471,7 +486,7 @@ class _GPUPool:
                         del exception
                         if gpu:
                             # the failed batch's copies into host fields finish before another worker takes its range
-                            stream.synchronize()
+                            wait()
                         torch.cuda.empty_cache()
                         if b - a < 2:
                             with lock:
