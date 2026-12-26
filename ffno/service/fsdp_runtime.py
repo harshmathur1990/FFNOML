@@ -15,6 +15,7 @@ import time
 import numpy as np
 import torch
 import torch.autograd.forward_ad as fwAD
+from torch.profiler import record_function
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_nn
 from torch.utils.checkpoint import checkpoint
@@ -457,7 +458,8 @@ class DistributedFSDPBackend:
         """fixed_heights: the caller discards the height cotangent (a fixed population mesh), so z gets no gradient
         and returns zeros; the height operator then keeps one shared quadrature for columns on the same heights
         instead of building per-column Fourier weights."""
-        x, z = self._inputs(features, z_scale, requires_grad=True)
+        with record_function("ffno.inputs"):
+            x, z = self._inputs(features, z_scale, requires_grad=True)
         if fixed_heights:
             z.requires_grad_(False)
         population_cotangent = np.asarray(
@@ -473,12 +475,14 @@ class DistributedFSDPBackend:
             raise ValueError("FSDP FFNO VJP cotangent contains NaN or Inf")
         # the cores are linear in their gated input only for constant heights
         kept, keep = self._cores(features, z_scale, dx, dy) if fixed_heights else (None, None)
-        populations = self._forward_linear(x, z, dx, dy, kept=kept, keep=keep)
+        with record_function("ffno.forward"):
+            populations = self._forward_linear(x, z, dx, dy, kept=kept, keep=keep)
         cotangent = torch.as_tensor(
             population_cotangent, device=self.device
         ).permute(3, 0, 1, 2)[None]
         # frozen weights: autograd computes the input gradients only
-        gradients = torch.autograd.grad(populations, (x,) if fixed_heights else (x, z), cotangent)
+        with record_function("ffno.backward"):
+            gradients = torch.autograd.grad(populations, (x,) if fixed_heights else (x, z), cotangent)
         feature_gradient = gradients[0]
         z_gradient = torch.zeros_like(z) if fixed_heights else gradients[1]
         if feature_gradient is None or z_gradient is None:
@@ -491,8 +495,9 @@ class DistributedFSDPBackend:
         if keep is not None:
             self._keep_cores(features, z_scale, dx, dy, keep)
         synchronize(self.device)
-        feature_gradient = feature_gradient[0].float().detach().cpu().numpy()
-        z_gradient = z_gradient[0].float().detach().cpu().numpy()
+        with record_function("ffno.to_host"):
+            feature_gradient = feature_gradient[0].float().detach().cpu().numpy()
+            z_gradient = z_gradient[0].float().detach().cpu().numpy()
         self.call_count += 1
         return {
             "features": feature_gradient,
@@ -502,7 +507,8 @@ class DistributedFSDPBackend:
     def jvp_local(self, features, z_scale, dx, dy, feature_tangent):
         """Forward-mode derivative of the populations along `feature_tangent` (the SI feature units of
         `features`; the heights stay fixed), from dual tensors carried through the whole network."""
-        x, z = self._inputs(features, z_scale, requires_grad=False)
+        with record_function("ffno.inputs"):
+            x, z = self._inputs(features, z_scale, requires_grad=False)
         feature_tangent = np.asarray(feature_tangent, dtype=np.float32)
         if feature_tangent.shape != features.shape:
             raise ValueError(
@@ -513,7 +519,7 @@ class DistributedFSDPBackend:
         tangent = torch.as_tensor(feature_tangent, device=self.device)[None]
         kept, keep = self._cores(features, z_scale, dx, dy)
         # no_grad does not affect forward-mode AD; it only stops a reverse graph from being recorded.
-        with torch.no_grad(), fwAD.dual_level(), passes.split_dual_products():
+        with torch.no_grad(), fwAD.dual_level(), passes.split_dual_products(), record_function("ffno.forward_dual"):
             populations = self._forward_linear(fwAD.make_dual(x, tangent), z, dx, dy, kept=kept, keep=keep)
             population_tangent = fwAD.unpack_dual(populations).tangent
             if keep is not None:
@@ -524,4 +530,5 @@ class DistributedFSDPBackend:
             raise RuntimeError("FSDP FFNO JVP returned NaN or Inf")
         synchronize(self.device)
         self.call_count += 1
-        return self._canonical_populations(population_tangent)
+        with record_function("ffno.to_host"):
+            return self._canonical_populations(population_tangent)
