@@ -56,15 +56,8 @@ by the response's half-width and 4 points. A response from a file (`"fpi"`, `"fi
 central 128 × 128 pixels of the first absolute observation of the line. Give it when that is not quiet Sun (a sunspot),
 and for relative data.
 
-The initial atmosphere stands on a box on the Sun, which is planned from the observations' footprints:
-
-```bash
-julia --project=FFNOInversion.jl FFNOInversion.jl/tools/map_to_box.jl run.toml box.h5 --prior falc_column.h5
-```
-
-`box.h5` is the run's `initial_atmosphere_file`; it records the box, so `[grid]` and `[spherical.box]` are not needed.
-Make it again when the observations, their crop or their offsets change. Toward the limb the box is much longer than the
-field of view, because the rays cross the whole height of the population mesh.
+The initial atmosphere stands on a box on the Sun that `tools/map_to_box.jl` plans from the observations and writes the
+atmosphere into: [The box on the Sun](#the-box-on-the-sun).
 
 **Forced Cartesian geometry.** With `geometry = "cartesian"` every observation is a flat view: one μ, parallel rays. μ, the
 azimuth and the detector's placement and turn come from the pointings, on the plane that touches the Sun at the field
@@ -185,17 +178,99 @@ wavelength scale of its own, so it must be made for the grid's step.
 The default for observations: the box stands on the curved Sun and each observer looks at it as a real camera does.
 Columns are radial and a height is a shell r = R + z.
 
+### The box on the Sun
+
+A spherical run needs to know where on the Sun its box stands: the centre, the rotation of its x axis, its size and its
+grid spacing. The run takes the box from one of two places:
+
+| The initial atmosphere is | The box comes from |
+|---|---|
+| an HDF5 file written by `tools/map_to_box.jl` (real data: SST, PHI, HMI) | the file, its group `spherical_box`. Nothing about the box goes in the run configuration |
+| a MULTI3D or MURaM snapshot | `[spherical.box]` in the run configuration, required: a snapshot does not say where on the Sun it stands |
+
+An HDF5 atmosphere without the group `spherical_box` is refused. When both the file and `[spherical.box]` give a box,
+they must be the same box.
+
+**Inverting observations.** Write the initial atmosphere into the box with `map_to_box.jl`, from the repository root, with
+the run configuration of the inversion:
+
+```bash
+# one column in every box column, such as FAL-C
+julia --project=FFNOInversion.jl FFNOInversion.jl/tools/map_to_box.jl inversion.toml box.h5 --prior falc_column.h5
+
+# or the columns of a 1.5-D inversion on the detector pixels, such as STiC's
+julia --project=FFNOInversion.jl FFNOInversion.jl/tools/map_to_box.jl inversion.toml box.h5 \
+      --maps stic_atmos.h5 --maps-wcs crisp_8542_im.fits --maps-hdu 1 \
+      --reference-height-m 0 --velocity-projection los --view crisp
+```
+
+then set `[inputs] initial_atmosphere_file = "box.h5"`. The box is planned from the observations' footprints: the centre
+in the middle of the rays, x along the detector's +x axis, dx and dy from the finest pixel footprints, and the size to
+hold every ray, the PSF and a margin of 2 columns. Toward the limb the box is much longer than the field of view, because
+the rays cross the whole height of the population mesh, which must be fixed (`[population.mesh]`). Make `box.h5` again
+when the observations, their crop or their offsets change.
+
+| Option | Meaning |
+|---|---|
+| `--prior FILE` | one column: the vertical axis and every field of `[atmosphere.datasets]`, 1-D, in the run's frame |
+| `--maps FILE` | observer-frame columns (z, y, x) on detector pixels. Each box column takes the column seen where its radial line crosses `--reference-height-m` (default 0), an approximation for slanted rays |
+| `--maps-wcs FITS`, `--maps-hdu N` | the pointing of the maps: the WCS of that FITS file and HDU (default: the view's first dataset, HDU 1) |
+| `--velocity-projection` | `los` (default): the maps' vz is the line-of-sight velocity and is carried along the line of sight; `radial`: vz = v_los/μ |
+| `--view NAME` | the observation to plan from (default: the first) |
+
+Give exactly one of `--prior` and `--maps`. The file names above are examples.
+
+**Planning the box first** (optional). `tools/plan_spherical_box.jl` plans the same box and reports what a run on it
+holds: footprints, rays, samples, memory per rank, the coverage of the columns and, for an inversion, the controls and
+the LM vectors. It writes `[spherical.box]` and `[grid]`:
+
+```bash
+julia --project=FFNOInversion.jl FFNOInversion.jl/tools/plan_spherical_box.jl inversion.toml --out plan.toml --ranks 32
+```
+
+Its options are `--view`, `--margin-cells` (2), `--dx-m`, `--dy-m`, `--ranks` (1), `--threads`, `--levels`,
+`--weak-rays` and `--weak-height-m`; the file's header explains them. Merge `plan.toml` into the run configuration and
+`map_to_box.jl` writes the atmosphere into exactly that box instead of planning its own.
+
+### `[spherical.box]`: placing the box yourself
+
+Give it for a MULTI3D or MURaM snapshot, or to stand the box elsewhere than the plan from the footprints would: another
+centre, or x along solar west instead of the detector's axis.
+
+| Key | Meaning |
+|---|---|
+| `center_hgs_deg` | [longitude, latitude] of the box centre in heliographic Stonyhurst coordinates, degrees: a point on the Sun, [0, 0] the disc centre seen from Earth |
+| `center_hpc_arcsec` | instead: [Tx, Ty] in helioprojective arcsec, where a telescope points. The centre is where that line of sight meets the photosphere, so it must be on the disc |
+| `center_view` | with `center_hpc_arcsec`: the observation whose observer sees the centre there (not needed with one spherical observation) |
+| `rotation_deg` | the box's +x axis from solar west toward solar north at the centre, degrees (default 0: x west, y north) |
+| `nx`, `ny` | the number of columns. Only checked against the atmosphere's: they do not crop or resize it |
+
+Give exactly one of `center_hgs_deg` and `center_hpc_arcsec`. A centre at a pole has no west: give it as
+`center_hgs_deg = [lon, ±90]`.
+
+```toml
+[spherical.box]
+center_hpc_arcsec = [300.0, 200.0]   # 300″ west, 200″ north
+center_view = "crisp"
+rotation_deg = 15.0
+```
+
+For a snapshot the centre and rotation are enough: its columns are the snapshot's. For observations `map_to_box.jl` needs
+the whole box, with `nx`, `ny` and `[grid] dx_m`, `dy_m`: give the centre and rotation, run `plan_spherical_box.jl`, which
+keeps them and adds the size and spacing, and merge its output before `map_to_box.jl`.
+
+### Rays
+
 | Section | Keys |
 |---|---|
 | `[spherical]` | `work_unit_cells` (32), `max_step_m` (one column), `max_ray_memory_gib`, `rsun_m` |
-| `[spherical.box]` | optional: where the box stands, instead of the plan from the footprints. Needed for a MULTI3D or MURaM snapshot, which does not know where on the Sun it is: the box centre in heliographic Stonyhurst (`center_hgs_deg`) or helioprojective (`center_hpc_arcsec` as the observation `center_view` sees it) coordinates, `rotation_deg` of x from heliographic west, optionally `nx`, `ny` |
 | `[outputs]` | `spherical_samples = true` writes every ray sample |
 
 One ray is traced per detector subpixel: deep rays start at I = S at the bottom, grazing rays cross the whole chord,
 rays that miss or leave above the limb are masked. The atmosphere is read on one height grid for every column (a z
 input, or the fixed population mesh), so the mesh must be fixed. The spectra and their derivatives do not depend on
-the number of ranks or threads. Tools: `FFNOInversion.jl/tools/plan_spherical_box.jl` (the smallest box for a
-detector), `map_to_box.jl` (an initial atmosphere in the box), `observer.py`.
+the number of ranks or threads. `FFNOInversion.jl/tools/observer.py` writes the observer (HGLN_OBS, HGLT_OBS, DSUN_OBS)
+into a FITS header that lacks it.
 
 ## Polarization reference frames
 

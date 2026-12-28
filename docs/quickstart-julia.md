@@ -50,8 +50,8 @@ directly ([Inputs and outputs](io.md)).
 ## Inversion
 
 Describe the data in `[[observations]]`: the file, its line, the noise, the spectral response and the PSF. For real data
-`tools/map_to_box.jl` then plans the box on the Sun and writes the start atmosphere in it; start from an atmosphere with a
-transition region ([Observations](views.md#observations)). Then set the control nodes and bounds, and choose the solver: `"lm"` (Levenberg–Marquardt with the
+`tools/map_to_box.jl` then plans the box on the Sun and writes the start atmosphere in it ([The box on the
+Sun](views.md#the-box-on-the-sun)); start from an atmosphere with a transition region. Then set the control nodes and bounds, and choose the solver: `"lm"` (Levenberg–Marquardt with the
 analytic Jacobian, matrix-free for full maps) or `"lbfgs"`. The inversion example is a working setup; the
 [solver page](solvers.md) explains the options, checkpoints and the log.
 
