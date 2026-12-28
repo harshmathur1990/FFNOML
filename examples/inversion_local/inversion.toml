@@ -205,7 +205,7 @@ psf = "none"
 # max_step_m = 95238.1                 # largest horizontal step along a ray (default: one column)
 # max_ray_memory_gib = 8.0             # ceiling per rank
 # rsun_m = 6.957e8                     # solar radius (m)
-# [spherical.box]                      # where the box stands, instead of the plan from the footprints (needed for a snapshot)
+# [spherical.box]                      # not needed with an atmosphere from map_to_box.jl, which records the box; required for a snapshot
 # center_hgs_deg = [0.0, 0.0]          # heliographic Stonyhurst lon, lat; or center_hpc_arcsec = [x, y]
 # center_view = "halpha"               # with center_hpc_arcsec: the observation whose observer sees it there
 # rotation_deg = 0.0                   # x from heliographic west
