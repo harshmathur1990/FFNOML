@@ -1,7 +1,8 @@
 """The FFNO service's x-slab scatter and gather (scatter_h, gather_h) on three CPU ranks over gloo: every rank receives
 exactly its slab of a Fortran-ordered request array, and rank 0 reassembles the slabs into the same array, in Fortran
-order (write_array sends it without a copy). Sizes that do not divide evenly over the ranks; no model. With two GPUs, the
-same over NCCL: every rank's slab arrives on the host, and no device memory outlives the transfers."""
+order (write_array sends it without a copy). Sizes that do not divide evenly over the ranks; no model. Rank 0's transfers
+in one P2P batch (the default) and in batches of FFNO_SERVICE_P2P_BATCH peers. With two GPUs, the same over NCCL: every
+rank's slab arrives on the host, and no device memory outlives the transfers."""
 
 import os
 from pathlib import Path
@@ -28,7 +29,8 @@ def _free_port():
         return probe.getsockname()[1]
 
 
-def _run(rank, world, port, output, backend="gloo"):
+def _run(rank, world, port, output, backend="gloo", batch="0"):
+    os.environ["FFNO_SERVICE_P2P_BATCH"] = batch
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_service import gather_h, scatter_h
@@ -62,6 +64,13 @@ class SlabScatterGatherTest(unittest.TestCase):
         world = 3
         with tempfile.TemporaryDirectory() as output:
             mp.spawn(_run, args=(world, _free_port(), output), nprocs=world, join=True)
+            failures = [line for r in range(world) for line in Path(output, f"rank{r}.txt").read_text().splitlines()]
+        self.assertEqual(failures, [])
+
+    def test_four_ranks_in_batches_of_two(self):
+        world = 4
+        with tempfile.TemporaryDirectory() as output:
+            mp.spawn(_run, args=(world, _free_port(), output, "gloo", "2"), nprocs=world, join=True)
             failures = [line for r in range(world) for line in Path(output, f"rank{r}.txt").read_text().splitlines()]
         self.assertEqual(failures, [])
 
