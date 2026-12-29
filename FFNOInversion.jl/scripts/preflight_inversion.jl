@@ -145,17 +145,19 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
 end
 
 """Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, an FSDP world (nodes × GPUs per node) wider
-than the H slabs or the rfft bins, or more CPUs per node than a node has (FFNO_CPUS_PER_NODE, from the site file; not
-checked when unset)."""
-function _check_layout(resources,config,atmosphere_shape)
+than the H slabs or the rfft bins (only when `service`: an FFNO service runs), or more CPUs per node than a node has
+(FFNO_CPUS_PER_NODE, from the site file; not checked when unset)."""
+function _check_layout(resources,config,atmosphere_shape;service::Bool=true)
     _,ny,nx=atmosphere_shape
     tasks=parse(Int,resources["ntasks"]); tasks_per_node=parse(Int,resources["ntasks-per-node"])
     cpus=parse(Int,resources["cpus-per-task"]); world=parse(Int,resources["nodes"])*parse(Int,resources["gpus"])
     if config.parallel.enabled
         process_grid(tasks,nx,ny,config.parallel.decomposition;min_columns=config.parallel.min_columns_per_rank)
     end
-    nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
-    ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
+    if service
+        nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
+        ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
+    end
     node_cpus=tryparse(Int,get(ENV,"FFNO_CPUS_PER_NODE",""))
     node_cpus===nothing || cpus*tasks_per_node<=node_cpus || throw(ArgumentError(
         "$tasks_per_node ranks × $cpus CPUs exceed the $node_cpus CPUs of a node (FFNO_CPUS_PER_NODE)"))
@@ -401,7 +403,6 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         load_config(config_path)
     end
     atmosphere_path,observation_path,atmosphere_shape=_validate_hdf5_inputs(config,run_dir)
-    _check_layout(resources,config,atmosphere_shape)
     # its layout and control mapping are checked when the job starts, against the problem it builds
     start_controls=config.initial_controls_checkpoint===nothing ? nothing :
         _required_file("initial controls checkpoint",_run_path(run_dir,config.initial_controls_checkpoint))
@@ -437,7 +438,18 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
         ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
     end
-    service_script=_service_script(dirname(@__DIR__))
+    # given populations ([population.given]) are read in the job: their files must exist now
+    if config.given_populations!==nothing
+        for (species,file) in sort!(collect(config.given_populations.files);by=string∘first)
+            _required_file("given $species populations",file)
+        end
+        config.given_populations.tau500===nothing || _required_file("given populations' tau500",config.given_populations.tau500)
+    end
+    # the FFNO service runs when a species is predicted (a factory file decides that itself: assume it does)
+    given=config.given_populations===nothing ? Symbol[] : collect(keys(config.given_populations.files))
+    service=factory_path!==nothing || !isempty(setdiff(Set(line.species for line in Iterators.flatten(ffno_lines)),given))
+    _check_layout(resources,config,atmosphere_shape;service)
+    service_script=service ? _service_script(dirname(@__DIR__)) : "none (no species is predicted)"
 
     for output in (config.outputs.synthesis_file,config.outputs.atmosphere_file)
         mkpath(dirname(_run_path(run_dir,output)))

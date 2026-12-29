@@ -39,6 +39,10 @@ using FFNOInversion
         @test_throws ArgumentError config(halpha;models="[ffno.H]\natom = \"$H\"\nlevels = 6\n")         # unknown key
         @test_throws ArgumentError config(halpha;models="[ffno.H]\natom = \"$H\"\n[ffno.h]\natom = \"$H\"\n")
         @test isempty(config(halpha;models="").models.ffno)
+        # model_config cannot rebuild a network for another species (a Ca II checkpoint with H's level data)
+        for key in ("atoms = [\"H\"]","species = []","in_channels = 7","out_channels = 6","device = \"cpu\"")
+            @test_throws ArgumentError config(ca8542;models="[ffno.CA]\ncheckpoint = \"ca.pt\"\natom = \"$CA\"\nmodel_config = {$key}\n")
+        end
 
         # only the species an FFNO line needs, with the atom's levels
         @test ffno_species(cfg)==Dict(:H=>6,:CA=>6)

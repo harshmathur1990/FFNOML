@@ -34,6 +34,9 @@ end
 ModelConfig(directory=pwd())=ModelConfig(Dict{Symbol,FFNOSpeciesConfig}(),nothing,nothing,String(directory))
 
 const _FFNO_SPECIES_KEYS=("checkpoint","atom","model_config","checkpoint_sha256")
+# set from the table's species and the inputs, never by model_config: an H network built for Ca II would pass every
+# shape check (six levels each) and predict with H's LTE tables
+const _RESERVED_MODEL_CONFIG=("atoms","species","in_channels","out_channels","Cin","Cout","device")
 const _SYNTHESIS_EOS_KEYS=("library","partition_functions")
 
 _model_path(path,base)=isabspath(path) ? String(path) : normpath(joinpath(base,path))
@@ -45,6 +48,9 @@ function _ffno_species_config(name,raw,base)
     haskey(raw,"atom") || throw(ArgumentError("[ffno.$name] needs atom"))
     overrides=get(raw,"model_config",Dict{String,Any}())
     overrides isa AbstractDict || throw(ArgumentError("ffno.$name.model_config must be a table"))
+    reserved=intersect(String.(collect(keys(overrides))),_RESERVED_MODEL_CONFIG)
+    isempty(reserved) || throw(ArgumentError("ffno.$name.model_config may not set $(join(sort(reserved),", ")): "*
+        "the table's species and the run set them"))
     species=Symbol(uppercase(String(name)))
     checkpoint=haskey(raw,"checkpoint") ? _model_path(String(raw["checkpoint"]),base) : ""
     FFNOSpeciesConfig(species,checkpoint,_model_path(String(raw["atom"]),base),

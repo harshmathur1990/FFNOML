@@ -290,7 +290,7 @@ end
     @test occursin("squeue --noheader --jobs=\"\${SLURM_JOB_ID}\" --format=%e",batch)
     @test occursin("export FFNO_JOB_END_EPOCH",batch)
     @test occursin("invert_arguments+=(--finish)",batch)
-    @test occursin("\"\${invert_arguments[@]}\" \"\${config_file}\" \"\${factory_file}\"",batch)
+    @test occursin("\"\${invert_arguments[@]}\" \"\${config_file}\" \${factory_arguments[@]+\"\${factory_arguments[@]}\"}",batch)
     @test first(findfirst("export FFNO_JOB_END_EPOCH",batch))<first(findfirst("srun --kill-on-bad-exit",batch))
     # a restart file starts a fresh run from a copy of the checkpoint in the same allocation, after preparing the code again
     @test occursin("export FFNO_RESTART_FILE=\${FFNO_RESTART_FILE:-\${FFNOML_RUN_DIR}/outputs/RESTART}",batch)
