@@ -112,10 +112,23 @@ def configure_p2p_batch(backend):
     return size
 
 
-def warm_up_nccl(device):
-    """Every rank joins the NCCL group's first operation here, so that it is not the first scatter's batch_isend_irecv
-    (which then needs every rank of the group)."""
+def start_process_group(device, **init):
+    """The service's process group for ranks on `device` (gloo on the CPU, NCCL on a GPU), as main and the tests start
+    it: FFNO_SERVICE_P2P_BATCH checked first (configure_p2p_batch), and over NCCL every rank joins the group's first
+    operation here, so that it is not the first scatter's batch_isend_irecv (which then needs every rank of the group).
+    `init` goes to init_process_group (torchrun's environment when empty). Returns the P2P batch setting."""
+    backend = "gloo" if device.type == "cpu" else "nccl"
+    p2p_batch = configure_p2p_batch(backend)
+    if backend == "gloo":
+        dist.init_process_group("gloo", **init)
+        return p2p_batch
+    torch.cuda.set_device(device)
+    try:
+        dist.init_process_group("nccl", device_id=device, **init)
+    except TypeError:
+        dist.init_process_group("nccl", **init)
     dist.all_reduce(torch.zeros(1, device=device))
+    return p2p_batch
 
 
 def _p2p_groups(peers):
@@ -450,19 +463,8 @@ def main():
         os.environ.update(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
                           MASTER_PORT=str(port))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    p2p_batch = configure_p2p_batch("gloo" if service_device_type() == "cpu" else "nccl")
-    if service_device_type() == "cpu":
-        # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
-        dist.init_process_group("gloo")
-    else:
-        torch.cuda.set_device(local_rank)
-        try:
-            dist.init_process_group(
-                "nccl", device_id=torch.device("cuda", local_rank)
-            )
-        except TypeError:
-            dist.init_process_group("nccl")
-        warm_up_nccl(torch.device("cuda", local_rank))
+    # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo, torch with OMP_NUM_THREADS threads per rank; GPU ranks: NCCL
+    p2p_batch = start_process_group(_service_device(local_rank))
     # torch's CPU threads: next to GPUs, its own CPU work beside the client's threads on the same host (default 1); on the
     # CPU, the network's (default OMP_NUM_THREADS, which ffno_fsdp_cpu_rank.sh sets per CPU rank)
     raw = os.environ.get("FFNO_BATCHED_CPU_THREADS", "1" if service_device_type() != "cpu" else "")

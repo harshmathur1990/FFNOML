@@ -5,8 +5,9 @@ the real dist.batch_isend_irecv calls: rank 0 posts its transfers to all peers i
 hung Olivia job 3461716), or in batches of FFNO_SERVICE_P2P_BATCH peers over gloo; that setting is checked before any
 communication; one rank posts none. With three or more GPUs, the same over NCCL with every peer: the transfers of
 PREDICT, JVP and VJP requests, repeated, every slab exact and no device memory left after a transfer; with two, one
-peer; with one, none. Over NCCL every rank's first operation is the service's warm-up. Every run has a hard timeout that
-kills its workers."""
+peer; with one, none. The ranks start their process group as the service does (start_process_group): over NCCL every
+rank's first operation is its warm-up. Each rank's peak device memory during a transfer is at most its slabs: rank 0's
+the other ranks', at once. Every run has a hard timeout that kills its workers."""
 
 from datetime import timedelta
 import json
@@ -70,14 +71,9 @@ def _worker(rank, world, port, output, backend, batch, plan):
     os.environ["FFNO_SERVICE_P2P_BATCH"] = batch
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
-    from ffno.service.fsdp_service import configure_p2p_batch, gather_h, scatter_h, warm_up_nccl
+    from ffno.service.fsdp_service import gather_h, scatter_h, start_process_group
 
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
-    configure_p2p_batch(backend)
-    dist.init_process_group(backend, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
-                            timeout=timedelta(seconds=TIMEOUT // 2))
     calls = []
     batch_isend_irecv, all_reduce = dist.batch_isend_irecv, dist.all_reduce
 
@@ -93,14 +89,16 @@ def _worker(rank, world, port, output, backend, batch, plan):
     try:
         with mock.patch.object(dist, "batch_isend_irecv", recording), \
                 mock.patch.object(dist, "all_reduce", recording_all_reduce):
-            if backend == "nccl":
-                warm_up_nccl(device)        # as the service's main
+            start_process_group(device, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world,
+                                timeout=timedelta(seconds=TIMEOUT // 2))       # as the service's main
             startup = calls[:]
             for step, (kind, (shape, axis)) in enumerate(plan):
                 value = np.asfortranarray(np.random.default_rng(step).standard_normal(shape).astype(np.float32))
                 a, b = partition_range(shape[axis], rank, world)
                 expected = np.take(value, np.arange(a, b), axis=axis)
                 first = len(calls)
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
                 if kind == "scatter":
                     local = scatter_h(value if rank == 0 else None, shape, axis, device)
                     if not (local.device.type == "cpu" and local.is_contiguous()
@@ -112,15 +110,26 @@ def _worker(rank, world, port, output, backend, batch, plan):
                                           and np.array_equal(gathered, value)):
                         failures.append(f"step {step} gather {shape}: the gathered array differs")
                 transfers.append({"kind": kind, "shape": list(shape), "axis": axis, "calls": calls[first:]})
-                if device.type == "cuda" and torch.cuda.memory_allocated(device) != 0:
-                    failures.append(f"step {step} rank {rank}: {torch.cuda.memory_allocated(device)} bytes left on "
-                                    "the GPU")
+                if device.type == "cuda":
+                    if torch.cuda.memory_allocated(device) != 0:
+                        failures.append(f"step {step} rank {rank}: {torch.cuda.memory_allocated(device)} bytes left "
+                                        "on the GPU")
+                    # the peak during the transfer: rank 0 the other ranks' slabs at once, the others their own
+                    # (float32, the allocator's 512-byte blocks)
+                    slabs = range(1, world) if rank == 0 else (rank,)
+                    bound = sum(-(-4 * _slab_elements(shape, axis, r, world) // 512) * 512 for r in slabs)
+                    peak = torch.cuda.max_memory_allocated(device)
+                    transfers[-1].update(peak_bytes=peak, slab_bytes=bound)
+                    if peak > bound:
+                        failures.append(f"step {step} {kind} {shape} rank {rank}: peak device memory {peak} bytes, "
+                                        f"more than the {bound} of its slabs")
     except Exception as error:      # noqa: BLE001 -- reported by the test, with the schedule so far
         failures.append(f"rank {rank}: {type(error).__name__}: {error}")
     finally:
         Path(output, f"rank{rank}.json").write_text(json.dumps({"failures": failures, "transfers": transfers,
                                                                 "startup": startup}))
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def _round_trip_plan():
@@ -216,6 +225,8 @@ class SlabScatterGatherTest(unittest.TestCase):
         failures, transfers = self._run(world, backend="nccl", plan=_request_plan(3))
         self.assertEqual(failures, [])
         self.assertSchedule(transfers, world, [list(range(1, world))])
+        # rank 0 holds every other rank's slab on its device during a transfer, and nothing more
+        self.assertEqual([t["peak_bytes"] for t in transfers[0]], [t["slab_bytes"] for t in transfers[0]])
 
 
 if __name__ == "__main__":
