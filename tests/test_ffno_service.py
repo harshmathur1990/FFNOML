@@ -8,6 +8,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -17,7 +18,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_batched_backend as fixtures
-from ffno.service.fsdp_service import read_array, write_array
+from ffno.service.fsdp_service import _listen, read_array, write_array
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,14 +30,14 @@ class FFNOService(unittest.TestCase):
     def service(self, mode, ranks=1, seed=None):
         """[populations, JVP, feature VJP, height VJP, the VJP's seed] of one service run; seed: the VJP's cotangent
         (default 1 / populations)."""
-        with socket.socket() as listener:
-            listener.bind(('127.0.0.1', 0))
-            port = listener.getsockname()[1]
         tag = f'{mode}-{ranks}'
         manifest = Path(self.directory.name) / f'{tag}.toml'
+        port_file = Path(self.directory.name) / f'{tag}.port'
         kwargs = {key: value for key, value in fixtures.CONFIG.items() if key != 'species'}
         kwargs['atoms'] = ['H']
-        manifest.write_text('[service]\nbind_host="127.0.0.1"\nport='+str(port)+'\ntoken="service-test"\n'
+        # port 0: the service binds a free port and reports it in port_file, as the Julia client asks it to
+        manifest.write_text('[service]\nbind_host="127.0.0.1"\nport=0\ntoken="service-test"\n'
+            'port_file='+json.dumps(str(port_file))+'\n'
             '[[models]]\nname="H"\ncheckpoint_path='+json.dumps(self.path)+'\nlevel_names='+json.dumps(
                 [f'H level {i}' for i in range(1, 7)])+'\n'
             '[models.factory_kwargs]\n'+'\n'.join(key+'='+json.dumps(value) for key,value in kwargs.items())+'\n')
@@ -55,8 +56,12 @@ class FFNOService(unittest.TestCase):
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     self.fail(log.read_text())
+                if not port_file.exists():
+                    time.sleep(.05)
+                    continue
+                port = port_file.read_text().strip()
                 try:
-                    connection = socket.create_connection(('127.0.0.1', port), timeout=1)
+                    connection = socket.create_connection(('127.0.0.1', int(port)), timeout=1)
                     break
                 except OSError:
                     time.sleep(.05)
@@ -99,6 +104,7 @@ class FFNOService(unittest.TestCase):
             reader.close(); connection.close(); connection = None
             self.assertEqual(process.wait(timeout=60), 0, log.read_text())
             text = log.read_text()
+            self.assertIn(f'FFNO_FSDP_SERVICE_LISTENING port={port} ', text)
             self.assertIn('path='+('stream' if mode == 'stream' else 'resident'), text)
             return results + [seed, direction]
         finally:
@@ -125,6 +131,30 @@ class FFNOService(unittest.TestCase):
                     left = np.vdot(jvp[1].astype('float64'), seed.astype('float64'))
                     right = np.vdot(direction.astype('float64'), vjp[2].astype('float64'))
                     self.assertLess(abs(left-right)/abs(left), 1e-4)
+
+
+class ServicePort(unittest.TestCase):
+    """The service's listener: with port 0 it reports the free port it bound in the manifest's port_file; with a fixed
+    port it writes nothing (the client does not wait for it, and the directory need not be writable)."""
+
+    def test_any_free_port_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            port_file = Path(directory) / 'service.port'
+            listener, port = _listen({'bind_host': '127.0.0.1', 'port': 0, 'token': 't0k', 'port_file': str(port_file)})
+            with listener:
+                self.assertNotEqual(port, 0)
+                self.assertEqual(port_file.read_text(), f'{port}\n')
+                self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['service.port'])
+                socket.create_connection(('127.0.0.1', port), timeout=5).close()
+
+    def test_a_fixed_port_writes_no_port_file(self):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            fixed = probe.getsockname()[1]
+        listener, port = _listen({'bind_host': '127.0.0.1', 'port': fixed, 'token': 't0k',
+                                  'port_file': '/nonexistent/directory/service.port'})
+        with listener:
+            self.assertEqual(port, fixed)
 
 
 class PairedDerivativePaths(unittest.TestCase):

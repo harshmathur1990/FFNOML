@@ -89,6 +89,68 @@ using Sockets
     wait(server)
 end
 
+@testset "FSDP service reports the port it bound" begin
+    # As ffno/service/fsdp_service.py: the client asks for port 0, the service binds a free port and writes "PORT TOKEN"
+    # to the manifest's port_file; the client connects to that port. With a fixed port the client connects to it directly.
+    mktempdir() do directory
+        launcher=joinpath(directory,"launcher.sh")   # stays up until the fake service has answered SHUTDOWN (at most 2 min)
+        write(launcher,"#!/bin/bash\nfor i in {1..1200}; do [[ -e \"\$1.done\" ]] && exit 0; sleep 0.1; done; exit 1\n")
+        chmod(launcher,0o755)
+        checkpoint=joinpath(directory,"model.pt"); touch(checkpoint)
+        spec=FSDPModelSpec(:H,checkpoint,PopulationMetadata(FFNO_INPUT_CHANNELS,("H level 1",),"test-hash"))
+        manifests=Set{String}()       # those of earlier launches
+        # returns its port and its checks (a @test in this task would not reach the testset)
+        function fake_service(listener)
+            checks=Pair{String,Bool}[]
+            manifest=""
+            while isempty(manifest)
+                found=filter(f->endswith(f,".toml") && !(f in manifests),readdir(directory;join=true))
+                isempty(found) ? sleep(0.05) : (manifest=only(found))
+            end
+            push!(manifests,manifest)
+            service=FFNOInversion.TOML.parsefile(manifest)["service"]
+            # a launch's files are named by host, pid and time, not by the pid alone; the handshake's secret is not in the
+            # names (they are on the launcher's command line), and only this user can read the manifest that holds it
+            token=service["token"]; port_file=service["port_file"]; stem=first(splitext(manifest))
+            push!(checks,"named by host and pid"=>startswith(basename(manifest),"ffno-fsdp-service-$(gethostname())-$(getpid())-"),
+                "port file and log beside it"=>port_file==stem*".port" && isfile(stem*".log"),
+                "secret not in the names"=>!occursin(token,manifest),
+                "random secret, manifest private"=>length(token)==32 && filemode(manifest)&0o777==0o600)
+            if listener===nothing
+                push!(checks,"asks for any port"=>service["port"]==0)
+                listener=listen(ip"127.0.0.1",0)
+                write(port_file,"$(getsockname(listener)[2])\n")
+            end
+            port=Int(getsockname(listener)[2]); peer=accept(listener)
+            push!(checks,"handshake"=>strip(readline(peer))=="HELLO $(service["token"])")
+            println(peer,"READY 2 1 1 FFNO_PASSES"); flush(peer)
+            push!(checks,"shutdown"=>strip(readline(peer))=="SHUTDOWN")
+            println(peer,"BYE"); flush(peer); close(peer); close(listener)
+            touch(manifest*".done"); port,checks
+        end
+        server=@async fake_service(nothing)
+        client=withenv("FFNO_FSDP_SERVICE_PORT"=>nothing) do
+            launch_fsdp_service([spec];launcher,host="127.0.0.1",timeout_seconds=60,diagnostics_directory=directory)
+        end
+        @test client.world_size==1
+        @test isempty(close_fsdp_service!(client;timeout_seconds=30))   # the fake service returns after SHUTDOWN
+        served,checks=fetch(server)
+        @test client.port==served!=0 && length(checks)==7
+        for (what,ok) in checks; @test (what,ok)==(what,true); end
+        first_launch=readdir(directory)
+
+        # a second launch from the same process (the same pid) writes files of its own beside the first's
+        fixed=listen(ip"127.0.0.1",0); port=Int(getsockname(fixed)[2])
+        server=@async fake_service(fixed)
+        client=launch_fsdp_service([spec];launcher,host="127.0.0.1",port,timeout_seconds=60,diagnostics_directory=directory)
+        @test isempty(close_fsdp_service!(client;timeout_seconds=30))
+        served,checks=fetch(server)
+        @test client.port==served==port && length(checks)==6
+        for (what,ok) in checks; @test (what,ok)==(what,true); end
+        @test length(manifests)==2 && all(f->isfile(joinpath(directory,f)),first_launch)
+    end
+end
+
 mutable struct DeadServiceTestEquilibrium <: FFNOInversion.AbstractEquilibriumBackend
     closed::Bool
 end

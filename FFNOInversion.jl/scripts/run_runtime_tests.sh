@@ -16,6 +16,8 @@
 #   FFNO_REFERENCE_MODEL_DIR       the model's predictions and syntheses of that snapshot (output_3D_sim_s5_*.hdf5,
 #                                  intensity_ml_*.h5), for the Muspel reference
 #   RUNTIME_TESTS_SUITE_SECONDS    time limit of the case that runs the whole Julia suite (default 3600)
+#   RUNTIME_TESTS_KILL_AFTER       seconds from TERM to KILL for a stopped case's processes on a node (default 15; torchrun
+#                                  is given 35 s more); a stopped case ends once they are gone, within 2 (K + 35) + 40 s
 set -o nounset -o pipefail
 
 output=${1:?usage: run_runtime_tests.sh OUTPUT_DIR [GPUS]}; gpus=${2:-0,1}
@@ -51,18 +53,40 @@ mpi_command=("${mpiexec}" -n "${ranks}" "${julia_command[@]}")
 summary=${output}/summary.tsv
 printf 'test\texpectation\tresult\texit_code\ttimeout_seconds\trequired_marker\n' > "${summary}"
 failures=0
+kill_after=${RUNTIME_TESTS_KILL_AFTER:-15}
+[[ "${kill_after}" =~ ^[1-9][0-9]*$ ]] || { echo "RUNTIME_TESTS_KILL_AFTER is not a number of seconds" >&2; exit 2; }
+export RUNTIME_TESTS_KILL_AFTER=${kill_after}        # also for the GPU steps' processes on the node (runtime_tests/srun)
+# A stopped GPU step's srun stand-in ends only once its processes on the nodes are gone, or after the longest their
+# cleanup can take: at most 2 (kill_after + 35) + 30 s (its time budget). A stopped case is given 10 s more before KILL,
+# so that it cannot end, and the next case start, while a process of it still holds a GPU.
+step_after=$(( 2 * (kill_after + 35) + 40 ))
+# stop_case PGID: TERM to a case's process group (its timeout's own: timeout makes itself the leader), then KILL to what
+# is left of it step_after seconds later. timeout alone loses its KILL once the case's own shell has ended on TERM, and a
+# process that ignores TERM would keep its GPU.
+stop_case() {
+    kill -TERM -- "-$1" 2>/dev/null || return 0
+    local i
+    for ((i = 0; i < 10 * step_after; i++)); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 0.1; done
+    kill -KILL -- "-$1" 2>/dev/null; return 0
+}
+# when this script is stopped (run_regression.sh's time limit), stop the running case and its stragglers with it
+case_pid="" case_dir=""
+trap '[[ -n "${case_pid}" ]] && { stop_case "${case_pid}"; wait "${case_pid}"; }
+    [[ -n "${case_dir}" ]] && pkill -TERM -f "${case_dir}"; exit 143' TERM INT HUP
 
 # run_case LABEL success|timeout SECONDS MARKER COMMAND...: PASS when a success case exits 0, or a timeout case is
 # stopped by the watchdog, and the case's output holds MARKER.
 run_case() {
     local label=$1 expectation=$2 seconds=$3 marker=$4; shift 4
-    local case_dir=${output}/${label}; mkdir -p "${case_dir}"
+    case_dir=${output}/${label}; mkdir -p "${case_dir}"
     export FFNO_RUNTIME_CASE_DIR=${case_dir} FFNO_GPU_DIAGNOSTICS_DIR=${case_dir}/gpu-control
     printf '%q ' "$@" > "${case_dir}/command.txt"
     echo "===== ${label}: expectation=${expectation} timeout=${seconds}s ====="
-    LC_ALL=C timeout --verbose --signal=TERM --kill-after=15s "${seconds}s" "$@" \
-        > "${case_dir}/stdout.log" 2> "${case_dir}/stderr.log"
+    LC_ALL=C timeout --verbose --signal=TERM --kill-after="${step_after}s" "${seconds}s" "$@" \
+        > "${case_dir}/stdout.log" 2> "${case_dir}/stderr.log" < /dev/null &
+    case_pid=$!; wait "${case_pid}"
     local status=$? result=FAIL
+    stop_case "${case_pid}"; case_pid=""                    # what of its process group outlived the case
     pkill -TERM -f "${case_dir}" 2>/dev/null || true          # stragglers of a stopped case
     if [[ "${expectation}" == success && ${status} -eq 0 ]] ||
             [[ "${expectation}" == timeout && ( ${status} -eq 124 || ${status} -eq 137 ) ]]; then

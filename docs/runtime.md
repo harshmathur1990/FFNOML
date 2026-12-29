@@ -102,8 +102,10 @@ set it: `run_slurm.sbatch` leaves it unset, `run_local.sh` sets the local one.
 | `ffno_fsdp_service_cpu_hosts.sh` | the CPUs of several machines, started over ssh (`FFNO_FSDP_CPU_HOSTS`) |
 | `ffno_batched_service_local.sh`, `ffno_batched_service_ssh.sh` | the local and ssh launchers as one process, reading the earlier batched service's `FFNO_BATCHED_MODE` (`full` is resident) and `FFNO_BATCHED_DEVICES=cpu` |
 
-With a service on another machine, the manifest and the checkpoints must be on a file system both machines see, and
-`FFNO_FSDP_SERVICE_PORT` must be free there.
+With a service on another machine, the manifest and the checkpoints must be on a file system both machines see. The
+service binds a free port on its machine and reports it to rank 0 in a file next to the manifest
+(`ffno-fsdp-service-<host>-<pid>-<time>.port`, so the service must be able to write there); `FFNO_FSDP_SERVICE_PORT` fixes the port
+instead, which must then be free there.
 
 ## Starting a run
 
@@ -144,9 +146,9 @@ mpiexec -n 8 julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.
 Rank 0 starts the service and every rank must reach rank 0: set `FFNO_GPU_CONTROL_HOST` to an address of rank 0's
 machine that the others can reach (or `127.0.0.1` when all ranks are on one machine). On a machine without GPUs,
 start the service elsewhere: `ffno_fsdp_service_ssh.sh` with
-`FFNO_FSDP_SERVICE_HOST=gpuhost`, `FFNO_FSDP_SERVICE_PORT=29971` (free on that host), `FFNO_FSDP_REMOTE_SETUP` (e.g.
-`"module load cuda"`) and `FFNO_FSDP_PYTHON` as a path valid there; `CUDA_VISIBLE_DEVICES`, `FFNO_FSDP_NPROC`,
-`FFNO_SERVICE_MODE` and the `FFNO_BATCHED_*` variables are passed on.
+`FFNO_FSDP_SERVICE_HOST=gpuhost`, `FFNO_FSDP_REMOTE_SETUP` (e.g. `"module load cuda"`) and `FFNO_FSDP_PYTHON` as a path
+valid there; `CUDA_VISIBLE_DEVICES`, `FFNO_FSDP_NPROC`, the service's `FFNO_FSDP_*` and `FFNO_SERVICE_*` settings and the
+`FFNO_BATCHED_*` variables are passed on.
 
 ### The service on the CPUs of several machines (gloo)
 
@@ -157,7 +159,7 @@ export FFNO_FSDP_LAUNCHER=$pkg/scripts/ffno_fsdp_service_cpu_hosts.sh
 export FFNO_FSDP_CPU_HOSTS=node1,node2,node3,node4  # reached by ssh; node1 holds service rank 0
 export FFNO_FSDP_NPROC_PER_NODE=8                   # ranks per host, e.g. one per NUMA domain
 export FFNO_FSDP_IFACE=ib0                          # the network interface for gloo
-export FFNO_FSDP_SERVICE_HOST=node1 FFNO_FSDP_SERVICE_PORT=29971
+export FFNO_FSDP_SERVICE_HOST=node1
 ```
 
 Each rank is bound to a NUMA domain with `FFNO_FSDP_CPU_THREADS` threads (default: the domain's cores);
@@ -204,9 +206,9 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_FSDP_NPROC` | 1 | service ranks of the local/ssh launchers: 1 is one process with every visible GPU, N is torchrun with N GPU ranks |
 | `FFNO_FSDP_GPUS_PER_NODE` | `--gpus-per-node` | service ranks per node of the Slurm launcher |
 | `FFNO_FSDP_CPUS_PER_NODE` | 8 | CPUs of the Slurm launcher's service step per node |
-| `FFNO_FSDP_SRUN_ARGS` | none | extra options of the service's `srun` step, e.g. `--network=no_vni` on HPE Slingshot |
+| `FFNO_FSDP_SRUN_ARGS` | none | extra options of the service's `srun` step (and of the runtime probes' GPU steps), e.g. `--network=no_vni` on HPE Slingshot |
 | `FFNO_FSDP_MASTER_PORT` | derived | the `torchrun` rendezvous port of the local launcher |
-| `FFNO_FSDP_SERVICE_HOST`, `FFNO_FSDP_SERVICE_PORT` | none | where an ssh-started service runs and listens |
+| `FFNO_FSDP_SERVICE_HOST`, `FFNO_FSDP_SERVICE_PORT` | none, a free port | where an ssh-started service runs, and a fixed port for it to listen on (by default it binds a free one and reports it) |
 | `FFNO_FSDP_REMOTE_SETUP` | none | a command the ssh launchers run first on the other machine (e.g. loading modules) |
 | `FFNO_FSDP_DEVICE` | `cuda` | `cpu`: the service on the CPU, its ranks over gloo (set by `ffno_fsdp_service_cpu_hosts.sh`) |
 | `FFNO_SERVICE_MODE` | `auto` | `resident` or `stream`: run every request that way (see "The Python side") |

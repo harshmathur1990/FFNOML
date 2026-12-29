@@ -13,6 +13,7 @@ gpu_cpus_per_node=${FFNO_GLOO_CPUS_PER_NODE:-2}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((24000 + SLURM_JOB_ID % 20000))
 probe=${FFNO_PACKAGE_DIR}/test/runtime_gloo_control_probe.py
+read -r -a srun_extra <<< "${FFNO_FSDP_SRUN_ARGS:-}"      # as the service step (ffno_fsdp_service.sh)
 
 [[ -f "${probe}" ]] || { echo "Missing Gloo probe: ${probe}" >&2; exit 2; }
 
@@ -26,7 +27,7 @@ export NCCL_DEBUG=${NCCL_DEBUG:-WARN}
 
 echo "Gloo control smoke test: nodes=${SLURM_NNODES} ranks_per_node=${gpus_per_node} master=${MASTER_ADDR}:${MASTER_PORT}"
 
-srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --cpu-bind=none \
+srun --overlap --exact --kill-on-bad-exit=1 --mpi=none ${srun_extra[@]+"${srun_extra[@]}"} --cpu-bind=none \
     --nodes="${SLURM_NNODES}" \
     --ntasks="${SLURM_NNODES}" \
     --ntasks-per-node=1 \

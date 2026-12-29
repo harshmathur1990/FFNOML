@@ -303,7 +303,7 @@ A checkpoint load per evaluation would dominate the cost of an inversion. One se
 
 \subsection{Startup}
 \begin{enumerate}
-\item Rank 0 of the Julia job writes a TOML manifest, \code{ffno-fsdp-service-<pid>.toml}, with the models, port and a token (\code{<pid>-<time_ns>}). \textbf{The manifest holds the token: do not commit these files.}
+\item Rank 0 of the Julia job writes a TOML manifest, \code{ffno-fsdp-service-<host>-<pid>-<time_ns>.toml} (readable by the user alone; the service log and port file share the name), with the models, port and a random token. \textbf{The manifest holds the token: do not commit these files.}
 \item It starts the launcher: \code{scripts/ffno_fsdp_service.sh} (Slurm, nested \code{srun --overlap}, static rendezvous, node rank from hostname order, one rank per GPU) or \code{ffno_fsdp_service_local.sh} (one host: one plain process by default, \code{FFNO_FSDP_NPROC} torchrun ranks otherwise).
 \item Each rank initializes NCCL (gloo on CPUs), plus a CPU Gloo group for command broadcast, so idle GPU ranks block in a socket rather than spin. A plain process is a world of one rank. Only rank 0 reads each checkpoint and broadcasts the weights; every rank keeps the whole model, frozen (a few MB next to the slabs).
 \item Rank 0 listens and accepts one client. Handshake: \code{HELLO <token>}, reply \code{READY 2 <world> <models> FFNO_PASSES}.

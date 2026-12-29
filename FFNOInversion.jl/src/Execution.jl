@@ -540,7 +540,7 @@ function _gather_populations(populations,distributed,context)
     if populations isa AbstractDict
         gathered=Dict{Symbol,Any}()
         for (offset,species) in enumerate(sort!(collect(keys(populations));by=string))
-            value=gather_one(populations[species],780+offset)
+            value=gather_one(populations[species],block_tag(780,87,offset))    # 781-866, below tag 867
             isroot(context) && (gathered[species]=value)
         end
         return isroot(context) ? gathered : nothing
