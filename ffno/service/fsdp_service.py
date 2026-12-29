@@ -85,11 +85,62 @@ def _copy_threads():
         torch.set_num_threads(previous)
 
 
+# rank 0's peers per P2P batch of scatter_h and gather_h, 0 for all of them (configure_p2p_batch)
+_P2P_BATCH = 0
+
+
+def configure_p2p_batch(backend):
+    """Reads FFNO_SERVICE_P2P_BATCH once, before any communication, so that a bad value stops every rank alike; returns
+    the setting (0: every peer in one batch). Rank 0 posts its transfers to all peers in one P2P batch, as 71e7eab, the
+    last checkout of a completed multi-node run (3382655), did: one batch per peer (64608c6) hung the first scatter of
+    3461716 on Olivia's 8 nodes (NCCL over Libfabric/CXI), every rank waiting in its irecv until the NCCL watchdog fired.
+    A whole request is then on rank 0's device during the transfer, never after it. k > 0 bounds a batch to k peers (k
+    slabs); it is allowed only over gloo, as bounded batches are not validated over NCCL across nodes (k = 1 is the
+    pattern that hung)."""
+    global _P2P_BATCH
+    raw = os.environ.get("FFNO_SERVICE_P2P_BATCH", "0").strip() or "0"
+    try:
+        size = int(raw)
+    except ValueError:
+        size = -1
+    if size < 0:
+        raise ValueError(f"FFNO_SERVICE_P2P_BATCH={raw!r}: give 0 (every peer in one batch) or a positive peer count")
+    if size > 0 and backend != "gloo":
+        raise ValueError(f"FFNO_SERVICE_P2P_BATCH={size}: bounded P2P batches are only allowed over gloo; over "
+                         f"{backend} rank 0 sends to every peer in one batch (unset it or give 0)")
+    _P2P_BATCH = size
+    return size
+
+
+def start_process_group(device, **init):
+    """The service's process group for ranks on `device` (gloo on the CPU, NCCL on a GPU), as main and the tests start
+    it: FFNO_SERVICE_P2P_BATCH checked first (configure_p2p_batch), and over NCCL every rank joins the group's first
+    operation here, so that it is not the first scatter's batch_isend_irecv (which then needs every rank of the group).
+    `init` goes to init_process_group (torchrun's environment when empty). Returns the P2P batch setting."""
+    backend = "gloo" if device.type == "cpu" else "nccl"
+    p2p_batch = configure_p2p_batch(backend)
+    if backend == "gloo":
+        dist.init_process_group("gloo", **init)
+        return p2p_batch
+    torch.cuda.set_device(device)
+    try:
+        dist.init_process_group("nccl", device_id=device, **init)
+    except TypeError:
+        dist.init_process_group("nccl", **init)
+    dist.all_reduce(torch.zeros(1, device=device))
+    return p2p_batch
+
+
+def _p2p_groups(peers):
+    """rank 0's peers in the groups whose transfers go in one P2P batch (configure_p2p_batch)."""
+    size = _P2P_BATCH or max(len(peers), 1)
+    return [peers[i:i + size] for i in range(0, len(peers), size)]
+
+
 def scatter_h(global_value, global_shape, h_axis, device):
     """This rank's slab along h_axis of rank 0's array (Fortran order, as received), C-contiguous, on the host on every
-    rank: rank 0 cuts every destination's slab on the host and sends them one at a time, so no device holds more than a
-    slab (a whole request is gigabytes on a large map), and none after the call, so that requests judged by the free
-    device memory see all of it."""
+    rank: rank 0 cuts every destination's slab on the host and sends them in matched P2P batches (_p2p_groups), and no
+    device holds any of it after the call, so that requests judged by the free device memory see all of it."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
@@ -103,23 +154,23 @@ def scatter_h(global_value, global_shape, h_axis, device):
     # the Fortran-ordered array is the C-ordered transpose: a view in the global shape, cut into slabs without copying
     reverse = tuple(reversed(range(len(global_shape))))
     whole = torch.from_numpy(np.asarray(global_value, dtype=np.float32).T).permute(reverse)
-    local = None
+
+    def slab(destination):
+        d0, d1 = partition_range(h_global, destination, world)
+        return whole.narrow(h_axis, d0, d1 - d0).contiguous()
+
     with _copy_threads():
-        for destination in range(world):
-            d0, d1 = partition_range(h_global, destination, world)
-            part = whole.narrow(h_axis, d0, d1 - d0).contiguous()
-            if destination == 0:
-                local = part
-            else:
-                part = part.to(device)
-                run_p2p([dist.P2POp(dist.isend, part, destination)])
-                del part
+        local = slab(0)
+        for group in _p2p_groups(list(range(1, world))):
+            parts = [slab(destination).to(device) for destination in group]
+            run_p2p([dist.P2POp(dist.isend, part, destination) for part, destination in zip(parts, group)])
+            del parts
     return local
 
 
 def gather_h(local_value, global_shape, h_axis, device):
-    """Every rank's slab along h_axis assembled on rank 0 in Fortran order, on the host (None on the other ranks); the
-    slabs arrive one at a time, so no device holds more than one."""
+    """Every rank's slab along h_axis assembled on rank 0 in Fortran order, on the host (None on the other ranks); rank 0
+    receives them in matched P2P batches (_p2p_groups), and no device holds any of it after the call."""
     rank = dist.get_rank()
     world = dist.get_world_size()
     h_global = global_shape[h_axis]
@@ -130,19 +181,24 @@ def gather_h(local_value, global_shape, h_axis, device):
     reverse = tuple(reversed(range(len(global_shape))))
     buffer = np.empty(tuple(reversed(global_shape)), dtype=np.float32)      # C order of the transpose: Fortran order
     whole = torch.from_numpy(buffer).permute(reverse)
+
+    def place(source, part):
+        h0, h1 = partition_range(h_global, source, world)
+        whole.narrow(h_axis, h0, h1 - h0).copy_(part)
+
     with _copy_threads():
-        for source in range(world):
-            h0, h1 = partition_range(h_global, source, world)
-            if source == 0:
-                part = torch.from_numpy(np.asarray(local_value, dtype=np.float32))
-            else:
+        place(0, torch.from_numpy(np.asarray(local_value, dtype=np.float32)))
+        for group in _p2p_groups(list(range(1, world))):
+            parts = []
+            for source in group:
+                h0, h1 = partition_range(h_global, source, world)
                 local_shape = list(global_shape)
                 local_shape[h_axis] = h1 - h0
-                part = torch.empty(tuple(local_shape), dtype=torch.float32, device=device)
-                run_p2p([dist.P2POp(dist.irecv, part, source)])
-                part = part.cpu()
-            whole.narrow(h_axis, h0, h1 - h0).copy_(part)
-            del part
+                parts.append(torch.empty(tuple(local_shape), dtype=torch.float32, device=device))
+            run_p2p([dist.P2POp(dist.irecv, part, source) for part, source in zip(parts, group)])
+            parts.reverse()                     # each slab's device buffer is released once it is placed
+            for source in group:
+                place(source, parts.pop().cpu())
     return buffer.T
 
 
@@ -407,17 +463,8 @@ def main():
         os.environ.update(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
                           MASTER_PORT=str(port))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if service_device_type() == "cpu":
-        # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
-        dist.init_process_group("gloo")
-    else:
-        torch.cuda.set_device(local_rank)
-        try:
-            dist.init_process_group(
-                "nccl", device_id=torch.device("cuda", local_rank)
-            )
-        except TypeError:
-            dist.init_process_group("nccl")
+    # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo, torch with OMP_NUM_THREADS threads per rank; GPU ranks: NCCL
+    p2p_batch = start_process_group(_service_device(local_rank))
     # torch's CPU threads: next to GPUs, its own CPU work beside the client's threads on the same host (default 1); on the
     # CPU, the network's (default OMP_NUM_THREADS, which ffno_fsdp_cpu_rank.sh sets per CPU rank)
     raw = os.environ.get("FFNO_BATCHED_CPU_THREADS", "1" if service_device_type() != "cpu" else "")
@@ -428,6 +475,7 @@ def main():
         torch.set_num_threads(threads)
     if dist.get_rank() == 0:
         print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()}", flush=True)
+        print(f"FFNO_SERVICE_P2P_BATCH={p2p_batch or 'all'}", flush=True)
         print(f"FFNO_LINEARISATION={int(linearisation_enabled())} FFNO_LINEARISATION_LOG={linearisation_log_ranks()}",
               flush=True)
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)

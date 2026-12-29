@@ -223,6 +223,7 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_LINEARISATION_LOG` | rank0 | the ranks that log the linearisation's builds, hits, evictions and skips: rank0, all or none |
 | `FFNO_FSDP_DIAGNOSTICS` | 0 | 1 or 2: per-rank logs of inputs, memory and progress through every block (slow) |
 | `FFNO_FSDP_CORE_DUMPS` | 0 | 1: core files, one directory per rank |
+| `FFNO_SERVICE_P2P_BATCH` | 0 | rank 0 sends a request's slabs to every rank, and receives theirs, in one P2P batch, holding the other ranks' slabs on its device during the transfer. gloo only: k > 0 bounds a batch to k ranks; NCCL refuses it at startup |
 | `FFNO_FSDP_COMMAND_TIMEOUT_SECONDS` | 7 days | how long service ranks wait for the next request |
 | `FFNO_FSDP_SHUTDOWN_TIMEOUT` | 60 | seconds rank 0 waits for the service to exit |
 
