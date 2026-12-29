@@ -153,6 +153,7 @@ struct RunConfig{T<:AbstractFloat}
     multi_camera::Union{Nothing,MultiCameraConfig}
     initial_controls_checkpoint::Union{Nothing,String}         # `[inputs]`: LM start controls from another run's checkpoint
     observation_geometry::Union{Nothing,ObservationGeometry}   # `[observation]` pixels and rotation (`_main_view_geometry`)
+    models::ModelConfig                                        # `[ffno.<species>]` networks and `[synthesis_eos]` (ModelConfig.jl)
 end
 
 """
@@ -716,7 +717,7 @@ function _load_run_config(path,cfg,observed_files)
             inversion=!forward_only,spherical=has_spherical_views(multi_camera)),vz_positive,_continuum_populations(physics),_line_center(physics),
         _ffno_population_limit(physics),Bool(get(physics,"ffno_no_inversion",true)),
         _given_populations(get(get(cfg,"population",Dict{String,Any}()),"given",nothing),forward_only,dirname(abspath(path))),
-        multi_camera,initial_controls_checkpoint,observation_geometry)
+        multi_camera,initial_controls_checkpoint,observation_geometry,_model_config(cfg,dirname(abspath(path))))
 end
 
 _formal_solver_name(::ScalarFormalSolver)="scalar"

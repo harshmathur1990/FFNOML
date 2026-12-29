@@ -205,6 +205,23 @@ mode = "ffno"
 # ny = 252
 #   (spherical_samples = true in the outputs table also writes every ray sample)
 
+# ---- The networks: one table per species the FFNO predicts -----------------------------------------------------------
+# A run predicts only the species its FFNO lines need (no H line: no H network); a species in [population.given] is read
+# instead. A model factory file (the second argument of invert.jl) replaces these tables for setups they do not cover.
+[ffno.H]
+checkpoint = "training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
+atom = "inputs/atoms/atom.h6_tiago2.yaml"
+# model_config = {width = 48}          # architecture overrides, for a network trained with other settings
+# checkpoint_sha256 = "..."            # recorded in the provenance
+
+[ffno.CA]
+checkpoint = "training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
+atom = "inputs/atoms/atom.ca2.yaml"
+
+[synthesis_eos]                        # the Wittmann EOS of the synthesis
+library = "inputs/wittmann/libwitt_ffno.so"   # built by the run script; default: this one when it exists, else WittBifrostEOS's own
+partition_functions = "inputs/pf_Kurucz.input" # default: WittBifrostEOS's
+
 [population.mesh]                      # FFNO predicts on a height mesh like its training grids
 # enabled = true                       # false: FFNO on the input's own grid (forward only)
 refinement = "adaptive"                # "fixed": the same mesh for every atmosphere

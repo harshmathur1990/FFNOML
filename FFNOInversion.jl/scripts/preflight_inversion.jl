@@ -193,6 +193,27 @@ function _factory_assets(run_dir,declared)
     sort!(unique(assets);by=first)
 end
 
+"""The files of the model the configuration describes (no factory file): the networks and atoms of the species its FFNO
+lines need, except those given, and the synthesis EOS. A library that does not exist yet is built inside the job."""
+function _configured_assets(config,ffno_lines)
+    assets=Pair{String,String}[]; generated=Pair{String,String}[]
+    given=config.given_populations===nothing ? Symbol[] : collect(keys(config.given_populations.files))
+    for species in sort!(unique(line.species for line in Iterators.flatten(ffno_lines));by=string)
+        entry=config.models.ffno[species]
+        push!(assets,"$species atom"=>entry.atom)
+        species in given && continue
+        isempty(entry.checkpoint) && throw(ArgumentError("[ffno.$species] needs checkpoint: $species is predicted, not given"))
+        push!(assets,"$species checkpoint"=>entry.checkpoint)
+    end
+    push!(assets,"partition functions"=>synthesis_partition_functions(config.models))
+    library=synthesis_eos_library(config.models)
+    push!(isfile(library) ? assets : generated,"EOS library"=>library)
+    for (label,path) in assets
+        _required_file("model asset '$label'",path)
+    end
+    sort!(unique(assets);by=first),generated
+end
+
 function _generated_factory_assets(run_dir,declared)
     declared===nothing && return Pair{String,String}[]
     declared isa AbstractDict || throw(ArgumentError(
@@ -364,11 +385,12 @@ function _service_script(package_dir)
     end
 end
 
+"""`factory_path` empty: the model the configuration describes (`default_model_factory`); else a model factory file."""
 function run_submission_preflight(config_path::AbstractString,factory_path::AbstractString,
         run_dir::AbstractString,batch_script::AbstractString;io::IO=stdout)
     run_dir=abspath(run_dir)
     config_path=_required_file("configuration",abspath(config_path))
-    factory_path=_required_file("model factory",abspath(factory_path))
+    factory_path=isempty(factory_path) ? nothing : _required_file("model factory",abspath(factory_path))
     batch_script=_required_file("batch script",abspath(batch_script))
     resources=_batch_resources(batch_script)
 
@@ -388,24 +410,30 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         end
     end
 
-    included_factory=withenv("FFNOML_RUN_DIR"=>run_dir) do
-        cd(run_dir) do
-            Base.include(Main,factory_path)
-        end
-    end
-    factory=if included_factory isa NamedTuple && hasproperty(included_factory,:factory)
-        included_factory.factory
+    if factory_path===nothing
+        ffno_lines=ffno_lines_by_region(config)
+        _ffno_specs_check(config,ffno_lines)
+        factory_assets,generated_factory_assets=_configured_assets(config,ffno_lines)
     else
-        included_factory
+        included_factory=withenv("FFNOML_RUN_DIR"=>run_dir) do
+            cd(run_dir) do
+                Base.include(Main,factory_path)
+            end
+        end
+        factory=if included_factory isa NamedTuple && hasproperty(included_factory,:factory)
+            included_factory.factory
+        else
+            included_factory
+        end
+        factory isa InversionModelFactory || throw(ArgumentError("FFNO_INVERSION_FACTORY has the wrong type"))
+        declared_assets=included_factory isa NamedTuple && hasproperty(included_factory,:assets) ?
+            included_factory.assets : nothing
+        factory_assets=_factory_assets(run_dir,declared_assets)
+        declared_generated_assets=included_factory isa NamedTuple &&
+            hasproperty(included_factory,:generated_assets) ? included_factory.generated_assets : nothing
+        generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
+        ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
     end
-    factory isa InversionModelFactory || throw(ArgumentError("FFNO_INVERSION_FACTORY has the wrong type"))
-    declared_assets=included_factory isa NamedTuple && hasproperty(included_factory,:assets) ?
-        included_factory.assets : nothing
-    factory_assets=_factory_assets(run_dir,declared_assets)
-    declared_generated_assets=included_factory isa NamedTuple &&
-        hasproperty(included_factory,:generated_assets) ? included_factory.generated_assets : nothing
-    generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
-    ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
     service_script=_service_script(dirname(@__DIR__))
 
     for output in (config.outputs.synthesis_file,config.outputs.atmosphere_file)
@@ -418,7 +446,15 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     println(io,"  Code:           FFNOInversion ",commit,"; ",pins)
     println(io,"  Run directory:  ",run_dir)
     println(io,"  Configuration:  ",config_path)
-    println(io,"  Model factory:  ",factory_path," (load OK)")
+    println(io,"  Model factory:  ",factory_path===nothing ? "none: the networks of the configuration's [ffno] tables" : "$factory_path (load OK)")
+    if factory_path===nothing
+        species=sort!(unique(string(line.species) for line in Iterators.flatten(ffno_lines)))
+        given=config.given_populations===nothing ? String[] : sort!(string.(collect(keys(config.given_populations.files))))
+        predicted=setdiff(species,given)
+        println(io,"  FFNO species:   ",isempty(species) ? "none (no FFNO line)" :
+            join(species,", ")*" (predicted: "*(isempty(predicted) ? "none, no service" : join(predicted,", "))*
+            (isempty(given) ? "" : "; given: "*join(given,", "))*")")
+    end
     if !isempty(factory_assets)
         println(io,"  Model assets:")
         for (label,path) in factory_assets
@@ -459,8 +495,22 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     config
 end
 
+"""Every species an FFNO line needs has its [ffno] table, and every given species is needed (as the run checks)."""
+function _ffno_specs_check(config,ffno_lines)
+    species=Set(line.species for line in Iterators.flatten(ffno_lines))
+    for name in sort!(collect(species);by=string)
+        haskey(config.models.ffno,name) || throw(ArgumentError(
+            "an FFNO line needs $name populations: add [ffno.$name] (checkpoint, atom) to the configuration"))
+    end
+    config.given_populations===nothing && return nothing
+    for name in keys(config.given_populations.files)
+        name in species || throw(ArgumentError("population.given.files.$name: the run's lines need no $name populations; remove the file"))
+    end
+    nothing
+end
+
 function main(args=ARGS)
-    length(args)==4 || error("usage: preflight_inversion.jl CONFIG.toml MODEL_FACTORY.jl RUN_DIR BATCH_SCRIPT")
+    length(args)==4 || error("usage: preflight_inversion.jl CONFIG.toml MODEL_FACTORY.jl|\"\" RUN_DIR BATCH_SCRIPT")
     try
         run_submission_preflight(args...)
     catch exception

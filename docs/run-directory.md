@@ -27,14 +27,20 @@ A worked site file of a real cluster, with every variable explained, is at the e
 | File | Read by | Purpose |
 |---|---|---|
 | `inversion.toml` (any name) | preflight, every rank | the run ([Configuration reference](configuration.md)). Relative paths in it start from the run directory |
-| `model_factory.jl` | preflight, every rank | builds the networks, the EOS and the equilibrium for the run (below) |
-| `inputs/` | the factory, the run | the initial atmosphere, the observations, the atoms (`inputs/atoms/`), the partition functions (`pf_Kurucz.input`), the HSEMHS EOS table, Kurucz line lists. Links into the repository and to shared files are fine |
-| `training_*/` | the factory | the trained network checkpoints (`3D_sim_train_H.pt`, `3D_sim_train_CA.pt`) the factory names |
+| `model_factory.jl` (optional) | preflight, every rank | replaces the networks and EOS of the configuration (below); not needed otherwise |
+| `inputs/` | the run | the initial atmosphere, the observations, the atoms (`inputs/atoms/`), the partition functions (`pf_Kurucz.input`), the HSEMHS EOS table, Kurucz line lists. Links into the repository and to shared files are fine |
+| `training_*/` | the run | the trained network checkpoints (`3D_sim_train_H.pt`, `3D_sim_train_CA.pt`) that `[ffno.<species>] checkpoint` names |
 | a site file (optional) | `submit_slurm.sh`, the preflight, the job | the cluster's settings ([below](#the-site-file)); it may live outside the run directory, or as a copy inside it |
 | `run_slurm.sbatch` | `sbatch` | only for the plain route above; `submit_slurm.sh` uses the package's own batch script |
 
-**`model_factory.jl`** is plain Julia, included by the preflight and by every rank with the run directory as the working
-directory and `FFNOML_RUN_DIR` set. It must define `FFNO_INVERSION_FACTORY::InversionModelFactory`, and end with the
+The networks, atoms and EOS library are named in the configuration
+([`[ffno.<species>]`, `[synthesis_eos]`](configuration.md#networks-and-the-synthesis-eos)); a run loads only the networks
+its lines need. `FFNO_<SPECIES>_CHECKPOINT_HASH` (environment, e.g. `FFNO_H_CHECKPOINT_HASH`) is recorded as each
+checkpoint's identifier when `checkpoint_sha256` is not set: a label, not a check.
+
+**`model_factory.jl`**, for setups the tables do not cover, is plain Julia, included by the preflight and by every rank
+with the run directory as the working directory and `FFNOML_RUN_DIR` set (pass it as `FFNO_INVERSION_FACTORY`, or as
+the second argument of `invert.jl`). It must define `FFNO_INVERSION_FACTORY::InversionModelFactory`, and end with the
 named tuple `(; factory = FFNO_INVERSION_FACTORY, assets = FFNO_INVERSION_ASSETS, generated_assets =
 FFNO_INVERSION_GENERATED_ASSETS)`:
 
@@ -42,9 +48,9 @@ FFNO_INVERSION_GENERATED_ASSETS)`:
   partition functions). The preflight refuses the submission when one is missing.
 - `FFNO_INVERSION_GENERATED_ASSETS`: files the job makes itself, listed but not required at submission (the EOS
   library, `inputs/wittmann/libwitt_ffno.so`).
-- `FFNO_<SPECIES>_CHECKPOINT_HASH` (environment, e.g. `FFNO_H_CHECKPOINT_HASH`): an identifier of each checkpoint, such
-  as its MD5, which the example factories put in the population metadata. Nothing compares it with the checkpoint:
-  it is a label, not a check. Set it in the site file.
+- `ATOM_FILES` (species ⇒ atom file): the atoms whose lines the preflight looks for in the FFNO windows.
+
+`build_default_model` (`FFNOInversion.jl/src/DefaultModelFactory.jl`), the model the tables describe, is the template.
 
 ### What the submission and the job create
 
@@ -142,7 +148,7 @@ FFNO_SITE_ENV=$run/site.sh FFNOML_RUN_DIR=$run FFNO_INVERSION_CONFIG=$run/invers
 |---|---|---|
 | `FFNOML_RUN_DIR` | the current directory | the run directory (made if missing) |
 | `FFNO_INVERSION_CONFIG` | `<run>/inversion.toml` | the configuration; a relative path starts from the run directory |
-| `FFNO_INVERSION_FACTORY` | `<run>/model_factory.jl` | the model factory; a relative path starts from the run directory |
+| `FFNO_INVERSION_FACTORY` | none | a model factory file in place of the configuration's networks; a relative path starts from the run directory |
 | `FFNO_SITE_ENV` | none | the site file |
 | arguments | none | sbatch options, after the site file's `FFNO_SBATCH_ARGS`, so they win; use `--key=value` |
 
@@ -155,7 +161,7 @@ flowchart TD
     C --> C1["site file (login)"]
     C --> C2["Pkg.instantiate<br/>(login depot)"]
     C --> D["preflight_inversion.jl"]
-    D --> D1["load_config, model_factory.jl,<br/>inputs, layout"]
+    D --> D1["load_config, networks,<br/>inputs, layout"]
     D --> D2["scripts/ffno_fsdp_service.sh --check"]
     A --> E["sbatch run_slurm_inversion.sbatch"]
     E --> F["site file<br/>FFNO_SITE_CONTEXT=job"]
@@ -172,7 +178,7 @@ What `submit_slurm.sh` does, in order:
 
 1. **Checks its own files**: `sbatch` is on the path; `run_slurm_inversion.sbatch`, `preflight_inversion.jl`,
    `run_login_preflight.sh`, `initialize_environment.sh`, `build_wittmann_backend.jl` and `prepare_environment.jl` are
-   beside it; the configuration and the factory are readable.
+   beside it; the configuration (and the factory file, if given) is readable.
 2. **Reads the site file's `FFNO_SBATCH_ARGS`**, sourcing it in a subshell with `FFNO_SITE_CONTEXT=login`, and puts
    them before the command line's options.
 3. **Runs the preflight** (`run_login_preflight.sh`, next section). Its output goes to the terminal and to
@@ -181,7 +187,7 @@ What `submit_slurm.sh` does, in order:
 
     ```bash
     sbatch --chdir=$run --output=$run/slurm-%j.out --error=$run/slurm-%j.err \
-      --export=ALL,FFNO_SUBMITTED_REPO_DIR=<package>,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=<site file>,FFNO_INVERSION_CONFIG=<config>,FFNO_INVERSION_FACTORY=<factory> \
+      --export=ALL,FFNO_SUBMITTED_REPO_DIR=<package>,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=<site file>,FFNO_INVERSION_CONFIG=<config>,FFNO_INVERSION_FACTORY=<factory or empty> \
       <FFNO_SBATCH_ARGS> <your options> $REPO/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch
     ```
 
@@ -200,7 +206,7 @@ fail after hours in the queue for a missing file or an impossible layout.
 - uses `FFNO_PREFLIGHT_JULIA_DEPOT` as the only depot (when set), and the package as the project;
 - runs `Pkg.instantiate(; allow_build=false)` there, which installs the versions pinned in the package's `Manifest.toml`
   (HSEMHS, WittBifrostEOS, Muspel) in the login depot. A new pin is fetched here first; nothing native is built;
-- starts `preflight_inversion.jl CONFIG FACTORY RUN_DIR BATCH_SCRIPT`.
+- starts `preflight_inversion.jl CONFIG FACTORY RUN_DIR BATCH_SCRIPT` (`FACTORY` empty without a factory file).
 
 **`preflight_inversion.jl`** then, in the run directory:
 
@@ -209,13 +215,14 @@ fail after hours in the queue for a missing file or an impossible layout.
 | the configuration | `load_config` refuses it: the same validation as the run (unknown or removed keys, missing required keys, inconsistent sections) |
 | the HDF5 inputs | the initial atmosphere or an observation file is missing, or a dataset is absent or of the wrong shape |
 | line lists, PSF files, the initial-controls checkpoint | a file the configuration names does not exist |
-| the model factory | it does not load, has the wrong type, or an `FFNO_INVERSION_ASSETS` file is missing |
+| the networks | a species an FFNO line needs has no `[ffno.<species>]`, its checkpoint or atom is missing (a given species needs no checkpoint), a given species is needed by no line, or the partition functions are missing; with a factory file: it does not load, has the wrong type, or an `FFNO_INVERSION_ASSETS` file is missing |
 | the FFNO lines | the atoms do not give a line in a window with an FFNO source |
 | the layout | the batch script's `#SBATCH` defaults, replaced by the `--key=value` options: nodes × ntasks-per-node ≠ ntasks; x slabs too thin for the ranks (`min_columns_per_rank`); an FSDP world (nodes × GPUs per node) wider than nx or than ny/2 + 1; ranks × cpus-per-task above `FFNO_CPUS_PER_NODE` |
 | the service launcher | `scripts/ffno_fsdp_service.sh --check`, reached through a `scripts` link as in the job, does not find `ffno/service/fsdp_service.py` |
 
 The report then lists the code (the checkout's commit and branch, the HSEMHS and WittBifrostEOS pins), the run
-directory, configuration and factory, the assets, the service script, the mode, the atmosphere and its shape, the
+directory, configuration and factory (or "none: the networks of the configuration's [ffno] tables"), the species
+predicted and given, the assets, the service script, the mode, the atmosphere and its shape, the
 observations, the spectral windows and their lines, the start controls, the outputs, the Slurm layout, every section of
 the configuration as the run will use it, and the TOML file verbatim. It ends with `Sanity check OK`, or with
 `Sanity check FAILED: <reason>` and a non-zero exit.
@@ -229,7 +236,7 @@ and the EOS library build are first tried in the job.
 FFNO_SITE_ENV=$run/site.sh FFNOML_RUN_DIR=$run \
 FFNO_SBATCH_ARGUMENTS="--nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4 --cpus-per-task=128" \
   bash $REPO/FFNOInversion.jl/scripts/run_login_preflight.sh \
-    $run/inversion.toml $run/model_factory.jl $run $REPO/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch
+    $run/inversion.toml "" $run $REPO/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch
 ```
 
 `FFNO_SBATCH_ARGUMENTS` is the layout the check assumes (`submit_slurm.sh` sets it from `FFNO_SBATCH_ARGS` and the
@@ -245,7 +252,7 @@ preflight alone, above), or when the login node cannot run the preflight.
 ```bash
 repo=/path/to/FFNOML; run=/path/to/run
 sbatch --chdir=$run --output=$run/slurm-%j.out --error=$run/slurm-%j.err \
-  --export=ALL,FFNO_SUBMITTED_REPO_DIR=$repo/FFNOInversion.jl,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=$run/site.sh,FFNO_INVERSION_CONFIG=$run/inversion.toml,FFNO_INVERSION_FACTORY=$run/model_factory.jl \
+  --export=ALL,FFNO_SUBMITTED_REPO_DIR=$repo/FFNOInversion.jl,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=$run/site.sh,FFNO_INVERSION_CONFIG=$run/inversion.toml \
   --account=ACCOUNT --partition=GPU_PARTITION --nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4 \
   --cpus-per-task=128 --time=1-00:00:00 \
   $repo/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch
@@ -417,7 +424,7 @@ single submission without editing the file.
 | `NCCL_NET_GDR_LEVEL=PHB` | GPUDirect RDMA between a GPU and a NIC on the same PCI host bridge, so transfers bypass host memory |
 | `NCCL_PROTO=^LL128` | NCCL's LL128 protocol off, as HPE advises on Slingshot |
 | `OMPI_MCA_pml=cm`, `OMPI_MCA_mtl=ofi`, `OMPI_MCA_mtl_ofi_av=table` | OpenMPI's messages through libfabric (the `ofi` MTL, hence `cxi`) rather than UCX, with a table address vector |
-| `FFNO_H_CHECKPOINT_HASH`, `FFNO_CA_CHECKPOINT_HASH` | identifiers of the run's network checkpoints, recorded by the model factory with the run |
+| `FFNO_H_CHECKPOINT_HASH`, `FFNO_CA_CHECKPOINT_HASH` | identifiers of the run's network checkpoints, recorded with the run when `[ffno.<species>] checkpoint_sha256` is not set |
 | `FFNO_FSDP_DIAGNOSTICS=1` | per-rank service logs of inputs, memory and progress (`diagnostics/slurm-<jobid>/torchrun-*`) |
 
 **Submitting on Olivia**, with the preflight:
@@ -433,7 +440,7 @@ or directly, without it:
 
 ```bash
 sbatch --chdir=$run --output=$run/slurm-%j.out --error=$run/slurm-%j.err \
-  --export=ALL,FFNO_SUBMITTED_REPO_DIR=$repo/FFNOInversion.jl,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=$run/olivia_site.sh,FFNO_INVERSION_CONFIG=$run/inversion.toml,FFNO_INVERSION_FACTORY=$run/model_factory.jl \
+  --export=ALL,FFNO_SUBMITTED_REPO_DIR=$repo/FFNOInversion.jl,FFNOML_RUN_DIR=$run,FFNO_SITE_ENV=$run/olivia_site.sh,FFNO_INVERSION_CONFIG=$run/inversion.toml \
   --account=nnXXXXk --partition=accel --network=job_vni --mem-per-gpu=40G --nodes=8 --ntasks=16 --ntasks-per-node=2 \
   --gpus-per-node=4 --cpus-per-task=128 --time=1-00:00:00 \
   $repo/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch

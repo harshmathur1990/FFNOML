@@ -294,13 +294,14 @@ end
 @testset "Microturbulence in the FFNO line opacity" begin
     T=Float32; nz,nx,ny=3,1,1; shape=(nz,nx,ny)
     grid=Grid3D(T[-3,-2,-1],T[0],T[0])
+    hp=fill(T(1e10),nz,nx,ny,6); hp[:,:,:,1].=T(1e20); hp[:,:,:,2].=T(1e14); hp[:,:,:,3].=T(1e10); hp[:,:,:,6].=T(1e15)
+    # neutral H of the broadening given with the atmosphere: the populations' neutral levels
     state(vturb)=FFNOInversion.Atmosphere3D(grid,reshape(T[5000,5500,6000],shape),zeros(T,shape),zeros(T,shape),zeros(T,shape),
         fill(T(vturb),shape);pgas=fill(T(100),shape),rho=fill(T(1e-7),shape),ne=reshape(T[5e16,1e17,2e17],shape),
-        z=reshape(T[2e5,1e5,0],shape))
-    hp=fill(T(1e10),nz,nx,ny,6); hp[:,:,:,1].=T(1e20); hp[:,:,:,2].=T(1e14); hp[:,:,:,3].=T(1e10); hp[:,:,:,6].=T(1e15)
+        z=reshape(T[2e5,1e5,0],shape),h_neutral=dropdims(sum(hp[:,:,:,1:5];dims=4);dims=4),h_proton=hp[:,:,:,6])
     atom_dir=get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms"))
     voigt=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=500)
-    model=build_muspel_line_model(state(0),hp,joinpath(atom_dir,"atom.h6_tiago2.yaml"),5,2,3;voigt,include_continuum=false)
+    model=build_muspel_line_model(state(0),joinpath(atom_dir,"atom.h6_tiago2.yaml"),5,2,3;voigt)
     line=model.line
     wave=T.(line.λ0 .+ [-0.2,-0.05,0.0,0.03,0.1]).*T(1e-9)
     function opacity(a)

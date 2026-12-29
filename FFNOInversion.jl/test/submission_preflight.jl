@@ -113,6 +113,56 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         @test occursin("  Configuration file (verbatim):\n    | mode = \"forward\"\n",report)
         @test occursin("    | eos_table_file = \"eos_table.h5\"\n",report)
         @test findfirst("Configuration file (verbatim)",report)[1]<findfirst("Sanity check OK",report)[1]
+        # without a factory file: the networks of the [ffno] tables, only for the species a line needs
+        base_config=read(config_path,String)
+        write(joinpath(run_dir,"h.yaml"),"""
+        element: {symbol: H}
+        atomic_levels:
+          lev1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 1, label: a}
+          lev2: {energy: {value: 82259.158, unit: cm^-1}, g: 8, stage: 1, label: b}
+          ion: {energy: {value: 109678.77, unit: cm^-1}, g: 1, stage: 2, label: c}
+        radiative_bound_bound:
+          - {transition: [lev2, lev1], f_value: 0.4162}
+        """)
+        write(joinpath(run_dir,"ca.pt"),"checkpoint fixture\n"); write(joinpath(run_dir,"pf.input"),"partition functions fixture\n")
+        networks(extra="")=write(config_path,base_config*"""
+        [ffno.CA]
+        checkpoint = "ca.pt"
+        atom = "ca.yaml"
+        [ffno.H]
+        checkpoint = "missing_h.pt"
+        atom = "h.yaml"
+        [synthesis_eos]
+        partition_functions = "pf.input"
+        """*extra)
+        networks()
+        output=IOBuffer()
+        run_submission_preflight(config_path,"",run_dir,batch_path;io=output)
+        report=String(take!(output))
+        @test occursin("Model factory:  none: the networks of the configuration's [ffno] tables",report)
+        @test occursin("FFNO species:   CA (predicted: CA)",report)
+        @test occursin("CA checkpoint: "*joinpath(run_dir,"ca.pt"),report)
+        @test !occursin("H checkpoint",report)              # no H line: the H network is not needed (nor its file)
+        @test occursin("partition functions: "*joinpath(run_dir,"pf.input"),report)
+        @test occursin("EOS library: ",report)
+        @test occursin("FFNO CA levels 3-5 8542.09 Å",report)
+        @test occursin("Sanity check OK",report)
+        # a line whose species has no network
+        write(config_path,base_config*"[ffno.H]\ncheckpoint = \"missing_h.pt\"\natom = \"h.yaml\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        write(config_path,base_config)
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        # given populations: a given species needs no checkpoint; a species no line needs cannot be given
+        rm(joinpath(run_dir,"ca.pt"))
+        networks("[population.given]\ntau500 = \"tau500\"\n[population.given.files]\nCA = \"out_pop\"\n")
+        output=IOBuffer()
+        run_submission_preflight(config_path,"",run_dir,batch_path;io=output)
+        report=String(take!(output))
+        @test occursin("FFNO species:   CA (predicted: none, no service; given: CA)",report)
+        @test !occursin("CA checkpoint",report)
+        networks("[population.given]\ntau500 = \"tau500\"\n[population.given.files]\nCA = \"out_pop\"\nH = \"out_pop\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        write(config_path,base_config)
         @test _eos_description("nlte")=="NLTE (HSEMHS eos.model = nlte: hydrogen ionization of Bifrost hion runs)"
         @test _short(collect(1.0:20.0))=="[1.0, 2.0, 3.0, … 19.0, 20.0] (20)"
         @test _short(nothing)=="none"
@@ -217,9 +267,7 @@ end
         bin=joinpath(root,"bin"); mkpath(bin)
         write(joinpath(bin,"sbatch"),"#!/bin/bash\necho \"Submitted batch job 4242\"\n"); chmod(joinpath(bin,"sbatch"),0o755)
         run_dir=joinpath(root,"run"); mkpath(run_dir)
-        for name in ("inversion.toml","model_factory.jl")
-            write(joinpath(run_dir,name),"# fixture\n")
-        end
+        write(joinpath(run_dir,"inversion.toml"),"# fixture\n")     # no model factory file: the configuration's networks
         # the site file's default sbatch options come before the ones given on the command line
         write(joinpath(run_dir,"site.sh"),"FFNO_SBATCH_ARGS=\"--account=test-project --partition=gpu\"\n")
         output=withenv("PATH"=>bin*":"*ENV["PATH"],"FFNOML_RUN_DIR"=>run_dir,"FFNO_SITE_ENV"=>"site.sh") do

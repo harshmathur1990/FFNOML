@@ -140,10 +140,10 @@ end
     nz=2; grid=Grid3D([-2.0,-1.0],[0.0],[0.0]); shape=(nz,1,1)
     atmos(v)=Atmosphere3D(grid,reshape([5800.0,6200.0],shape),zeros(shape),zeros(shape),fill(v,shape),fill(1e3,shape);
         rho=fill(1e-4,shape),ne=reshape([1e19,2e19],shape),pgas=fill(1e4,shape),z=reshape([1e5,0.0],shape))
-    centre(model,λ0,pops)=begin
+    centre(model,λ0,pops,a=atmos(5e3))=begin
         w=collect(range(λ0-0.1e-9,λ0+0.1e-9,length=2001))
         χ=zeros(nz,length(w)); η=zeros(nz,length(w))
-        add_opacity_emissivity!(χ,η,model,w,atmos(5e3),1,1,pops)
+        add_opacity_emissivity!(χ,η,model,w,a,1,1,pops)
         w[argmax(χ[1,:])]
     end
     pops=cat(fill(1e12,shape...),fill(1e11,shape...);dims=4)
@@ -154,9 +154,10 @@ end
     atom=joinpath(get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms")),"atom.h6_tiago2.yaml")
     if isfile(atom) && isdefined(Main,:Muspel)
         hp=fill(1e10,nz,1,1,6); hp[:,:,:,1].=1e16; hp[:,:,:,2].=2e14; hp[:,:,:,6].=1e15
-        m=build_muspel_line_model(atmos(0.0),hp,atom,5,2,3;voigt=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=500),
-            include_continuum=false)
+        # neutral H of the broadening given with the atmosphere
+        given(v)=(a=atmos(v); a.h_neutral=dropdims(sum(hp[:,:,:,1:5];dims=4);dims=4); a.h_proton=hp[:,:,:,6]; a)
+        m=build_muspel_line_model(given(0.0),atom,5,2,3;voigt=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=500))
         λ0=Float64(m.line.λ0)*1e-9
-        @test isapprox(centre(m,λ0,hp),λ0*(1-5e3/299792458.0);atol=2e-13)
+        @test isapprox(centre(m,λ0,hp,given(5e3)),λ0*(1-5e3/299792458.0);atol=2e-13)
     end
 end

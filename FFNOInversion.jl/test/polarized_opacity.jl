@@ -55,7 +55,8 @@ _polarized_bytes(P,m,w,a,p,f,work)=(add_polarized_opacity!(P,m,w,a,1,1,p,f;work)
         pH=[nh[k,1,1]*f for k in 1:nz,_ in 1:1,_ in 1:1,f in (0.7,1e-6,1e-7,1e-8,1e-9,0.3)]
         pC=[nh[k,1,1]*2e-6*f for k in 1:nz,_ in 1:1,_ in 1:1,f in (0.5,0.2,0.2,0.05,0.05,1e-3)]
         line=F.ffno_atom_lines(:CA,file)[5]
-        model=build_muspel_line_model(a,pH,file,5,3,5;include_continuum=false)
+        a.h_neutral=dropdims(sum(pH[:,:,:,1:5];dims=4);dims=4); a.h_proton=pH[:,:,:,6]   # neutral H of the broadening
+        model=build_muspel_line_model(a,file,5,3,5)
         zl=zeeman_line(model,zeeman_pattern(line)); geff=effective_lande(zl.pattern); @test geff≈1.1
         w=collect(range(model.center_nm-0.08,model.center_nm+0.08;length=121)).*1e-9; nw=length(w)
         polar(f,wave=w)=(P=polarized_opacity(Float64,nz,length(wave)); add_polarized_opacity!(P,zl,wave,a,1,1,pC,f); P)

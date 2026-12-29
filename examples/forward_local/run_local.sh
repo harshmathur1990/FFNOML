@@ -33,4 +33,4 @@ library=inputs/wittmann/libwitt_ffno.so
     "${package}/scripts/build_wittmann_backend.jl" "${library}"
 
 exec "${JULIA}" --project="${package}" --startup-file=no --threads="${THREADS}" \
-    "${package}/scripts/invert.jl" "${CONFIG}" model_factory.jl
+    "${package}/scripts/invert.jl" "${CONFIG}"

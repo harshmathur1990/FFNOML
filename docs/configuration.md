@@ -8,9 +8,10 @@ comments. This page says what each key does and when to change it. Check a file 
 julia --project=FFNOInversion.jl FFNOInversion.jl/scripts/dry_run.jl CONFIG.toml
 ```
 
-Input and output paths are relative to the directory the run starts in (the run directory); `eos_table_file` and the
-files of `[[observations]]` are relative to the TOML file. Unknown keys in `[equilibrium]`, `[population]` and
-`[[observations]]` are errors; elsewhere they are ignored, so check spelling with the dry run.
+Input and output paths are relative to the directory the run starts in (the run directory); `eos_table_file`, the
+files of `[[observations]]`, `[ffno.<species>]` and `[synthesis_eos]` are relative to the TOML file. Unknown keys in
+`[equilibrium]`, `[population]`, `[ffno.<species>]`, `[synthesis_eos]` and `[[observations]]` are errors; elsewhere
+they are ignored, so check spelling with the dry run.
 
 ## Top level and `[inputs]`
 
@@ -138,8 +139,8 @@ continuum, so that the data are of order 1. Overlapping lines must use the same 
 out: it is then the observed continuum.
 
 **`[[lines.sources]]`**, or `sources = [...]` (`[{mode = "ffno"}]`): one or more per line, sharing one formal solution so
-that blends add up. `mode = "ffno"`: every bound-bound line of the H and Ca II atoms whose centre lies in the window, from
-the network's NLTE populations. `mode = "kurucz_lte"` with `linelist_file`: the lines of a Kurucz list, in LTE. A window
+that blends add up. `mode = "ffno"`: every bound-bound line of the atoms of [`[ffno]`](#networks-and-the-synthesis-eos)
+whose centre lies in the window, from the network's NLTE populations. `mode = "kurucz_lte"` with `linelist_file`: the lines of a Kurucz list, in LTE. A window
 with no line centre is an error that lists the lines available. Only Hα and Ca II 8542 have been checked against RH and
 MULTI3D.
 
@@ -181,13 +182,53 @@ not local in height. 0 K holds the top values instead.
 ## `[population.given]` (forward only)
 
 Populations read from files instead of predicted, e.g. to check the synthesis with a NLTE code's own populations.
-Species not listed still come from the networks; when all are listed no service starts.
+Species not listed still come from the networks; when all are listed no service starts. A species listed must be
+needed by a line of the run ("the run's lines need no H populations; remove the file"); its `[ffno.<species>]` then
+needs only `atom`.
 
 **`format`** (`"multi3d"`): MULTI3D's `out_pop`, or `"hdf5"`: `populations/<species>` of a forward run's atmosphere
 file. **`[population.given.files]`**: one file per species, `H = "…"`, `CA = "…"`. **`orientation`** (`"auto"`): how
 the file's columns map onto the atmosphere's; `"auto"` finds it by correlating MULTI3D's τ₅₀₀ (**`tau500`**, beside the
 file by default) with the temperature and refuses below **`min_correlation`** (0.5); or name one: `identity`,
 `flip_x`, `flip_y`, `rotate_180`, `transpose`, `transpose_flip_x`, `transpose_flip_y`, `transpose_rotate_180`.
+
+## Networks and the synthesis EOS
+
+```toml
+[ffno.H]
+checkpoint = "training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt"
+atom = "inputs/atoms/atom.h6_tiago2.yaml"
+
+[ffno.CA]
+checkpoint = "training_FFNO3D_zscale_expand_lognlte/3D_sim_train_CA.pt"
+atom = "inputs/atoms/atom.ca2.yaml"
+
+[synthesis_eos]
+library = "inputs/wittmann/libwitt_ffno.so"
+partition_functions = "inputs/pf_Kurucz.input"
+```
+
+One `[ffno.<species>]` table per species a network may predict (the name in any case: `[ffno.ca]` is `CA`). A run
+predicts only the species with a line in a window of an `"ffno"` source: without an H line no H network is loaded, and
+without any FFNO line no service starts. A window whose source finds no line of these atoms is an error.
+
+**`atom`**: the species' atom file ([Inputs and outputs](io.md#atoms)); its lines are the FFNO lines and its levels the
+populations. **`checkpoint`**: the trained network ([Checkpoints](io.md#checkpoints)); not needed for a species given in
+[`[population.given]`](#populationgiven-forward-only). **`model_config`** (none): overrides of the network's
+architecture, as `{width = 48}`, for a checkpoint trained with other settings than the final model
+([Python configuration](python-config.md)). **`checkpoint_sha256`** (none): an identifier recorded in the
+provenance; without it `FFNO_<SPECIES>_CHECKPOINT_HASH` from the environment, else "unrecorded". Nothing compares it with
+the file.
+
+**`[synthesis_eos]`** (optional): the Wittmann EOS of the synthesis ([EOS library](io.md#eos-library)). **`library`**:
+by default `inputs/wittmann/libwitt_ffno.so` (`.dylib` on macOS) beside the TOML file when it exists, as the launch
+scripts build it there, else WittBifrostEOS's own build. **`partition_functions`**: by default WittBifrostEOS's file.
+The EOS table must have been built with the same partition functions.
+
+**A model factory file** replaces both tables for setups they do not cover (other population models, other networks):
+plain Julia defining `FFNO_INVERSION_FACTORY::InversionModelFactory`, given as the second argument of `invert.jl` or as
+`FFNO_INVERSION_FACTORY` to the Slurm scripts ([The run directory](run-directory.md#the-files-of-a-run-directory)). In
+Julia, `default_model_factory()` is the model the tables describe, and `load_model_factory(path)` loads a file.
 
 ## `[physics]`
 
@@ -204,8 +245,9 @@ holds. Synthesis then scales all its levels down to this multiple of what ρ hol
 
 **`ffno_no_inversion`** (true): caps the upper level of every FFNO line where its opacity would turn negative.
 
-**`continuum_populations`** (`"eos"`): the continuum takes hydrogen from the EOS, never from the network; the only
-choice.
+**`continuum_populations`** (`"eos"`): the continuum takes hydrogen from the EOS (or a given atmosphere's own), never
+from the network; the only choice. The FFNO lines take neutral H for their broadening from the same source, so no line
+needs the H populations but the H lines themselves.
 
 **`stokes`** (`["I"]`): the Stokes components a run without observations synthesizes, in I, Q, U, V order: any of them, e.g.
 `["I", "Q", "U", "V"]` or `["I", "V"]`; the field is in tesla. With observations their own `stokes` say it.

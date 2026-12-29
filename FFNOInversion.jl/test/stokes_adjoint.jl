@@ -137,7 +137,10 @@ end
         pC=[nh[k,x,y]*2e-6*f*(1+0.1sin(k+l)) for k in 1:nz,x in 1:nx,y in 1:ny,(l,f) in enumerate((0.5,0.2,0.2,0.05,0.05,1e-3))]
         populations=Dict(:H=>pH,:CA=>pC)
 
-        cam=build_muspel_line_model(a0,pH,ca,5,3,5;include_continuum=false)
+        # neutral H of the FFNO line's broadening: the EOS's at (T, P), or the atmosphere's when given (`given_hydrogen`:
+        # the populations' neutral levels, fixed)
+        cam=build_muspel_line_model(a0,ca,5,3,5;neutral_hydrogen=_F.WittmannKuruczState(eos))
+        given_hydrogen(a)=(a.h_neutral=dropdims(sum(pH[:,:,:,1:5];dims=4);dims=4); a.h_proton=pH[:,:,:,6]; a)
         zca=zeeman_line(cam,zeeman_pattern(_F.ffno_atom_lines(:CA,ca)[5]))
         zfe=zeeman_line(KuruczLTEModel([fe],eos;include_continuum=false))
         λca=collect(range(cam.center_nm-0.05,cam.center_nm+0.05;length=17)).*1e-9
@@ -156,8 +159,8 @@ end
             source=c.p===nothing ? nothing : populations[:CA]
             Pd=zeros(11,nz,nλ)
             add_polarized_opacity_jvp!(Pd,c.line,c.λ,a,source,d,source===nothing ? nothing : pd[:CA],x,y,lookup,b,bd;work)
-            # the FFNO line reads neutral hydrogen from the populations it was built with: moved in place
-            h=c.p===nothing ? 1e-4 : 1e-3; moved(h)=(pH.+=h.*pd[:H]; P=terms(_moved(a,d,h),c.p===nothing ? nothing : pC.+h.*pd[:CA],b.+h.*bd); pH.-=h.*pd[:H]; P)
+            # the FFNO line's neutral hydrogen comes from the EOS at (T, P): moved with the atmosphere
+            h=c.p===nothing ? 1e-4 : 1e-3; moved(h)=terms(_moved(a,d,h),c.p===nothing ? nothing : pC.+h.*pd[:CA],b.+h.*bd)
             fd=(moved(h)-moved(-h))/2h
             println("$(c.name): polarized terms' tangent against differences ",_rel(Pd,fd))
             @test _rel(Pd,fd)<c.fd
@@ -177,6 +180,7 @@ end
             (name="τ axis",kw=(axis=:log10tau500,),stokes=(:I,:Q,:U,:V)),(name="I and V",kw=(;),stokes=(:I,:V)))
         @testset "column synthesis: $(c.name), $(v.name), $(sv.name)" for c in cases, v in settings, sv in solvers
             a=atmosphere(;v.kw...); m=synthesizer(c,sv.solver); nλ=length(c.λ); ns=length(v.stokes)
+            c.p===nothing || given_hydrogen(a)
             synth(a,p)=synthesize!(SpectralCube(zeros(nλ,ns,nx,ny),c.λ,StokesSet(v.stokes)),m,NonPRD(),a,p).data
             d,pd=_direction(rng,a,populations)
             out=zeros(nλ,ns,nx,ny); _F.synthesis_jvp!(out,m,a,populations,d,pd,c.λ;stokes=v.stokes)
@@ -219,6 +223,7 @@ end
 
         @testset "bytes per column: $(c.name), $(sv.name)" for c in cases, sv in solvers
             a=atmosphere(); m=synthesizer(c,sv.solver); nλ=length(c.λ); contributors=Tuple(m.contributors); x,y=2,1
+            c.p===nothing || given_hydrogen(a)
             work=_F.ColumnWorkspace(Float64,nz,nλ); s=_F._stokes_work!(work.stokes,nz,nλ)
             d,pd=_direction(rng,a,populations); lookup=_PopulationLookup(populations,pd)
             abar=_F.AtmosphereCotangent(a); pbar=_F._population_bar(populations); bar_lookup=_PopulationLookup(populations,pbar)

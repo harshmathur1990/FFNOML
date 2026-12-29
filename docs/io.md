@@ -1,6 +1,6 @@
 # Inputs and outputs
 
-A run has two scientific inputs and two outputs; the TOML file and the model factory only configure them.
+A run has two scientific inputs and two outputs; the TOML file only configures them.
 
 | | File | Key | Used in |
 |---|---|---|---|
@@ -93,16 +93,16 @@ regularization is added to it. `total = data + regularization` in the log.
 ## Supporting files
 
 The files a run needs besides the atmosphere and the observations. The examples link them into the run directory
-(`examples/*/README.md`); the paths below are those of the example model factories and TOML files.
+(`examples/*/README.md`); the paths below are those of the example TOML files.
 
 | File | Example path | Given by | Needed |
 |---|---|---|---|
-| [atoms](#atoms) | `inputs/atoms/atom.h6_tiago2.yaml`, `atom.ca2.yaml` | model factory `ATOM_FILES` | with an `"ffno"` source (the default) |
-| [partition functions](#partition-functions) | `inputs/pf_Kurucz.input` | model factory `PARTITION_FUNCTIONS` | always |
-| [EOS library](#eos-library) | `inputs/wittmann/libwitt_ffno.so` | model factory `EOS_LIBRARY` | always; the job builds it |
+| [atoms](#atoms) | `inputs/atoms/atom.h6_tiago2.yaml`, `atom.ca2.yaml` | `[ffno.<species>] atom` | with an `"ffno"` source (the default) |
+| [partition functions](#partition-functions) | `inputs/pf_Kurucz.input` | `[synthesis_eos] partition_functions` (default WittBifrostEOS's) | always |
+| [EOS library](#eos-library) | `inputs/wittmann/libwitt_ffno.so` | `[synthesis_eos] library` (default: this path when it exists, else WittBifrostEOS's build) | always; the job builds it |
 | [EOS table](#eos-table) | `inputs/eos_table_fullz.h5` | `[equilibrium] eos_table_file` | with HSEMHS and for the population mesh |
 | [Kurucz line list](#kurucz-line-list) | `inputs/kurucz_6302.list` | `linelist_file` of a `"kurucz_lte"` source | with such a source |
-| [checkpoints](#checkpoints) | `training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt`, `_CA.pt` | model factory `CHECKPOINTS` | always |
+| [checkpoints](#checkpoints) | `training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt`, `_CA.pt` | `[ffno.<species>] checkpoint` | for each species an FFNO line needs, unless given |
 
 Spectral response and PSF files are described with the [observations](views.md#observations), the `--prior` column of
 `map_to_box.jl` with [the box on the Sun](views.md#the-box-on-the-sun), and the start checkpoint with
@@ -110,10 +110,11 @@ Spectral response and PSF files are described with the [observations](views.md#o
 Barklem tables (`FFNOInversion.jl/data/barklem/`) come with the packages, and the abundances are built into the EOS
 library: no file is needed for them.
 
-Paths in the model factory are its own (the examples build them from `FFNOML_RUN_DIR`); `eos_table_file` is relative to
-the TOML file; `linelist_file` is opened as given, so relative to the directory the run starts in (the launch scripts
-start it in the run directory). The submission preflight checks that each file the factory lists in
-`FFNO_INVERSION_ASSETS` exists ([The run directory](run-directory.md)).
+The paths of `[ffno.<species>]`, `[synthesis_eos]` and `eos_table_file` are relative to the TOML file; `linelist_file`
+is opened as given, so relative to the directory the run starts in (the launch scripts start it in the run directory).
+The submission preflight checks that each of these files the run needs exists ([The run directory](run-directory.md));
+a model factory file ([Configuration](configuration.md#networks-and-the-synthesis-eos)) lists its own in
+`FFNO_INVERSION_ASSETS`.
 
 ### Atoms
 
@@ -153,10 +154,10 @@ radiative_bound_free: []                      # required, may be empty
   RH, MULTI or explicit grid) must be present for Muspel to read the line but is not used: the windows are the run's.
 - **Not read:** collisional rates (`collisional`) and the bound-free cross sections of these atoms; the continuum
   comes from Muspel's own tables.
-- **Must match the network.** The number of levels must equal the factory's `LEVELS` for the species and the
-  checkpoint's output channels (6 for H and Ca II, the continuum included): "H FFNO populations have N levels; its atom
-  has M". Networks exist for H and Ca II.
-  The synthesis needs the H populations (six levels) for the continuum and the broadening in every run.
+- **Must match the network.** The atom's number of levels is the species' level count and must equal the
+  checkpoint's output channels (6 for H and Ca II, the continuum included). Networks exist for H and Ca II.
+  A species is predicted only when a window holds one of its lines: H populations do not enter the continuum or the
+  broadening of other lines (neutral H comes from the EOS, or from a given atmosphere's own).
 - **Sublevel atoms.** A file with `parent_atom: <file>` (relative to it) and a `parent: <id>` on each level splits the
   parent's levels into sublevels on the parent's populations, such as the hydrogen fine-structure atom
   ([Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). The g of a parent's sublevels must add
@@ -225,15 +226,15 @@ does); a line of an FFNO transition in the same window is dropped, as the FFNO l
 One trained network per species, `MODEL_DIR/3D_sim_train_<species>.pt` of the Python pipeline
 ([Pipeline](pipeline.md)): a PyTorch dictionary with `model_state`, `normalization_stats` (`mean_X`, `std_X`, `mean_Y`,
 `std_Y`) and `io_metadata` (`Cin`, `Cout`). The GPU service loads it; it checks that `Cin` is 6 (the inputs log₁₀ T, vx,
-vy, vz, log₁₀ nₑ, log₁₀ ρ), that `Cout` equals the factory's `LEVELS` ("checkpoint Cout differs from configured
+vy, vz, log₁₀ nₑ, log₁₀ ρ), that `Cout` equals the atom's levels ("checkpoint Cout differs from configured
 level_names") and that the weights fit the architecture exactly. Two more things must match the checkpoint:
 
-- **The species**: each `FSDPModelSpec` of the factory passes `factory_kwargs = Dict("atoms" => ["H"])` (or `"CA"`),
-  which sets the LTE tables of the output head. They are not in the checkpoint: without it a Ca II network gets H's
-  and predicts wrong populations without an error.
+- **The species**: the network of `[ffno.CA]` is built with `atoms = ["CA"]` (`factory_kwargs` of its
+  `FSDPModelSpec`), which sets the LTE tables of the output head. They are not in the checkpoint: a factory file that
+  leaves it out gives a Ca II network H's tables, and wrong populations without an error.
 - **The architecture**: a checkpoint trained with other `MODEL_CONFIG` values than the defaults
-  ([Python configuration](python-config.md)) needs the same `FFNOML_MODEL_CONFIG` (JSON) in the service's environment.
-  `FFNOML_OUTPUT_MODE`, if set, must be `"level_fraction"`.
+  ([Python configuration](python-config.md)) needs them in `[ffno.<species>] model_config` (or the same
+  `FFNOML_MODEL_CONFIG` JSON in the service's environment). `FFNOML_OUTPUT_MODE`, if set, must be `"level_fraction"`.
 
 ## The synthesis file
 

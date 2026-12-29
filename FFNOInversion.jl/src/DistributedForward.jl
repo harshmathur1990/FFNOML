@@ -111,8 +111,8 @@ RootDistributedPopulationModel(root_model::M,levels::Integer,mesh) where M=RootD
 RootDistributedPopulationModel(root_model,levels::Integer)=RootDistributedPopulationModel(root_model,levels,nothing)
 struct CompositeDistributedPopulationModel{M<:AbstractDict} <: AbstractDistributedPopulationModel
     models::M
+    # empty: a run whose lines need no FFNO populations (default_model_factory)
     function CompositeDistributedPopulationModel(models::M) where {M<:AbstractDict}
-        isempty(models) && throw(ArgumentError("composite population model cannot be empty"))
         all(value->value isa AbstractDistributedPopulationModel,values(models)) || throw(ArgumentError(
             "every composite population entry must be a distributed population model"))
         new{M}(models)

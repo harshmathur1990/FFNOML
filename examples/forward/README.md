@@ -6,8 +6,7 @@ populations, and the lines are synthesized in every column.
 
 | File | |
 |---|---|
-| `forward.toml` | the run; every key, with the alternatives as comments |
-| `model_factory.jl` | loads the H and Ca II networks, the EOS and the equilibrium |
+| `forward.toml` | the run, networks included (`[ffno.H]`, `[ffno.CA]`); every key, with the alternatives as comments |
 | `run_slurm.sbatch` | Julia MPI ranks on the CPUs, the FFNO service on the GPUs |
 | `inputs/` | the atmosphere |
 

@@ -254,7 +254,8 @@ function preflight_given_populations(config::GivenPopulationsConfig,atmosphere,l
     layouts=Dict{Symbol,Any}()
     for species in sort!(collect(keys(config.files));by=string)
         haskey(levels,species) || throw(ArgumentError(
-            "population.given.files.$species: the model has no species $species (it has $(join(sort!(string.(collect(keys(levels)))),", ")))"))
+            "population.given.files.$species: the run's lines need no $species populations (they need "*
+            "$(isempty(levels) ? "none" : join(sort!(string.(collect(keys(levels)))),", "))); remove the file"))
         layouts[species]=_given_layout(config,species,config.files[species],nx,ny,nz,Int(levels[species]),notes)
     end
     shapes=unique(l.shape for l in values(layouts))

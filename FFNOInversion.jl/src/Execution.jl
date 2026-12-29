@@ -510,8 +510,8 @@ _is_fsdp_population_backend(model)=false
 # given populations ([population.given], forward only) stand in for the service's species
 _is_fsdp_population_backend(model::RootDistributedPopulationModel)=
     _unwrap_population_model(model.root_model) isa Union{FSDPFFNOModel,GivenPopulationModel}
-_is_fsdp_population_backend(model::CompositeDistributedPopulationModel)=
-    !isempty(model.models) && all(_is_fsdp_population_backend,values(model.models))
+# no models: a run whose lines need no FFNO populations
+_is_fsdp_population_backend(model::CompositeDistributedPopulationModel)=all(_is_fsdp_population_backend,values(model.models))
 
 function _require_production_population_backend(model,context)
     local_valid=if isroot(context)

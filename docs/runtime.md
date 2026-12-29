@@ -27,7 +27,7 @@ columns; rank 0 gathers them, sends one request per species, and scatters the re
 
 | `[parallel] enabled` | How to start it | Work split |
 |---|---|---|
-| `false` | `julia --threads=N invert.jl CONFIG MODEL_FACTORY` | one process, columns over the threads |
+| `false` | `julia --threads=N invert.jl CONFIG` | one process, columns over the threads |
 | `true` | `mpiexec -n R julia --threads=N …` or `srun …` | each rank owns an x slab of columns (`decomposition = "x_slabs"`, which HSEMHS requires), threads within it |
 
 A slab has at least `min_columns_per_rank` columns, so a map with nx columns takes at most nx / 2 ranks. Set
@@ -35,8 +35,9 @@ A slab has at least `min_columns_per_rank` columns, so a map with nx columns tak
 point MPI.jl at the machine's MPI once: `julia --project=FFNOInversion.jl -e 'using MPIPreferences;
 MPIPreferences.use_system_binary()'`.
 
-The model factory (`model_factory.jl` in each example) chooses the networks, the atom files and the EOS library, and
-starts the service; it is the place to change any of them.
+The configuration's [`[ffno.<species>]` and `[synthesis_eos]`](configuration.md#networks-and-the-synthesis-eos)
+choose the networks, the atom files and the EOS library; the run starts the service for the species its lines need. A
+model factory file, as a second argument of `invert.jl`, replaces them for setups they do not cover.
 
 ## The Python side: one service
 
@@ -108,7 +109,7 @@ With a service on another machine, the manifest and the checkpoints must be on a
 
 You start the Julia side; it starts the Python service. Choose the Julia layout with `[parallel] enabled` and how you
 launch `julia`, and the service with `FFNO_FSDP_LAUNCHER` and its variables. In every recipe `$REPO` is the
-checkout, `$pkg` is `$REPO/FFNOInversion.jl`, and the run directory holds the TOML file, `model_factory.jl` and the
+checkout, `$pkg` is `$REPO/FFNOInversion.jl`, and the run directory holds the TOML file and the
 inputs (as the folders in `examples/`). Build the EOS library once on the machine type that runs it:
 `julia --project=$pkg $pkg/scripts/build_wittmann_backend.jl inputs/wittmann/libwitt_ffno.so`.
 
@@ -122,7 +123,7 @@ export FFNO_FSDP_LAUNCHER=$pkg/scripts/ffno_fsdp_service_local.sh
 export FFNO_FSDP_PYTHON=/path/to/python            # with torch
 export CUDA_VISIBLE_DEVICES=0,1                    # the GPUs; or, for the CPU:
 # export FFNO_FSDP_DEVICE=cpu OMP_NUM_THREADS=32
-julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.toml model_factory.jl
+julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.toml
 ```
 
 With `FFNO_FSDP_NPROC=N` (and optionally `FFNO_FSDP_MASTER_PORT`) the same launcher starts N torchrun ranks, one GPU
@@ -137,7 +138,7 @@ is faster (its threads share the host memory; ranks exchange the FFTs' transpose
 ```bash
 export FFNOML_RUN_DIR=$PWD OMP_NUM_THREADS=1 FFNO_THREADS_PER_RANK=16
 export FFNO_FSDP_LAUNCHER=...                      # any launcher above
-mpiexec -n 8 julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.toml model_factory.jl
+mpiexec -n 8 julia --project=$pkg --threads=16 $pkg/scripts/invert.jl inversion.toml
 ```
 
 Rank 0 starts the service and every rank must reach rank 0: set `FFNO_GPU_CONTROL_HOST` to an address of rank 0's

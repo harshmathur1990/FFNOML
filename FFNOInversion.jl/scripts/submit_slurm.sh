@@ -1,6 +1,8 @@
 #!/bin/bash
 # Check a synthesis or inversion on the login node, then submit run_slurm_inversion.sbatch:
 #   FFNOML_RUN_DIR=RUN FFNO_INVERSION_CONFIG=RUN/inversion.toml [FFNO_SITE_ENV=site.sh] submit_slurm.sh [SBATCH OPTIONS...]
+# The networks come from the configuration's [ffno] tables; FFNO_INVERSION_FACTORY=model_factory.jl replaces them with a
+# model factory file.
 # The preflight (run_login_preflight.sh) prints the run (mode, files, regions, outputs, layout) and checks the datasets,
 # shapes, line lists, factory assets and rank layout; sbatch is called only after "Sanity check OK". The site file's
 # FFNO_SBATCH_ARGS (account, partition, ...) come before the options given here.
@@ -53,12 +55,14 @@ config_file=${FFNO_INVERSION_CONFIG:-${run_dir}/inversion.toml}
   echo "Missing ${config_file}" >&2
   exit 2
 }
-factory_file=${FFNO_INVERSION_FACTORY:-${run_dir}/model_factory.jl}
-[[ "${factory_file}" = /* ]] || factory_file=${run_dir}/${factory_file}
-[[ -r "${factory_file}" ]] || {
-  echo "Missing ${factory_file}" >&2
-  exit 2
-}
+factory_file=${FFNO_INVERSION_FACTORY:-}
+if [[ -n "${factory_file}" ]]; then
+  [[ "${factory_file}" = /* ]] || factory_file=${run_dir}/${factory_file}
+  [[ -r "${factory_file}" ]] || {
+    echo "Missing ${factory_file}" >&2
+    exit 2
+  }
+fi
 
 site_environment=${FFNO_SITE_ENV:-}
 if [[ -n "${site_environment}" ]]; then

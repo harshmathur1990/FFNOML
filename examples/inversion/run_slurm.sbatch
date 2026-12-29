@@ -46,4 +46,4 @@ FFNO_JOB_END_EPOCH=$(date --date="${end}" +%s 2>/dev/null || true)
 srun --kill-on-bad-exit=1 --gres=none --cpus-per-task="${SLURM_CPUS_PER_TASK}" \
     env CUDA_VISIBLE_DEVICES=-1 FFNO_THREADS_PER_RANK="${SLURM_CPUS_PER_TASK}" \
     "${JULIA}" --project="${package}" --startup-file=no --threads="${SLURM_CPUS_PER_TASK}" \
-    "${package}/scripts/invert.jl" "${CONFIG}" model_factory.jl
+    "${package}/scripts/invert.jl" "${CONFIG}"

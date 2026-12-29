@@ -23,8 +23,10 @@ import Muspel
     a.rho=reshape([1e-8,1e-7,1e-6,1e-5],nz,1,1); a.pgas=a.rho.*3e4; a.ne=reshape([1e17,1e18,1e19,1e20],nz,1,1)
     nh=a.rho./F._GIVEN_MASS_PER_H_KG
     p=[nh[k,1,1]*f for k in 1:nz,_ in 1:1,_ in 1:1,f in (0.7,1e-6,1e-7,1e-8,1e-9,0.3)]
+    # neutral H of the broadening given with the atmosphere: the populations' neutral levels
+    a.h_neutral=dropdims(sum(p[:,:,:,1:5];dims=4);dims=4); a.h_proton=p[:,:,:,6]
     for (index,lower,upper,center) in ((5,2,3,656.47),(6,2,4,486.27))   # Hα and Hβ, vacuum nm
-        model=build_muspel_line_model(a,p,atom,index,lower,upper;include_continuum=false)
+        model=build_muspel_line_model(a,atom,index,lower,upper)
         γ=model.line.γ; gamma=Muspel.calc_broadening(γ,6000f0,1f20,1f22)
         stark=γ.coeff[only(findall(≈(2/3),γ.electron_exp))]*1f20^(2/3)
         @test stark>gamma-stark                                 # it dominates the damping at photospheric nₑ

@@ -65,9 +65,11 @@ export TMPDIR=${FFNO_INVERSION_TMPDIR:-${FFNOML_RUN_DIR}/tmp/slurm-${SLURM_JOB_I
 mkdir -p "${FFNO_GPU_DIAGNOSTICS_DIR}" "${TMPDIR}"
 
 config_file=${FFNO_INVERSION_CONFIG:-${FFNOML_RUN_DIR}/inversion.toml}
-factory_file=${FFNO_INVERSION_FACTORY:-${FFNOML_RUN_DIR}/model_factory.jl}
+factory_file=${FFNO_INVERSION_FACTORY:-}           # empty: the networks of the configuration's [ffno] tables
 [[ -r "${config_file}" ]] || { echo "Missing inversion config: ${config_file}" >&2; exit 2; }
-[[ -r "${factory_file}" ]] || { echo "Missing model factory: ${factory_file}" >&2; exit 2; }
+[[ -z "${factory_file}" || -r "${factory_file}" ]] || { echo "Missing model factory: ${factory_file}" >&2; exit 2; }
+factory_arguments=()
+[[ -n "${factory_file}" ]] && factory_arguments=("${factory_file}")
 
 # The solver stops cleanly before the time limit (solver.walltime_margin, walltime_reserve_seconds) when it knows the
 # job's end; touch the configured solver.stop_file to stop it at the next iteration.
@@ -115,7 +117,7 @@ cd "${FFNOML_RUN_DIR}"
 echo "Repository dir: ${FFNO_PACKAGE_DIR}"
 echo "Run dir: ${FFNOML_RUN_DIR}"
 echo "Config: ${config_file}"
-echo "Factory: ${factory_file}"
+echo "Factory: ${factory_file:-none (the configuration's [ffno] tables)}"
 
 # The Julia ranks and the GPU service both follow the allocation: ntasks-per-node ranks of cpus-per-task threads, and
 # one torchrun per node on gpus-per-node GPUs. While the service computes, the Julia ranks wait, so the service's CPU
@@ -142,7 +144,7 @@ while true; do
     env CUDA_VISIBLE_DEVICES=-1 FFNO_THREADS_PER_RANK="${SLURM_CPUS_PER_TASK}" \
     "${FFNO_JULIA}" --project="${JULIA_PROJECT}" --startup-file=no \
       --threads="${SLURM_CPUS_PER_TASK}" \
-      "${FFNO_PACKAGE_DIR}/scripts/invert.jl" "${invert_arguments[@]}" "${config_file}" "${factory_file}"
+      "${FFNO_PACKAGE_DIR}/scripts/invert.jl" "${invert_arguments[@]}" "${config_file}" ${factory_arguments[@]+"${factory_arguments[@]}"}
   [[ -f "${FFNO_RESTART_FILE}" ]] || break
   rm -f -- "${FFNO_RESTART_FILE}"
   segment=$((segment + 1))

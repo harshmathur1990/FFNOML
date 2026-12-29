@@ -76,33 +76,22 @@ as `add_polarized_opacity!` computes them (its broadening, Doppler width, dampin
     end
 end
 
-"""A Muspel line's neutral hydrogen in column (x, y) as `add_polarized_opacity!` reads it (given, from the EOS, or the
-populations' neutral levels), and the EOS's (n_H⁰, ∂T, ∂P) of each level when it comes from the EOS."""
-function _polarized_neutral(model,atmosphere,x,y,work)
-    state=model.neutral_hydrogen
-    atmosphere.h_neutral===nothing || return @view(atmosphere.h_neutral[:,x,y]),nothing
-    state===nothing && return nothing,nothing
-    neutral=_line_neutral_hydrogen(state,atmosphere,x,y,work)
-    # _line_neutral_hydrogen left the column's (T, P) in the workspace
-    neutral,work===nothing ? nothing : FFNOInversion.column_hydrogen_differentials(state,atmosphere,x,y,work.temp,work.pgas)
-end
 @inline _hydrogen_derivative(state,hds,a,k,x,y)=hds===nothing ? _F.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y]) :
     hds[k]
 
 function _F.add_polarized_opacity_jvp!(Pd,zl::ZeemanLine{<:MuspelLineOpacityModel},wavelength,a,p,d,pd,x,y,lookup,b,bd;work=nothing)
     p===nothing && throw(ArgumentError("Muspel FFNO line populations are required"))
-    model=zl.model; hp=model.hydrogen_populations
-    neutral,hds=_polarized_neutral(model,a,x,y,work)
-    _polarized_column_tangent!(Pd,zl,model,wavelength,a,p,d,pd,x,y,hp,lookup(hp),neutral,hds,b,bd)
+    model=zl.model
+    _with_line_neutral(model,a,x,y,work) do neutral,hds
+        _polarized_column_tangent!(Pd,zl,model,wavelength,a,p,d,pd,x,y,neutral,hds,b,bd)
+    end
 end
-# a function barrier: `lookup` is generic and `neutral` a view, a vector or nothing; inside, every level is concrete
-function _polarized_column_tangent!(Pd,zl,model,wavelength,a,p,d,pd,x,y,hp,hpd,neutral,hds,b,bd)
+# a function barrier: `neutral` is a view or a vector; inside, every level is concrete
+function _polarized_column_tangent!(Pd,zl,model,wavelength,a,p,d,pd,x,y,neutral,hds,b,bd)
     n=_F.view_direction(a.grid.view); given=a.h_neutral!==nothing; state=model.neutral_hydrogen
     for k in axes(Pd,2)
         vd=n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y]
-        if neutral===nothing
-            hi=Float64(sum(@view hp[k,x,y,1:5])); hid=sum(@view hpd[k,x,y,1:5])
-        elseif given
+        if given
             hi=Float64(neutral[k]); hid=0.0
         else
             hi=Float64(neutral[k]); hd=_hydrogen_derivative(state,hds,a,k,x,y)
@@ -131,25 +120,22 @@ end
 function _F.add_polarized_opacity_vjp!(atmosphere_bar,population_bar,population_lookup,Pbar,zl::ZeemanLine{<:MuspelLineOpacityModel},
         wavelength,atmosphere,x,y,populations,b,bbar;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel VJP requires line populations"))
-    model=zl.model; hydrogen=model.hydrogen_populations
-    neutral,hds=_polarized_neutral(model,atmosphere,x,y,work)
-    _polarized_column_vjp!(atmosphere_bar,population_bar,population_lookup(hydrogen),Pbar,zl,model,wavelength,atmosphere,x,y,
-        populations,hydrogen,neutral,hds,b,bbar)
+    model=zl.model
+    _with_line_neutral(model,atmosphere,x,y,work) do neutral,hds
+        _polarized_column_vjp!(atmosphere_bar,population_bar,Pbar,zl,model,wavelength,atmosphere,x,y,populations,neutral,hds,b,bbar)
+    end
 end
-function _polarized_column_vjp!(atmosphere_bar,population_bar,hydrogen_bar,Pbar,zl,model,wavelength,a,x,y,populations,hydrogen,
-        neutral,hds,b,bbar)
+function _polarized_column_vjp!(atmosphere_bar,population_bar,Pbar,zl,model,wavelength,a,x,y,populations,neutral,hds,b,bbar)
     given=a.h_neutral!==nothing; state=model.neutral_hydrogen
     for k in axes(Pbar,2)
-        hi=neutral===nothing ? Float64(sum(@view hydrogen[k,x,y,1:5])) : Float64(neutral[k])
+        hi=Float64(neutral[k])
         nl,nu,level_scale,capped=_limited_levels(model,populations,a,k,x,y)
         values=(a.temperature[k,x,y],a.ne[k,x,y],_F.los_velocity(a,k,x,y),hi,nl,nu,nu,a.vturb[k,x,y],b[1,k],b[2,k],b[3,k])
         g=_level_polarized_pairing(Pbar,k,zl,model,wavelength,ntuple(i->_F._seed(values[i],Val(11),i),Val(11))).partials
         atmosphere_bar.temperature[k,x,y]+=g[1]
         atmosphere_bar.ne[k,x,y]+=g[2]
         _F.add_los_cotangent!(atmosphere_bar,a,k,x,y,g[3])
-        if neutral===nothing
-            @views hydrogen_bar[k,x,y,1:5].+=g[4]
-        elseif !given
+        if !given
             # n_H⁰ from the EOS at this level: its derivative in T and P joins theirs
             h=_hydrogen_derivative(state,hds,a,k,x,y)
             atmosphere_bar.temperature[k,x,y]+=g[4]*h[2]

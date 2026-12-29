@@ -36,8 +36,8 @@ isdefined(Main,:SmoothMeshTestPopulations) || include("population_mesh_fixtures.
             pH=[nh[k,x,y]*f for k in 1:nz,x in 1:nx,y in 1:ny,f in (0.7,1e-6,1e-7,1e-8,1e-9,0.3)]
             pC=[nh[k,x,y]*2e-6*f for k in 1:nz,x in 1:nx,y in 1:ny,f in (1e-3,0.5,0.3,1e-3,1e-3,0.2)]
             state=F.WittmannKuruczState(eos)
-            line(atom,index,lower,upper)=build_muspel_line_model(a,pH,joinpath(atoms,atom),index,lower,upper;
-                include_continuum=false,neutral_hydrogen=state,population_limit=1.09)
+            line(atom,index,lower,upper)=build_muspel_line_model(a,joinpath(atoms,atom),index,lower,upper;
+                neutral_hydrogen=state,population_limit=1.09)
             region(w,model,populations)=F.RegionSynthesisSetup(w,w,MixedIntensitySynthesizer(OpacityContributor[
                 OpacityContributor(build_muspel_continuum_model(w[(nl+1)÷2]*1e9;eos=state)),OpacityContributor(model,populations)]))
             wh=collect(range(656.1e-9,656.6e-9;length=nl)); wc=collect(range(854.0e-9,854.4e-9;length=nl))

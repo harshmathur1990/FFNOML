@@ -20,7 +20,7 @@ end
     preflight=read(joinpath(scripts,"run_login_preflight.sh"),String)
     runtime=read(joinpath(scripts,"run_slurm_inversion.sbatch"),String)
     initializer=read(joinpath(scripts,"initialize_environment.sh"),String)
-    model_factory=read(joinpath(scripts,"..","..","examples","inversion","model_factory.jl"),String)
+    model_factory=read(joinpath(scripts,"..","src","DefaultModelFactory.jl"),String)
     @test occursin("export FFNO_SITE_CONTEXT=login",preflight)
     @test occursin("export JULIA_DEPOT_PATH=\"\${preflight_depot}\"",preflight)
     @test occursin("must be one absolute directory",preflight)
@@ -47,11 +47,22 @@ end
         first(findfirst("mkdir -p \"\${FFNOML_RUN_DIR}/outputs\"",runtime))
     @test !occursin("setup_",submission)
     @test !occursin("runtime_project",submission)
-    # the example factory prepares the HSEMHS equilibrium (checked against the synthesis EOS) before the GPU service
-    @test occursin("equilibrium = prepare_equilibrium(config, distributed, context; synthesis_eos=eos)",model_factory)
+    # the default model prepares the HSEMHS equilibrium (checked against the synthesis EOS) before the GPU service
+    @test occursin("equilibrium=prepare_equilibrium(config,distributed,context;synthesis_eos=eos)",model_factory)
     @test !occursin("pressure_top",model_factory) && !occursin("HE3DBoundaryState",model_factory)
     @test first(findfirst("prepare_equilibrium(config",model_factory)) <
         first(findfirst("launch_fsdp_population_models(",model_factory))
+    # the examples need no model factory file: their networks are in the configuration, and no script passes one
+    examples=joinpath(scripts,"..","..","examples")
+    for example in ("forward","forward_local","inversion","inversion_local")
+        @test !isfile(joinpath(examples,example,"model_factory.jl"))
+        config=TOML.parsefile(joinpath(examples,example,startswith(example,"forward") ? "forward.toml" : "inversion.toml"))
+        @test sort!(collect(keys(config["ffno"])))==["CA","H"]
+        for script in filter(name->startswith(name,"run_"),readdir(joinpath(examples,example)))
+            @test !occursin("model_factory",read(joinpath(examples,example,script),String))
+        end
+    end
+    @test !occursin("model_factory.jl}",submission) && !occursin("model_factory.jl}",runtime)
 end
 
 @testset "Disposable Julia environment" begin

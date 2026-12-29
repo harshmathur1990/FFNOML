@@ -84,9 +84,8 @@ function population_tangent_slab(file,x,ys)
     Dict(Symbol(name)=>Float64.(file["tangent"][name][:,:,:,:,x][:,ys,:,:]) for name in keys(file["tangent"]))
 end
 
-"""Does a region's synthesizer read population array `p` (as line populations, or as H for Muspel's continuum)?"""
-uses_populations(synthesizer,p)=any(c->c.populations===p ||
-    (hasproperty(c.model,:hydrogen_populations) && c.model.hydrogen_populations===p),synthesizer.contributors)
+"""Does a region's synthesizer read population array `p` (as a line's populations)?"""
+uses_populations(synthesizer,p)=any(c->c.populations===p,synthesizer.contributors)
 
 """Population part of the temperature response of column (x, y) for one region, added to out[range, :, j]."""
 function add_population_term!(out,range,j,term,synthesizer,wavelength,atmosphere,x,y,chi_bar,eta_bar,widths,buffers)
