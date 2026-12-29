@@ -683,6 +683,11 @@ function _gpu_diagnostics_directory(context::ParallelContext)
     isempty(job_id) ? "" : abspath("gpu-control-diagnostics-slurm-$job_id")
 end
 
+# Bytes of the agreement after rank 0's status: a peer acknowledges the status, rank 0 lets it proceed to the
+# post-launch barrier once every peer has acknowledged.
+const _GPU_STATUS_ACK=0x01
+const _GPU_STATUS_PROCEED=0x02
+
 function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelContext,
         diagnostics,args...;kwargs...)
     connect_timeout=_gpu_timeout(context,"FFNO_GPU_CONNECT_TIMEOUT",
@@ -768,27 +773,70 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
                 serialize(socket,(success=success,message=message)); flush(socket)
             catch exception
                 push!(notification_errors,sprint(showerror,exception))
-            finally
-                isopen(socket) && close(socket)
             end
         end
-        isempty(notification_errors) || error("failed to notify $(length(notification_errors)) GPU-control peers after launcher return: $(join(notification_errors,"; "))")
+        # Every rank enters the post-launch barrier, or none does. A write to a peer that has given up waiting can
+        # still succeed, so rank 0 waits for every peer's acknowledgement (a peer that gave up has closed its socket)
+        # before it lets them proceed; otherwise it closes every socket, and the peers waiting to proceed raise too.
+        acknowledgement_error=""
+        if isempty(notification_errors)
+            guard=ReentrantLock(); finished=Ref(false); ack_timed_out=Ref(false)
+            ack_timer=connect_timeout>0 ? Timer(connect_timeout) do _
+                lock(guard) do
+                    finished[] && return
+                    ack_timed_out[]=true
+                    foreach(socket -> isopen(socket) && close(socket),peers)
+                end
+            end : nothing
+            try
+                for socket in peers
+                    read(socket,UInt8)==_GPU_STATUS_ACK || error("unexpected GPU-control acknowledgement")
+                end
+            catch exception
+                acknowledgement_error=ack_timed_out[] ? "timed out after $connect_timeout s" : sprint(showerror,exception)
+            finally
+                lock(() -> finished[]=true,guard)
+                ack_timer===nothing || close(ack_timer)
+            end
+        end
+        try
+            if isempty(notification_errors) && isempty(acknowledgement_error)
+                diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
+                for socket in peers
+                    write(socket,_GPU_STATUS_PROCEED); flush(socket)
+                end
+            end
+        finally
+            foreach(socket -> isopen(socket) && close(socket),peers)
+        end
+        isempty(notification_errors) || error("failed to notify $(length(notification_errors)) GPU-control peers after launcher return: $(join(notification_errors,"; "))$(diagnostic_location(diagnostics))")
+        isempty(acknowledgement_error) || error("GPU-control peers did not acknowledge rank 0's launcher status (a rank stopped waiting for it): $acknowledgement_error$(diagnostic_location(diagnostics))")
     else
         set_diagnostic_context!(diagnostics;phase="status_wait")
-        wait_start=time(); timed_out=Ref(false)
+        wait_start=time(); timed_out=Ref(false); received=Ref(false); guard=ReentrantLock()
         diagnostic_checkpoint!(diagnostics,"gpu_status_wait_start";timeout_s=status_timeout)
+        # the timeout applies until the status is here; after that only rank 0 decides whether the ranks proceed
         timeout_timer=status_timeout>0 ? Timer(status_timeout) do _
-            timed_out[]=true
-            isopen(control) && close(control)
+            lock(guard) do
+                received[] && return
+                timed_out[]=true
+                isopen(control) && close(control)
+            end
         end : nothing
         status=try
-            deserialize(control)
+            value=deserialize(control)
+            lock(() -> timed_out[] || (received[]=true),guard)
+            received[] || error("the status arrived as the timeout closed the connection")
+            write(control,_GPU_STATUS_ACK); flush(control)
+            read(control,UInt8)==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply")
+            value
         catch exception
             if timed_out[]
                 diagnostic_checkpoint!(diagnostics,"gpu_status_timeout";
                     seconds=time()-wait_start,timeout_s=status_timeout)
                 error("timed out after $status_timeout s waiting for rank-0 GPU launcher status$(diagnostic_location(diagnostics))")
             end
+            received[] && error("rank 0 ended the GPU-control call after its launcher returned, because another rank did not acknowledge its status: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
             error("lost rank-0 GPU-control connection: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
         finally
             timeout_timer===nothing || close(timeout_timer)
