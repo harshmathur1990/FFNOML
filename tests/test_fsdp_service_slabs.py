@@ -65,6 +65,15 @@ def _slab_elements(shape, axis, rank, world):
     return int(np.prod(shape)) // shape[axis] * (b - a)
 
 
+def _allocated_bytes(elements, device):
+    """What the CUDA caching allocator counts for one float32 tensor of `elements`, whatever its rounding."""
+    before = torch.cuda.memory_allocated(device)
+    probe = torch.empty(elements, dtype=torch.float32, device=device)
+    size = torch.cuda.memory_allocated(device) - before
+    del probe
+    return size
+
+
 def _worker(rank, world, port, output, backend, batch, plan):
     """Runs the transfers of `plan` ((kind, (shape, axis)), ...) and writes this rank's failures and, per transfer, its
     dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]."""
@@ -98,6 +107,10 @@ def _worker(rank, world, port, output, backend, batch, plan):
                 expected = np.take(value, np.arange(a, b), axis=axis)
                 first = len(calls)
                 if device.type == "cuda":
+                    # the peak during the transfer: rank 0 the other ranks' slabs at once, the others their own, each
+                    # as the allocator counts it
+                    slabs = range(1, world) if rank == 0 else (rank,)
+                    bound = sum(_allocated_bytes(_slab_elements(shape, axis, r, world), device) for r in slabs)
                     torch.cuda.reset_peak_memory_stats(device)
                 if kind == "scatter":
                     local = scatter_h(value if rank == 0 else None, shape, axis, device)
@@ -114,10 +127,6 @@ def _worker(rank, world, port, output, backend, batch, plan):
                     if torch.cuda.memory_allocated(device) != 0:
                         failures.append(f"step {step} rank {rank}: {torch.cuda.memory_allocated(device)} bytes left "
                                         "on the GPU")
-                    # the peak during the transfer: rank 0 the other ranks' slabs at once, the others their own
-                    # (float32, the allocator's 512-byte blocks)
-                    slabs = range(1, world) if rank == 0 else (rank,)
-                    bound = sum(-(-4 * _slab_elements(shape, axis, r, world) // 512) * 512 for r in slabs)
                     peak = torch.cuda.max_memory_allocated(device)
                     transfers[-1].update(peak_bytes=peak, slab_bytes=bound)
                     if peak > bound:
