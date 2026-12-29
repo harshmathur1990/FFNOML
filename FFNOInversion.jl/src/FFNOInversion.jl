@@ -164,7 +164,7 @@ export checkpoint!, restore_checkpoint
 export analytic_residual_jacobian, spectrum_pullback, supports_analytic_derivatives
 export LMSolverOptions, LMSolverState, LMInversionResult, lm_invert!, write_lm_diagnostics
 export InversionInputBundle, InversionModelFactory, InversionRunResult, default_model_factory, build_default_model, load_model_factory
-export ModelConfig, FFNOSpeciesConfig, ffno_species, ffno_atom_files, ffno_lines_by_region, synthesis_eos_library, synthesis_partition_functions
+export ModelConfig, FFNOSpeciesConfig, ffno_species, ffno_atom_files, ffno_lines_by_region, synthesis_eos_library, synthesis_eos_build, synthesis_partition_functions
 export read_inversion_inputs, write_inversion_outputs, run_inversion!, run_inversion_files!
 
 end

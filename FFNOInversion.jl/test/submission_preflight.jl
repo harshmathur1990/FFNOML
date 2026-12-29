@@ -147,6 +147,10 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         @test occursin("EOS library: ",report)
         @test occursin("FFNO CA levels 3-5 8542.09 Å",report)
         @test occursin("Sanity check OK",report)
+        # a configured library that does not exist is an error; only the job's own build is made in the job
+        networks("library = \"custom/missing.so\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        networks()
         # a line whose species has no network
         write(config_path,base_config*"[ffno.H]\ncheckpoint = \"missing_h.pt\"\natom = \"h.yaml\"\n")
         @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)

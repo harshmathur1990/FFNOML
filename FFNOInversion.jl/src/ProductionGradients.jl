@@ -646,7 +646,7 @@ end
 
 function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
         backend::CompositeDistributedPopulationModel,distributed,population_bar::AbstractDict,context;
-        exchange=PopulationExchange(eltype(first(values(population_bar))),distributed,context))
+        exchange=isempty(population_bar) ? nothing : PopulationExchange(eltype(first(values(population_bar))),distributed,context))
     Set(keys(population_bar))==Set(keys(backend.models)) || throw(ArgumentError(
         "population cotangent species differ from composite model"))
     for species in _population_model_order(backend.models)

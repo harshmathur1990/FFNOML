@@ -13,11 +13,11 @@ using FFNOInversion
     mktempdir() do dir
         touch(joinpath(dir,"h.pt")); touch(joinpath(dir,"ca.pt"))
         networks="[ffno.H]\ncheckpoint = \"h.pt\"\natom = \"$H\"\n[ffno.ca]\ncheckpoint = \"ca.pt\"\natom = \"$CA\"\nmodel_config = {width = 48}\ncheckpoint_sha256 = \"abc\"\n"
-        function config(regions;models=networks,extra="")
+        function config(regions;models=networks,extra="",table="t.h5")
             p=joinpath(dir,"c.toml")
             write(p,"""mode = "forward"\n[inputs]\ninitial_atmosphere_file = "a.h5"\n[outputs]\nsynthesis_file = "s.h5"\natmosphere_file = "o.h5"
             [atmosphere]\nvertical_coordinate = "log10tau500"\n[atmosphere.datasets]\nlogtau500 = "logtau500"\ntemperature = "temperature"\nvx = "vx"\nvy = "vy"\nvz = "vz"
-            [equilibrium]\nbackend = "HSEMHS"\nmodel = "column_hse"\neos_table_file = "t.h5"\n[grid]\ndx_m = 1.0e5\ndy_m = 1.0e5\n$regions$models$extra
+            [equilibrium]\nbackend = "HSEMHS"\nmodel = "column_hse"\neos_table_file = "$table"\n[grid]\ndx_m = 1.0e5\ndy_m = 1.0e5\n$regions$models$extra
             [physics]\nredistribution = "non_prd"\n[observation]\nstokes = ["I"]\n[solver]\nmax_iterations = 0\n[parallel]\nenabled = false\nthreads_per_rank = 1\n""")
             F.load_expanded_config(p)
         end
@@ -49,6 +49,8 @@ using FFNOInversion
         @test isempty(ffno_species(config(fe6302;models="")))
         @test_throws ArgumentError ffno_species(config(halpha;models=""))              # an FFNO line without any network
         @test_throws ArgumentError ffno_species(config(halpha;models="[ffno.H]\natom = \"missing.yaml\"\n"))
+        # an atom of another element under a species' name (its lines would go to the wrong network)
+        @test_throws ArgumentError ffno_species(config(ca8542;models="[ffno.H]\natom = \"$CA\"\n"))
         # the window of a species without a network: no line of the configured atoms there
         @test_throws ArgumentError ffno_species(config(ca8542;models="[ffno.H]\ncheckpoint = \"h.pt\"\natom = \"$H\"\n"))
 
@@ -75,6 +77,28 @@ using FFNOInversion
         context=serial_context()
         model=launch_fsdp_population_models(FSDPModelSpec[],context)
         @test model isa F.CompositeDistributedPopulationModel && isempty(model.models) && F._is_fsdp_population_backend(model)
+        nz,nx,ny=4,3,2; field(v)=fill(v,nz,nx,ny)
+        atmosphere=F.Atmosphere3D(Grid3D(VerticalAxis(:z_m,[3e5,2e5,1e5,0.0]),[0.0,1e5,2e5],[0.0,1e5]),field(6000.0),field(0.0),
+            field(0.0),field(0.0),field(0.0);ne=field(1e18),rho=field(1e-6),z=repeat(reshape([3e5,2e5,1e5,0.0],:,1,1),1,nx,ny))
+        distributed=distribute_atmosphere(Float64,atmosphere,context)
+        out=Dict{Symbol,Array{Float64,4}}()
+        @test predict_distributed_populations!(out,model,distributed,context)===out
+        # its derivatives too, without an exchange given
+        @test (F.predict_distributed_populations_jvp!(out,model,distributed,nothing,context); true)
+        bar=F.AtmosphereCotangent(distributed.local_atmosphere)
+        @test (F.predict_distributed_populations_vjp!(bar,model,distributed,Dict{Symbol,Array{Float64,4}}(),context); true)
         @test close_distributed_population_model!(model,context)===nothing
+        # spherical views take the configured mesh when no species is predicted
+        table=get(ENV,"HSEMHS_EOS_TABLE","")
+        if isfile(table)
+            m=F._spherical_mesh(config(fe6302;models="",table,extra="[population.mesh]\nrefinement = \"fixed\"\n"),model)
+            @test m!==nothing && length(m.mesh)>100 && m.adaptive===nothing
+        end
+
+        # provenance: the source of each species' populations
+        given_model=F.CompositeDistributedPopulationModel(Dict(:CA=>F.RootDistributedPopulationModel(
+            F.GivenPopulationModel(:CA,zeros(Float32,1,1,1,6),"/runs/CA/out_pop"),6)))
+        provenance=F._population_service_provenance!(Dict{String,Any}(),given_model)
+        @test provenance["population_checkpoints"]==Dict("CA"=>"given: /runs/CA/out_pop")
     end
 end

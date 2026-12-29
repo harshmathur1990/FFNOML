@@ -11,10 +11,10 @@ The networks and the synthesis EOS of a run, from its configuration file (docs/c
     library = "inputs/wittmann/libwitt_ffno.so"
     partition_functions = "inputs/pf_Kurucz.input"
 
-Relative paths start from the configuration file's directory. Without `library`, the synthesis loads
-`inputs/wittmann/libwitt_ffno.<so|dylib>` of that directory when it exists (the run scripts build it there, on the node
-type that runs the job), else WittBifrostEOS's own build; without `partition_functions`, WittBifrostEOS's file. A run predicts only the species that an FFNO line needs
-(`ffno_species`): a run without an H line loads no H network, and none starts when every one of them is given
+Relative paths start from the configuration file's directory. Without `library`, the synthesis loads the run's build
+when it exists (`synthesis_eos_build`: `inputs/wittmann/libwitt_ffno.<so|dylib>` of the run directory, where the run
+scripts build it on the node type that runs the job), else WittBifrostEOS's own build; without `partition_functions`,
+WittBifrostEOS's file. A run predicts only the species that an FFNO line needs (`ffno_species`): a run without an H line loads no H network, and none starts when every one of them is given
 (`[population.given]`).
 """
 struct FFNOSpeciesConfig
@@ -84,6 +84,9 @@ function ffno_lines_by_region(config)
     atom_files=ffno_atom_files(config.models)
     for (species,file) in atom_files
         isfile(file) || throw(ArgumentError("ffno.$species.atom not found: $file"))
+        # a swapped atom would select the other element's lines under this species' network
+        element=uppercase(string(YAML.load_file(file)["element"]["symbol"]))
+        element==string(species) || throw(ArgumentError("ffno.$species.atom is an atom of $element: $file"))
     end
     atom_lines=ffno_atom_lines(atom_files)
     [use ? ffno_region_lines(region,atom_lines;line_center=config.line_center) : FFNOLine[]
@@ -102,10 +105,16 @@ function ffno_species(config)
     levels
 end
 
-"""The synthesis EOS library of `models`: `[synthesis_eos] library`, else the run directory's build, else WittBifrostEOS's own."""
+"""Where the run scripts build the EOS library: `FFNO_WITTMANN_LIBRARY`, else `inputs/wittmann/libwitt_ffno.<so|dylib>` of
+the run directory (`FFNOML_RUN_DIR`, else the configuration's directory)."""
+synthesis_eos_build(models::ModelConfig)=abspath(get(ENV,"FFNO_WITTMANN_LIBRARY",
+    joinpath(get(ENV,"FFNOML_RUN_DIR",models.directory),"inputs","wittmann","libwitt_ffno.$(Libdl.dlext)")))
+
+"""The synthesis EOS library of `models`: `[synthesis_eos] library`, else the run's build when it exists
+(`synthesis_eos_build`), else WittBifrostEOS's own."""
 function synthesis_eos_library(models::ModelConfig)
     models.eos_library===nothing || return models.eos_library
-    local_build=joinpath(models.directory,"inputs","wittmann","libwitt_ffno.$(Libdl.dlext)")
-    isfile(local_build) ? local_build : WittBifrostEOS.default_libwitt_path()
+    build=synthesis_eos_build(models)
+    isfile(build) ? build : WittBifrostEOS.default_libwitt_path()
 end
 synthesis_partition_functions(models::ModelConfig)=something(models.partition_functions,WittBifrostEOS.default_pf_file())

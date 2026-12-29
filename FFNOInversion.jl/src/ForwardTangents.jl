@@ -117,7 +117,7 @@ function predict_distributed_populations_jvp!(out,backend::RootDistributedPopula
     out
 end
 function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context;
-        exchange=PopulationExchange(eltype(first(values(out))),distributed,context))
+        exchange=isempty(out) ? nothing : PopulationExchange(eltype(first(values(out))),distributed,context))
     for species in _population_model_order(backend.models)
         predict_distributed_populations_jvp!(out[species],backend.models[species],distributed,d,context;exchange)
     end

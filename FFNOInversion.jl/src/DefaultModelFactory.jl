@@ -39,11 +39,15 @@ end
 
 """The `build_model` of `default_model_factory` (see `InversionModelFactory`)."""
 function build_default_model(config,distributed,workspace,context)
-    species=ffno_species(config)
-    specs=_ffno_specs(config,species)
     # Synthesis uses the Wittmann library; the equilibrium (pressure, density, electron density, heights) comes from
     # HSEMHS ([equilibrium]), which checks that its EOS table was built with the library's partition functions and abundances.
-    eos=_synthesis_eos(config.models)
+    # Each rank checks the files itself: a failure on one aborts them all, rather than leaving the others in collectives.
+    specs,eos=try
+        _ffno_specs(config,ffno_species(config)),_synthesis_eos(config.models)
+    catch exception
+        abort_on_rank_failure(exception,catch_backtrace(),context)
+        rethrow()
+    end
     equilibrium=prepare_equilibrium(config,distributed,context;synthesis_eos=eos)
     populations=try
         launch_fsdp_population_models(specs,context;population_mesh=population_mesh_options(config),

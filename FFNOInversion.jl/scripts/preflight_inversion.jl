@@ -206,8 +206,11 @@ function _configured_assets(config,ffno_lines)
         push!(assets,"$species checkpoint"=>entry.checkpoint)
     end
     push!(assets,"partition functions"=>synthesis_partition_functions(config.models))
-    library=synthesis_eos_library(config.models)
-    push!(isfile(library) ? assets : generated,"EOS library"=>library)
+    # the job builds the library at FFNO_WITTMANN_LIBRARY, by default the run directory's inputs/wittmann/libwitt_ffno.so
+    # (initialize_environment.sh), which is also the synthesis's default; any other library must exist
+    build=synthesis_eos_build(config.models)
+    library=something(config.models.eos_library,build)
+    push!(isfile(library) ? assets : abspath(library)==build ? generated : assets,"EOS library"=>library)
     for (label,path) in assets
         _required_file("model asset '$label'",path)
     end
