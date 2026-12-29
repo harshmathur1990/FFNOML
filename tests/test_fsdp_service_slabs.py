@@ -4,8 +4,8 @@ waits, buffer lifetimes and failed starts). Here, as the service uses them: the 
 requests on four gloo ranks, every slab exact, rank 0 posting its transfers to all peers in one batch (one batch per
 peer, 64608c6, hung Olivia job 3461716) or in batches of FFNO_SERVICE_P2P_BATCH peers, which is checked before any
 communication and passed on as the library's setting; Float32 transfers with FFNO_SERVICE_COPY_THREADS. With three or
-more GPUs, the requests over NCCL, repeated, no device memory left after a transfer and each rank's peak device memory
-at most its slabs. The ranks start their process group as the service does (start_process_group): over NCCL every
+more GPUs, the requests over NCCL, repeated (with two, one peer; with one, none), no device memory left after a
+transfer and each rank's peak device memory at most its slabs. The ranks start their process group as the service does (start_process_group): over NCCL every
 rank's first operation is its warm-up. Every run has a hard timeout that kills its workers."""
 
 from datetime import timedelta
@@ -213,6 +213,20 @@ class SlabScatterGatherTest(unittest.TestCase):
                 fsdp_service.gather_h("slab", (2, 3, 4), 1, device)
             scatter.assert_called_once_with("whole", (6, 2, 3, 4), 2, device, dtype=np.float32, copy_threads=threads)
             gather.assert_called_once_with("slab", (2, 3, 4), 1, device, dtype=np.float32, copy_threads=threads)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_one_gpu_rank_warms_up_and_posts_no_transfers(self):
+        """A service of one GPU rank: the NCCL warm-up, then no P2P."""
+        failures, transfers = self._run(1, backend="nccl", plan=_request_plan(1))
+        self.assertEqual(failures, [])
+        self.assertSchedule(transfers, 1, [])
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() >= 2, "needs two GPUs")
+    def test_two_gpu_ranks_leave_no_device_memory(self):
+        """Two GPU ranks (the regression's default): the requests over NCCL, one peer."""
+        failures, transfers = self._run(2, backend="nccl")
+        self.assertEqual(failures, [])
+        self.assertSchedule(transfers, 2, [[1]])
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.device_count() >= 3, "needs three GPUs")
     def test_gpu_ranks_with_every_peer_over_nccl(self):
