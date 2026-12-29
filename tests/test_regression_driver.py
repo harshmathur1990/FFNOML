@@ -198,19 +198,44 @@ class RuntimeTestsDriver(unittest.TestCase):
                 time.sleep(0.2)
             step = int(self.pids[0].read_text())
             driver.send_signal(signal.SIGTERM)
-            self.assertEqual(driver.wait(timeout=120), 143)
+            self.assertEqual(driver.wait(timeout=240), 143)
             with self.assertRaises(ProcessLookupError):         # gone when the driver ends, not later
                 os.kill(step, 0)
         finally:
             if driver.poll() is None:
                 driver.kill()
 
-    def test_a_failed_cleanup_connection_still_holds_the_driver_until_the_node_processes_are_gone(self):
-        # as above, but the node refuses the stand-in's second (cleanup) connection: the hangup path stops the step
-        executable(self.work, "ssh", '[[ " $* " == *" -tt "* ]] || exit 255\n'
-                   'setsid bash -c "${@: -1}" & session=$!\n'
+    def node_ssh(self, cleanup, session_command='"$last"'):
+        """An ssh stand-in whose cleanup connections (those without -tt) run CLEANUP instead of the command."""
+        executable(self.work, "ssh", f'[[ " $* " == *" -tt "* ]] || {{ {cleanup}; }}\nlast="${{@: -1}}"\n'
+                   f'setsid bash -c {session_command} & session=$!\n'
                    "trap 'kill -HUP -- -$session 2>/dev/null; exit 129' TERM HUP INT\n"
                    'wait $session\n')
+
+    def test_a_failed_cleanup_connection_still_holds_the_driver_until_the_node_processes_are_gone(self):
+        # as above, but the node refuses the stand-in's second (cleanup) connection: the hangup path stops the step
+        self.node_ssh("exit 255")
+        self.test_a_stopped_case_ends_only_once_its_node_processes_are_gone()
+
+    def test_a_cleanup_connection_that_fails_late_still_holds_the_driver(self):
+        # the cleanup connection fails only after 40 s (as one that times out connecting): its time and the hangup
+        # path's must both fit in the driver's wait
+        self.node_ssh("sleep 40; exit 255")
+        self.test_a_stopped_case_ends_only_once_its_node_processes_are_gone()
+
+    def test_a_cleanup_connection_that_hangs_is_killed_within_the_budget(self):
+        # the cleanup connection ignores TERM and never ends: it is killed at G + 25 s, the hangup path stops the step,
+        # and no cleanup process outlives the driver
+        stopper = self.work / "stopper.pid"
+        self.node_ssh(f"trap '' TERM; echo $$ > {stopper}; exec sleep 300")
+        self.test_a_stopped_case_ends_only_once_its_node_processes_are_gone()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(stopper.read_text()), 0)
+
+    def test_a_node_whose_process_group_is_not_recorded_still_holds_the_driver(self):
+        # the node cannot write its process group where the stand-in looks (as with a node-local directory): cleanup
+        # is not confirmed, and the hangup path stops the step
+        self.node_ssh("exit 0", session_command='"${last//srun-step./srun-step-elsewhere/}"')
         self.test_a_stopped_case_ends_only_once_its_node_processes_are_gone()
 
     def test_the_runtime_part_past_its_limit_leaves_no_case_running(self):

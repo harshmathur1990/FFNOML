@@ -10,19 +10,26 @@
 # 30 s after TERM). So the case that started the step is over only when its processes on the nodes are gone, and the next
 # case does not start beside a process that still holds a GPU. On the node, the step's shell itself sends TERM to the group,
 # and KILL once the step's own process has ended or after the grace, also when the connection drops.
+#
+# Time budget, with G = RUNTIME_TESTS_KILL_AFTER + 35 s: the cleanup connection is given G + 25 s at most (10 s to
+# connect, G, 10 s for KILL to take; TERM at G + 20 s and KILL at G + 25 s if it is still running). Where cleanup cannot be confirmed (no process group recorded for a node, or the
+# connection fails or runs out of time), the step's connections are hung up and the node-side shell's own cleanup is
+# waited for, G + 5 s more. Stopping takes at most 2G + 30 s; run_runtime_tests.sh waits longer before KILL.
 set -o errexit -o nounset -o pipefail
 while [[ $# -gt 0 && "$1" == --* ]]; do shift; done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 grace=$(( ${RUNTIME_TESTS_KILL_AFTER:-15} + 35 ))
-state=$(mktemp -d "${TMPDIR:-/tmp}/srun-step.XXXXXX")     # each node's process group (a file system the nodes see)
+# each node's process group, in the case's directory, which every node sees (a node's /tmp may be its own)
+state=$(mktemp -d "${FFNO_RUNTIME_CASE_DIR:-${TMPDIR:-/tmp}}/srun-step.XXXXXX")
 exports="export PATH=$(printf %q "${here}"):\${PATH}; "
 for name in $(compgen -e | grep -E '^(SLURM_|FFNO_|FFNOML_|NCCL_|MASTER_|TORCH_|CUDA_VISIBLE_DEVICES$|PYTHONPATH$)' || true); do
     exports+="export ${name}=$(printf %q "${!name}"); "
 done
-# stop_group PGID (on a node): TERM to the group, KILL to what is left after the grace, and return once it is empty
+# stop_group PGID (on a node): TERM to the group, KILL to what is left after the grace; success once it is empty
 stop_group="g=\$1; kill -TERM -- -\$g 2>/dev/null || exit 0
     for ((i = 0; i < 10 * ${grace}; i++)); do kill -0 -- -\$g 2>/dev/null || exit 0; sleep 0.1; done
-    kill -KILL -- -\$g 2>/dev/null; for ((i = 0; i < 100; i++)); do kill -0 -- -\$g 2>/dev/null || exit 0; sleep 0.1; done"
+    kill -KILL -- -\$g 2>/dev/null; for ((i = 0; i < 100; i++)); do kill -0 -- -\$g 2>/dev/null || exit 0; sleep 0.1; done
+    exit 1"
 nodes=($(tr ',' ' ' <<< "${SLURM_JOB_NODELIST}"))
 pids=()
 for node in "${nodes[@]}"; do
@@ -35,16 +42,17 @@ wait \$step"
     ssh -tt -o BatchMode=yes "${node}" "bash -lc $(printf %q "${command}")" &
     pids+=($!)
 done
-# stop: the step's processes on every node, confirmed gone, then this script. Where that cannot be confirmed (the second
-# connection fails), hang up the step's connections, so that the step's shell on the node stops its processes, and wait
-# the longest that takes.
+# stop: the step's processes on every node, confirmed gone, then this script. Where that cannot be confirmed, hang up the
+# step's connections, so that the step's shell on the node stops its processes, and wait the longest that takes.
 stop() {
     trap '' TERM INT HUP
-    local node stopper stoppers=() confirmed=1
+    local node group stopper stoppers=() confirmed=1
     for node in "${nodes[@]}"; do
-        [[ -s "${state}/${node}" ]] || continue
-        ssh -o BatchMode=yes -o ConnectTimeout=30 "${node}" \
-            "bash -c $(printf %q "${stop_group}") _ $(tr -d ' \n' < "${state}/${node}")" &
+        group=$(tr -d ' \n' < "${state}/${node}" 2>/dev/null || true)
+        [[ "${group}" =~ ^[1-9][0-9]*$ ]] || { confirmed=0; continue; }      # no process group recorded
+        # TERM after G + 20 s, KILL 5 s later; --foreground keeps it in this step's process group
+        timeout --foreground --kill-after=5 $(( grace + 20 )) ssh -o BatchMode=yes -o ConnectTimeout=10 "${node}" \
+            "bash -c $(printf %q "${stop_group}") _ ${group}" &
         stoppers+=($!)
     done
     for stopper in ${stoppers[@]+"${stoppers[@]}"}; do wait "${stopper}" || confirmed=0; done

@@ -17,7 +17,7 @@
 #                                  intensity_ml_*.h5), for the Muspel reference
 #   RUNTIME_TESTS_SUITE_SECONDS    time limit of the case that runs the whole Julia suite (default 3600)
 #   RUNTIME_TESTS_KILL_AFTER       seconds from TERM to KILL for a stopped case's processes on a node (default 15; torchrun
-#                                  is given 35 s more, and the case ends only once they are gone, at most 45 s more)
+#                                  is given 35 s more); a stopped case ends once they are gone, within 2 (K + 35) + 40 s
 set -o nounset -o pipefail
 
 output=${1:?usage: run_runtime_tests.sh OUTPUT_DIR [GPUS]}; gpus=${2:-0,1}
@@ -56,10 +56,10 @@ failures=0
 kill_after=${RUNTIME_TESTS_KILL_AFTER:-15}
 [[ "${kill_after}" =~ ^[1-9][0-9]*$ ]] || { echo "RUNTIME_TESTS_KILL_AFTER is not a number of seconds" >&2; exit 2; }
 export RUNTIME_TESTS_KILL_AFTER=${kill_after}        # also for the GPU steps' processes on the node (runtime_tests/srun)
-# A stopped GPU step's srun stand-in ends only once its processes on the nodes are gone, which takes up to kill_after + 35
-# s there, plus ssh: a stopped case is given that long before KILL, so that it cannot end, and the next case start, while
-# a process of it still holds a GPU.
-step_after=$(( kill_after + 45 ))
+# A stopped GPU step's srun stand-in ends only once its processes on the nodes are gone, or after the longest their
+# cleanup can take: at most 2 (kill_after + 35) + 30 s (its time budget). A stopped case is given 10 s more before KILL,
+# so that it cannot end, and the next case start, while a process of it still holds a GPU.
+step_after=$(( 2 * (kill_after + 35) + 40 ))
 # stop_case PGID: TERM to a case's process group (its timeout's own: timeout makes itself the leader), then KILL to what
 # is left of it step_after seconds later. timeout alone loses its KILL once the case's own shell has ended on TERM, and a
 # process that ignores TERM would keep its GPU.

@@ -31,7 +31,8 @@
 #   REGRESSION_TIMEOUT_JULIA, _MPI, _PYTHON, _BF16, _RUNTIME (10800, 10800, 7200, 7200, 14400): time limit of each part
 #                             in seconds, several times what it takes at ITA (about 45, 50, 10, 1 and 55 minutes);
 #                             REGRESSION_KILL_AFTER (60, at least 8): seconds from TERM to KILL for a part's processes
-#                             past the limit (the runtime part 60 s more, for its GPU steps' cleanup on the nodes)
+#                             past the limit (the runtime part 2 (K + 35) + 60 s more, K = min(15, this / 4), for its
+#                             GPU steps' cleanup on the nodes)
 #   HSEMHS_EOS_TABLE (required), HSEMHS_NLTE_EOS_TABLE: the HSEMHS EOS tables (FFNOInversion.jl/test/README.md)
 #   FFNOML_TEST_H_CHECKPOINT, FFNOML_TEST_MODEL_DIR: a trained H checkpoint and the model directory (H/, CA/) for the
 #                             Python tests that need them (skipped without)
@@ -147,9 +148,10 @@ part_bf16() {
 
 part_runtime() {
     # the runtime driver stops its running case (its own process group, out of reach of this part's KILL) and the case's
-    # GPU steps on the nodes, which takes up to its grace (a quarter of this part's TERM-to-KILL time, at most its default
-    # 15 s) + 45 s: this part waits that long more before KILL
-    local case_kill_after=$(( kill_after / 4 > 15 ? 15 : kill_after / 4 )) part_kill_after=$(( kill_after + 60 ))
+    # GPU steps on the nodes, within 2 (K + 35) + 40 s for its grace K (a quarter of this part's TERM-to-KILL time, at most
+    # its default 15 s): this part waits that long, and 20 s more, before KILL
+    local case_kill_after=$(( kill_after / 4 > 15 ? 15 : kill_after / 4 ))
+    local part_kill_after=$(( kill_after + 2 * (case_kill_after + 35) + 60 ))
     run "${gpu_host}" "${gpu_setup}; set -a; source <(grep -E '^FFNOML_(ACTIVE_ATOMS|OUTPUT_MODE|LAM_TOTAL|MODEL_CONFIG)=' ${model_env}); set +a
         RUNTIME_TESTS_KILL_AFTER=${case_kill_after} RUNTIME_TESTS_JULIA=${julia} RUNTIME_TESTS_PYTHON=${gpu_python} RUNTIME_TESTS_GPU_SETUP=$(printf %q "${gpu_setup}") \
         FFNOML_RUN_DIR=${model_run} FFNO_REFERENCE_ATMOSPHERE_DIR=${reference} FFNO_REFERENCE_MODEL_DIR=${predictions} \
