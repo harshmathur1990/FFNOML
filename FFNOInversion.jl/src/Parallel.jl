@@ -224,6 +224,14 @@ function _tile_array(values::AbstractArray,tile::Tile2D)
     copy(@view values[inds...])
 end
 
+"""The tag of message `index` (0 ≤ index < `width`) of a channel that owns the tags `base:base+width-1`. Channels that
+send one message per field or level take their tags from disjoint blocks, so they cannot share a tag however many fields
+or levels there are; an index past the block throws instead of running into the next channel's tags."""
+function block_tag(base::Int,width::Int,index::Int)
+    0<=index<width || throw(ArgumentError("message index $index does not fit the $width tags from $base"))
+    base+index
+end
+
 """Scatter a numeric array whose final two axes are x and y.
 
 Only `context.root` supplies `root_values`; every rank receives one contiguous,
