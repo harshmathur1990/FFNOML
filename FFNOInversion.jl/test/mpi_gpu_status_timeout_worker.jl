@@ -55,6 +55,27 @@ try
     launch_gpu!(RootGPUCoordinator(() -> 7),context)==(isroot(context) ? 7 : nothing) ||
         error("GPU control did not recover after a rank-1 status timeout")
     isroot(context) && println("MPI_GPU_STATUS_PARTIAL_TIMEOUT_AGREEMENT_OK ranks=$(context.size)")
+
+    # Rank 1 reads the status (rank 0's write to it succeeds) and closes its connection without acknowledging it.
+    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=close(control)
+    barrier(context)
+    message=""
+    try
+        launch_gpu!(RootGPUCoordinator(() -> :sent),context)
+    catch exception
+        message=sprint(showerror,exception)
+    end
+    # (the definition in Parallel.jl again)
+    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK);
+        flush(control); nothing)
+    expected=context.rank==0 ? r"did not acknowledge rank 0's launcher status" :
+        context.rank==1 ? r"GPU-control" : r"another rank did not acknowledge"
+    allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
+        error("unexpected outcome of a missing acknowledgement on rank $(context.rank): $(repr(message))")
+    barrier(context)
+    launch_gpu!(RootGPUCoordinator(() -> 8),context)==(isroot(context) ? 8 : nothing) ||
+        error("GPU control did not recover after a missing acknowledgement")
+    isroot(context) && println("MPI_GPU_STATUS_MISSING_ACK_AGREEMENT_OK ranks=$(context.size)")
 finally
     finalize_parallel!(context)
 end

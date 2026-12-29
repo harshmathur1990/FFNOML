@@ -687,6 +687,9 @@ end
 # post-launch barrier once every peer has acknowledged.
 const _GPU_STATUS_ACK=0x01
 const _GPU_STATUS_PROCEED=0x02
+# (functions of their own, so that the MPI tests can make one of them fail)
+_acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control); nothing)
+_let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
 
 function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelContext,
         diagnostics,args...;kwargs...)
@@ -802,8 +805,16 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
         try
             if isempty(notification_errors) && isempty(acknowledgement_error)
                 diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
-                for socket in peers
-                    write(socket,_GPU_STATUS_PROCEED); flush(socket)
+                for (index,socket) in enumerate(peers)
+                    try
+                        _let_gpu_peer_proceed(socket)
+                    catch exception
+                        index==1 && rethrow()
+                        # the peers told already wait in the barrier, the others raise: no rank can recover
+                        abort_on_rank_failure(ErrorException("GPU control: peer $index of $(length(peers)) could not be told to proceed after the earlier ones were: $(sprint(showerror,exception))"),
+                            catch_backtrace(),context)
+                        rethrow()
+                    end
                 end
             end
         finally
@@ -827,7 +838,7 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
             value=deserialize(control)
             lock(() -> timed_out[] || (received[]=true),guard)
             received[] || error("the status arrived as the timeout closed the connection")
-            write(control,_GPU_STATUS_ACK); flush(control)
+            _acknowledge_gpu_status(control)
             read(control,UInt8)==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply")
             value
         catch exception
