@@ -56,10 +56,10 @@ try
         error("GPU control did not recover after a rank-1 status timeout")
     isroot(context) && println("MPI_GPU_STATUS_PARTIAL_TIMEOUT_AGREEMENT_OK ranks=$(context.size)")
 
-    # Rank 1 reads the status (rank 0's write to it succeeds) and closes its connection without acknowledging it: rank
-    # 0 cancels the call on the others, and every rank raises.
-    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(close(control);
-        error("injected: no acknowledgement"))
+    # Rank 1 reads the status (rank 0's write to it succeeds) and acknowledges it only after rank 0's deadline (5 s),
+    # its connection open: rank 0 cancels the call on every peer, rank 1 included, and every rank raises.
+    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(sleep(7.0);
+        write(control,_GPU_STATUS_ACK); flush(control); nothing)
     barrier(context)
     message=""
     try
@@ -70,8 +70,8 @@ try
     # (the definition in Parallel.jl again)
     context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK);
         flush(control); nothing)
-    expected=context.rank==0 ? r"did not acknowledge rank 0's launcher status" :
-        context.rank==1 ? r"injected: no acknowledgement" : r"rank 0 cancelled the GPU-control call"
+    expected=context.rank==0 ? r"did not acknowledge rank 0's launcher status.*not every acknowledgement arrived" :
+        r"rank 0 cancelled the GPU-control call"
     allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
         error("unexpected outcome of a missing acknowledgement on rank $(context.rank): $(repr(message))")
     barrier(context)

@@ -802,15 +802,25 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
         end
         # Every rank enters the post-launch barrier, or none does. A write to a peer that has given up waiting can
         # still succeed, so rank 0 waits for every peer's acknowledgement (a peer that gave up has closed its socket)
-        # before it lets them proceed. Otherwise it cancels the call on every peer and waits until each has closed its
-        # end (closing first, with an acknowledgement unread, could reset the connection before the cancellation is
-        # read), and all ranks raise. A peer left without either reply after acknowledging cannot know whether the
-        # others proceeded, and aborts the job; so does rank 0 when telling a peer to proceed fails.
+        # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
+        # late acknowledgement does not close them), and waits until each peer has closed its end (closing first, with
+        # an acknowledgement unread, could reset the connection before the cancellation is read); all ranks raise. A
+        # peer left without either reply once it has tried to acknowledge cannot know whether the others proceeded,
+        # and aborts the job; so does rank 0 when telling a peer to proceed fails.
         acknowledgement_error=""
+        acknowledgements=Task[]
         if isempty(notification_errors)
-            acknowledgement_error=_peer_step_error(peers,connect_timeout) do
-                for socket in peers
-                    read(socket,UInt8)==_GPU_STATUS_ACK || error("unexpected GPU-control acknowledgement")
+            acknowledgements=[@async(read(socket,UInt8)) for socket in peers]
+            arrived=connect_timeout>0 ? timedwait(() -> all(istaskdone,acknowledgements),connect_timeout;
+                pollint=0.01)===:ok : (foreach(task -> (try wait(task) catch end),acknowledgements); true)
+            if !arrived
+                acknowledgement_error="not every acknowledgement arrived within $connect_timeout s"
+            else
+                for task in acknowledgements
+                    reply=try fetch(task) catch exception; sprint(showerror,exception) end
+                    reply===_GPU_STATUS_ACK && continue
+                    acknowledgement_error=reply isa String ? reply : "unexpected GPU-control acknowledgement $reply"
+                    break
                 end
             end
         end
@@ -835,6 +845,7 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
                 end
             end
             _peer_step_error(peers,connect_timeout) do     # a peer that does not close in time is closed
+                foreach(task -> (try wait(task) catch end),acknowledgements)   # reads still pending on a socket
                 foreach(socket -> while !eof(socket) read(socket,UInt8) end,peers)
             end
             foreach(socket -> isopen(socket) && close(socket),peers)
@@ -858,8 +869,8 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
             value=deserialize(control)
             lock(() -> timed_out[] || (received[]=true),guard)
             received[] || error("the status arrived as the timeout closed the connection")
+            acknowledged=true       # from here rank 0 may have the acknowledgement, even if writing it fails
             _acknowledge_gpu_status(control)
-            acknowledged=true
             reply=read(control,UInt8)
             cancelled=reply==_GPU_STATUS_CANCEL
             cancelled && error("cancelled")

@@ -36,7 +36,8 @@ mktempdir() do directory
     # a failure after every peer acknowledged (some may wait in the barrier already) aborts the job
     worker=joinpath(dirname(@__DIR__),"test","mpi_gpu_proceed_failure_worker.jl")
     for (mode,expected) in (("proceed-first",r"FFNO_RANK_FAILURE rank=0 [^\n]*\n[^\n]*to proceed to the post-launch barrier failed"),
-            ("ack-then-close",r"FFNO_RANK_FAILURE rank=[01] [^\n]*\n[^\n]*(lost rank 0 after acknowledging|to proceed to the post-launch barrier failed)"))
+            ("ack-then-close",r"FFNO_RANK_FAILURE rank=[01] [^\n]*\n[^\n]*(lost rank 0 after acknowledging|to proceed to the post-launch barrier failed)"),
+            ("ack-then-raise",r"FFNO_RANK_FAILURE rank=1 [^\n]*\n[^\n]*lost rank 0 after acknowledging[^\n]*injected failure after writing"))
         failure_output,exited,_=bounded_output(Cmd(`$(MPI.mpiexec()) -n 4 $(Base.julia_cmd()) --project=$(dirname(@__DIR__)) --threads=2 $worker $mode`;detach=true))
         exited || error("GPU agreement-failure worker ($mode) did not finish within 180 s:\n$failure_output")
         occursin(expected,failure_output) && !occursin("GPU_AGREEMENT_FAILURE_NOT_ABORTED",failure_output) ||
