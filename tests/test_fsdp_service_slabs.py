@@ -75,6 +75,8 @@ def _worker(rank, world, port, output, backend, batch, plan):
     """Runs the transfers of `plan` ((kind, (shape, axis)), ...) and writes this rank's failures and, per transfer, its
     dist.batch_isend_irecv calls, each as [(op, peer, elements), ...]."""
     os.environ["FFNO_SERVICE_P2P_BATCH"] = batch
+    if rank > 0:    # rank 0's setting, read there only: another host's value does not stop a rank
+        os.environ["FFNO_SERVICE_COPY_THREADS"] = "not a number"
     import torch.distributed as dist
     from ffno.distributed_inference import partition_range
     from ffno.service.fsdp_service import gather_h, scatter_h, start_process_group
@@ -195,12 +197,14 @@ class SlabScatterGatherTest(unittest.TestCase):
                 fsdp_service.configure_p2p_batch(backend)
 
     def test_transfers_are_float32_with_the_copy_threads(self):
-        """scatter_h and gather_h hand the library Float32 and FFNO_SERVICE_COPY_THREADS (default 8)."""
+        """scatter_h and gather_h hand the library Float32 and, on rank 0, FFNO_SERVICE_COPY_THREADS (default 8); on
+        other ranks no thread count, whatever their setting."""
+        import torch.distributed as dist
         from ffno.service import fsdp_service
         device = torch.device("cpu")
-        for raw, threads in ((None, 8), ("3", 3)):
+        for rank, raw, threads in ((0, None, 8), (0, "3", 3), (1, "not a number", None)):
             environment = {} if raw is None else {"FFNO_SERVICE_COPY_THREADS": raw}
-            with mock.patch.dict(os.environ, environment), \
+            with mock.patch.dict(os.environ, environment), mock.patch.object(dist, "get_rank", return_value=rank), \
                     mock.patch.object(fsdp_service.bridge, "scatter_slabs") as scatter, \
                     mock.patch.object(fsdp_service.bridge, "gather_slabs") as gather:
                 if raw is None:

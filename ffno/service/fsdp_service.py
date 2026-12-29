@@ -91,7 +91,10 @@ def start_process_group(device, **init):
 
 def _copy_threads():
     """torch's CPU threads for rank 0's rearranging of whole requests and replies (FFNO_SERVICE_COPY_THREADS, default
-    8), while the client waits for them."""
+    8), while the client waits for them; read on rank 0 only (None elsewhere), whose setting it is, so that another
+    host's value cannot stop a rank before its transfer."""
+    if dist.get_rank() != 0:
+        return None
     return int(os.environ.get("FFNO_SERVICE_COPY_THREADS", "8"))
 
 
