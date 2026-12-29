@@ -2,7 +2,10 @@
 # Slurm stand-in for scripts/run_runtime_tests.sh: drops srun's options and runs the step once on each node of
 # SLURM_JOB_NODELIST over ssh, with the job's environment (SLURM_*, FFNO_*, FFNOML_*, NCCL_*, MASTER_*,
 # CUDA_VISIBLE_DEVICES, PYTHONPATH) and these stand-ins on PATH. RUNTIME_TESTS_NODE_SETUP runs on the node after that
-# environment (e.g. the GPU modules and the devices the step may use).
+# environment (e.g. the GPU modules and the devices the step may use). On the node, a hangup (this step killed) sends TERM
+# to the step's processes there, and KILL to those left once the step's own process has ended, or after
+# RUNTIME_TESTS_KILL_AFTER (15) + 35 s: torchrun, whose workers run in sessions of their own, sends them KILL 30 s after
+# TERM, and a process that ignores both would otherwise keep its GPU after the case is stopped.
 set -o errexit -o nounset -o pipefail
 while [[ $# -gt 0 && "$1" == --* ]]; do shift; done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -10,10 +13,14 @@ exports="export PATH=$(printf %q "${here}"):\${PATH}; "
 for name in $(compgen -e | grep -E '^(SLURM_|FFNO_|FFNOML_|NCCL_|MASTER_|TORCH_|CUDA_VISIBLE_DEVICES$|PYTHONPATH$)' || true); do
     exports+="export ${name}=$(printf %q "${!name}"); "
 done
-command="${exports}${RUNTIME_TESTS_NODE_SETUP:-true}; exec $(printf '%q ' "$@")"
+command="${exports}${RUNTIME_TESTS_NODE_SETUP:-true}; $(printf '%q ' "$@") & step=\$!
+trap 'trap \"\" HUP TERM; kill -TERM 0
+    for ((i = 0; i < 10 * $(( ${RUNTIME_TESTS_KILL_AFTER:-15} + 35 )); i++)); do kill -0 \$step 2>/dev/null || break; sleep 0.1; done
+    kill -KILL 0' HUP TERM
+wait \$step"
 pids=()
 for node in $(tr ',' ' ' <<< "${SLURM_JOB_NODELIST}"); do
-    # -tt: when this step is killed, the processes on the node get SIGHUP, as srun would stop them
+    # -tt: when this step is killed, the processes on the node get SIGHUP (and the trap above), as srun would stop them
     ssh -tt -o BatchMode=yes "${node}" "bash -lc $(printf %q "${command}")" &
     pids+=($!)
 done

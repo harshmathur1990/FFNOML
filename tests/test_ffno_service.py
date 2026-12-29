@@ -59,8 +59,7 @@ class FFNOService(unittest.TestCase):
                 if not port_file.exists():
                     time.sleep(.05)
                     continue
-                port, token = port_file.read_text().split()
-                self.assertEqual(token, 'service-test')
+                port = port_file.read_text().strip()
                 try:
                     connection = socket.create_connection(('127.0.0.1', int(port)), timeout=1)
                     break
@@ -144,7 +143,7 @@ class ServicePort(unittest.TestCase):
             listener, port = _listen({'bind_host': '127.0.0.1', 'port': 0, 'token': 't0k', 'port_file': str(port_file)})
             with listener:
                 self.assertNotEqual(port, 0)
-                self.assertEqual(port_file.read_text(), f'{port} t0k\n')
+                self.assertEqual(port_file.read_text(), f'{port}\n')
                 self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ['service.port'])
                 socket.create_connection(('127.0.0.1', port), timeout=5).close()
 

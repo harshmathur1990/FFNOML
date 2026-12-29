@@ -244,8 +244,8 @@ def _memory_entry(device, peak_allocated):
 
 
 def _listen(service):
-    """Rank 0's listener and its port. With port 0 the system picks a free port, and "PORT TOKEN" is written to the
-    manifest's port_file (whole or not at all) for the client, which waits for it before it connects."""
+    """Rank 0's listener and its port. With port 0 the system picks a free port, which is written to the manifest's
+    port_file (whole or not at all) for the client, which waits for it before it connects."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((service.get("bind_host", "0.0.0.0"), int(service["port"])))
@@ -254,7 +254,7 @@ def _listen(service):
     if int(service["port"]) == 0 and service.get("port_file"):
         path = Path(service["port_file"])
         staging = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        staging.write_text(f"{port} {service['token']}\n")
+        staging.write_text(f"{port}\n")
         os.replace(staging, path)
     return listener, port
 

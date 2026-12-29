@@ -1,9 +1,11 @@
 """run_regression.sh with stand-in interpreters: a part past its time limit fails as timed out, and the mpi part runs every
-check and lists each failure (the injected-failure worker included) instead of stopping at the first."""
+check and lists each failure (the injected-failure worker included) instead of stopping at the first. run_runtime_tests.sh,
+when stopped, stops its running case's processes, those that ignore TERM included."""
 
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -52,7 +54,7 @@ class RegressionDriver(unittest.TestCase):
         python = executable(self.work, "python",
                             f"bash -c 'trap \"\" TERM; echo $$ > {pid}; exec sleep 120' &\nwait\n")
         result = self.regression(["bf16"], REGRESSION_BF16_PYTHON=str(python), REGRESSION_TIMEOUT_BF16="2",
-                                 REGRESSION_KILL_AFTER="3")
+                                 REGRESSION_KILL_AFTER="8")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL (timed out after 2 s)", (self.output / "summary.txt").read_text())
         worker = int(pid.read_text())
@@ -71,6 +73,9 @@ class RegressionDriver(unittest.TestCase):
         result = self.regression(["bf16"], REGRESSION_TIMEOUT_BF16="soon")
         self.assertEqual(result.returncode, 2)
         self.assertIn("not a number of seconds", result.stderr)
+        result = self.regression(["bf16"], REGRESSION_KILL_AFTER="7")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("at least 8 s", result.stderr)
 
     def test_the_mpi_part_runs_every_check_and_lists_each_failure(self):
         calls = self.work / "calls.txt"
@@ -100,6 +105,100 @@ exit 0
         # the checks after the first failure ran too, the last one included
         self.assertIn("scripts/validate_gpu_control_timeout.jl", invoked)
         self.assertIn("FAIL", (self.output / "summary.txt").read_text())
+
+
+
+@unittest.skipIf(shutil.which("timeout") is None, "run_runtime_tests.sh needs GNU timeout")
+class RuntimeTestsDriver(unittest.TestCase):
+    """The runtime driver's first case: the srun stand-in reaches the node by ssh, which runs "python" as torchrun. The ssh
+    stand-in runs the step on this host in a session of its own, as sshd does, and hangs it up when it is stopped, as a
+    closed connection does. "torchrun" starts a worker in a session of its own, as torchrun does, which it stops on TERM
+    with KILL 3 s later, and a child in its own process group; both ignore TERM and HUP."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.work = Path(self.directory.name)
+        self.pids = [self.work / "worker.pid", self.work / "child.pid"]
+        executable(self.work, "ssh", 'setsid bash -c "${@: -1}" & session=$!\n'
+                   "trap 'kill -HUP -- -$session 2>/dev/null; exit 129' TERM HUP INT\n"
+                   'wait $session\n')
+        self.julia = executable(self.work, "julia", '[[ "$*" == *"using MPI"* ]] && printf /bin/true\nexit 0\n')
+        stubborn = "trap \"\" TERM HUP; echo $$ > {}; exec sleep 300"
+        self.python = executable(self.work, "python",
+                                 # the trap first: the test signals once both pids are written
+                                 "trap 'kill -TERM -- -$worker; sleep 3; kill -KILL -- -$worker; exit 143' TERM HUP\n"
+                                 f"setsid bash -c '{stubborn.format(self.pids[0])}' & worker=$!\n"
+                                 f"bash -c '{stubborn.format(self.pids[1])}' &\n"
+                                 "wait\n")
+        self.environment = {key: value for key, value in os.environ.items()
+                            if not key.startswith(("SLURM_", "FFNO_", "RUNTIME_TESTS_", "REGRESSION_"))}
+        self.environment["PATH"] = f"{self.work}:{os.environ['PATH']}"
+
+    def tearDown(self):
+        for path in self.pids:
+            if path.exists() and path.read_text().strip():
+                try:
+                    os.kill(int(path.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.directory.cleanup()
+
+    def stubborn(self, process, seconds=60):
+        """The worker's and the child's pids, once both run."""
+        deadline = time.monotonic() + seconds
+        while not all(path.exists() and path.read_text().strip() for path in self.pids):
+            self.assertIsNone(process.poll(), "the driver ended before its first case started")
+            self.assertLess(time.monotonic(), deadline, "the first case did not start")
+            time.sleep(0.2)
+        return [int(path.read_text()) for path in self.pids]
+
+    def assert_stopped(self, pids, seconds):
+        deadline = time.monotonic() + seconds          # the node's cleanup runs after the driver has ended
+        for pid in pids:
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() > deadline:
+                    state = subprocess.run(["ps", "-o", "pid,pgid,sid,stat,args", "-p", str(pid)],
+                                           capture_output=True, text=True).stdout
+                    self.fail(f"process {pid} still runs {seconds} s after the driver ended:\n{state}")
+                time.sleep(0.2)
+
+    def test_a_stopped_driver_stops_its_case_and_processes_that_ignore_term(self):
+        driver = subprocess.Popen(["bash", str(ROOT / "FFNOInversion.jl/scripts/run_runtime_tests.sh"),
+                                   str(self.work / "output"), "99"],
+                                  env=dict(self.environment, RUNTIME_TESTS_JULIA=str(self.julia),
+                                           RUNTIME_TESTS_PYTHON=str(self.python), RUNTIME_TESTS_KILL_AFTER="2"),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            stubborn = self.stubborn(driver)
+            driver.send_signal(signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=30), 143)
+            self.assert_stopped(stubborn, 20)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+
+    def test_the_runtime_part_past_its_limit_leaves_no_case_running(self):
+        # through run_regression.sh, with its shortest TERM-to-KILL time (8 s; the runtime driver's grace is then 2 s)
+        regression = subprocess.Popen(
+            ["bash", str(ROOT / "run_regression.sh"), str(self.work / "regression"), "runtime"],
+            env=dict(self.environment, HSEMHS_EOS_TABLE="/nonexistent/eos_table.h5",
+                     REGRESSION_GPU_SETUP=f"export PATH={self.work}:$PATH", REGRESSION_JULIA=str(self.julia),
+                     REGRESSION_GPU_PYTHON=str(self.python), REGRESSION_RUNTIME_GPUS="99",
+                     REGRESSION_TIMEOUT_RUNTIME="10", REGRESSION_KILL_AFTER="8"),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            stubborn = self.stubborn(regression)
+            output, _ = regression.communicate(timeout=60)
+            self.assertEqual(regression.returncode, 1, output)
+            self.assertIn("FAIL (timed out after 10 s)", (self.work / "regression/summary.txt").read_text())
+            self.assert_stopped(stubborn, 20)
+        finally:
+            if regression.poll() is None:
+                regression.kill()
 
 
 if __name__ == "__main__":

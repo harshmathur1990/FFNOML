@@ -30,7 +30,8 @@
 #   REGRESSION_PYTHON_GPUS (0,1), REGRESSION_RUNTIME_GPUS (2,3): CUDA devices of the python and runtime parts
 #   REGRESSION_TIMEOUT_JULIA, _MPI, _PYTHON, _BF16, _RUNTIME (10800, 10800, 7200, 7200, 14400): time limit of each part
 #                             in seconds, several times what it takes at ITA (about 45, 50, 10, 1 and 55 minutes);
-#                             REGRESSION_KILL_AFTER (60): seconds from TERM to KILL for a part's processes past the limit
+#                             REGRESSION_KILL_AFTER (60, at least 8): seconds from TERM to KILL for a part's processes
+#                             past the limit
 #   HSEMHS_EOS_TABLE (required), HSEMHS_NLTE_EOS_TABLE: the HSEMHS EOS tables (FFNOInversion.jl/test/README.md)
 #   FFNOML_TEST_H_CHECKPOINT, FFNOML_TEST_MODEL_DIR: a trained H checkpoint and the model directory (H/, CA/) for the
 #                             Python tests that need them (skipped without)
@@ -55,7 +56,8 @@ bf16_host=${REGRESSION_BF16_HOST:-}; bf16_setup=${REGRESSION_BF16_SETUP:-true}; 
 model_run=${REGRESSION_MODEL_RUN_DIR:-}; model_env=${REGRESSION_MODEL_ENV:-/dev/null}
 reference=${REGRESSION_REFERENCE_ATMOSPHERE:-}; predictions=${REGRESSION_REFERENCE_PREDICTIONS:-}
 kill_after=${REGRESSION_KILL_AFTER:-60}
-[[ "${kill_after}" =~ ^[1-9][0-9]*$ ]] || { echo "REGRESSION_KILL_AFTER is not a number of seconds" >&2; exit 2; }
+[[ "${kill_after}" =~ ^[0-9]+$ ]] && (( kill_after >= 8 )) ||
+    { echo "REGRESSION_KILL_AFTER must be at least 8 s (the runtime driver stops its case in a quarter of it)" >&2; exit 2; }
 [[ -n "${HSEMHS_EOS_TABLE:-}" ]] || { echo "set HSEMHS_EOS_TABLE (the HSEMHS EOS table) or REGRESSION_ENV" >&2; exit 2; }
 # the test data, passed to every host
 data=""
@@ -143,8 +145,11 @@ part_bf16() {
 }
 
 part_runtime() {
+    # the runtime driver stops its running case (its own process group, out of reach of this part's KILL) within a
+    # quarter of this part's TERM-to-KILL time, at most its default 15 s
+    local case_kill_after=$(( kill_after / 4 > 15 ? 15 : kill_after / 4 ))
     run "${gpu_host}" "${gpu_setup}; set -a; source <(grep -E '^FFNOML_(ACTIVE_ATOMS|OUTPUT_MODE|LAM_TOTAL|MODEL_CONFIG)=' ${model_env}); set +a
-        RUNTIME_TESTS_JULIA=${julia} RUNTIME_TESTS_PYTHON=${gpu_python} RUNTIME_TESTS_GPU_SETUP=$(printf %q "${gpu_setup}") \
+        RUNTIME_TESTS_KILL_AFTER=${case_kill_after} RUNTIME_TESTS_JULIA=${julia} RUNTIME_TESTS_PYTHON=${gpu_python} RUNTIME_TESTS_GPU_SETUP=$(printf %q "${gpu_setup}") \
         FFNOML_RUN_DIR=${model_run} FFNO_REFERENCE_ATMOSPHERE_DIR=${reference} FFNO_REFERENCE_MODEL_DIR=${predictions} \
         ${package}/scripts/run_runtime_tests.sh ${output}/runtime ${runtime_gpus}"
 }

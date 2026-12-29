@@ -104,7 +104,7 @@ set it: `run_slurm.sbatch` leaves it unset, `run_local.sh` sets the local one.
 
 With a service on another machine, the manifest and the checkpoints must be on a file system both machines see. The
 service binds a free port on its machine and reports it to rank 0 in a file next to the manifest
-(`ffno-fsdp-service-<pid>.port`, so the service must be able to write there); `FFNO_FSDP_SERVICE_PORT` fixes the port
+(`ffno-fsdp-service-<host>-<pid>-<time>.port`, so the service must be able to write there); `FFNO_FSDP_SERVICE_PORT` fixes the port
 instead, which must then be free there.
 
 ## Starting a run

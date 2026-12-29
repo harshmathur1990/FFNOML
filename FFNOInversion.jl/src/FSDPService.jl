@@ -214,14 +214,13 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::FSDPFFNOModel
     model.calls+=1; population_dot
 end
 
-# Port 0: the service binds a free port on its own host and writes "PORT TOKEN" to `port_file` (next to the manifest, on a
-# file system both hosts see), which the client reads before it connects. A port chosen here and released before the
-# service binds it could be taken in between, and would be free on this host, not necessarily on the service's.
-function _reported_service_port(port_file,token)
+# Port 0: the service binds a free port on its own host and writes it to `port_file` (next to the manifest, on a file
+# system both hosts see, named for this launch alone), which the client reads before it connects. A port chosen here and
+# released before the service binds it could be taken in between, and would be free on this host, not necessarily on
+# the service's.
+function _reported_service_port(port_file)
     isfile(port_file) || return 0
-    fields=split(read(port_file,String))
-    length(fields)==2 && fields[2]==token || return 0
-    something(tryparse(Int,fields[1]),0)
+    something(tryparse(Int,strip(read(port_file,String))),0)
 end
 
 function _write_fsdp_manifest(path,specs,host,port,token,port_file)
@@ -244,7 +243,7 @@ function _connect_fsdp_service(host,port,token,process,timeout_seconds;port_file
             error("FSDP launcher exited before the service became ready")
         end
         try
-            port==0 && (port=_reported_service_port(port_file,token))
+            port==0 && (port=_reported_service_port(port_file))
             port==0 && error("the service has not reported its port in $port_file")
             socket=connect(host,port)
             println(socket,"HELLO $token"); flush(socket)
@@ -285,11 +284,15 @@ function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
         "FSDP launcher is missing or not executable: $launcher"))
     timeout_seconds>0 || throw(ArgumentError("FSDP service timeout must be positive"))
     directory=abspath(diagnostics_directory); mkpath(directory)
-    token="$(getpid())-$(time_ns())"
-    manifest=joinpath(directory,"ffno-fsdp-service-$(getpid()).toml")
-    port_file=joinpath(directory,"ffno-fsdp-service-$(getpid()).port"); rm(port_file;force=true)
+    # the handshake's secret, only in the manifest (readable by this user alone); the launch's files are named by host, pid
+    # and time, since Julia processes on different hosts can share a pid and the directory
+    token=bytes2hex(read("/dev/urandom",16))
+    launch="$(gethostname())-$(getpid())-$(time_ns())"
+    manifest=joinpath(directory,"ffno-fsdp-service-$launch.toml")
+    port_file=joinpath(directory,"ffno-fsdp-service-$launch.port")
+    touch(manifest); chmod(manifest,0o600)
     _write_fsdp_manifest(manifest,specs,String(host),port,token,port_file)
-    log_path=joinpath(directory,"ffno-fsdp-service-$(getpid()).log")
+    log_path=joinpath(directory,"ffno-fsdp-service-$launch.log")
     log_stream=open(log_path,"w")
     process=run(pipeline(`$(abspath(launcher)) $manifest`,stdout=log_stream,stderr=log_stream);wait=false)
     socket,world,backend,port=try
