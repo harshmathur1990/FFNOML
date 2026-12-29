@@ -1,17 +1,23 @@
 using FFNOInversion
 
-# Rank 0 tells its first peer to proceed to the post-launch barrier, and telling the second fails: the first already
-# waits in the barrier, so rank 0 must abort the job (validate_gpu_control_timeout.jl expects the abort).
+# Failures after every peer has acknowledged rank 0's status, which leave it unknown whether some rank waits in the
+# post-launch barrier already; validate_gpu_control_timeout.jl expects the job to be aborted.
+#   proceed-first: rank 0 writes PROCEED to its first peer, and the write then raises
+#   ack-then-close: rank 1 acknowledges and closes its connection before rank 0's reply
+mode=only(ARGS)
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads(),
     gpu_connect_timeout_seconds=5.0))
 try
-    if isroot(context)
-        told=Ref(0)
-        @eval FFNOInversion _let_gpu_peer_proceed(socket)=($told[]+=1)==2 ? error("injected PROCEED failure") :
-            (write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
+    if mode=="proceed-first" && isroot(context)
+        @eval FFNOInversion _let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket);
+            error("injected failure after writing PROCEED"))
+    elseif mode=="ack-then-close" && context.rank==1
+        @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control);
+            close(control))
     end
     launch_gpu!(RootGPUCoordinator(() -> :sent),context)
-    println("GPU_PROCEED_FAILURE_NOT_ABORTED rank=$(context.rank)")
+    barrier(context)
+    println("GPU_AGREEMENT_FAILURE_NOT_ABORTED rank=$(context.rank)")
 finally
     finalize_parallel!(context)
 end

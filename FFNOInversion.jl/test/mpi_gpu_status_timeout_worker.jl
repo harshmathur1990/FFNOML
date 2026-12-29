@@ -48,7 +48,7 @@ try
         error("a rank-1 status timeout did not end the GPU-control call on every rank")
     # rank 0's write to rank 1 fails, or succeeds and rank 1's acknowledgement is missing
     expected=context.rank==0 ? r"failed to notify 1 GPU-control peers|did not acknowledge" :
-        context.rank==1 ? r"timed out after 0.3 s waiting" : r"another rank did not acknowledge"
+        context.rank==1 ? r"timed out after 0.3 s waiting" : r"rank 0 cancelled the GPU-control call"
     allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
         error("unexpected GPU-control failure on rank $(context.rank): $message")
     barrier(context)
@@ -56,8 +56,10 @@ try
         error("GPU control did not recover after a rank-1 status timeout")
     isroot(context) && println("MPI_GPU_STATUS_PARTIAL_TIMEOUT_AGREEMENT_OK ranks=$(context.size)")
 
-    # Rank 1 reads the status (rank 0's write to it succeeds) and closes its connection without acknowledging it.
-    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=close(control)
+    # Rank 1 reads the status (rank 0's write to it succeeds) and closes its connection without acknowledging it: rank
+    # 0 cancels the call on the others, and every rank raises.
+    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(close(control);
+        error("injected: no acknowledgement"))
     barrier(context)
     message=""
     try
@@ -69,7 +71,7 @@ try
     context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK);
         flush(control); nothing)
     expected=context.rank==0 ? r"did not acknowledge rank 0's launcher status" :
-        context.rank==1 ? r"GPU-control" : r"another rank did not acknowledge"
+        context.rank==1 ? r"injected: no acknowledgement" : r"rank 0 cancelled the GPU-control call"
     allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
         error("unexpected outcome of a missing acknowledgement on rank $(context.rank): $(repr(message))")
     barrier(context)

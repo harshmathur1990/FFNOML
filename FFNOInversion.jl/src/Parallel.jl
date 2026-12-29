@@ -683,13 +683,35 @@ function _gpu_diagnostics_directory(context::ParallelContext)
     isempty(job_id) ? "" : abspath("gpu-control-diagnostics-slurm-$job_id")
 end
 
-# Bytes of the agreement after rank 0's status: a peer acknowledges the status, rank 0 lets it proceed to the
-# post-launch barrier once every peer has acknowledged.
+# Bytes of the agreement after rank 0's status: a peer acknowledges the status; rank 0 lets every peer proceed to the
+# post-launch barrier once all have acknowledged, and cancels the call on every peer otherwise.
 const _GPU_STATUS_ACK=0x01
 const _GPU_STATUS_PROCEED=0x02
+const _GPU_STATUS_CANCEL=0x03
 # (functions of their own, so that the MPI tests can make one of them fail)
 _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control); nothing)
 _let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
+
+"""Runs `f()`, closing every socket of `peers` if it has not returned after `seconds` (0: no limit). Returns "" if it
+returned, otherwise what went wrong."""
+function _peer_step_error(f,peers,seconds)
+    guard=ReentrantLock(); finished=Ref(false); expired=Ref(false)
+    timer=seconds>0 ? Timer(seconds) do _
+        lock(guard) do
+            finished[] && return
+            expired[]=true
+            foreach(socket -> isopen(socket) && close(socket),peers)
+        end
+    end : nothing
+    try
+        f(); ""
+    catch exception
+        expired[] ? "timed out after $seconds s" : sprint(showerror,exception)
+    finally
+        lock(() -> finished[]=true,guard)
+        timer===nothing || close(timer)
+    end
+end
 
 function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelContext,
         diagnostics,args...;kwargs...)
@@ -780,44 +802,41 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
         end
         # Every rank enters the post-launch barrier, or none does. A write to a peer that has given up waiting can
         # still succeed, so rank 0 waits for every peer's acknowledgement (a peer that gave up has closed its socket)
-        # before it lets them proceed; otherwise it closes every socket, and the peers waiting to proceed raise too.
+        # before it lets them proceed. Otherwise it cancels the call on every peer and waits until each has closed its
+        # end (closing first, with an acknowledgement unread, could reset the connection before the cancellation is
+        # read), and all ranks raise. A peer left without either reply after acknowledging cannot know whether the
+        # others proceeded, and aborts the job; so does rank 0 when telling a peer to proceed fails.
         acknowledgement_error=""
         if isempty(notification_errors)
-            guard=ReentrantLock(); finished=Ref(false); ack_timed_out=Ref(false)
-            ack_timer=connect_timeout>0 ? Timer(connect_timeout) do _
-                lock(guard) do
-                    finished[] && return
-                    ack_timed_out[]=true
-                    foreach(socket -> isopen(socket) && close(socket),peers)
-                end
-            end : nothing
-            try
+            acknowledgement_error=_peer_step_error(peers,connect_timeout) do
                 for socket in peers
                     read(socket,UInt8)==_GPU_STATUS_ACK || error("unexpected GPU-control acknowledgement")
                 end
-            catch exception
-                acknowledgement_error=ack_timed_out[] ? "timed out after $connect_timeout s" : sprint(showerror,exception)
-            finally
-                lock(() -> finished[]=true,guard)
-                ack_timer===nothing || close(ack_timer)
             end
         end
-        try
-            if isempty(notification_errors) && isempty(acknowledgement_error)
-                diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
-                for (index,socket) in enumerate(peers)
-                    try
-                        _let_gpu_peer_proceed(socket)
-                    catch exception
-                        index==1 && rethrow()
-                        # the peers told already wait in the barrier, the others raise: no rank can recover
-                        abort_on_rank_failure(ErrorException("GPU control: peer $index of $(length(peers)) could not be told to proceed after the earlier ones were: $(sprint(showerror,exception))"),
-                            catch_backtrace(),context)
-                        rethrow()
-                    end
+        if isempty(notification_errors) && isempty(acknowledgement_error)
+            diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
+            for (index,socket) in enumerate(peers)
+                try
+                    _let_gpu_peer_proceed(socket)
+                catch exception
+                    # the byte may have reached this peer, and the earlier ones wait in the barrier: none can recover
+                    abort_on_rank_failure(ErrorException("GPU control: telling peer $index of $(length(peers)) to proceed to the post-launch barrier failed: $(sprint(showerror,exception))"),
+                        catch_backtrace(),context)
+                    rethrow()
                 end
             end
-        finally
+            foreach(close,peers)
+        else
+            for socket in peers
+                try
+                    write(socket,_GPU_STATUS_CANCEL); flush(socket)
+                catch
+                end
+            end
+            _peer_step_error(peers,connect_timeout) do     # a peer that does not close in time is closed
+                foreach(socket -> while !eof(socket) read(socket,UInt8) end,peers)
+            end
             foreach(socket -> isopen(socket) && close(socket),peers)
         end
         isempty(notification_errors) || error("failed to notify $(length(notification_errors)) GPU-control peers after launcher return: $(join(notification_errors,"; "))$(diagnostic_location(diagnostics))")
@@ -834,12 +853,17 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
                 isopen(control) && close(control)
             end
         end : nothing
+        acknowledged=false; cancelled=false
         status=try
             value=deserialize(control)
             lock(() -> timed_out[] || (received[]=true),guard)
             received[] || error("the status arrived as the timeout closed the connection")
             _acknowledge_gpu_status(control)
-            read(control,UInt8)==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply")
+            acknowledged=true
+            reply=read(control,UInt8)
+            cancelled=reply==_GPU_STATUS_CANCEL
+            cancelled && error("cancelled")
+            reply==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply $reply")
             value
         catch exception
             if timed_out[]
@@ -847,7 +871,12 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
                     seconds=time()-wait_start,timeout_s=status_timeout)
                 error("timed out after $status_timeout s waiting for rank-0 GPU launcher status$(diagnostic_location(diagnostics))")
             end
-            received[] && error("rank 0 ended the GPU-control call after its launcher returned, because another rank did not acknowledge its status: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
+            cancelled && error("rank 0 cancelled the GPU-control call after its launcher returned, because another rank did not acknowledge its status$(diagnostic_location(diagnostics))")
+            if acknowledged     # the other ranks may wait in the post-launch barrier already
+                abort_on_rank_failure(ErrorException("GPU control: lost rank 0 after acknowledging its status, before it said whether to proceed: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))"),
+                    catch_backtrace(),context)
+                rethrow()
+            end
             error("lost rank-0 GPU-control connection: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
         finally
             timeout_timer===nothing || close(timeout_timer)

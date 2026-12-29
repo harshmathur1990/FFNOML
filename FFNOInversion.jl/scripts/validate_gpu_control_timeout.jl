@@ -33,12 +33,14 @@ mktempdir() do directory
     print(output)
     println("GPU_CONTROL_PERIODIC_DIAGNOSTICS_OK event_files=4 resource_files=4")
 
-    # a PROCEED that reaches only some peers aborts the job instead of leaving them in the barrier
+    # a failure after every peer acknowledged (some may wait in the barrier already) aborts the job
     worker=joinpath(dirname(@__DIR__),"test","mpi_gpu_proceed_failure_worker.jl")
-    failure_output,exited,_=bounded_output(Cmd(`$(MPI.mpiexec()) -n 4 $(Base.julia_cmd()) --project=$(dirname(@__DIR__)) --threads=2 $worker`;detach=true))
-    !exited && error("GPU PROCEED-failure worker did not finish within 180 s:\n$failure_output")
-    occursin("FFNO_RANK_FAILURE rank=0",failure_output) && occursin("could not be told to proceed",failure_output) &&
-        !occursin("GPU_PROCEED_FAILURE_NOT_ABORTED",failure_output) ||
-        error("a PROCEED failure after an earlier peer proceeded did not abort the job:\n$failure_output")
-    println("GPU_CONTROL_PROCEED_FAILURE_ABORT_OK ranks=4")
+    for (mode,expected) in (("proceed-first",r"FFNO_RANK_FAILURE rank=0 [^\n]*\n[^\n]*to proceed to the post-launch barrier failed"),
+            ("ack-then-close",r"FFNO_RANK_FAILURE rank=[01] [^\n]*\n[^\n]*(lost rank 0 after acknowledging|to proceed to the post-launch barrier failed)"))
+        failure_output,exited,_=bounded_output(Cmd(`$(MPI.mpiexec()) -n 4 $(Base.julia_cmd()) --project=$(dirname(@__DIR__)) --threads=2 $worker $mode`;detach=true))
+        exited || error("GPU agreement-failure worker ($mode) did not finish within 180 s:\n$failure_output")
+        occursin(expected,failure_output) && !occursin("GPU_AGREEMENT_FAILURE_NOT_ABORTED",failure_output) ||
+            error("GPU agreement failure ($mode) did not abort the job:\n$failure_output")
+        println("GPU_CONTROL_AGREEMENT_FAILURE_ABORT_OK mode=$mode ranks=4")
+    end
 end
