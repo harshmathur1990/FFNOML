@@ -214,15 +214,20 @@ function population_jvp!(population_dot::AbstractArray{T,4},model::FSDPFFNOModel
     model.calls+=1; population_dot
 end
 
-function _available_service_port()
-    server=listen(ip"0.0.0.0",0)
-    port=Int(getsockname(server)[2]); close(server); port
+# Port 0: the service binds a free port on its own host and writes "PORT TOKEN" to `port_file` (next to the manifest, on a
+# file system both hosts see), which the client reads before it connects. A port chosen here and released before the
+# service binds it could be taken in between, and would be free on this host, not necessarily on the service's.
+function _reported_service_port(port_file,token)
+    isfile(port_file) || return 0
+    fields=split(read(port_file,String))
+    length(fields)==2 && fields[2]==token || return 0
+    something(tryparse(Int,fields[1]),0)
 end
 
-function _write_fsdp_manifest(path,specs,host,port,token)
+function _write_fsdp_manifest(path,specs,host,port,token,port_file)
     document=Dict{String,Any}(
         "service"=>Dict("bind_host"=>"0.0.0.0","advertised_host"=>host,
-            "port"=>port,"token"=>token),
+            "port"=>port,"token"=>token,"port_file"=>port_file),
         "models"=>[Dict("name"=>string(spec.name),
             "checkpoint_path"=>spec.checkpoint_path,
             "factory_module"=>spec.factory_module,"factory_name"=>spec.factory_name,
@@ -232,13 +237,15 @@ function _write_fsdp_manifest(path,specs,host,port,token)
     path
 end
 
-function _connect_fsdp_service(host,port,token,process,timeout_seconds)
+function _connect_fsdp_service(host,port,token,process,timeout_seconds;port_file=nothing)
     deadline=time()+timeout_seconds; last_error=nothing
     while time()<deadline
         if process!==nothing && !process_running(process)
             error("FSDP launcher exited before the service became ready")
         end
         try
+            port==0 && (port=_reported_service_port(port_file,token))
+            port==0 && error("the service has not reported its port in $port_file")
             socket=connect(host,port)
             println(socket,"HELLO $token"); flush(socket)
             fields=split(readline(socket))
@@ -248,7 +255,7 @@ function _connect_fsdp_service(host,port,token,process,timeout_seconds)
             # one rank (a plain process: every visible GPU) or several (torchrun: one GPU or CPU domain each)
             world=parse(Int,fields[3]); world>=1 || error("FFNO service started without ranks")
             fields[5]=="FFNO_PASSES" || error("FFNO service advertised $(fields[5]), not FFNO_PASSES")
-            return socket,world,Symbol(fields[5])
+            return socket,world,Symbol(fields[5]),port
         catch exception
             last_error=exception; sleep(0.2)
         end
@@ -267,8 +274,8 @@ function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
         launcher::AbstractString=joinpath(dirname(@__DIR__),"scripts","ffno_fsdp_service.sh"),
         # FFNO_FSDP_SERVICE_HOST: a service on another host than rank 0 (scripts/ffno_fsdp_service_ssh.sh)
         host::AbstractString=get(ENV,"FFNO_FSDP_SERVICE_HOST",get(ENV,"FFNO_GPU_CONTROL_HOST",gethostname())),
-        port::Int=let raw=get(ENV,"FFNO_FSDP_SERVICE_PORT",""); isempty(raw) ?
-            _available_service_port() : parse(Int,raw) end,
+        # FFNO_FSDP_SERVICE_PORT: a fixed port; by default (0) the service binds a free one and reports it
+        port::Int=let raw=get(ENV,"FFNO_FSDP_SERVICE_PORT",""); isempty(raw) ? 0 : parse(Int,raw) end,
         timeout_seconds::Real=180,
         diagnostics_directory::AbstractString=get(ENV,"FFNO_GPU_DIAGNOSTICS_DIR",pwd()))
     isempty(specs) && throw(ArgumentError("at least one FSDP model specification is required"))
@@ -280,12 +287,13 @@ function launch_fsdp_service(specs::AbstractVector{FSDPModelSpec};
     directory=abspath(diagnostics_directory); mkpath(directory)
     token="$(getpid())-$(time_ns())"
     manifest=joinpath(directory,"ffno-fsdp-service-$(getpid()).toml")
-    _write_fsdp_manifest(manifest,specs,String(host),port,token)
+    port_file=joinpath(directory,"ffno-fsdp-service-$(getpid()).port"); rm(port_file;force=true)
+    _write_fsdp_manifest(manifest,specs,String(host),port,token,port_file)
     log_path=joinpath(directory,"ffno-fsdp-service-$(getpid()).log")
     log_stream=open(log_path,"w")
     process=run(pipeline(`$(abspath(launcher)) $manifest`,stdout=log_stream,stderr=log_stream);wait=false)
-    socket,world,backend=try
-        _connect_fsdp_service(String(host),port,token,process,Float64(timeout_seconds))
+    socket,world,backend,port=try
+        _connect_fsdp_service(String(host),port,token,process,Float64(timeout_seconds);port_file)
     catch
         process_running(process)&&kill(process)
         close(log_stream)

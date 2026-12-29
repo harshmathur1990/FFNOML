@@ -89,6 +89,51 @@ using Sockets
     wait(server)
 end
 
+@testset "FSDP service reports the port it bound" begin
+    # As ffno/service/fsdp_service.py: the client asks for port 0, the service binds a free port and writes "PORT TOKEN"
+    # to the manifest's port_file; the client connects to that port. With a fixed port the client connects to it directly.
+    mktempdir() do directory
+        launcher=joinpath(directory,"launcher.sh")   # stays up until the fake service has answered SHUTDOWN (at most 2 min)
+        write(launcher,"#!/bin/bash\nfor i in {1..1200}; do [[ -e \"\$1.done\" ]] && exit 0; sleep 0.1; done; exit 1\n")
+        chmod(launcher,0o755)
+        checkpoint=joinpath(directory,"model.pt"); touch(checkpoint)
+        spec=FSDPModelSpec(:H,checkpoint,PopulationMetadata(FFNO_INPUT_CHANNELS,("H level 1",),"test-hash"))
+        manifest=joinpath(directory,"ffno-fsdp-service-$(getpid()).toml")
+        port_file=joinpath(directory,"ffno-fsdp-service-$(getpid()).port")
+        function fake_service(listener)
+            while !isfile(manifest); sleep(0.05); end
+            service=FFNOInversion.TOML.parsefile(manifest)["service"]
+            @test service["port_file"]==port_file
+            if listener===nothing
+                @test service["port"]==0
+                listener=listen(ip"127.0.0.1",0)
+                write(port_file,"$(getsockname(listener)[2]) $(service["token"])\n")
+            end
+            port=Int(getsockname(listener)[2]); peer=accept(listener)
+            @test strip(readline(peer))=="HELLO $(service["token"])"
+            println(peer,"READY 2 1 1 FFNO_PASSES"); flush(peer)
+            @test strip(readline(peer))=="SHUTDOWN"
+            println(peer,"BYE"); flush(peer); close(peer); close(listener)
+            touch(manifest*".done"); port
+        end
+        write(port_file,"1 stale-token\n")          # a previous launch's: removed, and its token is not this one
+        server=@async fake_service(nothing)
+        client=withenv("FFNO_FSDP_SERVICE_PORT"=>nothing) do
+            launch_fsdp_service([spec];launcher,host="127.0.0.1",timeout_seconds=60,diagnostics_directory=directory)
+        end
+        @test client.world_size==1
+        @test isempty(close_fsdp_service!(client;timeout_seconds=30))   # the fake service returns after SHUTDOWN
+        @test client.port==fetch(server)!=0
+
+        rm(manifest); rm(manifest*".done"); rm(port_file)
+        fixed=listen(ip"127.0.0.1",0); port=Int(getsockname(fixed)[2])
+        server=@async fake_service(fixed)
+        client=launch_fsdp_service([spec];launcher,host="127.0.0.1",port,timeout_seconds=60,diagnostics_directory=directory)
+        @test isempty(close_fsdp_service!(client;timeout_seconds=30))
+        @test client.port==fetch(server)==port
+    end
+end
+
 mutable struct DeadServiceTestEquilibrium <: FFNOInversion.AbstractEquilibriumBackend
     closed::Bool
 end
