@@ -43,7 +43,8 @@ FFNO_INVERSION_GENERATED_ASSETS)`:
 - `FFNO_INVERSION_GENERATED_ASSETS`: files the job makes itself, listed but not required at submission (the EOS
   library, `inputs/wittmann/libwitt_ffno.so`).
 - `FFNO_<SPECIES>_CHECKPOINT_HASH` (environment, e.g. `FFNO_H_CHECKPOINT_HASH`): an identifier of each checkpoint, such
-  as its MD5, which the example factories record with the run. Set it in the site file.
+  as its MD5, which the example factories put in the population metadata. Nothing compares it with the checkpoint:
+  it is a label, not a check. Set it in the site file.
 
 ### What the submission and the job create
 

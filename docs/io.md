@@ -9,7 +9,9 @@ A run has two scientific inputs and two outputs; the TOML file and the model fac
 | output | the spectra | `[outputs] synthesis_file` | both |
 | output | the atmosphere | `[outputs] atmosphere_file` | both |
 
-Outputs are overwritten: use a new run directory per experiment.
+Outputs are overwritten: use a new run directory per experiment. Besides these, a run reads the
+[supporting files](#supporting-files): atoms, partition functions, the EOS table and library, line lists and the
+networks.
 
 ## The atmosphere
 
@@ -87,6 +89,158 @@ synthesized observation can be read back.
 
 The data term is the weighted sum of squared residuals divided by the number of active data points; the
 regularization is added to it. `total = data + regularization` in the log.
+
+## Supporting files
+
+The files a run needs besides the atmosphere and the observations. The examples link them into the run directory
+(`examples/*/README.md`); the paths below are those of the example model factories and TOML files.
+
+| File | Example path | Given by | Needed |
+|---|---|---|---|
+| [atoms](#atoms) | `inputs/atoms/atom.h6_tiago2.yaml`, `atom.ca2.yaml` | model factory `ATOM_FILES` | with an `"ffno"` source (the default) |
+| [partition functions](#partition-functions) | `inputs/pf_Kurucz.input` | model factory `PARTITION_FUNCTIONS` | always |
+| [EOS library](#eos-library) | `inputs/wittmann/libwitt_ffno.so` | model factory `EOS_LIBRARY` | always; the job builds it |
+| [EOS table](#eos-table) | `inputs/eos_table_fullz.h5` | `[equilibrium] eos_table_file` | with HSEMHS and for the population mesh |
+| [Kurucz line list](#kurucz-line-list) | `inputs/kurucz_6302.list` | `linelist_file` of a `"kurucz_lte"` source | with such a source |
+| [checkpoints](#checkpoints) | `training_FFNO3D_zscale_expand_lognlte/3D_sim_train_H.pt`, `_CA.pt` | model factory `CHECKPOINTS` | always |
+
+Spectral response and PSF files are described with the [observations](views.md#observations), the `--prior` column of
+`map_to_box.jl` with [the box on the Sun](views.md#the-box-on-the-sun), and the start checkpoint with
+[`initial_controls_checkpoint`](configuration.md#top-level-and-inputs). The continuum opacities, Voigt tables and
+Barklem tables (`FFNOInversion.jl/data/barklem/`) come with the packages, and the abundances are built into the EOS
+library: no file is needed for them.
+
+Paths in the model factory are its own (the examples build them from `FFNOML_RUN_DIR`); `eos_table_file` is relative to
+the TOML file; `linelist_file` is opened as given, so relative to the directory the run starts in (the launch scripts
+start it in the run directory). The submission preflight checks that each file the factory lists in
+`FFNO_INVERSION_ASSETS` exists ([The run directory](run-directory.md)).
+
+### Atoms
+
+One YAML file per species, in Muspel's format (`Muspel.read_atom`); the repository's (`inputs/atoms/`, provenance in
+`inputs/README.md`) were converted from MULTI3D's atoms with helita. The structure:
+
+```yaml
+element:
+  symbol: H                                   # the species; Z from it
+  abundance: 12.0                             # optional: Muspel's solar table otherwise
+  atomic_mass: {value: 1.008, unit: u}        # optional
+atomic_levels:                                # any ids; ordered by energy
+  lev1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 1, label: H BF N=1}
+  lev2: {energy: {value: 82257.172, unit: cm^-1}, g: 8, stage: 1, label: H BF N=2}
+  # ...
+  lev1_ion1: {energy: {value: 109754.578, unit: cm^-1}, g: 1, stage: 2, label: H CONT}
+radiative_bound_bound:
+  - transition: [lev3, lev2]
+    f_value: 0.6411
+    profile_type: Voigt                       # Voigt, PRD, Gaussian or Doppler
+    broadening:
+      - {type: Natural, value: 570100000.0, unit: s^-1}
+      - {type: Stark_quadratic, c_4: {value: 0.0, unit: cm^3 / s}}
+      - {type: Stark_linear_Sutton, n_upper: 3, n_lower: 2, coefficient: 1.0}
+      - {type: VanderWaals_Unsold, h_coefficient: 1.0, he_coefficient: 0.0}
+    wavelengths: {type: MULTI, nλ: 101, qmax: 100.0, q0: 2.0, qnorm: {value: 8.0, unit: km / s}}
+radiative_bound_free: []                      # required, may be empty
+```
+
+- **Levels.** `energy` is `{value, unit}` with unit `cm^-1`, `eV` or `J`; `g` the statistical weight (J = (g − 1)/2);
+  `stage` 1 for the neutral; `label` the term, from which LS coupling gives the Landé factors (`CA II 3P6 4P 2PO 3/2`)
+  unless a level has `lande`. Sorted by energy, the levels are the population axis, the last one the next ion.
+- **Lines.** Every bound-bound line whose centre falls in a window of an `"ffno"` source is synthesized from the
+  network's populations. `broadening` takes `Natural`, `Stark_quadratic` (`c_4`, or Traving's recipe),
+  `Stark_linear_Sutton`, `VanderWaals_Unsold`, `VanderWaals_ABO` (`σ`, `α`; without them from the Barklem tables, else
+  Unsöld, as RH) and `VanderWaals_Deridder_Rensbergen`; unknown types are ignored with a warning. `wavelengths` (an
+  RH, MULTI or explicit grid) must be present for Muspel to read the line but is not used: the windows are the run's.
+- **Not read:** collisional rates (`collisional`) and the bound-free cross sections of these atoms; the continuum
+  comes from Muspel's own tables.
+- **Must match the network.** The number of levels must equal the factory's `LEVELS` for the species and the
+  checkpoint's output channels (6 for H and Ca II, the continuum included): "H FFNO populations have N levels; its atom
+  has M". The levels must also be in the network's order, MULTI3D's, which `ffno/config.py` `ATOM_CONFIG` fixes;
+  this is not checked, so change the atom only with its levels in the same order. Networks exist for H and Ca II.
+  The synthesis needs the H populations (six levels) for the continuum and the broadening in every run.
+- **Sublevel atoms.** A file with `parent_atom: <file>` (relative to it) and a `parent: <id>` on each level splits the
+  parent's levels into sublevels on the parent's populations, such as the hydrogen fine-structure atom
+  ([Physics](physics.md#zeeman-patterns-and-the-hydrogen-fine-structure-atom)). The g of a parent's sublevels must add
+  up to its g.
+
+### Partition functions
+
+`scripts/pf_Kurucz.input` is RH's binary file (big-endian XDR), identical to WittBifrostEOS's `data/pf_Kurucz.input`:
+the number of temperatures and the temperatures (K), then for each of 99 elements the number of temperatures, the
+number of ionisation stages (at most 8), the partition functions of every stage at every temperature and the
+ionisation energies of the stages (cm⁻¹). The EOS library reads it for the synthesis thermodynamics and the LTE level
+populations of Kurucz lines; HSEMHS reads it when it builds the EOS table, which records its SHA-256. The run requires
+the two to be the same file: "the HSEMHS EOS table was built with partition functions <sha> but synthesis uses <sha>".
+
+### EOS library
+
+`libwitt_ffno.so` is WittBifrostEOS's `libwitt`: Wittmann's EOS in C++, with the entry points of the synthesis. It is
+compiled for the machine that loads it, so the launch scripts build it inside the job when it is missing:
+
+```bash
+julia --project=FFNOInversion.jl FFNOInversion.jl/scripts/build_wittmann_backend.jl inputs/wittmann/libwitt_ffno.so
+```
+
+It needs a C++ compiler (`CXX`, default `g++`; [Installation](installation.md)). The abundances are built in (99
+elements, log₁₀ number fractions); no abundance file is read. A library from an older FFNOInversion is refused: "… is
+not WittBifrostEOS's libwitt …; rebuild it with scripts/build_wittmann_backend.jl".
+
+### EOS table
+
+`eos_table_file` is HSEMHS's table of ln ρ, ln nₑ and ln χ₅₀₀ (and, for an NLTE table, ln n_HI and ln n_p) on a
+ln T × ln P grid, as bicubic Hermite nodes (`X`, `Y`, `<field>/f`, `fX`, `fY`, `fXY`, `flags`), with its SHA-256 and the
+build settings in the attributes. It is built in the HSEMHS repository with `[run] mode = "eos_table"`:
+
+```bash
+cd HSEMHS && julia --project=. scripts/run.jl config/eos_table_bifrost385_fullz.toml   # writes cache/eos_table_fullz.h5
+```
+
+`config/eos_table_nlte.toml` builds the NLTE table of `eos_model = "nlte"`. The run checks that the table:
+
+- is intact: "EOS table <p>: SHA-256 mismatch";
+- is of `[equilibrium] eos_model`: "EOS table <p> is an LTE table, but eos.model = \"nlte\"";
+- was built with the synthesis's partition functions ([above](#partition-functions)) and the library's built-in
+  abundances (`abundances = "wittmann_default"`, HSEMHS's default).
+
+A forward run of a given atmosphere (its own ne, ρ, P) needs the table only with `eos_model = "nlte"` or the population
+mesh. `FFNOInversion.jl/scripts/validate_eos_consistency.jl LIBWITT TABLE` compares the table's ρ and nₑ with the
+library's.
+
+### Kurucz line list
+
+The lines of a `{mode = "kurucz_lte", linelist_file = "..."}` source, in LTE, in Kurucz's K94 (gfall) fixed format as RH
+reads it; `inputs/kurucz_6302.list` is an example. One line per record, at least 97 characters; blank lines and lines
+starting with `#` are skipped:
+
+| Columns | Content |
+|---|---|
+| 1–35 | λ (nm, air; vacuum below 200 nm), log gf, the species code Z.ss (26.00 Fe I, 20.01 Ca II), the energy of the first level (cm⁻¹; a negative, predicted, energy counts by its magnitude), as RH's `sscanf`: the fields may abut |
+| 36–41, 42–51 | J and the label of the first level |
+| 54–63, 64–69, 70–79 | energy (cm⁻¹), J and label of the second level |
+| 80–99 | log γ_rad (s⁻¹), log γ_Stark and log γ_vdW (per perturber, s⁻¹ cm³); 0 is "not given": A_ul and no Stark broadening. A log γ_vdW ≥ 20 is ABO's σ.α (σ in a₀², α the fraction) |
+| 145–149, 150–154 | optional Landé factors of the first and second level, × 1000 |
+
+Isotope and hyperfine columns are not read. The levels are ordered by energy; g = 2J + 1. Van der Waals broadening is
+ABO from the list's σ.α, else from the Barklem tables for a neutral atom (orbitals from the labels), else the list's
+γ, else Unsöld. Landé factors without columns 145–154 come from LS coupling of the labels; a line with neither is not
+split. The lines whose centre falls in the window are used ("no Kurucz lines overlap configured region" when none
+does); a line of an FFNO transition in the same window is dropped, as the FFNO line replaces it. Records shorter than
+97 characters are read as `λ[Å] species loggf Elow[eV] Eup[eV]` but carry no element and are refused by the synthesis.
+
+### Checkpoints
+
+One trained network per species, `MODEL_DIR/3D_sim_train_<species>.pt` of the Python pipeline
+([Pipeline](pipeline.md)): a PyTorch dictionary with `model_state`, `normalization_stats` (`mean_X`, `std_X`, `mean_Y`,
+`std_Y`) and `io_metadata` (`Cin`, `Cout`). The GPU service loads it; it checks that `Cin` is 6 (the inputs log₁₀ T, vx,
+vy, vz, log₁₀ nₑ, log₁₀ ρ), that `Cout` equals the factory's `LEVELS` ("checkpoint Cout differs from configured
+level_names") and that the weights fit the architecture exactly. Two more things must match the checkpoint:
+
+- **The species**: each `FSDPModelSpec` of the factory passes `factory_kwargs = Dict("atoms" => ["H"])` (or `"CA"`),
+  which sets the LTE tables of the output head. They are not in the checkpoint: without it a Ca II network gets H's
+  and predicts wrong populations without an error.
+- **The architecture**: a checkpoint trained with other `MODEL_CONFIG` values than the defaults
+  ([Python configuration](python-config.md)) needs the same `FFNOML_MODEL_CONFIG` (JSON) in the service's environment.
+  `FFNOML_OUTPUT_MODE`, if set, must be `"level_fraction"`.
 
 ## The synthesis file
 
