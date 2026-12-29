@@ -85,16 +85,42 @@ def _copy_threads():
         torch.set_num_threads(previous)
 
 
-def _p2p_groups(peers):
-    """rank 0's peers in the groups whose transfers go in one P2P batch: all of them by default, as 71e7eab, the last
-    checkout of a completed multi-node run (3382655), did. One batch per peer (64608c6) hung the first scatter of 3461716
-    on Olivia's 8 nodes (NCCL over Libfabric/CXI): every rank waited in its irecv until the NCCL watchdog fired. A whole
-    request is then on rank 0's device during the transfer, never after it; FFNO_SERVICE_P2P_BATCH=k bounds that to k
-    slabs."""
-    size = int(os.environ.get("FFNO_SERVICE_P2P_BATCH", "0"))
+# rank 0's peers per P2P batch of scatter_h and gather_h, 0 for all of them (configure_p2p_batch)
+_P2P_BATCH = 0
+
+
+def configure_p2p_batch(backend):
+    """Reads FFNO_SERVICE_P2P_BATCH once, before any communication, so that a bad value stops every rank alike; returns
+    the setting (0: every peer in one batch). Rank 0 posts its transfers to all peers in one P2P batch, as 71e7eab, the
+    last checkout of a completed multi-node run (3382655), did: one batch per peer (64608c6) hung the first scatter of
+    3461716 on Olivia's 8 nodes (NCCL over Libfabric/CXI), every rank waiting in its irecv until the NCCL watchdog fired.
+    A whole request is then on rank 0's device during the transfer, never after it. k > 0 bounds a batch to k peers (k
+    slabs); it is allowed only over gloo, as bounded batches are not validated over NCCL across nodes (k = 1 is the
+    pattern that hung)."""
+    global _P2P_BATCH
+    raw = os.environ.get("FFNO_SERVICE_P2P_BATCH", "0").strip() or "0"
+    try:
+        size = int(raw)
+    except ValueError:
+        size = -1
     if size < 0:
-        raise ValueError("FFNO_SERVICE_P2P_BATCH must be 0 (every peer in one batch) or positive")
-    size = size or max(len(peers), 1)
+        raise ValueError(f"FFNO_SERVICE_P2P_BATCH={raw!r}: give 0 (every peer in one batch) or a positive peer count")
+    if size > 0 and backend != "gloo":
+        raise ValueError(f"FFNO_SERVICE_P2P_BATCH={size}: bounded P2P batches are only allowed over gloo; over "
+                         f"{backend} rank 0 sends to every peer in one batch (unset it or give 0)")
+    _P2P_BATCH = size
+    return size
+
+
+def warm_up_nccl(device):
+    """Every rank joins the NCCL group's first operation here, so that it is not the first scatter's batch_isend_irecv
+    (which then needs every rank of the group)."""
+    dist.all_reduce(torch.zeros(1, device=device))
+
+
+def _p2p_groups(peers):
+    """rank 0's peers in the groups whose transfers go in one P2P batch (configure_p2p_batch)."""
+    size = _P2P_BATCH or max(len(peers), 1)
     return [peers[i:i + size] for i in range(0, len(peers), size)]
 
 
@@ -157,8 +183,9 @@ def gather_h(local_value, global_shape, h_axis, device):
                 local_shape[h_axis] = h1 - h0
                 parts.append(torch.empty(tuple(local_shape), dtype=torch.float32, device=device))
             run_p2p([dist.P2POp(dist.irecv, part, source) for part, source in zip(parts, group)])
+            parts.reverse()                     # each slab's device buffer is released once it is placed
             for source in group:
-                place(source, parts.pop(0).cpu())
+                place(source, parts.pop().cpu())
     return buffer.T
 
 
@@ -423,6 +450,7 @@ def main():
         os.environ.update(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", LOCAL_WORLD_SIZE="1", MASTER_ADDR="127.0.0.1",
                           MASTER_PORT=str(port))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    p2p_batch = configure_p2p_batch("gloo" if service_device_type() == "cpu" else "nccl")
     if service_device_type() == "cpu":
         # CPU ranks (scripts/ffno_fsdp_service_cpu_hosts.sh): gloo; torch uses OMP_NUM_THREADS threads per rank
         dist.init_process_group("gloo")
@@ -434,6 +462,7 @@ def main():
             )
         except TypeError:
             dist.init_process_group("nccl")
+        warm_up_nccl(torch.device("cuda", local_rank))
     # torch's CPU threads: next to GPUs, its own CPU work beside the client's threads on the same host (default 1); on the
     # CPU, the network's (default OMP_NUM_THREADS, which ffno_fsdp_cpu_rank.sh sets per CPU rank)
     raw = os.environ.get("FFNO_BATCHED_CPU_THREADS", "1" if service_device_type() != "cpu" else "")
@@ -444,6 +473,7 @@ def main():
         torch.set_num_threads(threads)
     if dist.get_rank() == 0:
         print(f"FFNO_SERVICE_CPU_THREADS={torch.get_num_threads()}", flush=True)
+        print(f"FFNO_SERVICE_P2P_BATCH={p2p_batch or 'all'}", flush=True)
         print(f"FFNO_LINEARISATION={int(linearisation_enabled())} FFNO_LINEARISATION_LOG={linearisation_log_ranks()}",
               flush=True)
     diagnostics = RankDiagnostics(dist.get_rank(), local_rank, manifest)
