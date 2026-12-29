@@ -155,8 +155,7 @@ radiative_bound_free: []                      # required, may be empty
   comes from Muspel's own tables.
 - **Must match the network.** The number of levels must equal the factory's `LEVELS` for the species and the
   checkpoint's output channels (6 for H and Ca II, the continuum included): "H FFNO populations have N levels; its atom
-  has M". The levels must also be in the network's order, MULTI3D's, which `ffno/config.py` `ATOM_CONFIG` fixes;
-  this is not checked, so change the atom only with its levels in the same order. Networks exist for H and Ca II.
+  has M". Networks exist for H and Ca II.
   The synthesis needs the H populations (six levels) for the continuum and the broadening in every run.
 - **Sublevel atoms.** A file with `parent_atom: <file>` (relative to it) and a `parent: <id>` on each level splits the
   parent's levels into sublevels on the parent's populations, such as the hydrogen fine-structure atom
@@ -165,12 +164,8 @@ radiative_bound_free: []                      # required, may be empty
 
 ### Partition functions
 
-`scripts/pf_Kurucz.input` is RH's binary file (big-endian XDR), identical to WittBifrostEOS's `data/pf_Kurucz.input`:
-the number of temperatures and the temperatures (K), then for each of 99 elements the number of temperatures, the
-number of ionisation stages (at most 8), the partition functions of every stage at every temperature and the
-ionisation energies of the stages (cm⁻¹). The EOS library reads it for the synthesis thermodynamics and the LTE level
-populations of Kurucz lines; HSEMHS reads it when it builds the EOS table, which records its SHA-256. The run requires
-the two to be the same file: "the HSEMHS EOS table was built with partition functions <sha> but synthesis uses <sha>".
+`scripts/pf_Kurucz.input` is RH's `pf_Kurucz.input`, taken from RH as it is. Use the same file for the EOS table
+([below](#eos-table)).
 
 ### EOS library
 
@@ -187,23 +182,21 @@ not WittBifrostEOS's libwitt …; rebuild it with scripts/build_wittmann_backend
 
 ### EOS table
 
-`eos_table_file` is HSEMHS's table of ln ρ, ln nₑ and ln χ₅₀₀ (and, for an NLTE table, ln n_HI and ln n_p) on a
-ln T × ln P grid, as bicubic Hermite nodes (`X`, `Y`, `<field>/f`, `fX`, `fY`, `fXY`, `flags`), with its SHA-256 and the
+`eos_table_file` is HSEMHS's table of ln ρ, ln nₑ and ln χ₅₀₀ on a ln T × ln P grid, as bicubic Hermite nodes (`X`, `Y`, `<field>/f`, `fX`, `fY`, `fXY`, `flags`), with its SHA-256 and the
 build settings in the attributes. It is built in the HSEMHS repository with `[run] mode = "eos_table"`:
 
 ```bash
 cd HSEMHS && julia --project=. scripts/run.jl config/eos_table_bifrost385_fullz.toml   # writes cache/eos_table_fullz.h5
 ```
 
-`config/eos_table_nlte.toml` builds the NLTE table of `eos_model = "nlte"`. The run checks that the table:
+The run checks that the table:
 
 - is intact: "EOS table <p>: SHA-256 mismatch";
-- is of `[equilibrium] eos_model`: "EOS table <p> is an LTE table, but eos.model = \"nlte\"";
 - was built with the synthesis's partition functions ([above](#partition-functions)) and the library's built-in
-  abundances (`abundances = "wittmann_default"`, HSEMHS's default).
+  abundances (`abundances = "wittmann_default"`, HSEMHS's default): "the HSEMHS EOS table was built with partition
+  functions <sha> but synthesis uses <sha>".
 
-A forward run of a given atmosphere (its own ne, ρ, P) needs the table only with `eos_model = "nlte"` or the population
-mesh. `FFNOInversion.jl/scripts/validate_eos_consistency.jl LIBWITT TABLE` compares the table's ρ and nₑ with the
+A forward run of a given atmosphere (its own ne, ρ, P) needs the table only for the population mesh. `FFNOInversion.jl/scripts/validate_eos_consistency.jl LIBWITT TABLE` compares the table's ρ and nₑ with the
 library's.
 
 ### Kurucz line list
