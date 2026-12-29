@@ -29,6 +29,7 @@ python_executable=${FFNO_FSDP_PYTHON:-python3}
 master_addr=$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | head -n 1)
 master_port=$((22000 + SLURM_JOB_ID % 20000 + port_offset))
 probe=${FFNO_PACKAGE_DIR}/test/runtime_gpu_collective_probe.py
+read -r -a srun_extra <<< "${FFNO_FSDP_SRUN_ARGS:-}"      # as the service step (ffno_fsdp_service.sh)
 
 export MASTER_ADDR=${master_addr}
 export MASTER_PORT=${master_port}
@@ -41,7 +42,7 @@ export NCCL_DEBUG=${NCCL_DEBUG:-INFO}
 
 echo "nested_gpu_step mode=${mode} nodes=${SLURM_NNODES} gpus_per_node=${gpus_per_node} master=${MASTER_ADDR}:${MASTER_PORT}"
 
-srun --overlap --exact --kill-on-bad-exit=1 --mpi=none --network=no_vni --cpu-bind=none \
+srun --overlap --exact --kill-on-bad-exit=1 --mpi=none ${srun_extra[@]+"${srun_extra[@]}"} --cpu-bind=none \
     --nodes="${SLURM_NNODES}" \
     --ntasks="${SLURM_NNODES}" \
     --ntasks-per-node=1 \

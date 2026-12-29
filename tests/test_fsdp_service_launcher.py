@@ -1,14 +1,31 @@
-"""Exercise the nested Slurm launcher without requiring Slurm or GPUs."""
+"""Exercise the service launchers and the runtime probes' Slurm steps without requiring Slurm, ssh or GPUs."""
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = ROOT / "FFNOInversion.jl/scripts/ffno_fsdp_service.sh"
+SCRIPTS = ROOT / "FFNOInversion.jl/scripts"
+LAUNCHER = SCRIPTS / "ffno_fsdp_service.sh"
+
+
+def executable(work, name, source):
+    path = Path(work) / name
+    path.write_text("#!/bin/bash\nset -eu\n" + source)
+    path.chmod(0o755)
+    return path
+
+
+def service_variables():
+    """Every FFNO_* variable the Python service reads (FFNO_BATCHED_* are passed on by prefix)."""
+    names = set()
+    for source in (ROOT / "ffno").rglob("*.py"):
+        names.update(re.findall(r'environ(?:\.get)?[(\[]\s*"(FFNO_[A-Z0-9_]+)"', source.read_text()))
+    return sorted(name for name in names if not name.startswith("FFNO_BATCHED_"))
 
 
 class FSDPServiceLauncherTests(unittest.TestCase):
@@ -58,6 +75,79 @@ class FSDPServiceLauncherTests(unittest.TestCase):
                     self.assertEqual(options["nproc_per_node"], "4")
                     self.assertEqual(Path(arguments[-1]), manifest.resolve())
 
+
+class SSHLauncherForwarding(unittest.TestCase):
+    """The ssh launchers start the service with every service setting of this environment (the Slurm launcher's srun
+    and the local launcher pass the whole environment)."""
+
+    def run_launcher(self, script, extra):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            captured = work / "ssh-commands.txt"
+            executable(work, "ssh", 'if [[ "$*" == *"ip -4 -br addr"* ]]; then echo "ib0 UP 10.0.0.1/24"; exit 0; fi\n'
+                       'printf "%s\\n" "${@: -1}" >> "$TEST_CAPTURE"\n')
+            manifest = work / "manifest.toml"
+            manifest.write_text("")
+            names = service_variables() + ["FFNO_BATCHED_STREAMS"]
+            values = {name: f"value{index}" for index, name in enumerate(names)}
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("FFNO_")}
+            environment.update(values, PATH=f"{work}:{os.environ['PATH']}", TEST_CAPTURE=str(captured), **extra)
+            result = subprocess.run(["bash", str(SCRIPTS / script), str(manifest)], env=environment,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return values, captured.read_text()
+
+    def assert_forwarded(self, values, command, exempt=()):
+        self.assertIn("FFNO_SERVICE_P2P_BATCH", values)
+        self.assertIn("FFNO_FSDP_DIAGNOSTICS", values)
+        for name, value in values.items():
+            if name not in exempt:
+                with self.subTest(name=name):
+                    self.assertIn(f"{name}={value}", command)
+
+    def test_ssh_launcher_forwards_every_service_setting(self):
+        values, command = self.run_launcher("ffno_fsdp_service_ssh.sh", {"FFNO_FSDP_SERVICE_HOST": "gpuhost"})
+        self.assert_forwarded(values, command)
+
+    def test_cpu_hosts_launcher_forwards_every_service_setting(self):
+        values, command = self.run_launcher("ffno_fsdp_service_cpu_hosts.sh",
+                                            {"FFNO_FSDP_CPU_HOSTS": "node1", "FFNO_FSDP_IFACE": "ib0"})
+        # the launcher itself runs the ranks on the CPU
+        self.assert_forwarded(values, command, exempt=("FFNO_FSDP_DEVICE",))
+        self.assertIn("FFNO_FSDP_DEVICE=cpu", command)
+
+
+class ProbeStepSrunArguments(unittest.TestCase):
+    """The runtime probes' GPU steps take the service step's extra srun options from FFNO_FSDP_SRUN_ARGS (e.g.
+    --network=no_vni on Olivia) instead of a fixed --network=no_vni."""
+
+    def srun_arguments(self, script, arguments, srun_args):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            captured = work / "srun-arguments.txt"
+            executable(work, "srun", 'printf "%s\\n" "$@" > "$TEST_CAPTURE"\n')
+            executable(work, "scontrol", "echo node1\n")
+            environment = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", TEST_CAPTURE=str(captured),
+                               SLURM_JOB_ID="2290846", SLURM_NNODES="1", SLURM_JOB_NODELIST="node1",
+                               FFNO_PACKAGE_DIR=str(ROOT / "FFNOInversion.jl"), FFNO_RUNTIME_CASE_DIR=str(work),
+                               FFNO_FSDP_GPUS_PER_NODE="2")
+            environment.pop("FFNO_FSDP_SRUN_ARGS", None)
+            if srun_args is not None:
+                environment["FFNO_FSDP_SRUN_ARGS"] = srun_args
+            result = subprocess.run(["bash", str(SCRIPTS / script), *arguments], env=environment,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return captured.read_text().splitlines()
+
+    def test_probe_steps_take_the_service_steps_srun_options(self):
+        for script, arguments in (("nested_gpu_step.sh", ["success"]), ("run_gloo_control.sh", [])):
+            with self.subTest(script=script):
+                options = self.srun_arguments(script, arguments, "--network=no_vni --exclusive")
+                self.assertEqual(options[:4], ["--overlap", "--exact", "--kill-on-bad-exit=1", "--mpi=none"])
+                self.assertEqual(options[4:7], ["--network=no_vni", "--exclusive", "--cpu-bind=none"])
+                options = self.srun_arguments(script, arguments, None)
+                self.assertEqual(options[4], "--cpu-bind=none")
+                self.assertFalse(any(option.startswith("--network") for option in options))
 
 if __name__ == "__main__":
     unittest.main()

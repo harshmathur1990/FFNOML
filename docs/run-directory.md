@@ -103,7 +103,7 @@ architecture: a different Julia, depot and modules for each.
 | `FFNO_MUSPEL_DIR` | job | a local Muspel checkout at the pinned revision, for compute nodes without access to GitHub |
 | `FFNO_SRUN_ARGS` | job | extra `srun` options of the Julia ranks, e.g. `--mpi=pmix` |
 | `FFNO_MPI_ABI` | job | the MPI ABI for MPIPreferences when it cannot tell (`OpenMPI`, `MPICH`, `MPItrampoline`) |
-| `FFNO_FSDP_SRUN_ARGS` | job | extra `srun` options of the service step, e.g. `--network=no_vni` on HPE Slingshot |
+| `FFNO_FSDP_SRUN_ARGS` | job | extra `srun` options of the service step and of the runtime probes' GPU steps, e.g. `--network=no_vni` on HPE Slingshot |
 | modules, `NCCL_*`, `FI_*`, any other variable | either | whatever the cluster needs; the job's environment is passed on to the ranks and the service |
 
 A run may keep its **own copy** of the site file in its directory: the cluster's file, unchanged, followed by settings of
@@ -444,7 +444,7 @@ single submission without editing the file.
 | `FFNO_MUSPEL_DIR` | a local Muspel checkout at the revision the Manifest pins, cloned once from the login node: the job then needs no GitHub access for it |
 | `FFNO_SRUN_ARGS="--mpi=pmix"` | Slurm starts the OpenMPI ranks through PMIx |
 | `FFNO_MPI_ABI=OpenMPI` | tells MPIPreferences the ABI of the system MPI when it binds MPI.jl to it |
-| `FFNO_FSDP_SRUN_ARGS="--network=no_vni"` | the service's `srun --overlap` step runs inside the job's virtual network and must not ask for one of its own; without it the step fails to start |
+| `FFNO_FSDP_SRUN_ARGS="--network=no_vni"` | the service's `srun --overlap` step (and those of the runtime probes, `nested_gpu_step.sh` and `run_gloo_control.sh`) runs inside the job's virtual network and must not ask for one of its own; without it the step fails to start |
 | `FI_PROVIDER=cxi` | libfabric's Slingshot provider, for MPI and for NCCL's network plugin |
 | `FI_MR_CACHE_MONITOR=userfaultfd` | how libfabric notices freed memory in its registration cache; `userfaultfd` works with CUDA and NCCL, where the default memory hooks can conflict |
 | `FI_CXI_DISABLE_HOST_REGISTER=1` | libfabric does not register host buffers with CUDA itself, which can deadlock with NCCL |
