@@ -31,7 +31,7 @@
 #   REGRESSION_TIMEOUT_JULIA, _MPI, _PYTHON, _BF16, _RUNTIME (10800, 10800, 7200, 7200, 14400): time limit of each part
 #                             in seconds, several times what it takes at ITA (about 45, 50, 10, 1 and 55 minutes);
 #                             REGRESSION_KILL_AFTER (60, at least 8): seconds from TERM to KILL for a part's processes
-#                             past the limit
+#                             past the limit (the runtime part 60 s more, for its GPU steps' cleanup on the nodes)
 #   HSEMHS_EOS_TABLE (required), HSEMHS_NLTE_EOS_TABLE: the HSEMHS EOS tables (FFNOInversion.jl/test/README.md)
 #   FFNOML_TEST_H_CHECKPOINT, FFNOML_TEST_MODEL_DIR: a trained H checkpoint and the model directory (H/, CA/) for the
 #                             Python tests that need them (skipped without)
@@ -78,9 +78,10 @@ part_timeout() {
 # to what is left of the group after kill_after seconds. ssh gives up on a host it cannot reach in 60 s or that stops
 # answering for 10 minutes.
 run() {
-    local guard="timeout --kill-after=${kill_after} ${part_seconds} bash -lc $(printf %q "${data}$2") & t=\$!; wait \$t; s=\$?
+    local grace=${part_kill_after:-${kill_after}}
+    local guard="timeout --kill-after=${grace} ${part_seconds} bash -lc $(printf %q "${data}$2") & t=\$!; wait \$t; s=\$?
         if [ \$s -eq 124 ] || [ \$s -eq 137 ]; then
-            for i in \$(seq ${kill_after}); do kill -0 -- -\$t 2>/dev/null || break; sleep 1; done
+            for i in \$(seq ${grace}); do kill -0 -- -\$t 2>/dev/null || break; sleep 1; done
             kill -KILL -- -\$t 2>/dev/null
         fi
         exit \$s"
@@ -145,9 +146,10 @@ part_bf16() {
 }
 
 part_runtime() {
-    # the runtime driver stops its running case (its own process group, out of reach of this part's KILL) within a
-    # quarter of this part's TERM-to-KILL time, at most its default 15 s
-    local case_kill_after=$(( kill_after / 4 > 15 ? 15 : kill_after / 4 ))
+    # the runtime driver stops its running case (its own process group, out of reach of this part's KILL) and the case's
+    # GPU steps on the nodes, which takes up to its grace (a quarter of this part's TERM-to-KILL time, at most its default
+    # 15 s) + 45 s: this part waits that long more before KILL
+    local case_kill_after=$(( kill_after / 4 > 15 ? 15 : kill_after / 4 )) part_kill_after=$(( kill_after + 60 ))
     run "${gpu_host}" "${gpu_setup}; set -a; source <(grep -E '^FFNOML_(ACTIVE_ATOMS|OUTPUT_MODE|LAM_TOTAL|MODEL_CONFIG)=' ${model_env}); set +a
         RUNTIME_TESTS_KILL_AFTER=${case_kill_after} RUNTIME_TESTS_JULIA=${julia} RUNTIME_TESTS_PYTHON=${gpu_python} RUNTIME_TESTS_GPU_SETUP=$(printf %q "${gpu_setup}") \
         FFNOML_RUN_DIR=${model_run} FFNO_REFERENCE_ATMOSPHERE_DIR=${reference} FFNO_REFERENCE_MODEL_DIR=${predictions} \

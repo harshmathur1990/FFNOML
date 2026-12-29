@@ -181,6 +181,38 @@ class RuntimeTestsDriver(unittest.TestCase):
             if driver.poll() is None:
                 driver.kill()
 
+    def test_a_stopped_case_ends_only_once_its_node_processes_are_gone(self):
+        # the GPU step itself ignores TERM and HUP, and no torchrun stops it: the node's KILL comes after the grace
+        # (2 + 35 s), and the driver (whose next case would start then) must not end before
+        self.python = executable(self.work, "python", f"trap '' TERM HUP\necho $$ > {self.pids[0]}\nexec sleep 300\n")
+        driver = subprocess.Popen(["bash", str(ROOT / "FFNOInversion.jl/scripts/run_runtime_tests.sh"),
+                                   str(self.work / "output"), "99"],
+                                  env=dict(self.environment, RUNTIME_TESTS_JULIA=str(self.julia),
+                                           RUNTIME_TESTS_PYTHON=str(self.python), RUNTIME_TESTS_KILL_AFTER="2"),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 60
+            while not (self.pids[0].exists() and self.pids[0].read_text().strip()):
+                self.assertIsNone(driver.poll(), "the driver ended before its first case started")
+                self.assertLess(time.monotonic(), deadline, "the first case did not start")
+                time.sleep(0.2)
+            step = int(self.pids[0].read_text())
+            driver.send_signal(signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=120), 143)
+            with self.assertRaises(ProcessLookupError):         # gone when the driver ends, not later
+                os.kill(step, 0)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+
+    def test_a_failed_cleanup_connection_still_holds_the_driver_until_the_node_processes_are_gone(self):
+        # as above, but the node refuses the stand-in's second (cleanup) connection: the hangup path stops the step
+        executable(self.work, "ssh", '[[ " $* " == *" -tt "* ]] || exit 255\n'
+                   'setsid bash -c "${@: -1}" & session=$!\n'
+                   "trap 'kill -HUP -- -$session 2>/dev/null; exit 129' TERM HUP INT\n"
+                   'wait $session\n')
+        self.test_a_stopped_case_ends_only_once_its_node_processes_are_gone()
+
     def test_the_runtime_part_past_its_limit_leaves_no_case_running(self):
         # through run_regression.sh, with its shortest TERM-to-KILL time (8 s; the runtime driver's grace is then 2 s)
         regression = subprocess.Popen(
