@@ -51,18 +51,24 @@ mpi_command=("${mpiexec}" -n "${ranks}" "${julia_command[@]}")
 summary=${output}/summary.tsv
 printf 'test\texpectation\tresult\texit_code\ttimeout_seconds\trequired_marker\n' > "${summary}"
 failures=0
+# a case's timeout runs in its own process group: when this script is stopped (run_regression.sh's time limit), stop the
+# running case and its stragglers with it
+case_pid="" case_dir=""
+trap '[[ -n "${case_pid}" ]] && kill -TERM "${case_pid}" 2>/dev/null && wait "${case_pid}"
+    [[ -n "${case_dir}" ]] && pkill -TERM -f "${case_dir}"; exit 143' TERM INT HUP
 
 # run_case LABEL success|timeout SECONDS MARKER COMMAND...: PASS when a success case exits 0, or a timeout case is
 # stopped by the watchdog, and the case's output holds MARKER.
 run_case() {
     local label=$1 expectation=$2 seconds=$3 marker=$4; shift 4
-    local case_dir=${output}/${label}; mkdir -p "${case_dir}"
+    case_dir=${output}/${label}; mkdir -p "${case_dir}"
     export FFNO_RUNTIME_CASE_DIR=${case_dir} FFNO_GPU_DIAGNOSTICS_DIR=${case_dir}/gpu-control
     printf '%q ' "$@" > "${case_dir}/command.txt"
     echo "===== ${label}: expectation=${expectation} timeout=${seconds}s ====="
     LC_ALL=C timeout --verbose --signal=TERM --kill-after=15s "${seconds}s" "$@" \
-        > "${case_dir}/stdout.log" 2> "${case_dir}/stderr.log"
-    local status=$? result=FAIL
+        > "${case_dir}/stdout.log" 2> "${case_dir}/stderr.log" < /dev/null &
+    case_pid=$!; wait "${case_pid}"
+    local status=$? result=FAIL; case_pid=""
     pkill -TERM -f "${case_dir}" 2>/dev/null || true          # stragglers of a stopped case
     if [[ "${expectation}" == success && ${status} -eq 0 ]] ||
             [[ "${expectation}" == timeout && ( ${status} -eq 124 || ${status} -eq 137 ) ]]; then
