@@ -119,7 +119,7 @@ function _validate_hdf5_inputs(config,run_dir)
 end
 
 """The job's layout: the batch script's #SBATCH defaults, replaced by the `--key=value` sbatch options given to
-submit_slurm.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does."""
+submit_slurm.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does. No --gpus-per-node: no GPUs (`gpus` 0)."""
 function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGUMENTS","")))
     values=Dict{String,String}()
     for line in eachline(batch_script)
@@ -130,7 +130,7 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
         matched=match(r"^--([^=]+)=(.+)$",argument)
         isnothing(matched) || (values[matched.captures[1]]=matched.captures[2])
     end
-    for key in ("nodes","ntasks","ntasks-per-node","cpus-per-task","gpus-per-node")
+    for key in ("nodes","ntasks","ntasks-per-node","cpus-per-task")
         haskey(values,key) || throw(ArgumentError("batch script is missing #SBATCH --$key"))
     end
     nodes=parse(Int,values["nodes"])
@@ -138,15 +138,15 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
     tasks_per_node=parse(Int,values["ntasks-per-node"])
     nodes*tasks_per_node==tasks || throw(ArgumentError(
         "invalid batch topology: nodes=$nodes × ntasks-per-node=$tasks_per_node != ntasks=$tasks"))
-    gpus=tryparse(Int,last(split(values["gpus-per-node"],':')))
-    gpus!==nothing && gpus>0 || throw(ArgumentError("invalid --gpus-per-node=$(values["gpus-per-node"])"))
+    gpus=haskey(values,"gpus-per-node") ? tryparse(Int,last(split(values["gpus-per-node"],':'))) : 0
+    gpus!==nothing && gpus>=0 || throw(ArgumentError("invalid --gpus-per-node=$(values["gpus-per-node"])"))
     values["gpus"]=string(gpus)
     values
 end
 
-"""Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, an FSDP world (nodes × GPUs per node) wider
-than the H slabs or the rfft bins (only when `service`: an FFNO service runs), or more CPUs per node than a node has
-(FFNO_CPUS_PER_NODE, from the site file; not checked when unset)."""
+"""Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, more CPUs per node than a node has
+(FFNO_CPUS_PER_NODE, from the site file; not checked when unset), and, only when `service` (the run predicts populations
+with the FFNO service), no GPUs or an FSDP world (nodes × GPUs per node) wider than the H slabs or the rfft bins."""
 function _check_layout(resources,config,atmosphere_shape;service::Bool=true)
     _,ny,nx=atmosphere_shape
     tasks=parse(Int,resources["ntasks"]); tasks_per_node=parse(Int,resources["ntasks-per-node"])
@@ -155,6 +155,8 @@ function _check_layout(resources,config,atmosphere_shape;service::Bool=true)
         process_grid(tasks,nx,ny,config.parallel.decomposition;min_columns=config.parallel.min_columns_per_rank)
     end
     if service
+        world>0 || throw(ArgumentError("the run predicts populations with the FFNO service, which runs on GPUs: "*
+            "submit it with --gpus-per-node"))
         nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
         ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
     end
@@ -445,9 +447,8 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         end
         config.given_populations.tau500===nothing || _required_file("given populations' tau500",config.given_populations.tau500)
     end
-    # the FFNO service runs when a species is predicted (a factory file decides that itself: assume it does)
-    given=config.given_populations===nothing ? Symbol[] : collect(keys(config.given_populations.files))
-    service=factory_path!==nothing || !isempty(setdiff(Set(line.species for line in Iterators.flatten(ffno_lines)),given))
+    # the FFNO service (GPUs) runs when a species is predicted; a factory file says so with FFNO_SERVICE_REQUIRED
+    service=factory_path===nothing ? ffno_service_required(config) : factory_service_required()
     _check_layout(resources,config,atmosphere_shape;service)
     service_script=service ? _service_script(dirname(@__DIR__)) : "none (no species is predicted)"
 
@@ -482,6 +483,8 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
             println(io,"    ",label,": ",path)
         end
     end
+    # read by submit_slurm.sh, which passes it to the job (FFNO_SERVICE_REQUIRED)
+    println(io,"  FFNO service required: ",service ? "yes (GPUs)" : "no (CPUs only)")
     println(io,"  FFNO service:   ",service_script)
     println(io,"  Mode:           ",uppercase(string(config.mode)))
     println(io,"  Atmosphere storage order: ",uppercase(string(config.atmosphere.storage_order)))
@@ -500,7 +503,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     println(io,"                  ",_run_path(run_dir,config.outputs.atmosphere_file))
     println(io,"  SLURM layout:   nodes=",resources["nodes"]," ranks=",resources["ntasks"],
         " ranks/node=",resources["ntasks-per-node"]," CPUs/rank=",resources["cpus-per-task"],
-        " GPUs/node=",resources["gpus"]," FSDP world=",parse(Int,resources["nodes"])*parse(Int,resources["gpus"]),
+        " GPUs/node=",resources["gpus"],service ? " FSDP world="*string(parse(Int,resources["nodes"])*parse(Int,resources["gpus"])) : "",
         " walltime=",get(resources,"time","unspecified"))
     println(io,"  Configuration file (verbatim):")
     for line in eachline(config_path)

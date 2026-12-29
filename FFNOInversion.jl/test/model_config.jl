@@ -76,6 +76,17 @@ using FFNOInversion
         @test load_model_factory(joinpath(dir,"factory.jl")).population_levels==Dict(:H=>6)
         write(joinpath(dir,"wrong.jl"),"FFNO_INVERSION_FACTORY=1\n")
         @test_throws ArgumentError load_model_factory(joinpath(dir,"wrong.jl"))
+        # the FFNO service (GPUs): only when an FFNO line needs a species that is not given
+        @test ffno_service_required(cfg) && ffno_service_required(config(ca8542))
+        @test !ffno_service_required(config(fe6302)) && !ffno_service_required(config(fe6302;models=""))
+        @test !ffno_service_required(given)
+        @test ffno_service_required(config(halpha*ca8542;extra="[population.given]\n[population.given.files]\nCA = \"out_pop\"\n"))
+        # a factory file needs it unless it says otherwise
+        Base.invokelatest(isdefined,Main,:FFNO_SERVICE_REQUIRED) || @test factory_service_required()
+        write(joinpath(dir,"cpu_factory.jl"),"FFNO_SERVICE_REQUIRED=false\n"); include(joinpath(dir,"cpu_factory.jl"))
+        @test !factory_service_required()
+        write(joinpath(dir,"cpu_factory.jl"),"FFNO_SERVICE_REQUIRED=true\n"); include(joinpath(dir,"cpu_factory.jl"))
+        @test factory_service_required()
 
         # no species to predict: no service, and an empty population set passes as the production backend
         context=serial_context()

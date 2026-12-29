@@ -210,7 +210,9 @@ partition_functions = "inputs/pf_Kurucz.input"
 
 One `[ffno.<species>]` table per species a network may predict (the name in any case: `[ffno.ca]` is `CA`). A run
 predicts only the species with a line in a window of an `"ffno"` source: without an H line no H network is loaded, and
-without any FFNO line no service starts. A window whose source finds no line of these atoms is an error.
+without any FFNO line no service starts. A window whose source finds no line of these atoms is an error. The service is
+the only part of a run that uses GPUs: a run of Kurucz lines, or whose every needed species is given, runs on CPUs alone
+(`ffno_service_required`; [run directories](run-directory.md#gpus-only-for-the-ffno-service)).
 
 **`atom`**: the species' atom file ([Inputs and outputs](io.md#atoms)); its lines are the FFNO lines and its levels the
 populations. **`checkpoint`**: the trained network ([Checkpoints](io.md#checkpoints)); not needed for a species given in

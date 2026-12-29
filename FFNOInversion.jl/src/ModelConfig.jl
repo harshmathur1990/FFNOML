@@ -124,3 +124,24 @@ function synthesis_eos_library(models::ModelConfig)
     isfile(build) ? build : WittBifrostEOS.default_libwitt_path()
 end
 synthesis_partition_functions(models::ModelConfig)=something(models.partition_functions,WittBifrostEOS.default_pf_file())
+
+"""
+    ffno_service_required(config) -> Bool
+
+Whether the run needs the FFNO service, the one part of FFNOInversion that runs on GPUs (on a cluster): some species an
+FFNO line needs (`ffno_species`) is not supplied by `[population.given]`. A run of Kurucz LTE lines, or whose every
+needed species is given, runs on CPUs alone.
+"""
+function ffno_service_required(config)
+    given=config.given_populations===nothing ? Symbol[] : collect(keys(config.given_populations.files))
+    !isempty(setdiff(keys(ffno_species(config)),given))
+end
+
+"""
+    factory_service_required() -> Bool
+
+Whether the model of a model factory file (included, `load_model_factory`) needs the FFNO service: its
+`FFNO_SERVICE_REQUIRED` (a Bool) when it defines one, else true.
+"""
+factory_service_required()=Base.invokelatest(isdefined,Main,:FFNO_SERVICE_REQUIRED) ?
+    Bool(Base.invokelatest(getglobal,Main,:FFNO_SERVICE_REQUIRED)) : true

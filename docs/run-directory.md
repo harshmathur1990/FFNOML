@@ -98,7 +98,7 @@ architecture: a different Julia, depot and modules for each.
 | `FFNO_JULIA` | job | the compute nodes' Julia |
 | `FFNO_JULIA_DEPOT` | job | the compute nodes' depot (`JULIA_DEPOT_PATH` of the job) |
 | `FFNO_JULIA_PROJECT` | job | the job's project directory (default `<run>/julia-environment`) |
-| `FFNO_FSDP_PYTHON` | job | the Python with CUDA torch that runs the population service |
+| `FFNO_FSDP_PYTHON` | job | the Python with CUDA torch that runs the population service (not used by a run that needs no service) |
 | `FFNO_CXX` | job | the C++ compiler of the EOS library (not an MPI wrapper; default `c++`) |
 | `FFNO_MUSPEL_DIR` | job | a local Muspel checkout at the pinned revision, for compute nodes without access to GitHub |
 | `FFNO_SRUN_ARGS` | job | extra `srun` options of the Julia ranks, e.g. `--mpi=pmix` |
@@ -191,7 +191,31 @@ What `submit_slurm.sh` does, in order:
       <FFNO_SBATCH_ARGS> <your options> $REPO/FFNOInversion.jl/scripts/run_slurm_inversion.sbatch
     ```
 
-    and copies the report to `preflight/preflight-<jobid>.log`.
+    and copies the report to `preflight/preflight-<jobid>.log`. It adds `FFNO_SERVICE_REQUIRED=1` or `0` to the
+    exported variables: the preflight's answer to whether the run predicts populations (below).
+
+## GPUs: only for the FFNO service
+
+The GPUs of a job serve one thing, the FFNO service that predicts NLTE populations. Whether a run needs it follows from
+its configuration (`ffno_service_required`): it does when an FFNO line needs a species that `[population.given]` does
+not supply. A run of Kurucz LTE lines only, or whose every needed species is given (MULTI3D populations, for example),
+runs on CPUs alone: no GPU, Python, torch, CUDA or NCCL. A model factory file counts as needing the service unless it
+defines `FFNO_SERVICE_REQUIRED = false`.
+
+The batch script has no GPU default: a run that predicts populations is submitted with `--gpus-per-node` (on the command
+line or in the site file's `FFNO_SBATCH_ARGS`), and the preflight refuses it without; a CPU-only run takes any layout,
+with or without GPUs, and the job skips the service's setup. A CPU-only submission on a CPU partition:
+
+```bash
+run=/path/to/run    # e.g. a synthesis of MULTI3D populations ([population.given]) or of Kurucz lines
+FFNO_SITE_ENV=$run/site_cpu.sh FFNOML_RUN_DIR=$run FFNO_INVERSION_CONFIG=$run/forward.toml \
+  bash $REPO/FFNOInversion.jl/scripts/submit_slurm.sh --partition=CPU_PARTITION --nodes=1 --ntasks=4 \
+    --ntasks-per-node=4 --cpus-per-task=32 --time=02:00:00
+```
+
+The preflight report says `FFNO service required: no (CPUs only)`; the job log says `no FFNO service (CPUs only)`. A site
+file for CPU runs is a copy of the GPU one without `--gpus-per-node` (and the GPU partition) in `FFNO_SBATCH_ARGS`; its
+CUDA module and `FFNO_FSDP_PYTHON` are not used.
 
 ## The preflight
 
@@ -217,12 +241,13 @@ fail after hours in the queue for a missing file or an impossible layout.
 | line lists, PSF files, the initial-controls checkpoint | a file the configuration names does not exist |
 | the networks | a species an FFNO line needs has no `[ffno.<species>]`, its checkpoint or atom is missing (a given species needs no checkpoint), a given species is needed by no line, or the partition functions are missing; with a factory file: it does not load, has the wrong type, or an `FFNO_INVERSION_ASSETS` file is missing |
 | the FFNO lines | the atoms do not give a line in a window with an FFNO source |
-| the layout | the batch script's `#SBATCH` defaults, replaced by the `--key=value` options: nodes × ntasks-per-node ≠ ntasks; x slabs too thin for the ranks (`min_columns_per_rank`); an FSDP world (nodes × GPUs per node) wider than nx or than ny/2 + 1; ranks × cpus-per-task above `FFNO_CPUS_PER_NODE` |
-| the service launcher | `scripts/ffno_fsdp_service.sh --check`, reached through a `scripts` link as in the job, does not find `ffno/service/fsdp_service.py` |
+| the layout | the batch script's `#SBATCH` defaults, replaced by the `--key=value` options: nodes × ntasks-per-node ≠ ntasks; x slabs too thin for the ranks (`min_columns_per_rank`); ranks × cpus-per-task above `FFNO_CPUS_PER_NODE`; and, only when the run needs the FFNO service, no `--gpus-per-node`, or an FSDP world (nodes × GPUs per node) wider than nx or than ny/2 + 1 |
+| the service launcher | only when the run needs the FFNO service: `scripts/ffno_fsdp_service.sh --check`, reached through a `scripts` link as in the job, does not find `ffno/service/fsdp_service.py` |
 
 The report then lists the code (the checkout's commit and branch, the HSEMHS and WittBifrostEOS pins), the run
 directory, configuration and factory (or "none: the networks of the configuration's [ffno] tables"), the species
-predicted and given, the assets, the service script, the mode, the atmosphere and its shape, the
+predicted and given, the assets, whether the FFNO service is required (`FFNO service required: yes (GPUs)` or
+`no (CPUs only)`), the service script, the mode, the atmosphere and its shape, the
 observations, the spectral windows and their lines, the start controls, the outputs, the Slurm layout, every section of
 the configuration as the run will use it, and the TOML file verbatim. It ends with `Sanity check OK`, or with
 `Sanity check FAILED: <reason>` and a non-zero exit.
@@ -263,8 +288,12 @@ What you take over from `submit_slurm.sh`:
 - **`FFNO_SUBMITTED_REPO_DIR` is required**: the package directory (`<checkout>/FFNOInversion.jl`) whose code the job
   runs. The batch script stops without it.
 - **The sbatch options are yours**: `FFNO_SBATCH_ARGS` of the site file is read only by `submit_slurm.sh`. Give the
-  account, partition, layout and time on the command line (or edit the `#SBATCH` lines of a copy of the batch script).
-  The site file is still sourced in the job for everything else.
+  account, partition, layout and time on the command line (or edit the `#SBATCH` lines of a copy of the batch script),
+  and `--gpus-per-node` when the run predicts populations (no GPUs otherwise). The site file is still sourced in the job
+  for everything else.
+- **Whether the run needs the FFNO service** is asked of its configuration in the job
+  (`scripts/ffno_service_required.jl`, after the environment is prepared), as the preflight would; a run that needs it
+  stops there when the job has no GPUs.
 - `--chdir`, `--output` and `--error` put the job and its logs in the run directory, as `submit_slurm.sh` does.
 - Nothing is written to `preflight/`, and the code's commit is not recorded before the job starts (the job log names it:
   `Segment 0: code <commit>`).
@@ -293,10 +322,13 @@ The batch script runs on the first node of the allocation:
 4. Makes `outputs/`, `diagnostics/slurm-<jobid>/` and `tmp/slurm-<jobid>/`, and finds the job's end time
    (`FFNO_JOB_END_EPOCH`, from `squeue`), so the solver stops in time with its outputs written
    (`walltime_margin`, `walltime_reserve_seconds`).
-5. Starts the ranks: `srun --gres=none` with `CUDA_VISIBLE_DEVICES=-1` (the Julia ranks need no GPU),
+5. Takes whether the run needs the FFNO service (`FFNO_SERVICE_REQUIRED` from `submit_slurm.sh`, else
+   `scripts/ffno_service_required.jl`). Only then does it resolve `FFNO_FSDP_PYTHON` and the GPUs per node, and stop
+   when the job has no GPUs; a CPU-only run skips both.
+6. Starts the ranks: `srun --gres=none` with `CUDA_VISIBLE_DEVICES=-1` (the Julia ranks need no GPU),
    `--cpu-bind=cores`, `FFNO_THREADS_PER_RANK` = `--cpus-per-task`, and `FFNO_SRUN_ARGS`, running
    `scripts/invert.jl CONFIG FACTORY` on every rank (`--finish` with `FFNO_INVERSION_FINISH=1`).
-6. Rank 0 starts the population service: `scripts/ffno_fsdp_service.sh` (unless `FFNO_FSDP_LAUNCHER` names another
+7. When a species is predicted, rank 0 starts the population service: `scripts/ffno_fsdp_service.sh` (unless `FFNO_FSDP_LAUNCHER` names another
    launcher), a second `srun --overlap` step with one `torchrun` per node on `--gpus-per-node` GPUs, NCCL between them,
    `FFNO_FSDP_PYTHON` running `ffno/service/fsdp_service.py`. The launcher finds that script from its physical location
    (`cd -P`), so the `scripts` link of `julia-environment/` leads back to the checkout.

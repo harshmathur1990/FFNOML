@@ -198,6 +198,7 @@ Set them where the run starts; the launchers pass on what the service needs.
 | `FFNO_THREADS_PER_RANK` | Julia's threads | threads per rank, overriding `[parallel] threads_per_rank` |
 | `FFNO_POPULATION_MODEL_ORDER` | alphabetical | order of the species requests, e.g. `H,CA` |
 | `FFNO_JOB_END_EPOCH` | none | Unix time the job ends; the solver then stops in time to write its outputs (`deadline`) |
+| `FFNO_SERVICE_REQUIRED` | asked of the configuration | `1` or `0`: whether the run predicts populations with the FFNO service (GPUs); `submit_slurm.sh` sets it from the preflight, and the batch script then skips the service's setup when `0` |
 | `FFNO_INITIAL_CONTROLS_CHECKPOINT` | none | as `[inputs] initial_controls_checkpoint` |
 | `FFNO_PROFILE_DIR` | none | writes a CPU profile per rank there |
 | `FFNO_FSDP_NPROC` | 1 | service ranks of the local/ssh launchers: 1 is one process with every visible GPU, N is torchrun with N GPU ranks |

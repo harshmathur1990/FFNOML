@@ -5,7 +5,9 @@
 # Every setting is optional; leave out what your cluster does not need.
 
 # sbatch options added before those given to submit_slurm.sh (which override them), e.g. the account, the partition
-# and a default layout
+# and a default layout. GPUs (--gpus-per-node) only for runs that predict populations with the FFNO service; a run of
+# Kurucz lines or given populations only runs on CPUs (the preflight reports "FFNO service required"), e.g. on a CPU
+# partition: give the GPU options on the submit command line, or keep a CPU site file beside this one.
 FFNO_SBATCH_ARGS="--account=YOUR_ACCOUNT --partition=YOUR_GPU_PARTITION"
 # CPUs of a compute node: the preflight refuses layouts with more ranks x cpus-per-task than this
 # export FFNO_CPUS_PER_NODE=128
@@ -17,7 +19,8 @@ if [[ "${FFNO_SITE_CONTEXT:-job}" == login ]]; then
     # export FFNO_PREFLIGHT_JULIA_DEPOT=/path/to/julia-depot-login
     :
 else
-    # the compute nodes: modules (MPI, CUDA, a C++ compiler), then the programs the job runs
+    # the compute nodes: modules (MPI, CUDA, a C++ compiler), then the programs the job runs; CUDA, the Python and the
+    # NCCL settings below only serve the FFNO service (FFNO_SERVICE_REQUIRED=1 in a job submitted by submit_slurm.sh)
     # module load openmpi cuda gcc
     export FFNO_JULIA=julia                         # Julia of the compute nodes
     export FFNO_FSDP_PYTHON=python3                 # Python with CUDA torch, for the FFNO service

@@ -1,14 +1,16 @@
 #!/bin/bash
-# A synthesis or inversion as one Slurm job: Julia MPI ranks on the CPUs, the FFNO service (FSDP, NCCL) on the GPUs of the
-# same allocation. Submit it with submit_slurm.sh, which checks the run on the login node first. Everything specific to
-# a cluster (modules, the Julia and Python to use, the depot, MPI and network settings, srun options) is in the site
-# file FFNO_SITE_ENV (FFNOInversion.jl/scripts/site_environment.example.sh), sourced here with FFNO_SITE_CONTEXT=job.
+# A synthesis or inversion as one Slurm job: Julia MPI ranks on the CPUs and, when the run predicts populations, the FFNO
+# service (FSDP, NCCL) on the GPUs of the same allocation. Submit it with submit_slurm.sh, which checks the run on the
+# login node first. Everything specific to a cluster (modules, the Julia and Python to use, the depot, MPI and network
+# settings, srun options) is in the site file FFNO_SITE_ENV (FFNOInversion.jl/scripts/site_environment.example.sh),
+# sourced here with FFNO_SITE_CONTEXT=job.
 # The #SBATCH lines are the default layout; sbatch options given to submit_slurm.sh (and FFNO_SBATCH_ARGS) replace them.
+# GPUs are never a default: a run that predicts populations is submitted with --gpus-per-node; a run of Kurucz lines or
+# given populations only (ffno_service_required) runs on CPUs alone, with no GPU, Python or torch.
 #SBATCH --job-name=ffno-inversion
 #SBATCH --nodes=1
 #SBATCH --ntasks=2
 #SBATCH --ntasks-per-node=2
-#SBATCH --gpus-per-node=2
 #SBATCH --cpus-per-task=16
 #SBATCH --time=04:00:00
 #SBATCH --output=slurm-%j.out
@@ -99,16 +101,30 @@ if [[ "${FFNO_INVERSION_FINISH:-0}" == 1 ]]; then
   echo "Finishing from the checkpoint (--finish)"
 fi
 
-python_candidate=${FFNO_FSDP_PYTHON:-python3}
-FFNO_FSDP_PYTHON=$(command -v "${python_candidate}") || {
-  echo "Cannot resolve Python executable: ${python_candidate}" >&2
-  exit 2
-}
-export FFNO_FSDP_PYTHON
+# Whether the run predicts populations with the FFNO service: from submit_slurm.sh's preflight, else (sbatch directly)
+# asked of the run's configuration here (scripts/ffno_service_required.jl)
+if [[ -z "${FFNO_SERVICE_REQUIRED:-}" ]]; then
+  service=$(cd "${FFNOML_RUN_DIR}" && "${FFNO_JULIA}" --project="${JULIA_PROJECT}" --startup-file=no \
+    "${FFNO_PACKAGE_DIR}/scripts/ffno_service_required.jl" "${config_file}" ${factory_arguments[@]+"${factory_arguments[@]}"} | tail -n 1)
+  case "${service}" in
+    required) FFNO_SERVICE_REQUIRED=1 ;;
+    "not required") FFNO_SERVICE_REQUIRED=0 ;;
+    *) echo "Cannot tell whether the run needs the FFNO service: '${service}'" >&2; exit 2 ;;
+  esac
+fi
+export FFNO_SERVICE_REQUIRED
+if [[ "${FFNO_SERVICE_REQUIRED}" == 1 ]]; then
+  python_candidate=${FFNO_FSDP_PYTHON:-python3}
+  FFNO_FSDP_PYTHON=$(command -v "${python_candidate}") || {
+    echo "Cannot resolve Python executable: ${python_candidate}" >&2
+    exit 2
+  }
+  export FFNO_FSDP_PYTHON
+  export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}
+fi
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
 export MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
-export CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER:-PCI_BUS_ID}
 
 # extra options of the Julia ranks' srun (e.g. --mpi=pmix), from the site file
 read -r -a srun_options <<< "${FFNO_SRUN_ARGS:-}"
@@ -117,23 +133,28 @@ cd "${FFNOML_RUN_DIR}"
 echo "Repository dir: ${FFNO_PACKAGE_DIR}"
 echo "Run dir: ${FFNOML_RUN_DIR}"
 echo "Config: ${config_file}"
-echo "Factory: ${factory_file:-none (the configuration's [ffno] tables)}"
+echo "Factory: ${factory_file:-none, the networks of the configuration}"
 
-# The Julia ranks and the GPU service both follow the allocation: ntasks-per-node ranks of cpus-per-task threads, and
-# one torchrun per node on gpus-per-node GPUs. While the service computes, the Julia ranks wait, so the service's CPU
-# threads do not compete with them.
+# The Julia ranks and the GPU service (when the run has one) both follow the allocation: ntasks-per-node ranks of
+# cpus-per-task threads, and one torchrun per node on gpus-per-node GPUs. While the service computes, the Julia ranks
+# wait, so the service's CPU threads do not compete with them.
 tasks_per_node=$((SLURM_NTASKS / SLURM_NNODES))
 ((tasks_per_node * SLURM_NNODES == SLURM_NTASKS)) || {
   echo "ntasks=${SLURM_NTASKS} is not a multiple of nodes=${SLURM_NNODES}" >&2
   exit 2
 }
-allocated_gpus=${SLURM_GPUS_PER_NODE:-}
-export FFNO_FSDP_GPUS_PER_NODE=${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}
-[[ "${FFNO_FSDP_GPUS_PER_NODE}" =~ ^[1-9][0-9]*$ ]] || {
-  echo "GPUs per node unknown (SLURM_GPUS_PER_NODE='${SLURM_GPUS_PER_NODE:-}'); submit with --gpus-per-node" >&2
-  exit 2
-}
-echo "Layout: nodes=${SLURM_NNODES} Julia ranks/node=${tasks_per_node} threads/rank=${SLURM_CPUS_PER_TASK} GPUs/node=${FFNO_FSDP_GPUS_PER_NODE}"
+if [[ "${FFNO_SERVICE_REQUIRED}" == 1 ]]; then
+  allocated_gpus=${SLURM_GPUS_PER_NODE:-}
+  export FFNO_FSDP_GPUS_PER_NODE=${FFNO_FSDP_GPUS_PER_NODE:-${allocated_gpus##*:}}
+  [[ "${FFNO_FSDP_GPUS_PER_NODE}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "The run predicts populations with the FFNO service, which runs on GPUs, but the job has none" \
+      "(SLURM_GPUS_PER_NODE='${SLURM_GPUS_PER_NODE:-}'): submit it with --gpus-per-node" >&2
+    exit 2
+  }
+  echo "Layout: nodes=${SLURM_NNODES} Julia ranks/node=${tasks_per_node} threads/rank=${SLURM_CPUS_PER_TASK} GPUs/node=${FFNO_FSDP_GPUS_PER_NODE}"
+else
+  echo "Layout: nodes=${SLURM_NNODES} Julia ranks/node=${tasks_per_node} threads/rank=${SLURM_CPUS_PER_TASK}; no FFNO service (CPUs only)"
+fi
 segment=0
 while true; do
   echo "Segment ${segment}: code $(git -C "${FFNO_PACKAGE_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
