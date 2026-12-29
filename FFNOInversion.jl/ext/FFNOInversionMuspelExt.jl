@@ -6,18 +6,6 @@ include("MuspelDifferentials.jl")
 FFNOInversion.supports_analytic_derivatives(::MuspelLineOpacityModel)=true
 FFNOInversion.supports_analytic_derivatives(::MuspelContinuumModel)=true
 
-function _muspel_atmosphere(atmosphere,hydrogen_populations)
-    nz,nx,ny=size(atmosphere.temperature)
-    size(hydrogen_populations)[1:3]==(nz,nx,ny) || throw(DimensionMismatch("H-population grid differs from atmosphere"))
-    size(hydrogen_populations,4)>=6 || throw(DimensionMismatch("six-level H populations are required for Muspel continuum"))
-    hi=dropdims(sum(@view(hydrogen_populations[:,:,:,1:5]),dims=4),dims=4)
-    hp=@view hydrogen_populations[:,:,:,6]
-    p(A)=permutedims(Float32.(A),(1,3,2))
-    z=atmosphere.z isa AbstractVector ? Float32.(atmosphere.z) : p(atmosphere.z)
-    Muspel.Atmosphere3D(nx,ny,nz,Float32.(atmosphere.grid.x),Float32.(atmosphere.grid.y),z,
-        p(atmosphere.temperature),p(atmosphere.vx),p(atmosphere.vy),p(atmosphere.vz),p(atmosphere.ne),p(hi),p(hp))
-end
-
 const _CONTINUUM_ATOMS=("Al.yaml","C.yaml","Ca.yaml","Fe.yaml","H_6.yaml","He.yaml","KI.yaml","Mg.yaml","N.yaml","Na.yaml","NiI.yaml","O.yaml","S.yaml","Si.yaml")
 const _CONTINUUM_TABLES=Ref{Any}(nothing)
 
@@ -229,19 +217,17 @@ _shared_voigt(voigt)=lock(_SHARED_LOCK) do
     end
 end
 
-function FFNOInversion.build_muspel_line_model(atmosphere,hydrogen_populations,atom_file::AbstractString,line_index::Integer,
+"""The FFNO line `line_index` (levels `lower_level`, `upper_level` of the species' populations) of `atom_file`, without a
+continuum. Neutral H in its broadening: the atmosphere's when given (`h_neutral`), otherwise the EOS state
+`neutral_hydrogen` (`WittmannKuruczState`, `NLTEHydrogenState`), required then."""
+function FFNOInversion.build_muspel_line_model(atmosphere,atom_file::AbstractString,line_index::Integer,
                                                 lower_level::Integer,upper_level::Integer;
-                                                voigt=DEFAULT_VOIGT,
-                                                include_continuum=true,neutral_hydrogen=nothing,center_nm=nothing,
+                                                voigt=DEFAULT_VOIGT,neutral_hydrogen=nothing,center_nm=nothing,
                                                 population_limit=0.0,no_inversion=false,lower_fraction=1.0,upper_fraction=1.0)
+    atmosphere.h_neutral===nothing && neutral_hydrogen===nothing && throw(ArgumentError(_NO_NEUTRAL_HYDROGEN))
     atom=_shared_atom(atom_file); line=atom.lines[line_index]
-    size(hydrogen_populations)[1:3]==size(atmosphere.temperature) || throw(DimensionMismatch("H-population grid differs from atmosphere"))
-    size(hydrogen_populations,4)>=6 || throw(DimensionMismatch("six-level H populations are required for Muspel continuum"))
-    # the line's own continuum only when it is included (the regions' FFNO lines leave it to the region's continuum model)
-    continuum=include_continuum ? Muspel.get_σ_itp(_muspel_atmosphere(atmosphere,hydrogen_populations),line.λ0,
-        [joinpath(Muspel.AtomicData.get_atom_dir(),name) for name in _CONTINUUM_ATOMS]) : nothing
     vitp=_shared_voigt(voigt)
-    MuspelLineOpacityModel(line,continuum,vitp,hydrogen_populations,Int(lower_level),Int(upper_level),include_continuum,neutral_hydrogen,
+    MuspelLineOpacityModel(line,vitp,Int(lower_level),Int(upper_level),neutral_hydrogen,
         center_nm===nothing ? Float64(line.λ0) : Float64(center_nm),
         Float64(population_limit)*exp10(Float64(atom.abundance)-12)/FFNOInversion._GIVEN_MASS_PER_H_KG,Bool(no_inversion),
         Float64(lower_fraction),Float64(upper_fraction))
@@ -267,14 +253,9 @@ end
 
 function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityModel,wavelength,atmosphere,x,y,populations;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel FFNO line populations are required"))
-    hp=model.hydrogen_populations; line=model.line; given=atmosphere.h_neutral!==nothing
-    neutral=given ? @view(atmosphere.h_neutral[:,x,y]) : model.neutral_hydrogen===nothing ? nothing :
-        _line_neutral_hydrogen(model.neutral_hydrogen,atmosphere,x,y,work)
+    line=model.line; neutral=_line_neutral(model,atmosphere,x,y,work)
     @inbounds for k in axes(chi,1)
-        temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
-        hi=neutral===nothing ? Float32(sum(@view hp[k,x,y,1:5])) : Float32(neutral[k]); proton=Float32(given ? atmosphere.h_proton[k,x,y] : hp[k,x,y,6])
-        alpha_c=model.include_continuum ? Muspel.α_cont(model.continuum,temp,ne,hi,proton) : zero(temp)
-        j_c=model.include_continuum ? alpha_c*Muspel.blackbody_λ(line.λ0,temp) : zero(temp)
+        temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y]); hi=Float32(neutral[k])
         gamma=Muspel.calc_broadening(line.γ,temp,ne,hi)
         # thermal and microturbulent widths in quadrature; vturb = 0 is exactly the thermal width
         dwidth=hypot(Muspel.doppler_width(line.λ0,line.mass,temp),Float32(line.λ0*atmosphere.vturb[k,x,y]/299792458.0))
@@ -287,9 +268,7 @@ function FFNOInversion.add_opacity_emissivity!(chi,eta,model::MuspelLineOpacityM
             v=(lambda_nm-model.center_nm+line.λ0*vlos/299792458.0)/dwidth
             profile=real(model.voigt(a,abs(v)))/(sqrt(pi)*dwidth)
             factor=gamma_energy*profile
-            alpha=factor*(nl*line.Blu-nu*line.Bul)*1e9+(model.include_continuum ? alpha_c : 0)
-            emiss=factor*nu*line.Aul*1e-3+(model.include_continuum ? j_c : 0)
-            chi[k,l]+=alpha; eta[k,l]+=emiss
+            chi[k,l]+=factor*(nl*line.Blu-nu*line.Bul)*1e9; eta[k,l]+=factor*nu*line.Aul*1e-3
         end
     end
 end
@@ -298,24 +277,20 @@ FFNOInversion.zeeman_line(model::MuspelLineOpacityModel,pattern::ZeemanPattern)=
 
 """The polarized terms of a Muspel line: its opacity and emissivity exactly as `add_opacity_emissivity!` computes them
 (broadening, Doppler width, levels and their limits, centre and line-of-sight shift), split into the Zeeman components
-of the line's pattern with Δλ_B = e λ₀² B / (4π mₑ c). The line's own continuum is not included: it is the region's."""
+of the line's pattern with Δλ_B = e λ₀² B / (4π mₑ c). The continuum is the region's."""
 function FFNOInversion.add_polarized_opacity!(P,zl::ZeemanLine{<:MuspelLineOpacityModel},wavelength,atmosphere,x,y,populations,field;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel FFNO line populations are required"))
-    model=zl.model; model.include_continuum && throw(ArgumentError("a polarized line takes the region's continuum, not its own"))
+    model=zl.model
     size(P,1)==length(FFNOInversion.POLARIZED_TERMS) && size(P,2)==size(atmosphere.temperature,1) && size(P,3)>=length(wavelength) ||
         throw(DimensionMismatch("polarized opacity buffer is not terms × levels × wavelengths"))
-    hp=model.hydrogen_populations; line=model.line; given=atmosphere.h_neutral!==nothing
-    neutral=given ? @view(atmosphere.h_neutral[:,x,y]) : model.neutral_hydrogen===nothing ? nothing :
-        _line_neutral_hydrogen(model.neutral_hydrogen,atmosphere,x,y,work)
-    _polarized_column!(P,zl,model,line,hp,neutral,wavelength,atmosphere,x,y,populations,field)
+    _polarized_column!(P,zl,model,model.line,_line_neutral(model,atmosphere,x,y,work),wavelength,atmosphere,x,y,populations,field)
 end
-# a function barrier: `neutral` is a view, a vector or nothing; inside, every level is concrete
-function _polarized_column!(P,zl,model,line,hp,neutral,wavelength,atmosphere,x,y,populations,field)
+# a function barrier: `neutral` is a view or a vector; inside, every level is concrete
+function _polarized_column!(P,zl,model,line,neutral,wavelength,atmosphere,x,y,populations,field)
     profile=let h=model.voigt; (a,v)->_voigt_faraday(h,a,v) end
     larmor=Float32(FFNOInversion.LARMOR_COEFFICIENT*(line.λ0*1e-9)^2*1e9)     # Δλ_B [nm] per tesla
     @inbounds for k in axes(P,2)
-        temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
-        hi=neutral===nothing ? Float32(sum(@view hp[k,x,y,1:5])) : Float32(neutral[k])
+        temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y]); hi=Float32(neutral[k])
         gamma=Muspel.calc_broadening(line.γ,temp,ne,hi)
         dwidth=hypot(Muspel.doppler_width(line.λ0,line.mass,temp),Float32(line.λ0*atmosphere.vturb[k,x,y]/299792458.0))
         nl,nu,_,_=_limited_levels(model,populations,atmosphere,k,x,y)
@@ -387,28 +362,6 @@ function _kurucz_polarized_line!(P,line,pattern,wavelength,atmosphere,x,y,field,
     nothing
 end
 
-function _cell_pairing(model,wavelength,chi_bar,eta_bar,temp,ne,vz,hi,proton,nu,nl,vturb)
-    line=model.line
-    alpha_c=model.include_continuum ? Muspel.α_cont(model.continuum,temp,ne,hi,proton) : zero(temp)
-    j_c=model.include_continuum ? alpha_c*Muspel.blackbody_λ(line.λ0,temp) : zero(temp)
-    gamma=Muspel.calc_broadening(line.γ,temp,ne,hi)
-    dwidth=hypot(Muspel.doppler_width(line.λ0,line.mass,temp),line.λ0*vturb/299792458.0)
-    gamma_energy=6.62607015e-34*299792458.0/(4pi*line.λ0*1e-9)
-    result=zero(promote_type(typeof(temp),eltype(chi_bar)))
-    for l in eachindex(wavelength)
-        lambda_nm=wavelength[l]*1e9
-        a=Muspel.damping(gamma,lambda_nm,dwidth)
-        v=(lambda_nm-model.center_nm+line.λ0*vz/299792458.0)/dwidth
-        profile=real(model.voigt(a,abs(v)))/(sqrt(pi)*dwidth)
-        factor=gamma_energy*profile
-        alpha=factor*(nl*line.Blu-nu*line.Bul)*1e9+
-            (model.include_continuum ? alpha_c : 0)
-        emiss=factor*nu*line.Aul*1e-3+(model.include_continuum ? j_c : 0)
-        result+=chi_bar[l]*alpha+eta_bar[l]*emiss
-    end
-    result
-end
-
 """The pairing's coefficients of the line's levels, which it is linear in: nₗ, and nᵤ in opacity and in emissivity. Exact, because at the
 no-inversion cap the opacity terms cancel and differences in Float32 could not resolve what is left."""
 function _level_coefficients(model,wavelength,chi_bar,eta_bar,temp,ne,vz,hi,vturb)
@@ -435,6 +388,27 @@ function _line_neutral_hydrogen(state,atmosphere,x,y,work)
     work===nothing ? FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(temp)),state,temp,pgas) :
         FFNOInversion.column_neutral_hydrogen!(work.neutral,state,atmosphere,x,y,temp,pgas;lower=work.lower)
 end
+const _NO_NEUTRAL_HYDROGEN="an FFNO line needs neutral hydrogen for its broadening: an atmosphere with given hydrogen (h_neutral) or the "*
+    "EOS state (neutral_hydrogen)"
+"""`column(neutral, hds)` with a Muspel line's neutral hydrogen in column (x, y) as its opacity reads it (`_line_neutral`): the
+atmosphere's when given (`hds` nothing), otherwise the EOS's with its (n_H⁰, ∂T, ∂P) of each level (`hds`, nothing without
+a workspace). One call per kind, so that each passes concrete arguments (a returned view-or-vector was boxed)."""
+@inline function _with_line_neutral(column,model,atmosphere,x,y,work)
+    atmosphere.h_neutral===nothing || return column(@view(atmosphere.h_neutral[:,x,y]),nothing)
+    state=model.neutral_hydrogen
+    state===nothing && throw(ArgumentError(_NO_NEUTRAL_HYDROGEN))
+    neutral=_line_neutral_hydrogen(state,atmosphere,x,y,work)
+    # _line_neutral_hydrogen left the column's (T, P) in the workspace
+    work===nothing && return column(neutral,nothing)
+    column(neutral,FFNOInversion.column_hydrogen_differentials(state,atmosphere,x,y,work.temp,work.pgas))
+end
+"""Neutral H of the line's broadening in column (x, y): the atmosphere's when given, otherwise the EOS's (`_line_neutral_hydrogen`).
+Inlined: its result is a view or a vector, which a call would box."""
+@inline function _line_neutral(model,atmosphere,x,y,work)
+    atmosphere.h_neutral===nothing || return @view(atmosphere.h_neutral[:,x,y])
+    model.neutral_hydrogen===nothing && throw(ArgumentError(_NO_NEUTRAL_HYDROGEN))
+    _line_neutral_hydrogen(model.neutral_hydrogen,atmosphere,x,y,work)
+end
 """Cell-local automatic/analytic VJP for Muspel's cached opacity primitives.
 
 Scalar opacity/emissivity derivatives follow the interpolation and broadening formulas. The formal solve,
@@ -444,38 +418,33 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
         population_lookup,chi_bar,eta_bar,model::MuspelLineOpacityModel,wavelength,
         atmosphere,x,y,populations;work=nothing)
     populations===nothing && throw(ArgumentError("Muspel VJP requires line populations"))
-    hydrogen=model.hydrogen_populations; hydrogen_bar=population_lookup(hydrogen)
-    line=model.line
-    state=model.neutral_hydrogen; column_T,column_P=_column_tp(atmosphere,x,y,work)
-    neutral=state===nothing ? nothing : work===nothing ?
-        FFNOInversion.eos_neutral_hydrogen!(zeros(Float64,length(column_T)),state,column_T,column_P) :
-        FFNOInversion.column_neutral_hydrogen!(work.neutral,state,atmosphere,x,y,column_T,column_P;lower=work.lower)
-    hdiff=state===nothing || work===nothing ? nothing :
-        FFNOInversion.column_hydrogen_differentials(state,atmosphere,x,y,column_T,column_P)
+    _with_line_neutral(model,atmosphere,x,y,work) do neutral,hdiff
+        _line_column_vjp!(atmosphere_bar,population_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y,populations,neutral,hdiff)
+    end
+end
+# a function barrier with concrete arguments (`_with_line_neutral`)
+function _line_column_vjp!(atmosphere_bar,population_bar,chi_bar,eta_bar,model,wavelength,atmosphere,x,y,populations,neutral,hdiff)
+    # neutral H of a given atmosphere (forward only) is fixed; from the EOS, its derivative in T and P joins theirs
+    given=atmosphere.h_neutral!==nothing; state=model.neutral_hydrogen
     for k in axes(chi_bar,1)
         temp=Float32(atmosphere.temperature[k,x,y]); ne=Float32(atmosphere.ne[k,x,y])
-        vz=Float32(FFNOInversion.los_velocity(atmosphere,k,x,y))
-        hi=neutral===nothing ? Float32(sum(@view hydrogen[k,x,y,1:5])) : Float32(neutral[k])
-        proton=Float32(hydrogen[k,x,y,6])
+        vz=Float32(FFNOInversion.los_velocity(atmosphere,k,x,y)); hi=Float32(neutral[k])
         limited_l,limited_u,level_scale,capped=_limited_levels(model,populations,atmosphere,k,x,y)
         nu=Float32(limited_u); nl=Float32(limited_l)
         cb=@view chi_bar[k,:]; eb=@view eta_bar[k,:]
         vturb=Float32(atmosphere.vturb[k,x,y])
-        differential=_cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,proton,nu,nl,vturb)
+        differential=_cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,nu,nl,vturb)
         derivatives=differential.partials
         atmosphere_bar.temperature[k,x,y]+=derivatives[1]
         atmosphere_bar.ne[k,x,y]+=derivatives[2]
         FFNOInversion.add_los_cotangent!(atmosphere_bar,atmosphere,k,x,y,derivatives[3])
-        if state===nothing
-            @views hydrogen_bar[k,x,y,1:5].+=derivatives[4]
-        else
-            # n_H⁰ from the EOS at this level: its derivative in T and P joins theirs
-            h=hdiff===nothing ? FFNOInversion.hydrogen_differential(state,column_T[k],column_P[k]) : hdiff[k]
+        if !given
+            h=hdiff===nothing ? FFNOInversion.hydrogen_differential(state,Float64(atmosphere.temperature[k,x,y]),
+                Float64(atmosphere.pgas[k,x,y])) : hdiff[k]
             isapprox(h[1],neutral[k];rtol=1e-8) || error("analytic hydrogen backend differs from the active EOS")
             atmosphere_bar.temperature[k,x,y]+=derivatives[4]*h[2]
             atmosphere_bar.pgas[k,x,y]+=derivatives[4]*h[3]
         end
-        hydrogen_bar[k,x,y,6]+=derivatives[5]
         # through _limited_levels: nₗ' = s fₗ nₗ, nᵤ' = s fᵤ nᵤ or, capped, s r fₗ nₗ, where the opacity cancels; s = limit/total, when the
         # total is over; f the line levels' shares of the population levels (1 but for a sublevel atom)
         lower,upper_opacity,upper_emissivity=_level_coefficients(model,wavelength,cb,eb,temp,ne,vz,hi,vturb)
@@ -493,7 +462,7 @@ function FFNOInversion.add_opacity_emissivity_vjp!(atmosphere_bar,population_bar
             @views population_bar[k,x,y,:].-=through_scale*level_scale/sum(populations[k,x,y,:])
             atmosphere_bar.rho[k,x,y]+=through_scale*level_scale/atmosphere.rho[k,x,y]
         end
-        atmosphere_bar.vturb[k,x,y]+=derivatives[8]
+        atmosphere_bar.vturb[k,x,y]+=derivatives[7]
     end
     nothing
 end

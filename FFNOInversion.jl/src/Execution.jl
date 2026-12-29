@@ -510,8 +510,8 @@ _is_fsdp_population_backend(model)=false
 # given populations ([population.given], forward only) stand in for the service's species
 _is_fsdp_population_backend(model::RootDistributedPopulationModel)=
     _unwrap_population_model(model.root_model) isa Union{FSDPFFNOModel,GivenPopulationModel}
-_is_fsdp_population_backend(model::CompositeDistributedPopulationModel)=
-    !isempty(model.models) && all(_is_fsdp_population_backend,values(model.models))
+# no models: a run whose lines need no FFNO populations
+_is_fsdp_population_backend(model::CompositeDistributedPopulationModel)=all(_is_fsdp_population_backend,values(model.models))
 
 function _require_production_population_backend(model,context)
     local_valid=if isroot(context)
@@ -567,7 +567,14 @@ function run_inversion!(config::RunConfig,root_inputs,
     distributed=_run_phase(context,"distribute") do
         distribute_atmosphere(Float64,isroot(context) ? root_inputs.atmosphere : nothing,context)
     end
-    levels=_factory_levels(factory,config)
+    # read on every rank (the default factory reads the atom files): a failure on one rank aborts them all, rather than
+    # leaving the others in the collectives below
+    levels=try
+        _factory_levels(factory,config)
+    catch exception
+        abort_on_rank_failure(exception,catch_backtrace(),context)
+        rethrow()
+    end
     workspace,given,model=_run_phase(context,"model") do
         workspace=HybridForwardWorkspace(Float64,distributed,config.synthesis.wavelength_m,config.stokes,levels)
         given=prepare_given_populations(config,isroot(context) ? root_inputs.atmosphere : nothing,levels,context)
@@ -693,6 +700,17 @@ end
 
 function _population_service_provenance!(provenance,populations)
     provenance===nothing && return nothing
+    # per species: its checkpoint's identifier (`[ffno.<species>] checkpoint_sha256`, FFNO_<species>_CHECKPOINT_HASH), or
+    # the file of its given populations
+    if populations isa CompositeDistributedPopulationModel
+        sources=Dict{String,Any}()
+        for (species,m) in populations.models
+            root=m isa RootDistributedPopulationModel ? _unwrap_population_model(m.root_model) : nothing
+            root isa FSDPFFNOModel && (sources[String(species)]=root.metadata.checkpoint_hash)
+            root isa GivenPopulationModel && (sources[String(species)]="given: "*root.source)
+        end
+        isempty(sources) || (provenance["population_checkpoints"]=sources)
+    end
     service=population_service(populations)
     service===nothing && return provenance
     provenance["population_service_backend"]=String(service.backend)

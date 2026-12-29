@@ -1,6 +1,10 @@
 #!/bin/bash
 # Check a synthesis or inversion on the login node, then submit run_slurm_inversion.sbatch:
 #   FFNOML_RUN_DIR=RUN FFNO_INVERSION_CONFIG=RUN/inversion.toml [FFNO_SITE_ENV=site.sh] submit_slurm.sh [SBATCH OPTIONS...]
+# The networks come from the configuration's [ffno] tables; FFNO_INVERSION_FACTORY=model_factory.jl replaces them with a
+# model factory file. A run that predicts populations needs GPUs (--gpus-per-node, here or in FFNO_SBATCH_ARGS); one of
+# Kurucz lines or given populations only runs on CPUs alone: the preflight says which, and the job gets it as
+# FFNO_SERVICE_REQUIRED.
 # The preflight (run_login_preflight.sh) prints the run (mode, files, regions, outputs, layout) and checks the datasets,
 # shapes, line lists, factory assets and rank layout; sbatch is called only after "Sanity check OK". The site file's
 # FFNO_SBATCH_ARGS (account, partition, ...) come before the options given here.
@@ -53,12 +57,14 @@ config_file=${FFNO_INVERSION_CONFIG:-${run_dir}/inversion.toml}
   echo "Missing ${config_file}" >&2
   exit 2
 }
-factory_file=${FFNO_INVERSION_FACTORY:-${run_dir}/model_factory.jl}
-[[ "${factory_file}" = /* ]] || factory_file=${run_dir}/${factory_file}
-[[ -r "${factory_file}" ]] || {
-  echo "Missing ${factory_file}" >&2
-  exit 2
-}
+factory_file=${FFNO_INVERSION_FACTORY:-}
+if [[ -n "${factory_file}" ]]; then
+  [[ "${factory_file}" = /* ]] || factory_file=${run_dir}/${factory_file}
+  [[ -r "${factory_file}" ]] || {
+    echo "Missing ${factory_file}" >&2
+    exit 2
+  }
+fi
 
 site_environment=${FFNO_SITE_ENV:-}
 if [[ -n "${site_environment}" ]]; then
@@ -79,6 +85,13 @@ echo "Preflight report: ${preflight_log}"
 FFNOML_RUN_DIR="${run_dir}" FFNO_SITE_ENV="${site_environment}" FFNO_SBATCH_ARGUMENTS="$*" "${preflight_runner}" \
   "${config_file}" "${factory_file}" "${run_dir}" "${batch_script}" 2>&1 | tee "${preflight_log}"
 
+# the preflight's answer (scripts/ffno_service_required.jl decides the same in a job submitted with sbatch directly)
+case "$(sed -n 's/^  FFNO service required: \([a-z]*\).*/\1/p' "${preflight_log}" | tail -n 1)" in
+  yes) service_export=,FFNO_SERVICE_REQUIRED=1 ;;
+  no) service_export=,FFNO_SERVICE_REQUIRED=0 ;;
+  *) service_export= ;;
+esac
+
 {
   if (($#)); then
     printf 'Additional sbatch arguments:'
@@ -91,7 +104,7 @@ FFNOML_RUN_DIR="${run_dir}" FFNO_SITE_ENV="${site_environment}" FFNO_SBATCH_ARGU
 submission=$(sbatch --chdir="${run_dir}" \
   --output="${run_dir}/slurm-%j.out" \
   --error="${run_dir}/slurm-%j.err" \
-  --export="ALL,FFNO_SUBMITTED_REPO_DIR=${package_dir},FFNOML_RUN_DIR=${run_dir},FFNO_SITE_ENV=${site_environment},FFNO_INVERSION_CONFIG=${config_file},FFNO_INVERSION_FACTORY=${factory_file}" \
+  --export="ALL,FFNO_SUBMITTED_REPO_DIR=${package_dir},FFNOML_RUN_DIR=${run_dir},FFNO_SITE_ENV=${site_environment},FFNO_INVERSION_CONFIG=${config_file},FFNO_INVERSION_FACTORY=${factory_file}${service_export}" \
   "$@" "${batch_script}")
 echo "${submission}" | tee -a "${preflight_log}"
 job_id=$(awk '/Submitted batch job/ {print $4}' <<<"${submission}")

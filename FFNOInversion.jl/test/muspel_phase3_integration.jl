@@ -17,15 +17,22 @@ import Muspel
     atom_dir=get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms"))
     atom_path=joinpath(atom_dir,"atom.h6_tiago2.yaml")
     cfg=(a_min=1f-4,a_max=1f1,a_n=300,v_min=0f0,v_max=5f2,v_n=2500)
-    model=build_muspel_line_model(atmos,hp,atom_path,5,2,3;voigt=cfg)
-    wave=T.(model.line.λ).*T(1e-9)
-    cube=SpectralCube(zeros(T,length(wave),1,1,1),wave,StokesSet(:I))
-    synthesize!(cube,MixedIntensitySynthesizer([OpacityContributor(model,hp)],MuspelFormalSolver()),NonPRD(),atmos)
-
+    # neutral H of the line's broadening given with the atmosphere, as Muspel's reference column has it
     hi=dropdims(sum(hp[:,:,:,1:5],dims=4),dims=4)
+    atmos.h_neutral=hi; atmos.h_proton=hp[:,:,:,6]
+    model=build_muspel_line_model(atmos,atom_path,5,2,3;voigt=cfg)
+    wave=T.(model.line.λ).*T(1e-9)
+
+    ext=Base.get_extension(FFNOInversion,:FFNOInversionMuspelExt)
     ma=Muspel.Atmosphere3D(1,1,nz,T[0],T[0],vec(z),temp,zeros(T,shape),zeros(T,shape),zeros(T,shape),ne,hi,Array(@view(hp[:,:,:,6])))
     col=ma[:,1,1]; buf=Muspel.RTBuffer(nz,length(wave),T)
-    Muspel.calc_line_prep!(model.line,buf,col,model.continuum)
+    σ=Muspel.get_σ_itp(muspel_atmos,model.line.λ0,[joinpath(Muspel.AtomicData.get_atom_dir(),name) for name in ext._CONTINUUM_ATOMS])
+    Muspel.calc_line_prep!(model.line,buf,col,σ)
+    # the line has no continuum of its own: Muspel's (α at λ₀, source B(λ₀)) is a separate contributor, as a region's
+    continuum=FFNOInversion.TabulatedOpacityModel(repeat(Float64.(buf.α_c),1,length(wave)),repeat(Float64.(buf.j_c),1,length(wave)))
+    cube=SpectralCube(zeros(T,length(wave),1,1,1),wave,StokesSet(:I))
+    synthesize!(cube,MixedIntensitySynthesizer([OpacityContributor(continuum),OpacityContributor(model,hp)],MuspelFormalSolver()),
+        NonPRD(),atmos)
     # Muspel's linear table on a fine grid (0.02 Doppler widths, 1e-4 accurate): the reference for our Hermite table
     itp=Muspel.create_voigt_itp(LinRange(cfg.a_min,cfg.a_max,2000),LinRange(0f0,100f0,5001))
     Muspel.calc_line_1D!(model.line,buf,model.line.λ,col,vec(hp[:,:,:,3]),vec(hp[:,:,:,2]),itp)
@@ -42,7 +49,7 @@ import Muspel
     @test real(itp(40f0,1f0))<0   # the extrapolation this replaces (exact: +0.0141)
 
     # Inside the table: the table's values at its nodes, and the interpolant's gradient its own (finite differences)
-    ext=Base.get_extension(FFNOInversion,:FFNOInversionMuspelExt); f=model.voigt; rng=MersenneTwister(3)
+    f=model.voigt; rng=MersenneTwister(3)
     @test all(isapprox(f(f.a[i],f.v[j]),real(Muspel.erfcx(complex(Float64(f.a[i]),-Float64(f.v[j]))));rtol=1e-6)    # Float32 tables
         for i in (1,2,150,cfg.a_n-1,cfg.a_n) for j in (1,2,250,cfg.v_n-1))
     for _ in 1:200

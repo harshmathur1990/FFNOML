@@ -49,12 +49,26 @@ for (name, atom_name, line_index, lower, upper) in cases
     forward = FP.synthesize_intensity_3d(muspel, Muspel.read_atom(atom_file), line_index, pops, lower, upper;
         voigt_cfg=FP.base_voigt_config())
     populations = permutedims(Float64.(pops), (1, 3, 2, 4))                    # (z, x, y, level)
-    model = build_muspel_line_model(atmosphere, populations, atom_file, line_index, lower, upper;
+    # neutral H of the broadening: the snapshot's (the atmosphere's h_neutral)
+    model = build_muspel_line_model(atmosphere, atom_file, line_index, lower, upper;
         voigt=FP.base_voigt_config(), population_limit=FP.POPULATION_LIMIT)
     wavelength = Float64.(forward.wave) .* 1e-9
-    cube = SpectralCube(zeros(length(wavelength), 1, length(COLUMNS), 1), wavelength, StokesSet(:I))
-    synthesize!(cube, MixedIntensitySynthesizer([OpacityContributor(model, populations)]), NonPRD(), atmosphere)
-    ours = cube.data[:, 1, :, 1]; theirs = Float64.(forward.intensity[:, 1, :])
+    # Forward.jl's continuum: Muspel's α at λ₀ with the snapshot's hydrogen, source B(λ₀); a separate contributor, tabulated
+    # per column (the line model has no continuum of its own)
+    σ = Muspel.get_σ_itp(muspel, model.line.λ0, [joinpath(Muspel.AtomicData.get_atom_dir(), n) for n in
+        Base.get_extension(FFNOInversion, :FFNOInversionMuspelExt)._CONTINUUM_ATOMS])
+    ours = zeros(length(wavelength), length(COLUMNS))
+    for c in eachindex(COLUMNS)
+        buffer = Muspel.RTBuffer(muspel.nz, length(wavelength), Float32)
+        Muspel.calc_line_prep!(model.line, buffer, muspel[:, 1, c], σ)
+        continuum = FFNOInversion.TabulatedOpacityModel(repeat(Float64.(buffer.α_c), 1, length(wavelength)),
+            repeat(Float64.(buffer.j_c), 1, length(wavelength)))
+        cube = SpectralCube(zeros(length(wavelength), 1, length(COLUMNS), 1), wavelength, StokesSet(:I))
+        synthesize!(cube, MixedIntensitySynthesizer([OpacityContributor(continuum), OpacityContributor(model, populations)]),
+            NonPRD(), atmosphere)
+        ours[:, c] = cube.data[:, 1, c, 1]
+    end
+    theirs = Float64.(forward.intensity[:, 1, :])
     maxrel = maximum(abs.(ours .- theirs) ./ max.(abs.(theirs), eps()))
     println("$name columns=$(length(COLUMNS)) maxrel=$maxrel (Forward.jl vs FFNOInversion, tolerance $MUSPEL_REFERENCE_RTOL)")
     maxrel <= MUSPEL_REFERENCE_RTOL || error("$name: Forward.jl and FFNOInversion differ by $maxrel")

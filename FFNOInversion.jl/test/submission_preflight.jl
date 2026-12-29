@@ -113,6 +113,69 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
         @test occursin("  Configuration file (verbatim):\n    | mode = \"forward\"\n",report)
         @test occursin("    | eos_table_file = \"eos_table.h5\"\n",report)
         @test findfirst("Configuration file (verbatim)",report)[1]<findfirst("Sanity check OK",report)[1]
+        # without a factory file: the networks of the [ffno] tables, only for the species a line needs
+        base_config=read(config_path,String)
+        write(joinpath(run_dir,"h.yaml"),"""
+        element: {symbol: H}
+        atomic_levels:
+          lev1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 1, label: a}
+          lev2: {energy: {value: 82259.158, unit: cm^-1}, g: 8, stage: 1, label: b}
+          ion: {energy: {value: 109678.77, unit: cm^-1}, g: 1, stage: 2, label: c}
+        radiative_bound_bound:
+          - {transition: [lev2, lev1], f_value: 0.4162}
+        """)
+        write(joinpath(run_dir,"ca.pt"),"checkpoint fixture\n"); write(joinpath(run_dir,"pf.input"),"partition functions fixture\n")
+        networks(extra="")=write(config_path,base_config*"""
+        [ffno.CA]
+        checkpoint = "ca.pt"
+        atom = "ca.yaml"
+        [ffno.H]
+        checkpoint = "missing_h.pt"
+        atom = "h.yaml"
+        [synthesis_eos]
+        partition_functions = "pf.input"
+        """*extra)
+        networks()
+        output=IOBuffer()
+        run_submission_preflight(config_path,"",run_dir,batch_path;io=output)
+        configured=String(take!(output))
+        @test occursin("Model factory:  none: the networks of the configuration's [ffno] tables",configured)
+        @test occursin("FFNO species:   CA (predicted: CA)",configured)
+        @test occursin("CA checkpoint: "*joinpath(run_dir,"ca.pt"),configured)
+        @test !occursin("H checkpoint",configured)              # no H line: the H network is not needed (nor its file)
+        @test occursin("partition functions: "*joinpath(run_dir,"pf.input"),configured)
+        @test occursin("EOS library: ",configured)
+        @test occursin("FFNO CA levels 3-5 8542.09 Å",configured)
+        @test occursin("Sanity check OK",configured)
+        # a configured library that does not exist is an error; only the job's own build is made in the job
+        networks("library = \"custom/missing.so\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        networks()
+        # a line whose species has no network
+        write(config_path,base_config*"[ffno.H]\ncheckpoint = \"missing_h.pt\"\natom = \"h.yaml\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        write(config_path,base_config)
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        # given populations: a given species needs no checkpoint; a species no line needs cannot be given
+        rm(joinpath(run_dir,"ca.pt"))
+        networks("[population.given]\ntau500 = \"tau500\"\n[population.given.files]\nCA = \"out_pop\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)   # no out_pop yet
+        write(joinpath(run_dir,"out_pop"),"populations fixture\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)   # no tau500 yet
+        write(joinpath(run_dir,"tau500"),"tau500 fixture\n")
+        # no service: the FSDP world may be wider than the grid (8 nodes × 4 GPUs on 4 × 3 columns)
+        layout=ENV["FFNO_SBATCH_ARGUMENTS"]
+        ENV["FFNO_SBATCH_ARGUMENTS"]="--nodes=8 --ntasks=16 --ntasks-per-node=2 --gpus-per-node=4"
+        output=IOBuffer()
+        run_submission_preflight(config_path,"",run_dir,batch_path;io=output)
+        configured=String(take!(output))
+        ENV["FFNO_SBATCH_ARGUMENTS"]=layout
+        @test occursin("FFNO species:   CA (predicted: none, no service; given: CA)",configured)
+        @test occursin("FFNO service:   none (no species is predicted)",configured)
+        @test !occursin("CA checkpoint",configured)
+        networks("[population.given]\ntau500 = \"tau500\"\n[population.given.files]\nCA = \"out_pop\"\nH = \"out_pop\"\n")
+        @test_throws ArgumentError run_submission_preflight(config_path,"",run_dir,batch_path;io=devnull)
+        write(config_path,base_config)
         @test _eos_description("nlte")=="NLTE (HSEMHS eos.model = nlte: hydrogen ionization of Bifrost hion runs)"
         @test _short(collect(1.0:20.0))=="[1.0, 2.0, 3.0, … 19.0, 20.0] (20)"
         @test _short(nothing)=="none"
@@ -179,27 +242,129 @@ include(joinpath(@__DIR__,"..","scripts","preflight_inversion.jl"))
     end
 end
 
+@testset "CPU-only runs: the FFNO service decides whether a run needs GPUs" begin
+    mktempdir() do run_dir
+        batch_path=joinpath(@__DIR__,"..","scripts","run_slurm_inversion.sbatch")
+        h5open(joinpath(run_dir,"atmosphere.h5"),"w") do file
+            file["logtau_500"]=[-1.0,0.0]
+            for name in ("temperature","vx","vy","vz")
+                file[name]=permutedims(reshape(collect(1.0:24.0),2,3,4),(3,2,1))      # (z, y, x) = (2, 3, 4)
+            end
+        end
+        write(joinpath(run_dir,"ca.yaml"),"""
+        element: {symbol: Ca}
+        atomic_levels:
+          lev1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 2, label: a}
+          lev2: {energy: {value: 13650.248, unit: cm^-1}, g: 4, stage: 2, label: b}
+          lev3: {energy: {value: 13710.9, unit: cm^-1}, g: 6, stage: 2, label: c}
+          lev4: {energy: {value: 25191.535, unit: cm^-1}, g: 2, stage: 2, label: d}
+          lev5: {energy: {value: 25414.465, unit: cm^-1}, g: 4, stage: 2, label: e}
+          ion: {energy: {value: 95751.87, unit: cm^-1}, g: 1, stage: 3, label: f}
+        radiative_bound_bound:
+          - {transition: [lev5, lev1], f_value: 0.6}
+          - {transition: [lev5, lev3], f_value: 0.06}
+        """)
+        write(joinpath(run_dir,"h.yaml"),"""
+        element: {symbol: H}
+        atomic_levels:
+          lev1: {energy: {value: 0.0, unit: cm^-1}, g: 2, stage: 1, label: a}
+          lev2: {energy: {value: 82259.158, unit: cm^-1}, g: 8, stage: 1, label: b}
+          ion: {energy: {value: 109678.77, unit: cm^-1}, g: 1, stage: 2, label: c}
+        radiative_bound_bound:
+          - {transition: [lev2, lev1], f_value: 0.4162}
+        """)
+        for name in ("lines.list","eos_table.h5","ca.pt","pf.input","H_out_pop","CA_out_pop","tau500")
+            write(joinpath(run_dir,name),"fixture\n")
+        end
+        window(name,start,step,count,source)="[[lines]]\nname = \"$name\"\nstart_angstrom = $start\nstep_angstrom = $step\ncount = $count\n"*
+            "normalization = 1.0\n[[lines.sources]]\n"*source
+        ffno="mode = \"ffno\"\n"
+        kurucz=window("fe6302",6301.4,0.1,3,"mode = \"kurucz_lte\"\nlinelist_file = \"lines.list\"\n")
+        ca8542=window("ca8542",8541.9,0.1,3,ffno); lya=window("lya",1214.5,0.25,9,ffno)
+        networks="[ffno.CA]\ncheckpoint = \"ca.pt\"\natom = \"ca.yaml\"\n[ffno.H]\ncheckpoint = \"h.pt\"\natom = \"h.yaml\"\n"*
+            "[synthesis_eos]\npartition_functions = \"pf.input\"\n"
+        given(species...)="[population.given]\ntau500 = \"tau500\"\n[population.given.files]\n"*join("$s = \"$(s)_out_pop\"\n" for s in species)
+        config_path=joinpath(run_dir,"run.toml")
+        function preflight(body,arguments;parallel=false)
+            write(config_path,"""
+            mode = "forward"
+            [inputs]
+            initial_atmosphere_file = "atmosphere.h5"
+            [outputs]
+            synthesis_file = "outputs/synthesis.h5"
+            atmosphere_file = "outputs/atmosphere.h5"
+            [equilibrium]
+            backend = "HSEMHS"
+            model = "column_hse"
+            eos_table_file = "eos_table.h5"
+            [atmosphere]
+            storage_order = "python"
+            [atmosphere.datasets]
+            logtau500 = "logtau_500"
+            temperature = "temperature"
+            vx = "vx"
+            vy = "vy"
+            vz = "vz"
+            [grid]
+            dx_m = 1.0
+            dy_m = 1.0
+            [physics]
+            redistribution = "non_prd"
+            """*(parallel ? "[parallel]\nenabled = true\ndecomposition = \"x_slabs\"\n" : "")*body)
+            output=IOBuffer()
+            withenv("FFNO_SBATCH_ARGUMENTS"=>arguments) do
+                run_submission_preflight(config_path,"",run_dir,batch_path;io=output)
+            end
+            String(take!(output))
+        end
+        none="--time=00:10:00"; gpus="--time=00:10:00 --gpus-per-node=1"
+        cpu_only(report)=occursin("FFNO service required: no (CPUs only)",report) && occursin("FFNO service:   none",report) &&
+            occursin("GPUs/node=0",report) && !occursin("FSDP world",report)
+        # Kurucz lines only: no networks, no service, any GPU allocation
+        @test cpu_only(preflight(kurucz,none))
+        @test occursin("FFNO service required: no",preflight(kurucz,gpus))
+        # every species an FFNO line needs is given: no service
+        @test cpu_only(preflight(lya*ca8542*networks*given("H","CA"),none))
+        # one species predicted (CA) beside a given one (H): the service, on GPUs
+        @test_throws ArgumentError preflight(lya*ca8542*networks*given("H"),none)
+        report=preflight(lya*ca8542*networks*given("H"),gpus)
+        @test occursin("FFNO service required: yes (GPUs)",report) && occursin("FSDP world=1",report)
+        # Ca II predicted alone
+        @test_throws ArgumentError preflight(ca8542*networks,none)
+        @test occursin("FFNO service required: yes (GPUs)",preflight(ca8542*networks,gpus))
+        # a CPU-only run still checks its MPI layout: 16 ranks on 4 columns
+        @test_throws ArgumentError preflight(kurucz,"--time=00:10:00 --ntasks=16 --ntasks-per-node=16";parallel=true)
+        @test cpu_only(preflight(kurucz,"--time=00:10:00 --ntasks=2 --ntasks-per-node=2";parallel=true))
+        # and its input files
+        mv(joinpath(run_dir,"lines.list"),joinpath(run_dir,"moved.list"))
+        @test_throws ArgumentError preflight(kurucz,none)
+    end
+end
+
 @testset "Slurm job layouts from the submit options" begin
     batch=joinpath(@__DIR__,"..","scripts","run_slurm_inversion.sbatch")
     default=_batch_resources(batch;arguments=String[])
-    @test (default["nodes"],default["ntasks"],default["ntasks-per-node"],default["gpus"])==("1","2","2","2")
+    @test (default["nodes"],default["ntasks"],default["ntasks-per-node"],default["gpus"])==("1","2","2","0")   # GPUs: no default
     # 32 nodes with one GPU each, one Julia rank of 64 threads per node
     spread=_batch_resources(batch;arguments=["--time=06:00:00","--nodes=32","--ntasks=32","--ntasks-per-node=1",
         "--gpus-per-node=1","--cpus-per-task=64"])
     @test (spread["nodes"],spread["ntasks"],spread["gpus"],spread["cpus-per-task"],spread["time"])==("32","32","1","64","06:00:00")
     # options that leave the batch script's ntasks=2 against 32 nodes × 1 rank are refused
     @test_throws ArgumentError _batch_resources(batch;arguments=["--nodes=32","--ntasks-per-node=1"])
-    @test_throws ArgumentError _batch_resources(batch;arguments=["--gpus-per-node=0"])
+    @test _batch_resources(batch;arguments=["--gpus-per-node=0"])["gpus"]=="0"
+    @test_throws ArgumentError _batch_resources(batch;arguments=["--gpus-per-node=-1"])
+    @test_throws ArgumentError _batch_resources(batch;arguments=["--gpus-per-node=many"])
     parallel(enabled)=(parallel=ParallelOptions(enabled=enabled,decomposition=:x_slabs),)
     @test _check_layout(spread,parallel(true),(452,252,252))===nothing
-    @test _check_layout(default,parallel(true),(452,252,252))===nothing
+    @test_throws ArgumentError _check_layout(default,parallel(true),(452,252,252))   # the FFNO service without GPUs
+    @test _check_layout(default,parallel(true),(452,252,252);service=false)===nothing
     @test_throws ArgumentError _check_layout(spread,parallel(true),(452,252,40))     # 32 ranks on 40 x columns
     @test_throws ArgumentError _check_layout(spread,parallel(false),(452,40,252))    # 32 GPUs, 40 y columns: 21 rfft bins
     wide=_batch_resources(batch;arguments=["--nodes=8","--ntasks=16","--ntasks-per-node=2","--cpus-per-task=160"])
-    @test _check_layout(wide,parallel(true),(452,252,252))===nothing                 # no node size given: not checked
+    @test _check_layout(wide,parallel(true),(452,252,252);service=false)===nothing   # no node size given: not checked
     withenv("FFNO_CPUS_PER_NODE"=>"288") do
-        @test_throws ArgumentError _check_layout(wide,parallel(true),(452,252,252))   # 320 CPUs on a 288-CPU node
-        @test _check_layout(default,parallel(true),(452,252,252))===nothing
+        @test_throws ArgumentError _check_layout(wide,parallel(true),(452,252,252);service=false)   # 320 CPUs on a 288-CPU node
+        @test _check_layout(default,parallel(true),(452,252,252);service=false)===nothing
     end
 end
 
@@ -212,14 +377,14 @@ end
                 "initialize_environment.sh","build_wittmann_backend.jl","prepare_environment.jl")
             cp(joinpath(source,name),joinpath(scripts,name))
         end
-        write(joinpath(scripts,"run_login_preflight.sh"),"#!/bin/bash\necho \"stand-in report for \$1\"\necho \"Sanity check OK\"\n")
+        write(joinpath(scripts,"run_login_preflight.sh"),"#!/bin/bash\necho \"stand-in report for \$1\"\n"*
+            "echo \"  FFNO service required: no (CPUs only)\"\necho \"Sanity check OK\"\n")
         chmod(joinpath(scripts,"run_login_preflight.sh"),0o755); chmod(joinpath(scripts,"initialize_environment.sh"),0o755)
         bin=joinpath(root,"bin"); mkpath(bin)
-        write(joinpath(bin,"sbatch"),"#!/bin/bash\necho \"Submitted batch job 4242\"\n"); chmod(joinpath(bin,"sbatch"),0o755)
+        write(joinpath(bin,"sbatch"),"#!/bin/bash\necho \"\$*\" > \"\$(dirname \"\$0\")/sbatch_arguments\"\necho \"Submitted batch job 4242\"\n")
+        chmod(joinpath(bin,"sbatch"),0o755)
         run_dir=joinpath(root,"run"); mkpath(run_dir)
-        for name in ("inversion.toml","model_factory.jl")
-            write(joinpath(run_dir,name),"# fixture\n")
-        end
+        write(joinpath(run_dir,"inversion.toml"),"# fixture\n")     # no model factory file: the configuration's networks
         # the site file's default sbatch options come before the ones given on the command line
         write(joinpath(run_dir,"site.sh"),"FFNO_SBATCH_ARGS=\"--account=test-project --partition=gpu\"\n")
         output=withenv("PATH"=>bin*":"*ENV["PATH"],"FFNOML_RUN_DIR"=>run_dir,"FFNO_SITE_ENV"=>"site.sh") do
@@ -234,6 +399,9 @@ end
         @test occursin("Sanity check OK",saved)
         @test occursin("Additional sbatch arguments: --account=test-project --partition=gpu --time=00:10:00",saved)
         @test occursin("Submitted batch job 4242",saved)
+        # the job learns from the preflight that it runs on CPUs alone (no factory file: none exported)
+        submitted=read(joinpath(bin,"sbatch_arguments"),String)
+        @test occursin("FFNO_INVERSION_FACTORY=,FFNO_SERVICE_REQUIRED=0",submitted)
 
         # a failed preflight stops before sbatch and keeps its report
         write(joinpath(scripts,"run_login_preflight.sh"),"#!/bin/bash\necho \"Sanity check FAILED: fixture\" >&2\nexit 2\n")

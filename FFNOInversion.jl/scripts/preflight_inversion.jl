@@ -119,7 +119,7 @@ function _validate_hdf5_inputs(config,run_dir)
 end
 
 """The job's layout: the batch script's #SBATCH defaults, replaced by the `--key=value` sbatch options given to
-submit_slurm.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does."""
+submit_slurm.sh (`arguments`, from FFNO_SBATCH_ARGUMENTS), as sbatch itself does. No --gpus-per-node: no GPUs (`gpus` 0)."""
 function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGUMENTS","")))
     values=Dict{String,String}()
     for line in eachline(batch_script)
@@ -130,7 +130,7 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
         matched=match(r"^--([^=]+)=(.+)$",argument)
         isnothing(matched) || (values[matched.captures[1]]=matched.captures[2])
     end
-    for key in ("nodes","ntasks","ntasks-per-node","cpus-per-task","gpus-per-node")
+    for key in ("nodes","ntasks","ntasks-per-node","cpus-per-task")
         haskey(values,key) || throw(ArgumentError("batch script is missing #SBATCH --$key"))
     end
     nodes=parse(Int,values["nodes"])
@@ -138,24 +138,28 @@ function _batch_resources(batch_script;arguments=split(get(ENV,"FFNO_SBATCH_ARGU
     tasks_per_node=parse(Int,values["ntasks-per-node"])
     nodes*tasks_per_node==tasks || throw(ArgumentError(
         "invalid batch topology: nodes=$nodes × ntasks-per-node=$tasks_per_node != ntasks=$tasks"))
-    gpus=tryparse(Int,last(split(values["gpus-per-node"],':')))
-    gpus!==nothing && gpus>0 || throw(ArgumentError("invalid --gpus-per-node=$(values["gpus-per-node"])"))
+    gpus=haskey(values,"gpus-per-node") ? tryparse(Int,last(split(values["gpus-per-node"],':'))) : 0
+    gpus!==nothing && gpus>=0 || throw(ArgumentError("invalid --gpus-per-node=$(values["gpus-per-node"])"))
     values["gpus"]=string(gpus)
     values
 end
 
-"""Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, an FSDP world (nodes × GPUs per node) wider
-than the H slabs or the rfft bins, or more CPUs per node than a node has (FFNO_CPUS_PER_NODE, from the site file; not
-checked when unset)."""
-function _check_layout(resources,config,atmosphere_shape)
+"""Refuse a layout the run cannot use: x slabs too thin for the Julia ranks, more CPUs per node than a node has
+(FFNO_CPUS_PER_NODE, from the site file; not checked when unset), and, only when `service` (the run predicts populations
+with the FFNO service), no GPUs or an FSDP world (nodes × GPUs per node) wider than the H slabs or the rfft bins."""
+function _check_layout(resources,config,atmosphere_shape;service::Bool=true)
     _,ny,nx=atmosphere_shape
     tasks=parse(Int,resources["ntasks"]); tasks_per_node=parse(Int,resources["ntasks-per-node"])
     cpus=parse(Int,resources["cpus-per-task"]); world=parse(Int,resources["nodes"])*parse(Int,resources["gpus"])
     if config.parallel.enabled
         process_grid(tasks,nx,ny,config.parallel.decomposition;min_columns=config.parallel.min_columns_per_rank)
     end
-    nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
-    ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
+    if service
+        world>0 || throw(ArgumentError("the run predicts populations with the FFNO service, which runs on GPUs: "*
+            "submit it with --gpus-per-node"))
+        nx>=world || throw(ArgumentError("FSDP world of $world GPUs is wider than nx=$nx"))
+        ny÷2+1>=world || throw(ArgumentError("FSDP world of $world GPUs needs ny÷2+1 >= $world rfft bins (ny=$ny)"))
+    end
     node_cpus=tryparse(Int,get(ENV,"FFNO_CPUS_PER_NODE",""))
     node_cpus===nothing || cpus*tasks_per_node<=node_cpus || throw(ArgumentError(
         "$tasks_per_node ranks × $cpus CPUs exceed the $node_cpus CPUs of a node (FFNO_CPUS_PER_NODE)"))
@@ -191,6 +195,30 @@ function _factory_assets(run_dir,declared)
         _required_file("model asset '$label'",path)
     end
     sort!(unique(assets);by=first)
+end
+
+"""The files of the model the configuration describes (no factory file): the networks and atoms of the species its FFNO
+lines need, except those given, and the synthesis EOS. A library that does not exist yet is built inside the job."""
+function _configured_assets(config,ffno_lines)
+    assets=Pair{String,String}[]; generated=Pair{String,String}[]
+    given=config.given_populations===nothing ? Symbol[] : collect(keys(config.given_populations.files))
+    for species in sort!(unique(line.species for line in Iterators.flatten(ffno_lines));by=string)
+        entry=config.models.ffno[species]
+        push!(assets,"$species atom"=>entry.atom)
+        species in given && continue
+        isempty(entry.checkpoint) && throw(ArgumentError("[ffno.$species] needs checkpoint: $species is predicted, not given"))
+        push!(assets,"$species checkpoint"=>entry.checkpoint)
+    end
+    push!(assets,"partition functions"=>synthesis_partition_functions(config.models))
+    # the job builds the library at FFNO_WITTMANN_LIBRARY, by default the run directory's inputs/wittmann/libwitt_ffno.so
+    # (initialize_environment.sh), which is also the synthesis's default; any other library must exist
+    build=synthesis_eos_build(config.models)
+    library=something(config.models.eos_library,build)
+    push!(isfile(library) ? assets : abspath(library)==build ? generated : assets,"EOS library"=>library)
+    for (label,path) in assets
+        _required_file("model asset '$label'",path)
+    end
+    sort!(unique(assets);by=first),generated
 end
 
 function _generated_factory_assets(run_dir,declared)
@@ -364,11 +392,12 @@ function _service_script(package_dir)
     end
 end
 
+"""`factory_path` empty: the model the configuration describes (`default_model_factory`); else a model factory file."""
 function run_submission_preflight(config_path::AbstractString,factory_path::AbstractString,
         run_dir::AbstractString,batch_script::AbstractString;io::IO=stdout)
     run_dir=abspath(run_dir)
     config_path=_required_file("configuration",abspath(config_path))
-    factory_path=_required_file("model factory",abspath(factory_path))
+    factory_path=isempty(factory_path) ? nothing : _required_file("model factory",abspath(factory_path))
     batch_script=_required_file("batch script",abspath(batch_script))
     resources=_batch_resources(batch_script)
 
@@ -376,7 +405,6 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         load_config(config_path)
     end
     atmosphere_path,observation_path,atmosphere_shape=_validate_hdf5_inputs(config,run_dir)
-    _check_layout(resources,config,atmosphere_shape)
     # its layout and control mapping are checked when the job starts, against the problem it builds
     start_controls=config.initial_controls_checkpoint===nothing ? nothing :
         _required_file("initial controls checkpoint",_run_path(run_dir,config.initial_controls_checkpoint))
@@ -388,25 +416,41 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
         end
     end
 
-    included_factory=withenv("FFNOML_RUN_DIR"=>run_dir) do
-        cd(run_dir) do
-            Base.include(Main,factory_path)
-        end
-    end
-    factory=if included_factory isa NamedTuple && hasproperty(included_factory,:factory)
-        included_factory.factory
+    if factory_path===nothing
+        ffno_lines=ffno_lines_by_region(config)
+        _ffno_specs_check(config,ffno_lines)
+        factory_assets,generated_factory_assets=_configured_assets(config,ffno_lines)
     else
-        included_factory
+        included_factory=withenv("FFNOML_RUN_DIR"=>run_dir) do
+            cd(run_dir) do
+                Base.include(Main,factory_path)
+            end
+        end
+        factory=if included_factory isa NamedTuple && hasproperty(included_factory,:factory)
+            included_factory.factory
+        else
+            included_factory
+        end
+        factory isa InversionModelFactory || throw(ArgumentError("FFNO_INVERSION_FACTORY has the wrong type"))
+        declared_assets=included_factory isa NamedTuple && hasproperty(included_factory,:assets) ?
+            included_factory.assets : nothing
+        factory_assets=_factory_assets(run_dir,declared_assets)
+        declared_generated_assets=included_factory isa NamedTuple &&
+            hasproperty(included_factory,:generated_assets) ? included_factory.generated_assets : nothing
+        generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
+        ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
     end
-    factory isa InversionModelFactory || throw(ArgumentError("FFNO_INVERSION_FACTORY has the wrong type"))
-    declared_assets=included_factory isa NamedTuple && hasproperty(included_factory,:assets) ?
-        included_factory.assets : nothing
-    factory_assets=_factory_assets(run_dir,declared_assets)
-    declared_generated_assets=included_factory isa NamedTuple &&
-        hasproperty(included_factory,:generated_assets) ? included_factory.generated_assets : nothing
-    generated_factory_assets=_generated_factory_assets(run_dir,declared_generated_assets)
-    ffno_lines=_ffno_lines(config,run_dir,factory.population_levels)
-    service_script=_service_script(dirname(@__DIR__))
+    # given populations ([population.given]) are read in the job: their files must exist now
+    if config.given_populations!==nothing
+        for (species,file) in sort!(collect(config.given_populations.files);by=string∘first)
+            _required_file("given $species populations",file)
+        end
+        config.given_populations.tau500===nothing || _required_file("given populations' tau500",config.given_populations.tau500)
+    end
+    # the FFNO service (GPUs) runs when a species is predicted; a factory file says so with FFNO_SERVICE_REQUIRED
+    service=factory_path===nothing ? ffno_service_required(config) : factory_service_required()
+    _check_layout(resources,config,atmosphere_shape;service)
+    service_script=service ? _service_script(dirname(@__DIR__)) : "none (no species is predicted)"
 
     for output in (config.outputs.synthesis_file,config.outputs.atmosphere_file)
         mkpath(dirname(_run_path(run_dir,output)))
@@ -418,7 +462,15 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     println(io,"  Code:           FFNOInversion ",commit,"; ",pins)
     println(io,"  Run directory:  ",run_dir)
     println(io,"  Configuration:  ",config_path)
-    println(io,"  Model factory:  ",factory_path," (load OK)")
+    println(io,"  Model factory:  ",factory_path===nothing ? "none: the networks of the configuration's [ffno] tables" : "$factory_path (load OK)")
+    if factory_path===nothing
+        species=sort!(unique(string(line.species) for line in Iterators.flatten(ffno_lines)))
+        given=config.given_populations===nothing ? String[] : sort!(string.(collect(keys(config.given_populations.files))))
+        predicted=setdiff(species,given)
+        println(io,"  FFNO species:   ",isempty(species) ? "none (no FFNO line)" :
+            join(species,", ")*" (predicted: "*(isempty(predicted) ? "none, no service" : join(predicted,", "))*
+            (isempty(given) ? "" : "; given: "*join(given,", "))*")")
+    end
     if !isempty(factory_assets)
         println(io,"  Model assets:")
         for (label,path) in factory_assets
@@ -431,6 +483,8 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
             println(io,"    ",label,": ",path)
         end
     end
+    # read by submit_slurm.sh, which passes it to the job (FFNO_SERVICE_REQUIRED)
+    println(io,"  FFNO service required: ",service ? "yes (GPUs)" : "no (CPUs only)")
     println(io,"  FFNO service:   ",service_script)
     println(io,"  Mode:           ",uppercase(string(config.mode)))
     println(io,"  Atmosphere storage order: ",uppercase(string(config.atmosphere.storage_order)))
@@ -449,7 +503,7 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     println(io,"                  ",_run_path(run_dir,config.outputs.atmosphere_file))
     println(io,"  SLURM layout:   nodes=",resources["nodes"]," ranks=",resources["ntasks"],
         " ranks/node=",resources["ntasks-per-node"]," CPUs/rank=",resources["cpus-per-task"],
-        " GPUs/node=",resources["gpus"]," FSDP world=",parse(Int,resources["nodes"])*parse(Int,resources["gpus"]),
+        " GPUs/node=",resources["gpus"],service ? " FSDP world="*string(parse(Int,resources["nodes"])*parse(Int,resources["gpus"])) : "",
         " walltime=",get(resources,"time","unspecified"))
     println(io,"  Configuration file (verbatim):")
     for line in eachline(config_path)
@@ -459,8 +513,22 @@ function run_submission_preflight(config_path::AbstractString,factory_path::Abst
     config
 end
 
+"""Every species an FFNO line needs has its [ffno] table, and every given species is needed (as the run checks)."""
+function _ffno_specs_check(config,ffno_lines)
+    species=Set(line.species for line in Iterators.flatten(ffno_lines))
+    for name in sort!(collect(species);by=string)
+        haskey(config.models.ffno,name) || throw(ArgumentError(
+            "an FFNO line needs $name populations: add [ffno.$name] (checkpoint, atom) to the configuration"))
+    end
+    config.given_populations===nothing && return nothing
+    for name in keys(config.given_populations.files)
+        name in species || throw(ArgumentError("population.given.files.$name: the run's lines need no $name populations; remove the file"))
+    end
+    nothing
+end
+
 function main(args=ARGS)
-    length(args)==4 || error("usage: preflight_inversion.jl CONFIG.toml MODEL_FACTORY.jl RUN_DIR BATCH_SCRIPT")
+    length(args)==4 || error("usage: preflight_inversion.jl CONFIG.toml MODEL_FACTORY.jl|\"\" RUN_DIR BATCH_SCRIPT")
     try
         run_submission_preflight(args...)
     catch exception

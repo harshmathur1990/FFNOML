@@ -42,6 +42,7 @@ include("PolarizedOpacity.jl")
 include("AnalyticScalars.jl")
 include("NativeEOSDerivatives.jl")
 include("AtomLines.jl")
+include("ModelConfig.jl")
 include("Synthesis.jl")
 include("StokesSynthesis.jl")
 include("Observations.jl")
@@ -74,6 +75,7 @@ include("IO.jl")
 include("IrisAtmosphere.jl")
 include("Multi3dAtmosphere.jl")
 include("Execution.jl")
+include("DefaultModelFactory.jl")
 include("MultiCameraRuntime.jl")
 include("SphericalSynthesis.jl")
 include("SphericalViews.jl")
@@ -161,7 +163,9 @@ export load_config, dry_run_summary
 export checkpoint!, restore_checkpoint
 export analytic_residual_jacobian, spectrum_pullback, supports_analytic_derivatives
 export LMSolverOptions, LMSolverState, LMInversionResult, lm_invert!, write_lm_diagnostics
-export InversionInputBundle, InversionModelFactory, InversionRunResult
+export InversionInputBundle, InversionModelFactory, InversionRunResult, default_model_factory, build_default_model, load_model_factory
+export ModelConfig, FFNOSpeciesConfig, ffno_species, ffno_atom_files, ffno_lines_by_region, synthesis_eos_library, synthesis_eos_build, synthesis_partition_functions,
+    ffno_service_required, factory_service_required
 export read_inversion_inputs, write_inversion_outputs, run_inversion!, run_inversion_files!
 
 end

@@ -195,10 +195,6 @@ function _rebind_synthesizer(model::MixedIntensitySynthesizer,old,new)
 end
 _rebind_opacity(model,rebind)=model
 _rebind_opacity(m::ZeemanLine,rebind)=ZeemanLine(_rebind_opacity(m.model,rebind),m.pattern)
-function _rebind_opacity(m::MuspelLineOpacityModel,rebind)
-    MuspelLineOpacityModel(m.line,m.continuum,m.voigt,rebind(m.hydrogen_populations),m.lower_level,m.upper_level,
-        m.include_continuum,m.neutral_hydrogen,m.center_nm,m.total_per_rho,m.no_inversion,m.lower_fraction,m.upper_fraction)
-end
 _rebind_synthesizer(model::MockIntensitySynthesizer,old,new)=model
 _rebind_synthesizer(setups::AbstractVector{<:RegionSynthesisSetup},old,new)=
     [RegionSynthesisSetup(s.wavelength_air_m,s.wavelength_vacuum_m,_rebind_synthesizer(s.synthesizer,old,new)) for s in setups]

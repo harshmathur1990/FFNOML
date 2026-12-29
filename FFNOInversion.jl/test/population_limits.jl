@@ -18,11 +18,13 @@ import Muspel
     p[1,1,1,:].*=1000.0                     # level 1: far over the limit
     p[2,1,1,3]=p[2,1,1,2]*5.0               # level 2: inverted, the total within the limit
     p[3,1,1,:].*=20.0; p[3,1,1,3]=p[3,1,1,2]*4.0   # level 3: both
-    off=build_muspel_line_model(a,p,atom,5,2,3;include_continuum=false)
-    # broadening reads its own copy of the hydrogen, so that the finite differences below move only what the limits act on
-    on=build_muspel_line_model(a,copy(p),atom,5,2,3;include_continuum=false,population_limit=1.09,no_inversion=true)
-    capped=build_muspel_line_model(a,p,atom,5,2,3;include_continuum=false,no_inversion=true)
-    limited=build_muspel_line_model(a,p,atom,5,2,3;include_continuum=false,population_limit=1.09)
+    # neutral H of the broadening given with the atmosphere (a copy of the populations' neutral levels), so that the finite
+    # differences below move only what the limits act on
+    a.h_neutral=dropdims(sum(p[:,:,:,1:5];dims=4);dims=4); a.h_proton=p[:,:,:,6]
+    off=build_muspel_line_model(a,atom,5,2,3)
+    on=build_muspel_line_model(a,atom,5,2,3;population_limit=1.09,no_inversion=true)
+    capped=build_muspel_line_model(a,atom,5,2,3;no_inversion=true)
+    limited=build_muspel_line_model(a,atom,5,2,3;population_limit=1.09)
     ext=Base.get_extension(F,:FFNOInversionMuspelExt)
     r=off.line.Blu/off.line.Bul
     @test r≈18/8
@@ -43,7 +45,7 @@ import Muspel
     # an atmosphere without rho has no total to compare with
     b=deepcopy(a); b.rho=nothing; @test ext._limited_levels(on,p,b,1,1,1)[3]==1.0
     # the abundance: Ca's limit is smaller by its abundance
-    ca=build_muspel_line_model(a,p,joinpath(get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms")),"atom.ca2.yaml"),5,3,5;include_continuum=false,population_limit=1.09)
+    ca=build_muspel_line_model(a,joinpath(get(ENV,"FFNO_ATOM_DIR",joinpath(@__DIR__,"..","..","inputs","atoms")),"atom.ca2.yaml"),5,3,5;population_limit=1.09)
     @test ca.total_per_rho≈1.09*exp10(6.34-12)/F._GIVEN_MASS_PER_H_KG
     # the gradient against finite differences, in every level and in rho, on each kind of level
     chi_bar=reshape(collect(1.0:nz*3),nz,3).*1e3; eta_bar=reshape(collect(1.0:nz*3),nz,3).*1e-9

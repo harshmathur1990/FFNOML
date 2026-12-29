@@ -7,8 +7,7 @@ at ten log τ500 nodes in every pixel: 22,050 controls.
 
 | File | |
 |---|---|
-| `inversion.toml` | the run; every key, with the alternatives as comments |
-| `model_factory.jl` | loads the H and Ca II networks, the EOS and the equilibrium |
+| `inversion.toml` | the run, networks included (`[ffno.H]`, `[ffno.CA]`); every key, with the alternatives as comments |
 | `run_slurm.sbatch` | Julia MPI ranks on the CPUs, the FFNO service on the GPUs |
 | `inputs/` | the start atmosphere and the observations; `camera_mu05.h5` and `falc_252x252.h5` for the camera fit below |
 

@@ -13,15 +13,15 @@ abstract type AbstractLineOpacityModel end
 abstract type AbstractFormalSolver end
 function build_muspel_line_model end
 
-struct MuspelLineOpacityModel{L,C,V,H} <: AbstractLineOpacityModel
+"""An FFNO (NLTE) line: opacity and emissivity from the species' level populations, without a continuum (the region's
+continuum model supplies it). Neutral H in the line's broadening is the atmosphere's when it is given (`h_neutral`),
+otherwise the EOS's at (T, P) from `neutral_hydrogen`; no H level populations enter."""
+struct MuspelLineOpacityModel{L,V} <: AbstractLineOpacityModel
     line::L
-    continuum::C
     voigt::V
-    hydrogen_populations::H
     lower_level::Int
     upper_level::Int
-    include_continuum::Bool
-    neutral_hydrogen::Any     # Wittmann backend: neutral H in broadening from the EOS; nothing: from `hydrogen_populations`
+    neutral_hydrogen::Any     # EOS state of neutral H in broadening (Wittmann or NLTE table); nothing: the atmosphere's given h_neutral
     center_nm::Float64        # vacuum line centre of the profile: a reference wavelength, or the atom's (level energies)
     total_per_rho::Float64    # largest total of the species' levels per unit ρ, [kg⁻¹]; 0: no limit (`[physics] ffno_population_limit`)
     no_inversion::Bool        # the upper level holds at most what the line opacity allows (`[physics] ffno_no_inversion`)

@@ -405,8 +405,8 @@ scripts/invert.jl CONFIG.toml MODEL_FACTORY.jl
 
 \code{forward!} runs on every rank in this order: equilibrium; populations; synthesis (the normal view on the vertical columns, then any inclined views along their rays); observation; each stage printing \code{FORWARD stage=...}. The first objective evaluation reuses the equilibrium and populations prepared by the factory (\code{reuse_prepared}).
 
-\subsection{The factory}
-A file defining \code{FFNO_INVERSION_FACTORY::InversionModelFactory}, or returning one when included, keeps deployment details out of the science inputs. \code{model_factory.jl} of each run directory in \code{examples/} is the template. On error it calls \code{abort_on_rank_failure}, since otherwise collective cleanup would block on the ranks that failed. It also returns asset lists for the preflight. It loads H and Ca even when only one is used.
+\subsection{The model and the factory}
+The model comes from the configuration: \code{[ffno.<species>]} (\code{atom}; \code{checkpoint}, except for a species given in \code{[population.given]}; optional \code{model_config}, the architecture overrides passed to \code{create_ffno3d}, and \code{checkpoint_sha256}) and \code{[synthesis_eos]} (\code{library}, default the run directory's \code{inputs/wittmann/libwitt_ffno.so} when it exists, else WittBifrostEOS's build; \code{partition_functions}, default WittBifrostEOS's), parsed into \code{ModelConfig} (\code{ModelConfig.jl}). \code{default_model_factory()} (\code{DefaultModelFactory.jl}) has \code{ffno_species} as its levels: the species with a line in a window of an \code{"ffno"} source, with the atom's level count, so a run without an H line loads no H network, and with no FFNO line no service starts (an empty \code{CompositeDistributedPopulationModel}). \code{build_default_model} prepares the equilibrium before the service, and on error calls \code{abort_on_rank_failure}, since otherwise collective cleanup would block on the ranks that failed. A file defining \code{FFNO_INVERSION_FACTORY::InversionModelFactory} (\code{load_model_factory}; second argument of \code{invert.jl}, \code{FFNO_INVERSION_FACTORY} for Slurm) replaces it for setups the tables do not cover; such a file also returns asset lists and \code{ATOM_FILES} for the preflight.
 
 \section{Run contract and configuration}
 
@@ -448,6 +448,7 @@ Synthesis: \code{intensity}, \code{normalization}, \code{wavelength_m}, objectiv
 \code{[population.mesh]}&\code{enabled} (true except on $z$), \code{bottom_m} ($-10^6$), \code{top_m} ($1.4\times10^7$), \code{spacing_m} ($2\times10^4$), \code{uniform_top_m} ($4.5\times10^6$), \code{stretch} (1.01), \code{max_spacing_m} ($10^5$), \code{nabla} (0.13), \code{corona_temperature_k} ($10^6$ from a config), \code{corona_transition_m} ($2.4\times10^5$), \code{refinement = adaptive | fixed}, \code{interpolation = linear | cubic} (linear); inversions: \code{fixed} and \code{cubic}\\
 \code{[[observations]]}&\code{name}, \code{line}, \code{file} (or \code{wavelength_angstrom}, \code{nx}, \code{ny} in a forward run), \code{noise}, \code{spectral_response}, \code{psf}, and optionally \code{scan}, \code{crop}, \code{stokes}, \code{mask}, \code{weight}, \code{offset_arcsec}, \code{pointing}, \code{view}: docs/views.md. \code{geometry = spherical | cartesian} (spherical); \code{[frame] reference}\\
 \code{[camera_rays]}&\code{z_m}: fixed, top-first ray height mesh of the flat views (default: native $z$ or the mean equilibrium heights)\\
+\code{[ffno.<species>]}, \code{[synthesis_eos]}&\code{atom}, \code{checkpoint}, \code{model_config}, \code{checkpoint_sha256}; \code{library}, \code{partition_functions}. Only the species an FFNO line needs are predicted\\
 \code{[physics]}&\code{redistribution = non_prd}; \code{line_center = reference | atom}; \code{continuum_populations} only \code{eos}; \code{stokes = ["I"]} of a run without observations\\
 \code{[regularization]}&\code{horizontal_order}; \code{[regularization.vertical]} \code{types} ([4,1,3,0,0,0,1]), \code{regularize} (0.1), \code{weights} ([1,1,1,0.1,0.1,0.1,1]), \code{length_scale_dex} (1), \code{length_scale_m} ($10^5$ from a config); \code{[regularization.horizontal]}; \code{[regularization.scales]}\\
 \code{[inversion]}&\code{node_model = value | correction} (value), \code{node_interpolation = hermite | linear} (hermite for value)\\
@@ -644,7 +645,7 @@ Environment variable&Effect\\\midrule
 \code{FFNO_FSDP_SERVICE_PORT}, \code{FFNO_FSDP_SHUTDOWN_TIMEOUT}&Port and shutdown\\
 \code{FFNO_FSDP_GPUS_PER_NODE}, \code{FFNO_FSDP_CPUS_PER_NODE}&Slurm service layout\\
 \code{FFNO_THREADS_PER_RANK}&Threads per rank\\
-\code{FFNO_INVERSION_CONFIG}, \code{FFNO_INVERSION_FACTORY}&Slurm submission (\code{submit_slurm.sh})\\
+\code{FFNO_INVERSION_CONFIG}, \code{FFNO_INVERSION_FACTORY} (optional)&Slurm submission (\code{submit_slurm.sh})\\
 \code{FFNO_SITE_ENV}, \code{FFNO_SBATCH_ARGS}, \code{FFNO_SRUN_ARGS}, \code{FFNO_MPI_ABI}&Site file and its settings\\
 \code{FFNO_ATOM_DIR}&Atom directory in tests\\
 \code{FFNOML_RUN_DIR}, \code{FFNOML_ACTIVE_ATOMS}, \code{FFNOML_NUM_EPOCHS}, \code{FFNOML_TRAIN_ONLY}&Python settings\\
@@ -697,7 +698,6 @@ These come from reading the source. Unless a measurement is mentioned, they have
 \textbf{\code{reject_trial} is not implemented in the objective}&\code{Solvers.evaluate_objective!} throws on an invalid equilibrium, with the comment ``the reject-trial policy arrives in Phase 4'', so \code{[equilibrium] on_nonconvergence} has no effect yet.\\
 \textbf{Stale documents}&\code{docs/ffno_full_forward.*} shows checkpointing conditioned on training; it is conditioned on gradient mode. The \code{logb} variable names in the loss are historical.\\
 \textbf{Inert loss cost}&Source term computed each step with weight 0 (\code{lam_S=0}), and the line and stage ratios with \code{lam_ratio=lam_ion=0}.\\
-\textbf{Unused table in the line model}&\code{build_muspel_line_model} still builds a continuum table from FFNO hydrogen when \code{include_continuum=false}. It is not read, so this only costs setup time. Its default remains \code{include_continuum=true} for direct callers.\\
 \textbf{Composition differs}&Wittmann mass per H is 1.398\,$m_{\rm H}$; UQ measured $\rho/(n_{\rm H}m_{\rm H})=1.357$ in the MULTI3D data.\\\bottomrule
 \end{longtable}
 

@@ -11,7 +11,7 @@ TOML file selects which. The fastest start is one of the four run directories in
 | `examples/forward` | the same synthesis | a Slurm cluster with GPUs |
 | `examples/inversion` | the same inversion | a Slurm cluster with GPUs |
 
-Each holds its TOML file (every key, with the alternatives as comments), the model factory, a launch script and its
+Each holds its TOML file (every key, with the alternatives as comments, the networks included), a launch script and its
 inputs; its README lists the files to link (the atoms, the partition functions, the HSEMHS EOS table and your trained
 checkpoints).
 

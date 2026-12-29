@@ -283,6 +283,18 @@ function _spherical_mesh_model(backend)
     m
 end
 
+"""The spherical views' mesh: the population models' (`_spherical_mesh_model`), or, when no species is predicted (no
+FFNO line), the configured `[population.mesh]` itself, built for its features alone."""
+function _spherical_mesh(config, backend)
+    isempty(_population_backends(backend)) || return _spherical_mesh_model(backend)
+    options = population_mesh_options(config)
+    options === nothing && return nothing
+    m = wrap_population_mesh(MeshFeaturesOnly(), options; log=false)
+    m.adaptive === nothing || throw(ArgumentError("spherical views need a fixed population mesh ([population.mesh] " *
+        "refinement = \"fixed\"); an adaptive mesh changes with the state"))
+    m
+end
+
 """
 The global mesh atmosphere of the current state on the root (collective; `nothing` elsewhere). With the population mesh
 every rank builds its own columns' mesh fields (the FFNO features, vturb held, P from the EOS), the root gathers them,
@@ -700,7 +712,7 @@ function _prepare_spherical_views(config, model, distributed, context, observati
     setups = model.synthesizer isa MultiViewSynthesizer ? model.synthesizer.base : model.synthesizer
     setups isa AbstractVector{<:RegionSynthesisSetup} || throw(ArgumentError(
         "spherical views need the region synthesis setups (MixedIntensitySynthesizer) to synthesise along rays"))
-    mesh_model = _spherical_mesh_model(model.populations)
+    mesh_model = _spherical_mesh(config, model.populations)
     zmesh = mesh_model === nothing ? begin
         vertical_coordinate(grid) === :z_m || throw(ArgumentError("spherical views on a $(vertical_coordinate(grid)) " *
             "grid need [population.mesh] (the fixed population mesh)"))

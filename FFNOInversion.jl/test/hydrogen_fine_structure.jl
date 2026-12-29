@@ -85,19 +85,21 @@ import YAML
         end
         chi,eta,cd,ed,bar,pbar
     end
-    # broadening reads its own copy of the hydrogen, so that only the line levels see the shares
-    model(file,line;kw...)=build_muspel_line_model(a,copy(p),file,line.line_index,line.lower_level,line.upper_level;
-        include_continuum=false,center_nm=ph.atom_vacuum_nm,population_limit=1.09,no_inversion=true,kw...)
+    # neutral H of the broadening given with the atmosphere (a copy of the populations' neutral levels), so that only the
+    # line levels see the shares
+    a.h_neutral=dropdims(sum(p[:,:,:,1:5];dims=4);dims=4); a.h_proton=p[:,:,:,6]
+    model(file,line;kw...)=build_muspel_line_model(a,file,line.line_index,line.lower_level,line.upper_level;
+        center_nm=ph.atom_vacuum_nm,population_limit=1.09,no_inversion=true,kw...)
     whole=products([model(parent_file,ph)])
     parts=products([model(fs_file,l;lower_fraction=l.lower_fraction,upper_fraction=l.upper_fraction) for l in halpha])
     close(x,y)=maximum(abs,x-y)<=2e-5*maximum(abs,y)
     @test all(close(parts[i],whole[i]) for i in 1:4)
     @test close(parts[6],whole[6]) && all(close(getfield(parts[5],f),getfield(whole[5],f)) for f in (:temperature,:ne,:rho,:vz,:vturb))
     @test any(!iszero,whole[6][:,:,:,2]) && any(!iszero,whole[6][:,:,:,3]) && whole[5].rho[1]!=0
-    # the components share one parsed atom and one Voigt table, and build no continuum of their own
+    # the components share one parsed atom and one Voigt table (and a line holds no continuum of its own)
     ext=Base.get_extension(F,:FFNOInversionMuspelExt)
     a1,a2=(model(fs_file,l) for l in halpha[1:2])
-    @test a1.voigt===a2.voigt && a1.continuum===a2.continuum===nothing
+    @test a1.voigt===a2.voigt && !hasfield(typeof(a1),:continuum)
     @test ext._shared_atom(fs_file)===ext._shared_atom(fs_file) && a1.line===ext._shared_atom(fs_file).lines[halpha[1].line_index]
     # the shares cost nothing in the opacity loop
     bytes(m)=begin chi=zeros(nz,nw); eta=zeros(nz,nw); F.add_opacity_emissivity!(chi,eta,m,w,a,1,1,p)

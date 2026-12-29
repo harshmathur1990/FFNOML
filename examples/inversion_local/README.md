@@ -6,8 +6,7 @@ and no MPI installation are needed.
 
 | File | |
 |---|---|
-| `inversion.toml` | the run; every key, with the alternatives as comments (`[parallel] enabled = false`) |
-| `model_factory.jl` | loads the H and Ca II networks, the EOS and the equilibrium |
+| `inversion.toml` | the run, networks included (`[ffno.H]`, `[ffno.CA]`); every key, with the alternatives as comments (`[parallel] enabled = false`) |
 | `run_local.sh` | starts the run and the FFNO service |
 | `inputs/` | the start atmosphere and the observations; `camera_mu05.h5` and `falc_252x252.h5` for the camera fit below |
 

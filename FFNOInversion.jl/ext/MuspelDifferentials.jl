@@ -33,11 +33,10 @@ end
     z=complex(a.value,-u.value); w=Muspel.erfcx(z); slope=2z*w-2/sqrt(pi)
     DScalar{N}(real(w),ntuple(i->real(slope)*a.partials[i]+imag(slope)*u.partials[i],Val(N)))
 end
+"""A level's line opacity and emissivity as functions of the wavelength, from the duals (T, nₑ, v_los, n_H⁰, nᵤ, nₗ, v_turb)."""
 @inline function _prepare_cell_differential(model,values)
-    t,n,v,h,p,u,l,b=values
+    t,n,v,h,u,l,b=values
     line=model.line
-    alpha=model.include_continuum ? _continuum_differential(model.continuum,t,n,h,p) : zero(t)
-    source=model.include_continuum ? FFNOInversion.source_planck(line.λ0*1e-9,t) : zero(t)
     # assigned once: a variable the closure below captures after reassigning it is boxed, and every wavelength's
     # arithmetic on it then dispatches at run time and allocates (about half the synthesis VJP time went to GC)
     gamma=let g=zero(t)+line.γ.natural
@@ -56,12 +55,12 @@ end
         a=gamma*lambda^2/(4pi*299792458.0*1e9*width)
         q=(lambda-model.center_nm+line.λ0*v/299792458.0)/width
         factor=energy*_voigt_real_differential(model,a,q)/(sqrt(pi)*width)
-        factor*(l*line.Blu-u*line.Bul)*1e9+alpha,factor*u*line.Aul*1e-3+alpha*source
+        factor*(l*line.Blu-u*line.Bul)*1e9,factor*u*line.Aul*1e-3
     end
 end
-@inline function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,hp,nu,nl,vturb)
-    values=(temp,ne,vz,hi,hp,nu,nl,vturb)
-    opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],Val(8),i),Val(8)))
+@inline function _cell_pairing_differential(model,wavelength,cb,eb,temp,ne,vz,hi,nu,nl,vturb)
+    values=(temp,ne,vz,hi,nu,nl,vturb)
+    opacity=_prepare_cell_differential(model,ntuple(i->FFNOInversion._seed(values[i],Val(7),i),Val(7)))
     # a loop, not sum over a generator: the generator, holding the closure, was heap-allocated at every level.
     # Summed in the same order from the first term, as sum does, so the result is unchanged.
     first_k,last_k=firstindex(wavelength),lastindex(wavelength)
@@ -102,35 +101,33 @@ function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelContinuumM
 end
 
 function FFNOInversion.add_opacity_emissivity_jvp!(cd,ed,model::MuspelLineOpacityModel,wavelength,a,p,d,pd,x,y,lookup;work=nothing)
-    hp=model.hydrogen_populations;hpd=lookup(hp)
-    state=model.neutral_hydrogen
-    neutral=state===nothing ? nothing : _line_neutral_hydrogen(state,a,x,y,work)
-    # _line_neutral_hydrogen left the column's (T, P) in the workspace
-    hds=state===nothing || work===nothing ? nothing : FFNOInversion.column_hydrogen_differentials(state,a,x,y,work.temp,work.pgas)
-    _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral,hds)
+    _with_line_neutral(model,a,x,y,work) do neutral,hds
+        _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,neutral,hds)
+    end
 end
-# a function barrier: `lookup` is generic, so `hpd` is only known here; inside, every level is concrete (no boxing)
-function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,hp,hpd,state,neutral,hds)
+# a function barrier with concrete arguments (`_with_line_neutral`): inside, every level is concrete (no boxing)
+function _line_column_tangent!(cd,ed,model,wavelength,a,p,d,pd,x,y,neutral,hds)
+    # neutral H of a given atmosphere is fixed; from the EOS, it follows T and P
+    given=a.h_neutral!==nothing; state=model.neutral_hydrogen
     for k in axes(cd,1)
         t=Float32(a.temperature[k,x,y]);ne=Float32(a.ne[k,x,y]);v=Float32(FFNOInversion.los_velocity(a,k,x,y))
         n=FFNOInversion.view_direction(a.grid.view)
         vd=n[1]*d.vx[k,x,y]+n[2]*d.vy[k,x,y]+n[3]*d.vz[k,x,y]
-        if state===nothing
-            hi=Float32(sum(@view hp[k,x,y,1:5]));hid=sum(@view hpd[k,x,y,1:5])
+        hi=Float32(neutral[k])
+        hid=if given
+            0.0
         else
-            hi=Float32(neutral[k])
             hd=hds===nothing ? FFNOInversion.hydrogen_differential(state,a.temperature[k,x,y],a.pgas[k,x,y]) : hds[k]
-            hid=hd[2]*d.temperature[k,x,y]+hd[3]*d.pgas[k,x,y]
+            hd[2]*d.temperature[k,x,y]+hd[3]*d.pgas[k,x,y]
         end
-        proton=Float32(hp[k,x,y,6]);protond=hpd[k,x,y,6]
         nl,nu,scale,capped=_limited_levels(model,p,a,k,x,y)
         sd=scale<1 ? scale*(d.rho[k,x,y]/a.rho[k,x,y]-sum(@view pd[k,x,y,:])/sum(@view p[k,x,y,:])) : 0.0
         nld=model.lower_fraction*(scale*pd[k,x,y,model.lower_level]+sd*p[k,x,y,model.lower_level])
         nud=capped ? model.line.Blu/model.line.Bul*nld :
             model.upper_fraction*(scale*pd[k,x,y,model.upper_level]+sd*p[k,x,y,model.upper_level])
-        values=(t,ne,v,hi,proton,Float32(nu),Float32(nl),Float32(a.vturb[k,x,y]))
-        dots=(d.temperature[k,x,y],d.ne[k,x,y],vd,hid,protond,nud,nld,d.vturb[k,x,y])
-        _add_cell_tangent!(cd,ed,k,model,wavelength,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),8))
+        values=(t,ne,v,hi,Float32(nu),Float32(nl),Float32(a.vturb[k,x,y]))
+        dots=(d.temperature[k,x,y],d.ne[k,x,y],vd,hid,nud,nld,d.vturb[k,x,y])
+        _add_cell_tangent!(cd,ed,k,model,wavelength,ntuple(i->DScalar{1}(Float64(values[i]),(Float64(dots[i]),)),7))
     end
     nothing
 end
