@@ -33,5 +33,19 @@ import FFNOInversion as SG
         @test_logs (:info,) (:info,) (:warn, r"zeros differ by 2\.9") warned(observed("p", 6562.8, 1500.0, 0.0), observed("q", 8542.09, -1500.0, 0.0))
         o = observed("same", 6562.8, 9000.0, 0.0); before = deepcopy(last(o))
         @test_logs (:warn,) warned(o); @test last(o).wavelength == before.wavelength && last(o).intensity == before.intensity
+        # [physics] line_center: MULTI3D-made data put each line at its atom file's wavelength (Hα 6562.96 Å, Ca II 8542.06 Å)
+        atoms = joinpath(get(ENV, "FFNO_ATOM_DIR", joinpath(@__DIR__, "..", "..", "inputs", "atoms")))
+        lines = ffno_atom_lines(Dict(:H => joinpath(atoms, "atom.h6_tiago2.yaml"), :CA => joinpath(atoms, "atom.ca2.yaml")))
+        ha = 10 * SG._vacuum_to_air_nm(only(l for l in lines if abs(l.atom_vacuum_nm - 656.46) < 0.1).atom_vacuum_nm)
+        ca = 10 * SG._vacuum_to_air_nm(only(l for l in lines if abs(l.atom_vacuum_nm - 854.44) < 0.1).atom_vacuum_nm)
+        @test 6562.95 < ha < 6562.97 && 8542.05 < ca < 8542.07
+        h3d, c3d = observed("h3d", ha, 1500.0, 0.0), observed("c3d", ca, 1500.0, 0.0)
+        @test SG._line_shift(h3d...).shift ≈ 1500 + (ha / 6562.8 - 1) * c atol = 100                            # laboratory: +7.3 km/s more
+        @test SG._line_shift(h3d...; line_center=:atom, atom_lines=lines).shift ≈ 1500 atol = 100              # line_center = "atom": the atom's
+        @test SG._line_shift(c3d...; line_center=:atom, atom_lines=lines).shift ≈ 1500 atol = 100
+        @test_logs (:warn,) (:info,) (:warn, r"zeros differ by 8\.[3-5].*line_center = \"atom\"") warned(h3d, c3d)
+        @test_logs (:info, r"from the atom file's 6562\.96") (:info,) SG._check_line_shifts(first.([h3d, c3d]), last.([h3d, c3d]);
+            line_center=:atom, atom_lines=lines)
+        @test SG._line_shift(h3d...; line_center=:atom) === nothing                                           # no atom lines known
     end
 end

@@ -697,7 +697,7 @@ function _read_camera_observations(config)
         intensity[.!valid].=0;sigma[.!valid].=1
         (intensity=intensity,sigma=sigma,mask=mask,wavelength=wave)
     end for d in config.multi_camera.datasets]
-    _check_line_shifts(config.multi_camera.datasets,observations)
+    _check_line_shifts(config.multi_camera.datasets,observations;line_center=config.line_center,atom_lines=_check_atom_lines(config))
     observations
 end
 
