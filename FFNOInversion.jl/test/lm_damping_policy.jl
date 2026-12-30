@@ -35,11 +35,36 @@ end
     @test F._accepted_damping(aware,1.5e-4,0.9,true)==(1e-4,:high_ratio)
     @test F._accepted_damping(aware,0.7,0.1,false)==(1.0,:low_ratio)
     @test F._accepted_damping(aware,1e-5,0.5,false)==(1e-4,:moderate_ratio)
+    # continuous: λ max(1/3, 1-(2ρ-1)^3) after every accepted trial, never lower after a capped solve or a shortened
+    # trial, within the bounds
+    smooth=F._with_options(legacy;damping_policy=:continuous)
+    for ratio in (0.01,0.1,0.25,0.3,0.5,0.6,0.85,0.99,1.0,3.0)
+        factor=max(1/3,1-(2ratio-1)^3)
+        @test first(F._accepted_damping(smooth,0.01,ratio,true))≈0.01factor
+        @test first(F._accepted_damping(smooth,0.01,ratio,false))≈0.01max(factor,1)
+        @test first(F._accepted_damping(smooth,0.01,ratio,true,true))≈0.01max(factor,1)
+    end
+    @test F._accepted_damping(smooth,0.01,0.1,true)[2]===:increase
+    @test F._accepted_damping(smooth,0.01,0.5,true)==(0.01,:hold)
+    @test F._accepted_damping(smooth,0.01,0.9,true)[2]===:decrease
+    @test F._accepted_damping(smooth,0.01,0.9,false)==(0.01,:hold_unsolved)
+    @test F._accepted_damping(smooth,0.01,0.9,true,true)==(0.01,:hold_shortened)
+    # an increase after a capped or shortened trial still applies
+    @test F._accepted_damping(smooth,0.01,0.1,false,true)[1]≈0.01*1.512
+    # no jump at the thresholds of the other policies, monotone in the ratio
+    ratios=range(0.001,1.2;length=400)
+    factors=[first(F._accepted_damping(smooth,1.0,ratio,true)) for ratio in ratios]
+    @test issorted(factors;rev=true)
+    @test maximum(abs.(diff(factors)))<0.02
+    # bounds
+    @test first(F._accepted_damping(smooth,0.9,0.01,true))==1.0
+    @test first(F._accepted_damping(smooth,1.2e-4,1.0,true))==1e-4
     @test F._damping_share(0.5,4.0,1.0)==1.0
     @test F._damping_share(0.5,4.0,0.0)==Inf
     @test_throws ArgumentError F._validate(F._with_options(legacy;damping_policy=:stic))
     @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov")).damping_policy===:legacy
     @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov","damping_policy"=>"cg_aware")).damping_policy===:cg_aware
+    @test F._solver(Dict("method"=>"lm","linear_solver"=>"krylov","damping_policy"=>"continuous")).damping_policy===:continuous
     @test_throws ArgumentError F._solver(Dict("method"=>"lm","damping_policy"=>"stic"))
 end
 
@@ -64,22 +89,68 @@ _accepted_dampings(result)=[r.damping for r in result.state.history if r.accepte
     solved=F._with_options(base;cg_max_iterations=40,cg_relative_tolerance=1e-10,damping_policy=:cg_aware)
     converged=lm_invert!(f.problem,f.layout,f.context;options=solved)
     any(r->r.accepted && r.ratio>0.75,converged.state.history) && @test converged.state.damping<base.initial_damping
+    # continuous: capped solves never lower the damping; converged solves can, after a high ratio; every accepted
+    # trial still decreases the objective
+    smooth=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(capped;damping_policy=:continuous))
+    @test count(r->r.accepted,smooth.state.history)>=2
+    @test all(r->!r.accepted || r.actual_decrease>0,smooth.state.history)
+    @test issorted(_accepted_dampings(smooth))
+    converged=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(solved;damping_policy=:continuous))
+    @test all(r->!r.accepted || r.actual_decrease>0,converged.state.history)
+    any(r->r.accepted && r.ratio>0.5,converged.state.history) && @test converged.state.damping<base.initial_damping
     # the policy only sets the next damping: one iteration costs the same derivative work under both policies
     single=F._with_options(capped;max_iterations=1)
     a=lm_invert!(f.problem,f.layout,f.context;options=single)
-    b=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(single;damping_policy=:cg_aware))
-    @test a.state.parameters==b.state.parameters
-    @test (a.state.forward_evaluations,a.state.jvp_evaluations,a.state.adjoint_evaluations)==
-        (b.state.forward_evaluations,b.state.jvp_evaluations,b.state.adjoint_evaluations)
+    for policy in (:cg_aware,:continuous)
+        b=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(single;damping_policy=policy))
+        @test a.state.parameters==b.state.parameters
+        @test (a.state.forward_evaluations,a.state.jvp_evaluations,a.state.adjoint_evaluations)==
+            (b.state.forward_evaluations,b.state.jvp_evaluations,b.state.adjoint_evaluations)
+    end
     # resuming continues the cg_aware trajectory exactly
     mktempdir() do directory
         checkpoint=joinpath(directory,"policy.checkpoint")
-        options=F._with_options(capped;damping_policy=:cg_aware,checkpoint_path=checkpoint)
-        full=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;checkpoint_path=""))
-        lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=2))
-        continued=lm_invert!(f.problem,f.layout,f.context;options,restart=true)
-        @test continued.state.parameters≈full.state.parameters rtol=1e-11
-        @test continued.state.damping==full.state.damping
+        for policy in (:cg_aware,:continuous)
+            options=F._with_options(capped;damping_policy=policy,checkpoint_path=checkpoint)
+            full=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;checkpoint_path=""))
+            lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=2))
+            continued=lm_invert!(f.problem,f.layout,f.context;options,restart=true)
+            @test continued.state.parameters≈full.state.parameters rtol=1e-11
+            @test continued.state.damping==full.state.damping
+            rm(checkpoint;force=true)
+        end
+    end
+end
+
+# a resume whose damping band excludes the checkpoint's damping starts at the nearest bound: every trial after it lies
+# in the band, under every policy and both backends
+function _resume_within_bounds(f,options)
+    F=FFNOInversion
+    mktempdir() do directory
+        checkpoint=joinpath(directory,"bounds.checkpoint")
+        saved=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=2,checkpoint_path=checkpoint)).state.damping
+        for (low,high) in ((saved/4,saved/2),(2saved,4saved))
+            band=F._with_options(options;max_iterations=3,checkpoint_path=checkpoint,minimum_damping=low,maximum_damping=high,
+                initial_damping=clamp(options.initial_damping,low,high))
+            cp(checkpoint,checkpoint*".copy";force=true)
+            continued=lm_invert!(f.problem,f.layout,f.context;options=band,restart=true)
+            resumed=[r for r in continued.state.history if r.iteration>2]
+            @test !isempty(resumed)
+            @test first(resumed).damping==clamp(saved,low,high)
+            @test all(r->low<=r.damping<=high,resumed)
+            @test low<=continued.state.damping<=high
+            cp(checkpoint*".copy",checkpoint;force=true)
+        end
+    end
+end
+
+@testset "LM resume clamps the damping to the present bounds" begin
+    F=FFNOInversion;f=analytic_lm_fixture()
+    krylov=LMSolverOptions(linear_solver=:krylov,max_iterations=5,curvature_probes=2,initial_damping=0.1,
+        objective_tolerance=0.,gradient_tolerance=1e-14,minimum_damping=1e-6,cg_max_iterations=1,cg_relative_tolerance=1e-12)
+    dense=LMSolverOptions(linear_solver=:dense,max_iterations=4,objective_tolerance=0.,gradient_tolerance=1e-14,minimum_damping=1e-6)
+    for options in (krylov,dense),policy in (:legacy,:cg_aware,:continuous)
+        _resume_within_bounds(f,F._with_options(options;damping_policy=policy))
     end
 end
 
@@ -88,6 +159,9 @@ end
     options=LMSolverOptions(linear_solver=:dense,max_iterations=4,objective_tolerance=0.,gradient_tolerance=1e-14)
     legacy=lm_invert!(f.problem,f.layout,f.context;options)
     aware=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;damping_policy=:cg_aware))
+    smooth=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;damping_policy=:continuous))
+    @test all(r->!r.accepted || r.actual_decrease>0,smooth.state.history)
+    @test smooth.state.objective<lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=0)).state.objective
     # a factorized solve is exact, so cg_aware differs from legacy only after a ratio below 0.25
     if all(r->!r.accepted || r.ratio>=0.25,aware.state.history)
         @test aware.state.parameters==legacy.state.parameters

@@ -225,7 +225,7 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
         throw(ArgumentError("[equilibrium] eos_model = \"nlte\": pass build_synthesis_setup(...; nlte_hydrogen=synthesis_hydrogen(equilibrium)) so that the synthesis uses the NLTE EOS"))
     end
     hydrogen_state()=given ? nothing : nlte_hydrogen===nothing ? WittmannKuruczState(eos) : nlte_hydrogen
-    line_center=hasproperty(config,:line_center) ? config.line_center : :reference
+    line_center=hasproperty(config,:line_center) ? config.line_center : :air
     population_limit=hasproperty(config,:ffno_population_limit) ? config.ffno_population_limit : 0.0
     no_inversion=hasproperty(config,:ffno_no_inversion) ? config.ffno_no_inversion : false
     # given populations ([population.given]) are used as they are: the FFNO limits are not theirs
@@ -248,7 +248,7 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
                 "$species FFNO populations have $(size(populations[species],4)) levels; its atom has $(line.level_count)"))
             model=build_muspel_line_model(atmosphere,atom_files[species],line.line_index,line.lower_level,line.upper_level;
                 neutral_hydrogen=hydrogen_state(),
-                center_nm=line_center===:reference ? line.reference_vacuum_nm : nothing,
+                center_nm=line_center===:atom ? nothing : line.reference_vacuum_nm,
                 population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species),
                 lower_fraction=line.lower_fraction,upper_fraction=line.upper_fraction)
             if polarized

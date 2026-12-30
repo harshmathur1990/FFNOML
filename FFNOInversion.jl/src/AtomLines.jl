@@ -110,11 +110,11 @@ splits(line::KuruczLine)=isfinite(line.lower_lande) && isfinite(line.upper_lande
     !(line.lower_g==line.upper_g==1)
 
 """Vacuum centre of the line's profile [nm] under `[physics] line_center`."""
-ffno_line_center_nm(line::FFNOLine,line_center::Symbol=:reference)=
+ffno_line_center_nm(line::FFNOLine,line_center::Symbol=:air)=
     line_center===:atom ? line.atom_vacuum_nm : something(line.reference_vacuum_nm,line.atom_vacuum_nm)
 
 """Species, levels and air wavelength of a line, for a report."""
-describe_ffno_line(line::FFNOLine,line_center::Symbol=:reference)=
+describe_ffno_line(line::FFNOLine,line_center::Symbol=:air)=
     "$(line.species) levels $(line.lower_level)-$(line.upper_level) $(round(_vacuum_to_air_nm(ffno_line_center_nm(line,line_center))*10;digits=2)) Å"
 
 """Distance beyond a region's vacuum grid [m] within which a line belongs to it: 20 × 2.5 km/s, for FFNO and Kurucz lines alike."""
@@ -122,7 +122,7 @@ _line_margin_m(vacuum)=maximum(vacuum)*20*2.5e3/_C
 
 """The lines of `atom_lines` (see `ffno_atom_lines`) that `region` synthesizes from FFNO populations: all whose centre lies on its grid. Preflight and
 production both choose through this function. A region with an FFNO source and no such line is an error."""
-function ffno_region_lines(region,atom_lines;line_center::Symbol=:reference)
+function ffno_region_lines(region,atom_lines;line_center::Symbol=:air)
     vacuum=_air_to_vacuum_nm.(wavelengths(region).*1e9).*1e-9
     lo,hi=extrema(vacuum); margin=_line_margin_m(vacuum)
     selected=[line for line in atom_lines if lo-margin<=ffno_line_center_nm(line,line_center)*1e-9<=hi+margin]
