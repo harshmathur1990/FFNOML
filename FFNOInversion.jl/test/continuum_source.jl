@@ -59,21 +59,22 @@ import Muspel
         end
         levels(neutral)=(p=fill(1.0,nz,nx,ny,6); p[:,:,:,1].=neutral; p[:,:,:,2].=1e15; p[:,:,:,3].=1e11; p[:,:,:,6].=1e20; p)
         @test core(levels(1e22))==core(levels(1e24))
-        # [physics] line_center: the reference wavelength by default, or the atom's own; the profile peaks there
+        # [physics] line_center: the laboratory (air) wavelength by default, or the atom's own; the profile peaks there
         lc(mode)=only(c.model for c in build_synthesis_setup((regions=[SpectralRegionConfig(656.20e-9,0.01e-9,21,1.0,:none,nothing,[ffno])],line_center=mode),
             atmosphere,Dict(:H=>levels(1e23)),eos;atom_files=Dict(:H=>atom))[1].synthesizer.contributors if c.model isa MuspelLineOpacityModel)
-        @test lc(:reference).center_nm≈FFNOInversion._air_to_vacuum_nm(656.28)
+        @test lc(:air).center_nm≈FFNOInversion._air_to_vacuum_nm(656.28)
         @test lc(:atom).center_nm==Float64(lc(:atom).line.λ0)
-        @test lc(:reference).center_nm!=lc(:atom).center_nm
-        for mode in (:reference,:atom)
+        @test lc(:air).center_nm!=lc(:atom).center_nm
+        for mode in (:air,:atom)
             m=lc(mode); chi=zeros(nz,3); eta=zeros(nz,3)
             FFNOInversion.add_opacity_emissivity!(chi,eta,m,(m.center_nm.+[-0.01,0.0,0.01]).*1e-9,atmosphere,1,1,levels(1e23))
             @test all(chi[:,2].>chi[:,1])
             @test chi[:,1]≈chi[:,3] rtol=1e-2
         end
-        @test FFNOInversion._line_center(Dict{String,Any}())===:reference
+        @test FFNOInversion._line_center(Dict{String,Any}())===:air
         @test FFNOInversion._line_center(Dict{String,Any}("line_center"=>"atom"))===:atom
-        @test_throws ArgumentError FFNOInversion._line_center(Dict{String,Any}("line_center"=>"air"))
+        @test FFNOInversion._line_center(Dict{String,Any}("line_center"=>"reference"))===:air       # its former name
+        @test_throws ArgumentError FFNOInversion._line_center(Dict{String,Any}("line_center"=>"vacuum"))
         # the line adjoint carries the EOS neutral H: against centred differences in T and P
         lp=levels(1e23); line_model=build_muspel_line_model(atmosphere,atom,5,2,3;neutral_hydrogen=FFNOInversion.WittmannKuruczState(eos))
         lw=collect(range(656.40e-9,656.52e-9;length=7)); cb=Float32.(reshape(sin.(1:nz*7),nz,7)); eb=Float32.(reshape(cos.(1:nz*7),nz,7))

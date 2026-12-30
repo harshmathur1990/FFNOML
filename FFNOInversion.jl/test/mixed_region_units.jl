@@ -144,7 +144,7 @@ import Muspel
     write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nwavelength_frame = \"vacuum\"\n"))
     @test FFNOInversion.load_expanded_config(p).outputs.wavelength_frame === :vacuum
     @test occursin("wavelength_frame=vacuum", dry_run_summary(FFNOInversion.load_expanded_config(p)))
-    @test occursin("line_center=reference", dry_run_summary(FFNOInversion.load_expanded_config(p)))
+    @test occursin("line_center=air", dry_run_summary(FFNOInversion.load_expanded_config(p)))
     write(p, replace(text, r"\[outputs\]\n" => "[outputs]\nwavelength_frame = \"topocentric\"\n"))
     @test_throws ArgumentError FFNOInversion.load_expanded_config(p)
 end

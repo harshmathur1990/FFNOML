@@ -237,9 +237,9 @@ Julia, `default_model_factory()` is the model the tables describe, and `load_mod
 **`redistribution`** (`"non_prd"`): complete redistribution, the only one. Resonance lines (Lyman, Ca II H and K) need
 partial redistribution and are not reliable in their cores.
 
-**`line_center`** (`"reference"`): where FFNO line profiles are centred. `"reference"`: laboratory wavelengths (Hα
-6562.80 Å, Ca II 8542.09 Å, air). `"atom"`: the atom file's level energies, as RH with unmodified atoms (+0.16 Å at Hα,
-−0.03 Å at Ca II 8542); use it to compare with a code that uses those atoms, or with observations calibrated that way The
+**`line_center`** (`"air"`): where FFNO line profiles are centred. `"air"`: laboratory wavelengths (Hα 6562.80 Å,
+Ca II 8542.09 Å, air; `"reference"`, the former name, means the same). `"atom"`: the atom file's level energies, as RH with unmodified atoms (+0.16 Å at Hα,
+−0.03 Å at Ca II 8542); use it to compare with a code that uses those atoms, or with observations calibrated that way. The
 wavelength-zero check of the observations ([views](views.md)) compares their line cores with the same wavelengths.
 
 **`ffno_population_limit`** (1.09): far outside its training data the network can predict more of a species than ρ

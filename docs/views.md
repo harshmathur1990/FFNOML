@@ -45,9 +45,8 @@ psf = {type = "airy", aperture_m = 0.97}
 
 **The wavelength zero.** The wavelengths are used as the file gives them. When the data are read, the core of the field's
 mean profile is compared with the line's rest wavelength (H, Ca II, Fe I 6173, 6301, 6302), after the Sun's rotation at the
-pointing: the one the synthesis centres the line on (`[physics] line_center`: laboratory for `"reference"`, the atom
-file's for `"atom"`; Fe I always laboratory). More than 2 km/s gives a
-warning: the fitted `vlos` then holds the shift, and you subtract the zero from it afterwards (for example from the
+pointing: the one the synthesis centres the line on (`[physics] line_center`: laboratory for `"air"`, the default, the
+atom file's for `"atom"`; Fe I always laboratory). More than 2 km/s gives a warning: the fitted `vlos` then holds the shift, and you subtract the zero from it afterwards (for example from the
 convective blueshift of Fe I 6173 at your μ). A second warning says when the lines of a run have different zeros, which no
 later subtraction removes. Data synthesized with the atom files (MULTI3D, RH) put Hα 7.3 km/s and Ca II 8542 −1.1 km/s from
 the laboratory wavelengths: fit them with `line_center = "atom"`.

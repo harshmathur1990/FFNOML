@@ -4,11 +4,11 @@
 
 const _LINE_SHIFT_WARNING_M_S=2000.0
 const _FE_LINES_M=(6173.334e-10,6301.501e-10,6302.494e-10)
-"""Wavelengths [m, air] of the lines checked. `:reference`: laboratory, the FFNO's (`FFNO_REFERENCE_NM`) and Fe I 6173,
+"""Wavelengths [m, air] of the lines checked. `:air`: laboratory, the FFNO's (`FFNO_REFERENCE_NM`) and Fe I 6173,
 6301, 6302. `:atom`: the FFNO lines from their atom files' level energies (`atom_lines`, see `ffno_atom_lines`), as
 `[physics] line_center = "atom"` synthesizes them, and the Fe I lines."""
 _checked_lines()=[1e-9.*reduce(vcat,collect.(values(FFNO_REFERENCE_NM)));_FE_LINES_M...]
-_checked_lines(reference::Symbol,atom_lines)=reference===:atom ?
+_checked_lines(line_center::Symbol,atom_lines)=line_center===:atom ?
     [[1e-9*_vacuum_to_air_nm(l.atom_vacuum_nm) for l in atom_lines];_FE_LINES_M...] : _checked_lines()
 
 """The core of a line profile: the vertex of the parabola through its lowest sample and that sample's neighbours, or
@@ -34,7 +34,7 @@ The shift of an observation's line core [m/s, away from the observer] that the S
 `nothing` when no checked line lies in its window or its core is not in it. The core is that of the mean Stokes I profile
 of the fitted pixels, so granulation, oscillations and most flows average out.
 """
-function _line_shift(d,ob;line_center::Symbol=:reference,atom_lines=FFNOLine[])
+function _line_shift(d,ob;line_center::Symbol=:air,atom_lines=FFNOLine[])
     e=d["observation"];w=ob.wavelength
     lines=filter(l->first(w)<l<last(w),_checked_lines(line_center,atom_lines));isempty(lines) && return nothing
     profile=[_nan_mean(ifelse.(@view(ob.mask[l,1,:,:]).>0,@view(ob.intensity[l,1,:,:]),NaN)) for l in eachindex(w)]
@@ -47,7 +47,7 @@ end
 
 """Logs every observation's line shift (`_line_shift`) and warns of one above 2 km/s, and of two lines that differ by more
 than that: one zero cannot be subtracted from the velocities of a fit whose lines have different ones."""
-function _check_line_shifts(datasets,observations;line_center::Symbol=:reference,atom_lines=FFNOLine[])
+function _check_line_shifts(datasets,observations;line_center::Symbol=:air,atom_lines=FFNOLine[])
     found=[(String(d["name"]),_line_shift(d,ob;line_center,atom_lines)) for (d,ob) in zip(datasets,observations) if haskey(d,"observation")]
     found=[(n,s) for (n,s) in found if s!==nothing];km(x)=round(x/1e3;digits=2);angstrom(x)=round(1e10x;digits=3)
     for (name,s) in found
