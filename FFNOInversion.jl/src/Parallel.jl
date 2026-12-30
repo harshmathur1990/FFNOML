@@ -691,6 +691,21 @@ const _GPU_STATUS_CANCEL=0x03
 # (functions of their own, so that the MPI tests can make one of them fail)
 _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control); nothing)
 _let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
+"""How long a peer waits for rank 0's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. Rank 0 sends
+one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
+timeout that wait ends when every peer has acknowledged or, at its status timeout, closed its connection. Twice that
+bound leaves room for a slow rank 0."""
+_gpu_decision_timeout(connect_timeout,status_timeout)=connect_timeout>0 ? 2connect_timeout :
+    status_timeout>0 ? 2status_timeout : 0.0
+"""Rank 0's PROCEED or CANCEL byte, within `timeout` seconds (0: no limit). The read is not interrupted on expiry: the
+caller aborts the job, since other ranks may wait in the post-launch barrier already."""
+function _read_gpu_decision(control,timeout)
+    timeout>0 || return read(control,UInt8)
+    reply=@async read(control,UInt8)
+    timedwait(() -> istaskdone(reply),timeout;pollint=0.01)===:ok ||
+        error("no PROCEED or CANCEL from rank 0 within $timeout s of acknowledging its status")
+    fetch(reply)
+end
 
 """Runs `f()`, closing every socket of `peers` if it has not returned after `seconds` (0: no limit). Returns "" if it
 returned, otherwise what went wrong."""
@@ -805,8 +820,9 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
         # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
         # late acknowledgement does not close them), and waits until each peer has closed its end (closing first, with
         # an acknowledgement unread, could reset the connection before the cancellation is read); all ranks raise. A
-        # peer left without either reply once it has tried to acknowledge cannot know whether the others proceeded,
-        # and aborts the job; so does rank 0 when telling a peer to proceed fails.
+        # peer left without either reply once it has tried to acknowledge (connection lost, or no reply within
+        # _gpu_decision_timeout) cannot know whether the others proceeded, and aborts the job; so does rank 0 when
+        # telling a peer to proceed fails.
         acknowledgement_error=""
         acknowledgements=Task[]
         if isempty(notification_errors)
@@ -856,7 +872,8 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
         set_diagnostic_context!(diagnostics;phase="status_wait")
         wait_start=time(); timed_out=Ref(false); received=Ref(false); guard=ReentrantLock()
         diagnostic_checkpoint!(diagnostics,"gpu_status_wait_start";timeout_s=status_timeout)
-        # the timeout applies until the status is here; after that only rank 0 decides whether the ranks proceed
+        # the status timeout applies until the status is here; then rank 0 decides whether the ranks proceed, within
+        # decision_timeout of the acknowledgement
         timeout_timer=status_timeout>0 ? Timer(status_timeout) do _
             lock(guard) do
                 received[] && return
@@ -871,7 +888,7 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
             received[] || error("the status arrived as the timeout closed the connection")
             acknowledged=true       # from here rank 0 may have the acknowledgement, even if writing it fails
             _acknowledge_gpu_status(control)
-            reply=read(control,UInt8)
+            reply=_read_gpu_decision(control,_gpu_decision_timeout(connect_timeout,status_timeout))
             cancelled=reply==_GPU_STATUS_CANCEL
             cancelled && error("cancelled")
             reply==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply $reply")

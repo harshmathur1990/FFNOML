@@ -348,6 +348,8 @@ to start. Raise it when the service loads slowly (large checkpoints, slow file s
 before they abort; set it above the longest call, so that a hung service ends the job instead of holding it. When any
 rank stops waiting, the call fails on every rank: rank 0 lets the ranks continue only after each has acknowledged its
 report (within `gpu_connect_timeout_seconds`), and cancels the call on every rank otherwise, so that no rank is left
-waiting for the others. A connection lost after that point, when some ranks may already be waiting, aborts the job.
+waiting for the others. A rank that has acknowledged waits for that decision at most twice `gpu_connect_timeout_seconds`
+(twice `gpu_status_timeout_seconds` when the connect timeout is 0; without limit when both are 0). A connection lost
+after the acknowledgement, or no decision in that time, when some ranks may already be waiting, aborts the job.
 
 **`gpu_diagnostic_interval_seconds`** (30), **`gpu_diagnostics_directory`** (`""`): periodic waiting diagnostics.
