@@ -388,7 +388,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
             retry=!accepted && next_radius<limited && (options.step_limit_policy===:adaptive && contractions<options.step_contractions ||
                 options.step_limit_policy===:line_search && next_radius>=shortest)
             options.step_limit_policy===:line_search && !accepted && !retry && (next_radius=T(options.maximum_scaled_step))
-            next,update=accepted ? _accepted_damping(options,state.damping,ratio,solved) :
+            next,update=accepted ? _accepted_damping(options,state.damping,ratio,solved,contractions>0) :
                 retry ? (state.damping,:contraction) : (min(T(options.maximum_damping),4state.damping),:rejected)
             _log_line(context,"LM backend=krylov trial=$trial total=$total data=$data regularization=$reg ratio=$ratio accepted=$accepted")
             _log_line(context,"LM step raw=$rawnorm limited=$limited projected=$step clipped_controls=$clipped predicted=$predicted actual=$actual damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share")
