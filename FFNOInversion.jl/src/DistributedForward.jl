@@ -152,7 +152,7 @@ function _predict_root!(out,backend::RootDistributedPopulationModel,distributed,
             return nothing                       # rejected before anything reached the GPU service
         end
         populations
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     global_populations=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
     predicted=time()
@@ -200,7 +200,7 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
             e isa NonFiniteFeaturesError || rethrow()
             nothing                              # rejected before anything reached the GPU service
         end
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     pm=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
     predicted=time()

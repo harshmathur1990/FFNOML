@@ -24,6 +24,11 @@ struct Tile2D
     yrange::UnitRange{Int}
 end
 
+"""The ranks of a run and their communicator (a `DistributedBridge.Context`, in `bridge`), with FFNO's options. `root` is
+the rank that gathers and scatters the run's fields; the rank that runs the GPU launcher is `gpu_launcher_rank(context)`,
+an option of its own (`launch_gpu!` requires the two to be the same rank, since the launcher works on the gathered
+fields). `comm` is the bridge context's own duplicate of `MPI.COMM_WORLD` (`nothing` on a serial context): every MPI call
+of FFNOML goes through it."""
 struct ParallelContext{C}
     enabled::Bool
     rank::Int
@@ -33,7 +38,15 @@ struct ParallelContext{C}
     owns_mpi::Bool
     initializing_thread::Int
     options::ParallelOptions
+    bridge::DistributedBridge.Context
 end
+ParallelContext(bridge::DistributedBridge.Context,root::Int,options::ParallelOptions) =
+    ParallelContext(DistributedBridge.isparallel(bridge),DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),
+        root,DistributedBridge.isparallel(bridge) ? DistributedBridge.communicator(bridge) : nothing,bridge.owns_mpi,
+        bridge.thread,options,bridge)
+
+"""The rank that runs the GPU launcher (`parallel.gpu_launcher_rank`)."""
+gpu_launcher_rank(context::ParallelContext) = context.options.gpu_launcher_rank
 
 """Report a failure on this rank at once and, on a multi-rank run, abort every rank.
 
@@ -41,17 +54,11 @@ An exception on one rank otherwise leaves the others waiting forever in their ne
 rank waits too in the collective cleanup (`close_model_resources!`) before its error is ever printed. Call this in a
 `catch` before any collective cleanup; on a serial run it only prints, and the caller rethrows.
 """
-function abort_on_rank_failure(exception,backtrace,context)
-    message=sprint(showerror,exception,backtrace)
-    println(stderr,"FFNO_RANK_FAILURE rank=$(context.rank) of $(context.size)\n",message); flush(stderr)
-    if context.enabled && context.size>1 && MPI.Initialized() && !MPI.Finalized()
-        MPI.Abort(context.comm,1)
-    end
-    nothing
-end
+abort_on_rank_failure(exception,backtrace,context::ParallelContext) =
+    DistributedBridge.abort_on_rank_failure(exception,backtrace,context.bridge;label="FFNO_RANK_FAILURE")
 
-serial_context(;options=ParallelOptions()) = ParallelContext(false,0,1,options.gpu_launcher_rank,
-    nothing,false,Threads.threadid(),options)
+serial_context(;options=ParallelOptions()) =
+    ParallelContext(DistributedBridge.serial_context(),options.gpu_launcher_rank,options)
 isroot(context::ParallelContext) = context.rank == context.root
 
 """BLAS and FFTW run single-threaded inside each rank: Julia threads parallelize
@@ -73,46 +80,37 @@ function initialize_parallel(;options=ParallelOptions())
     options.gpu_status_timeout_seconds >= 0 || throw(ArgumentError("gpu_status_timeout_seconds must be non-negative"))
     options.gpu_diagnostic_interval_seconds >= 0 || throw(ArgumentError("gpu_diagnostic_interval_seconds must be non-negative"))
     _set_library_threads!()
-    # FFNO owns MPI. Embedded HSEMHS needs at least THREAD_FUNNELED (MPI calls on the main thread only); a serial run is
-    # a managed single-rank MPI run, so the equilibrium backend can use COMM_SELF.
-    owns = !MPI.Initialized()
-    if owns
-        provided = MPI.Init(threadlevel=:funneled)
-        provided >= MPI.THREAD_FUNNELED || throw(ArgumentError("MPI provides thread level $provided; THREAD_FUNNELED is required"))
-    else
-        MPI.Query_thread() >= MPI.THREAD_FUNNELED || throw(ArgumentError(
-            "MPI was initialized with thread level $(MPI.Query_thread()); THREAD_FUNNELED is required"))
-    end
+    # FFNO owns MPI (DistributedBridge initializes it unless it is). Embedded HSEMHS needs at least THREAD_FUNNELED (MPI
+    # calls on the main thread only); a serial run is a managed single-rank MPI run, so the equilibrium backend can use
+    # COMM_SELF.
     if !options.enabled
+        bridge = DistributedBridge.initialize_parallel(parallel=false,threadlevel=:funneled)
         MPI.Comm_size(MPI.COMM_WORLD) == 1 || throw(ArgumentError(
             "parallel.enabled = false under a $(MPI.Comm_size(MPI.COMM_WORLD))-rank launch; set parallel.enabled = true (independent serial runs would collide on outputs and the GPU service)"))
-        return ParallelContext(false,0,1,options.gpu_launcher_rank,nothing,owns,Threads.threadid(),options)
+        return ParallelContext(bridge,options.gpu_launcher_rank,options)
     end
-    comm = MPI.COMM_WORLD
-    size = MPI.Comm_size(comm)
-    rank = MPI.Comm_rank(comm)
-    0 <= options.gpu_launcher_rank < size || throw(ArgumentError("gpu_launcher_rank is outside COMM_WORLD"))
-    ParallelContext(true,rank,size,options.gpu_launcher_rank,comm,owns,Threads.threadid(),options)
+    # the fields are gathered to and scattered from the GPU launcher rank
+    bridge = try
+        DistributedBridge.initialize_parallel(threadlevel=:funneled,root=options.gpu_launcher_rank)
+    catch exception
+        exception isa ArgumentError && occursin("outside the communicator",exception.msg) &&
+            throw(ArgumentError("gpu_launcher_rank is outside COMM_WORLD"))
+        rethrow()
+    end
+    ParallelContext(bridge,options.gpu_launcher_rank,options)
 end
 
-"""Finalize MPI if this context initialized it (serial contexts too). Close
+"""Free the context's communicator, and finalize MPI if this context initialized it (serial contexts too). Close
 equilibrium backends first: they own communicators."""
-function finalize_parallel!(context::ParallelContext)
-    context.owns_mpi && !MPI.Finalized() && MPI.Finalize()
-    nothing
-end
+finalize_parallel!(context::ParallelContext) = DistributedBridge.finalize_parallel!(context.bridge)
 
-function _assert_mpi_thread(context::ParallelContext)
-    Threads.threadid() == context.initializing_thread || throw(ArgumentError(
-        "MPI operation attempted from a Julia worker thread; MPI is restricted to the initializing thread"))
-    nothing
-end
+_assert_mpi_thread(context::ParallelContext) = DistributedBridge.assert_mpi_thread(context.bridge)
 
-barrier(context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Barrier(context.comm); nothing) : nothing
-mpi_broadcast(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.bcast(value,context.comm;root=context.root)) : value
-allreduce_sum(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.SUM,context.comm)) : value
-allreduce_max(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MAX,context.comm)) : value
-allreduce_min(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MIN,context.comm)) : value
+barrier(context::ParallelContext) = DistributedBridge.barrier(context.bridge)
+mpi_broadcast(value,context::ParallelContext) = DistributedBridge.broadcast_object(value,context.bridge;root=context.root)
+allreduce_sum(value,context::ParallelContext) = DistributedBridge.global_sum(value,context.bridge)
+allreduce_max(value,context::ParallelContext) = DistributedBridge.global_max(value,context.bridge)
+allreduce_min(value,context::ParallelContext) = DistributedBridge.global_min(value,context.bridge)
 
 """Collect reproducibility metadata for the active MPI/thread topology.
 
@@ -129,7 +127,7 @@ function parallel_provenance(context::ParallelContext,tile::Tile2D;
         "coordinates"=>collect(tile.coordinates),
         "xrange"=>[first(tile.xrange),last(tile.xrange)],
         "yrange"=>[first(tile.yrange),last(tile.yrange)])
-    ranks=context.enabled ? (_assert_mpi_thread(context); MPI.gather(local_entry,context.comm;root=context.root)) : [local_entry]
+    ranks=DistributedBridge.gather_object(local_entry,context.bridge;root=context.root)
     isroot(context) || return nothing
     Dict{String,Any}(
         "schema_version"=>1,
@@ -160,46 +158,23 @@ function write_parallel_provenance(path::AbstractString,provenance)
     path
 end
 
-function _axis_partition(n::Int,index::Int,parts::Int)
-    n >= parts || throw(ArgumentError("cannot split axis of length $n over $parts non-empty tiles"))
-    q,r = divrem(n,parts)
-    first = index*q + min(index,r) + 1
-    count = q + (index < r)
-    first:first+count-1
-end
-
-"""Choose the process grid. `:cartesian_2d` picks a near-square grid that fits
-the domain; `:x_slabs` uses `(nranks,1)`: every rank owns whole y rows of a
-contiguous x range, and at least `min_columns` x columns (checked identically
-on every rank, so an impossible layout fails on all ranks together)."""
+"""Choose the process grid (a `DistributedBridge.CartesianLayout`). `:cartesian_2d` picks a near-square grid that fits
+the domain; `:x_slabs` uses `(nranks,1)`: every rank owns whole y rows of a contiguous x range, and at least
+`min_columns` x columns (checked identically on every rank, so an impossible layout fails on all ranks together)."""
 function process_grid(nranks::Int,nx::Int,ny::Int,decomposition::Symbol;min_columns::Int=2)
     decomposition===:cartesian_2d && return process_grid(nranks,nx,ny)
     decomposition===:x_slabs || throw(ArgumentError("unknown decomposition $decomposition"))
-    nranks > 0 || throw(ArgumentError("nranks must be positive"))
-    nx ÷ nranks >= min_columns || throw(ArgumentError(
-        "x_slabs: $nx x columns over $nranks ranks leave fewer than $min_columns columns on some rank"))
-    (nranks,1)
+    DistributedBridge.process_grid(DistributedBridge.CartesianLayout(nranks,(nx,ny);grid=:x_slabs,min_columns=min_columns))
 end
 
 """Choose a near-square process grid that fits the spatial domain."""
-function process_grid(nranks::Int,nx::Int,ny::Int)
-    nranks > 0 || throw(ArgumentError("nranks must be positive"))
-    nx*ny >= nranks || throw(ArgumentError("more MPI ranks than spatial pixels"))
-    candidates = NTuple{2,Int}[]
-    for px in 1:nranks
-        nranks % px == 0 || continue
-        py = nranks ÷ px
-        px <= nx && py <= ny && push!(candidates,(px,py))
-    end
-    isempty(candidates) && throw(ArgumentError("no non-empty 2D decomposition for ($nx,$ny) over $nranks ranks"))
-    argmin(g -> abs(log((nx/g[1])/(ny/g[2]))),candidates)
-end
+process_grid(nranks::Int,nx::Int,ny::Int) = DistributedBridge.process_grid(DistributedBridge.CartesianLayout(nranks,(nx,ny)))
 
+"""The tile of `rank`: its grid coordinates and the x and y ranges it owns in the `grid` decomposition of (nx, ny)."""
 function tile_for_rank(nx::Int,ny::Int,rank::Int,nranks::Int;grid=process_grid(nranks,nx,ny))
-    0 <= rank < nranks || throw(ArgumentError("rank is outside communicator"))
-    prod(grid) == nranks || throw(ArgumentError("process-grid product must equal rank count"))
-    cx = rank % grid[1]; cy = rank ÷ grid[1]
-    Tile2D(nx,ny,grid,(cx,cy),_axis_partition(nx,cx,grid[1]),_axis_partition(ny,cy,grid[2]))
+    layout=DistributedBridge.CartesianLayout(nranks,(nx,ny);grid=Tuple(grid))
+    Tile2D(nx,ny,DistributedBridge.process_grid(layout),DistributedBridge.coordinates(layout,rank),
+        DistributedBridge.local_ranges(layout,rank)...)
 end
 local_tile(context::ParallelContext,nx::Int,ny::Int) = tile_for_rank(nx,ny,context.rank,context.size;
     grid=process_grid(context.size,nx,ny,context.options.decomposition;min_columns=context.options.min_columns_per_rank))
@@ -738,7 +713,7 @@ function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelC
     diagnostic_checkpoint!(diagnostics,"gpu_control_setup_start";
         connect_timeout_s=connect_timeout,status_timeout_s=status_timeout)
 
-    coordinator.launcher_rank == context.root || throw(ArgumentError("GPU coordinator rank differs from ParallelContext root"))
+    coordinator.launcher_rank == context.root || throw(ArgumentError("the GPU launcher rank must be the context root, which gathers the fields the launcher works on"))
     _assert_mpi_thread(context)
 
     # Establish the non-MPI control path before the nested GPU operation. This
@@ -926,7 +901,7 @@ end
 
 function launch_gpu!(coordinator::RootGPUCoordinator,context::ParallelContext,args...;
         diagnostics=nothing,kwargs...)
-    coordinator.launcher_rank == context.root || throw(ArgumentError("GPU coordinator rank differs from ParallelContext root"))
+    coordinator.launcher_rank == context.root || throw(ArgumentError("the GPU launcher rank must be the context root, which gathers the fields the launcher works on"))
     context.enabled || return coordinator.launcher(args...;kwargs...)
     _assert_mpi_thread(context)
     active=diagnostics; owned=false

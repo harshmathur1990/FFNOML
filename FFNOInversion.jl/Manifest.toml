@@ -2,7 +2,7 @@
 
 julia_version = "1.12.6"
 manifest_format = "2.0"
-project_hash = "518dd4c90d285816847023a77575f09b639785a4"
+project_hash = "ec94a81692ffd654333561c30a764ddbec43b583"
 
 [[deps.AbstractFFTs]]
 deps = ["LinearAlgebra"]
@@ -181,6 +181,14 @@ deps = ["Random", "Serialization", "Sockets"]
 uuid = "8ba89e20-285c-5b6f-9357-94700520ee1b"
 version = "1.11.0"
 
+[[deps.DistributedBridge]]
+deps = ["MPI"]
+git-tree-sha1 = "40d4ed4d68fbf2b377456ff4ea895bd42b538ebe"
+repo-rev = "9175dfdf64c29fb27af0a609e3a3100ae706d40a"
+repo-url = "https://github.com/harshmathur1990/DistributedBridge.git"
+uuid = "64202314-daea-4b2d-9f4c-7f5aafdeda5f"
+version = "0.1.0-DEV"
+
 [[deps.DocStringExtensions]]
 git-tree-sha1 = "7442a5dfe1ebb773c29cc2962a8980f47221d76c"
 uuid = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
@@ -192,7 +200,7 @@ uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.7.0"
 
 [[deps.FFNOInversion]]
-deps = ["AtomicData", "Dates", "FFTW", "FITSIO", "HDF5", "HSEMHS", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "Muspel", "ProgressMeter", "SHA", "Serialization", "Sockets", "SparseArrays", "TOML", "WittBifrostEOS", "YAML"]
+deps = ["AtomicData", "Dates", "DistributedBridge", "FFTW", "FITSIO", "HDF5", "HSEMHS", "Libdl", "LinearAlgebra", "MPI", "MPIPreferences", "Muspel", "ProgressMeter", "SHA", "Serialization", "Sockets", "SparseArrays", "TOML", "WittBifrostEOS", "YAML"]
 path = "."
 uuid = "5f657311-4af4-4e09-9b93-d21004ee51b8"
 version = "0.1.0"

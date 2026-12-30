@@ -111,7 +111,7 @@ function predict_distributed_populations_jvp!(out,backend::RootDistributedPopula
         fill!(value,0)
         population_jvp_geometry!(value,backend.root_model,global_atmosphere,e.global_features,e.global_z)
         nothing
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     launch_gpu!(coordinator,context)
     distribute_levels!(out,value,tile,context,_packed_tiles(e,value,context);tag=873)
     out
