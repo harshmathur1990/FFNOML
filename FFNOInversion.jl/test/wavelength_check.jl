@@ -46,7 +46,24 @@ import FFNOInversion as SG
         @test_logs (:warn,) (:info,) (:warn, r"zeros differ by 8\.[3-5].*line_center = \"atom\"") warned(h3d, c3d)
         @test_logs (:info, r"from the atom file's 6562\.96") (:info,) SG._check_line_shifts(first.([h3d, c3d]), last.([h3d, c3d]);
             line_center=:atom, atom_lines=lines)
-        @test SG._line_shift(h3d...; line_center=:atom) === nothing                                           # no atom lines known
+        # a window without FFNO lines (Kurucz only) keeps the laboratory wavelengths under line_center = "atom"
+        @test SG._line_shift(h3d...; line_center=:atom).source == "laboratory"
+        @test SG._line_shift(h3d...; line_center=:atom).shift ≈ SG._line_shift(h3d...).shift
+        # per dataset: the Hα window synthesizes H from its atom, the Ca window only Kurucz lines
+        hlines = [l for l in lines if l.species === :H]
+        @test_logs (:info, r"from the atom file's 6562\.96") (:info, r"from the laboratory 8542\.09") SG._check_line_shifts(first.([h3d, c3d]),
+            last.([h3d, c3d]); line_center=:atom, atom_lines=[hlines, SG.FFNOLine[]])
+        @test SG._line_shift(c3d...; line_center=:atom, atom_lines=hlines).source == "laboratory"
+        # from a run's configuration: an FFNO Hα window and a Kurucz-only Ca window, then the same with line_center = "air"
+        species(sp, f) = SG.FFNOSpeciesConfig(sp, "", joinpath(atoms, f), Dict{String,Any}(), "")
+        models = SG.ModelConfig(Dict(:H => species(:H, "atom.h6_tiago2.yaml"), :CA => species(:CA, "atom.ca2.yaml")), nothing, nothing, atoms)
+        window(a, mode) = SG.SpectralRegionConfig(a * 1e-10, 0.1e-10, 25, 1.0, :none, nothing, [SG.SpectralSourceConfig(mode, mode === :ffno ? nothing : "kurucz.dat")])
+        run(lc) = (line_center=lc, models, regions=[window(ha - 1.2, :ffno), window(ca - 1.2, :kurucz)],
+            multi_camera=(datasets=first.([h3d, c3d]), line_names=["ha", "ca"]))
+        foreach((d, n) -> (d["lines"] = [n]), first.([h3d, c3d]), ["ha", "ca"])
+        per = SG._check_atom_lines(run(:atom)); @test length(per) == 2 && !isempty(per[1]) && isempty(per[2])
+        @test all(l -> l.species === :H, per[1])
+        @test all(isempty, SG._check_atom_lines(run(:air)))
         # the fine-structure atom: its Hα components (-4 to +5 km/s) count as the parent line, at the parent's atom wavelength
         fs = ffno_atom_lines(Dict(:H => joinpath(atoms, "atom.h_fs_tiago2.yaml")))
         near = [l for l in fs if abs(l.atom_vacuum_nm - 656.46) < 0.1]; @test length(near) > 1
