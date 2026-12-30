@@ -237,9 +237,10 @@ Julia, `default_model_factory()` is the model the tables describe, and `load_mod
 **`redistribution`** (`"non_prd"`): complete redistribution, the only one. Resonance lines (Lyman, Ca II H and K) need
 partial redistribution and are not reliable in their cores.
 
-**`line_center`** (`"reference"`): where FFNO line profiles are centred. `"reference"`: laboratory wavelengths (Hα
-6562.80 Å, Ca II 8542.09 Å, air). `"atom"`: the atom file's level energies, as RH with unmodified atoms (+0.16 Å at Hα,
-−0.03 Å at Ca II 8542); use it to compare with a code that uses those atoms, or with observations calibrated that way.
+**`line_center`** (`"air"`): where FFNO line profiles are centred. `"air"`: laboratory wavelengths (Hα 6562.80 Å,
+Ca II 8542.09 Å, air; `"reference"`, the former name, means the same). `"atom"`: the atom file's level energies, as RH with unmodified atoms (+0.16 Å at Hα,
+−0.03 Å at Ca II 8542); use it to compare with a code that uses those atoms, or with observations calibrated that way. The
+wavelength-zero check of the observations ([views](views.md)) compares their line cores with the same wavelengths.
 
 **`ffno_population_limit`** (1.09): far outside its training data the network can predict more of a species than ρ
 holds. Synthesis then scales all its levels down to this multiple of what ρ holds (MULTI3D solutions reach 1.086 for H).
@@ -345,6 +346,11 @@ overrides it. Leave it out and set `julia --threads`.
 to start. Raise it when the service loads slowly (large checkpoints, slow file systems).
 
 **`gpu_status_timeout_seconds`** (0, no limit): how long the other ranks wait for rank 0 to report on a service call
-before they abort; set it above the longest call, so that a hung service ends the job instead of holding it.
+before they abort; set it above the longest call, so that a hung service ends the job instead of holding it. When any
+rank stops waiting, the call fails on every rank: rank 0 lets the ranks continue only after each has acknowledged its
+report (within `gpu_connect_timeout_seconds`), and cancels the call on every rank otherwise, so that no rank is left
+waiting for the others. A rank that has acknowledged waits for that decision at most twice `gpu_connect_timeout_seconds`
+(twice `gpu_status_timeout_seconds` when the connect timeout is 0; without limit when both are 0). A connection lost
+after the acknowledgement, or no decision in that time, when some ranks may already be waiting, aborts the job.
 
 **`gpu_diagnostic_interval_seconds`** (30), **`gpu_diagnostics_directory`** (`""`): periodic waiting diagnostics.

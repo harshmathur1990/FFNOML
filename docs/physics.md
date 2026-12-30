@@ -77,7 +77,7 @@ partition functions. Per window, the sources share one formal solution, so blend
 - **Formal solution:** short characteristics with the source function linear in τ, from the bottom (I = S) up. On a
   log τ axis the optical depth is integrated in ln τ₅₀₀ with χ₅₀₀, not in height, so a step through the transition
   region does not give the cool point's opacity to hot gas. Steps where ln χ or ln η change by more than 1 are split.
-- **Line centres:** `line_center = "reference"` puts Hα at 6562.80 Å and Ca II 8542 at 8542.09 Å (air);
+- **Line centres:** `line_center = "air"` (the default) puts Hα at 6562.80 Å and Ca II 8542 at 8542.09 Å (air);
   `"atom"` uses the atom file's level energies (+0.16 Å and −0.03 Å from those). Air converts to vacuum with RH's
   formula; synthesis runs in vacuum.
 - **Voigt profile:** H and the Faraday-Voigt F (Re and Im of erfcx(a − iv)) from one shared table, cubic Hermite in v and a

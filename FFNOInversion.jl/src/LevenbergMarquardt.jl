@@ -80,7 +80,8 @@ function _validate(o::LMSolverOptions)
     isfinite(o.damping_floor) && 0<o.damping_floor<=1 || throw(ArgumentError("LM damping_floor must be in (0,1]"))
     o.damping_floor_rule in (:max,:median) || throw(ArgumentError("LM damping_floor_rule must be max or median"))
     0<o.acceptance_ratio<1 || throw(ArgumentError("LM acceptance_ratio must be in (0,1)"))
-    o.damping_policy in (:legacy,:cg_aware) || throw(ArgumentError("LM damping_policy must be legacy or cg_aware"))
+    o.damping_policy in (:legacy,:cg_aware,:continuous) ||
+        throw(ArgumentError("LM damping_policy must be legacy, cg_aware or continuous"))
     o.maximum_damping_trials>0 && o.maximum_parameters>0 && o.maximum_jacobian_bytes>0 ||
         throw(ArgumentError("LM trial, control and memory limits must be positive"))
     isfinite(o.maximum_scaled_step) && o.maximum_scaled_step>0 || throw(ArgumentError("LM maximum_scaled_step must be finite and positive"))
@@ -96,10 +97,20 @@ end
 """Damping after an accepted trial and the reason for it. `legacy` halves it at a gain ratio above 0.75. `cg_aware`
 halves it only when the linear solve also met its tolerance: a high ratio says the quadratic model fits along the step,
 not that the system was solved, and halving after every capped CG solve drives the damping towards zero. It holds the
-damping after a capped solve or a ratio from 0.25 to 0.75 and doubles it below 0.25, which leaves the trial accepted."""
-function _accepted_damping(options::LMSolverOptions,damping::T,ratio,solved::Bool) where T
+damping after a capped solve or a ratio from 0.25 to 0.75 and doubles it below 0.25, which leaves the trial accepted.
+`continuous` scales it by max(1/3, 1 - (2 ratio - 1)^3) after every accepted trial (Nielsen): x1.5 at a ratio of 0.1,
+x1.06 at 0.3, unchanged at 0.5, /1.6 at 0.85, /3 at 1, with no thresholds, so a run whose ratios stay in a narrow
+band neither doubles nor halves the damping at every step. It never lowers the damping after a capped solve or a
+`shortened` trial (one the line search or a contraction accepted only after a longer one was rejected): there the
+model was not trusted at the full step."""
+function _accepted_damping(options::LMSolverOptions,damping::T,ratio,solved::Bool,shortened::Bool=false) where T
     low,high=T(options.minimum_damping),T(options.maximum_damping)
     options.damping_policy===:legacy && return ratio>0.75 ? (max(low,damping*T(0.5)),:high_ratio) : (max(low,damping),:hold)
+    if options.damping_policy===:continuous
+        factor=max(T(1)/3,1-(2T(ratio)-1)^3)
+        factor<1 && !(solved && !shortened) && return clamp(damping,low,high),solved ? :hold_shortened : :hold_unsolved
+        return clamp(damping*factor,low,high),factor<1 ? :decrease : factor>1 ? :increase : :hold
+    end
     next,reason=ratio>0.75 ? (solved ? (damping*T(0.5),:high_ratio) : (damping,:high_ratio_unsolved)) :
         ratio>=0.25 ? (damping,:moderate_ratio) : (2damping,:low_ratio)
     clamp(next,low,high),reason
@@ -236,6 +247,14 @@ function _resumed_radius(options,saved,::Type{T},context) where T
     radius=clamp(T(saved.step_radius),T(options.minimum_step_radius),T(options.maximum_step_radius))
     _log_line(context,"LM step_limit_policy=adaptive radius=$radius from the checkpoint");radius
 end
+"""The checkpoint's damping within the present `minimum_damping` and `maximum_damping`: a resume with a narrower band
+starts inside it, so the first solve and the updates after it obey the configured bounds."""
+function _resume_damping!(state,options,context)
+    low,high=options.minimum_damping,options.maximum_damping
+    low<=state.damping<=high && return state
+    _log_line(context,"LM checkpoint damping=$(state.damping) outside bounds=[$low, $high]: clamped to $(clamp(state.damping,low,high))")
+    state.damping=clamp(state.damping,low,high);state
+end
 
 """Bounded LM using the complete analytic residual Jacobian and one global damping/acceptance decision.
 
@@ -264,7 +283,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
         evaluated=evaluate_objective!(problem,layout,saved.parameters,context)
         isapprox(evaluated.components.total,saved.objective;rtol=1e-10,atol=1e-12) || error("LM restart objective differs from checkpoint")
         radius=_resumed_radius(options,restored,T,context)
-        saved,evaluated
+        _resume_damping!(saved,options,context),evaluated
     else
         parameters=mpi_broadcast(isroot(context) ? project_parameters!(T.(initial),layout) : nothing,context)
         evaluated=evaluate_objective!(problem,layout,parameters,context)
@@ -349,7 +368,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
             next_radius,radius_update=accepted ? _accepted_radius(options,radius,ratio,limit) : _rejected_radius(options,radius)
             # adaptive: a rejected direction is retried shorter, at the same damping, while that shortens it
             retry=!accepted && options.step_limit_policy===:adaptive && contractions<options.step_contractions && next_radius<limited
-            next,update=accepted ? _accepted_damping(options,state.damping,ratio,true) :
+            next,update=accepted ? _accepted_damping(options,state.damping,ratio,true,contractions>0) :
                 retry ? (state.damping,:contraction) : (min(T(options.maximum_damping),4state.damping),:rejected)
             _log_line(context,"LM trial=$trial damping=$(state.damping) next_damping=$next damping_update=$update damping_share=$share total=$total data=$data regularization=$reg predicted=$predicted actual=$actual ratio=$ratio accepted=$accepted")
             options.step_limit_policy===:adaptive && _log_line(context,"LM step_limit radius=$radius alpha=$alpha limited=$limited projected=$step limit=$limit next_radius=$next_radius radius_update=$radius_update contraction=$contractions")

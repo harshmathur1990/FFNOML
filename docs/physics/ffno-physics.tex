@@ -371,7 +371,7 @@ with the same profile in absorption and emission: \textbf{complete redistributio
 Positive $\vlos$ (toward the observer) gives a blue shift. The sum over $p$ holds the atom file's Stark and van der Waals terms. Neutral hydrogen in the broadening comes from the EOS at $(T,P)$, not from FFNO: the only FFNO populations read by synthesis are the line's two levels.
 
 \subsection{Line centres and wavelengths}
-By default the profile centre $\lambda_{\rm c}$ is a reference: \Halpha{} at 656.28\,nm and Ca\,\textsc{ii} at 854.209\,nm in air, because the atom files' level energies put them about $+0.16$\,\AA{} and $-0.03$\,\AA{} away. Only the detuning moves; width and strength stay the atom's. The option \code{line_center = "atom"} uses the level energies instead.
+By default (\code{line_center = "air"}) the profile centre $\lambda_{\rm c}$ is the laboratory wavelength: \Halpha{} at 656.28\,nm and Ca\,\textsc{ii} at 854.209\,nm in air, because the atom files' level energies put them about $+0.16$\,\AA{} and $-0.03$\,\AA{} away. Only the detuning moves; width and strength stay the atom's. The option \code{line_center = "atom"} uses the level energies instead.
 
 Synthesis always runs on vacuum wavelengths, with air-to-vacuum conversion by Edl\'en's formula, as in RH's \code{air_to_vacuum}. Air is an input and output label only.
 

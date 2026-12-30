@@ -95,10 +95,10 @@ derivatives require states inside its EOS table.
 | Key | Default | Meaning |
 |---|---|---|
 | `initial_damping` | 0.01 | λ at a fresh start. Large λ gives short, gradient-like steps; small λ, Gauss–Newton steps. It adapts by itself (halved after good steps, ×4 after rejected ones), so the start matters only for the first iterations; raise it if the first steps are rejected |
-| `minimum_damping`, `maximum_damping` | 1e-12, 1e12 | bounds on λ |
+| `minimum_damping`, `maximum_damping` | 1e-12, 1e12 | bounds on λ; a resume starts from the checkpoint's λ moved into them. `initial_damping` must lie within them also on a resume, where it is not used: a config that changes only the bounds so that they exclude it is rejected before the checkpoint is read, so move `initial_damping` with them |
 | `damping_floor_rule` | `"median"` | Krylov LM: D, the curvature diagonal that scales the damping and the preconditioner, is floored at its median over the free controls. `"max"` floors it at `damping_floor` × its largest entry: one control with a huge curvature (a zig-zag column) then floors almost every entry, the preconditioner becomes nearly the identity and CG stalls. Keep `"median"` |
 | `damping_floor` | 0.001 | with `"max"`, and in dense LM: the floor as a fraction of the largest entry |
-| `damping_policy` | `"legacy"` | how λ changes after an accepted step. `"legacy"` halves it when the gain ratio exceeds 0.75. `"cg_aware"` halves it only if CG also met its tolerance (a high ratio after a capped solve says the model fits along the step, not that the system was solved), holds it for ratios 0.25–0.75 and doubles it below 0.25. Try `"cg_aware"` when λ falls to `minimum_damping` while CG keeps hitting its cap |
+| `damping_policy` | `"legacy"` | how λ changes after an accepted step. `"legacy"` halves it when the gain ratio exceeds 0.75. `"cg_aware"` halves it only if CG also met its tolerance (a high ratio after a capped solve says the model fits along the step, not that the system was solved), holds it for ratios 0.25–0.75 and doubles it below 0.25. Try `"cg_aware"` when λ falls to `minimum_damping` while CG keeps hitting its cap. `"continuous"` scales λ by max(1/3, 1 − (2ρ − 1)³) after every accepted step (×1.5 at ρ = 0.1, unchanged at 0.5, ÷3 at 1), never lowering it after a capped CG solve or a step the line search shortened; use it, with `minimum_damping`/`maximum_damping` as the band, when the ratios stay in a narrow range and the other two drift to one extreme |
 | `acceptance_ratio` | 0.001 | a trial is accepted when the objective falls and actual/predicted decrease exceeds this. Small values accept any real improvement |
 | `maximum_damping_trials` | 12 | trials per iteration (rejections, shorter retries, line-search steps); when they run out without an accepted step the run ends |
 | `maximum_scaled_step` | 1.0 | the largest change of any control in one step, in units of its `scale` (1000 K, 1000 m/s in the examples). The whole step is shortened uniformly to fit. Smaller values are safer far from the solution (FFNO populations respond nonlinearly), larger ones faster near it; `step_limit_policy` can adapt it |
@@ -127,7 +127,9 @@ all parameters.
 For a rejected direction that cannot be retried shorter, λ increases by 4 before a new solve, subject to the trial
 budget. After acceptance, `legacy` halves λ for a ratio above 0.75 and otherwise holds it. `cg_aware` halves it above
 0.75 only if CG met its tolerance, holds it after an unsolved high-ratio step or a ratio from 0.25 to 0.75, and doubles
-it below 0.25. These policies are independent of the step-limit policy.
+it below 0.25. `continuous` multiplies it by max(1/3, 1 − (2ρ − 1)³), a factor without thresholds that rises below a
+ratio of 0.5 and falls above it, and never lowers it unless CG converged and the step was accepted at its full length
+(no shorter retry). These policies are independent of the step-limit policy.
 
 ## Spatial block preconditioning
 

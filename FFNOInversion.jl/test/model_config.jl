@@ -27,11 +27,23 @@ using FFNOInversion
         @test cfg.models.ffno[:CA].atom==CA && cfg.models.ffno[:CA].model_config==Dict("width"=>48)
         @test cfg.models.eos_library===nothing && cfg.models.partition_functions===nothing
         @test synthesis_partition_functions(cfg.models)==F.WittBifrostEOS.default_pf_file()
-        # the run directory's library build, when it exists, before WittBifrostEOS's own
-        @test synthesis_eos_library(cfg.models)==F.WittBifrostEOS.default_libwitt_path()
-        local_build=joinpath(dir,"inputs","wittmann","libwitt_ffno.$(F.Libdl.dlext)"); mkpath(dirname(local_build)); touch(local_build)
-        @test synthesis_eos_library(cfg.models)==local_build
-        rm(joinpath(dir,"inputs");recursive=true)
+        # the run directory's library build, when it exists, before WittBifrostEOS's own; the run directory is
+        # FFNOML_RUN_DIR (unset here, as a test harness may set it), else the configuration's, and FFNO_WITTMANN_LIBRARY
+        # names the build itself
+        withenv("FFNOML_RUN_DIR"=>nothing,"FFNO_WITTMANN_LIBRARY"=>nothing) do
+            @test synthesis_eos_library(cfg.models)==F.WittBifrostEOS.default_libwitt_path()
+            local_build=joinpath(dir,"inputs","wittmann","libwitt_ffno.$(F.Libdl.dlext)"); mkpath(dirname(local_build)); touch(local_build)
+            @test synthesis_eos_library(cfg.models)==local_build
+            rm(joinpath(dir,"inputs");recursive=true)
+            run_build=joinpath(dir,"run","inputs","wittmann","libwitt_ffno.$(F.Libdl.dlext)"); mkpath(dirname(run_build)); touch(run_build)
+            withenv("FFNOML_RUN_DIR"=>joinpath(dir,"run")) do
+                @test synthesis_eos_build(cfg.models)==run_build && synthesis_eos_library(cfg.models)==run_build
+            end
+            withenv("FFNO_WITTMANN_LIBRARY"=>joinpath(dir,"elsewhere.so")) do
+                @test synthesis_eos_build(cfg.models)==joinpath(dir,"elsewhere.so")
+            end
+            rm(joinpath(dir,"run");recursive=true)
+        end
         eos=config(halpha;extra="[synthesis_eos]\nlibrary = \"lib/libwitt.so\"\npartition_functions = \"/abs/pf.input\"\n").models
         @test synthesis_eos_library(eos)==joinpath(dir,"lib","libwitt.so") && synthesis_partition_functions(eos)=="/abs/pf.input"
         @test_throws ArgumentError config(halpha;extra="[synthesis_eos]\ncolour = 1\n")

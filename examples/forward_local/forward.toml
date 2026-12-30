@@ -257,7 +257,7 @@ interpolation = "linear"               # "cubic": natural cubic splines column <
 [physics]
 redistribution = "non_prd"             # the only one
 stokes = ["I"]                         # or e.g. ["I", "Q", "U", "V"] (docs/configuration.md)
-line_center = "atom"                   # "reference": laboratory wavelengths (H-alpha 6562.80 A air)
+line_center = "atom"                   # "air": laboratory wavelengths (H-alpha 6562.80 A air)
 # ffno_population_limit = 1.09         # largest species total, as a multiple of what rho holds; 0: off
 # ffno_no_inversion = true             # cap the upper level where the line opacity would turn negative
 # continuum_populations = "eos"        # the only one

@@ -186,11 +186,13 @@ function _ffno_population_limit(physics)
     value
 end
 
-"""`[physics] line_center`: where the profile of an FFNO line is centred. `"reference"` (default): the line's reference wavelength
-(`build_synthesis_setup`). `"atom"`: the atom file's own, from its level energies, as RH with unmodified atoms. Kurucz lines keep their list's."""
+"""`[physics] line_center`: where the profile of an FFNO line is centred. `"air"` (default): the line's laboratory wavelength,
+in air above 200 nm (`FFNO_REFERENCE_NM`, `build_synthesis_setup`); `"reference"`, its former name, means the same. `"atom"`: the
+atom file's own, from its level energies, as RH with unmodified atoms. Kurucz lines keep their list's."""
 function _line_center(physics)
-    value=Symbol(lowercase(String(get(physics,"line_center","reference"))))
-    value in (:reference,:atom) || throw(ArgumentError("physics.line_center must be \"reference\" or \"atom\", got \"$value\""))
+    value=Symbol(lowercase(String(get(physics,"line_center","air"))))
+    value===:reference && return :air
+    value in (:air,:atom) || throw(ArgumentError("physics.line_center must be \"air\" or \"atom\", got \"$value\""))
     value
 end
 
