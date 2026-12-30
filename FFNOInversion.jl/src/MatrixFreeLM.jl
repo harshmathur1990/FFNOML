@@ -245,7 +245,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
         evaluated=evaluate_objective!(problem,layout,saved.parameters,context)
         isapprox(evaluated.components.total,saved.objective;rtol=1e-10,atol=1e-12) || error("matrix-free LM restart objective differs")
         radius=_resumed_radius(options,restored,T,context)
-        saved,evaluated
+        _resume_damping!(saved,options,context),evaluated
     else
         parameters=mpi_broadcast(isroot(context) ? project_parameters!(T.(initial),layout) : nothing,context)
         evaluated=evaluate_objective!(problem,layout,parameters,context)

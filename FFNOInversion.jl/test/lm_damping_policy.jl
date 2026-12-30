@@ -122,6 +122,38 @@ _accepted_dampings(result)=[r.damping for r in result.state.history if r.accepte
     end
 end
 
+# a resume whose damping band excludes the checkpoint's damping starts at the nearest bound: every trial after it lies
+# in the band, under every policy and both backends
+function _resume_within_bounds(f,options)
+    F=FFNOInversion
+    mktempdir() do directory
+        checkpoint=joinpath(directory,"bounds.checkpoint")
+        saved=lm_invert!(f.problem,f.layout,f.context;options=F._with_options(options;max_iterations=2,checkpoint_path=checkpoint)).state.damping
+        for (low,high) in ((saved/4,saved/2),(2saved,4saved))
+            band=F._with_options(options;max_iterations=3,checkpoint_path=checkpoint,minimum_damping=low,maximum_damping=high,
+                initial_damping=clamp(options.initial_damping,low,high))
+            cp(checkpoint,checkpoint*".copy";force=true)
+            continued=lm_invert!(f.problem,f.layout,f.context;options=band,restart=true)
+            resumed=[r for r in continued.state.history if r.iteration>2]
+            @test !isempty(resumed)
+            @test first(resumed).damping==clamp(saved,low,high)
+            @test all(r->low<=r.damping<=high,resumed)
+            @test low<=continued.state.damping<=high
+            cp(checkpoint*".copy",checkpoint;force=true)
+        end
+    end
+end
+
+@testset "LM resume clamps the damping to the present bounds" begin
+    F=FFNOInversion;f=analytic_lm_fixture()
+    krylov=LMSolverOptions(linear_solver=:krylov,max_iterations=5,curvature_probes=2,initial_damping=0.1,
+        objective_tolerance=0.,gradient_tolerance=1e-14,minimum_damping=1e-6,cg_max_iterations=1,cg_relative_tolerance=1e-12)
+    dense=LMSolverOptions(linear_solver=:dense,max_iterations=4,objective_tolerance=0.,gradient_tolerance=1e-14,minimum_damping=1e-6)
+    for options in (krylov,dense),policy in (:legacy,:cg_aware,:continuous)
+        _resume_within_bounds(f,F._with_options(options;damping_policy=policy))
+    end
+end
+
 @testset "Dense LM damping policies" begin
     F=FFNOInversion;f=analytic_lm_fixture()
     options=LMSolverOptions(linear_solver=:dense,max_iterations=4,objective_tolerance=0.,gradient_tolerance=1e-14)

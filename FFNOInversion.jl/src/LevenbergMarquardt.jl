@@ -247,6 +247,14 @@ function _resumed_radius(options,saved,::Type{T},context) where T
     radius=clamp(T(saved.step_radius),T(options.minimum_step_radius),T(options.maximum_step_radius))
     _log_line(context,"LM step_limit_policy=adaptive radius=$radius from the checkpoint");radius
 end
+"""The checkpoint's damping within the present `minimum_damping` and `maximum_damping`: a resume with a narrower band
+starts inside it, so the first solve and the updates after it obey the configured bounds."""
+function _resume_damping!(state,options,context)
+    low,high=options.minimum_damping,options.maximum_damping
+    low<=state.damping<=high && return state
+    _log_line(context,"LM checkpoint damping=$(state.damping) outside bounds=[$low, $high]: clamped to $(clamp(state.damping,low,high))")
+    state.damping=clamp(state.damping,low,high);state
+end
 
 """Bounded LM using the complete analytic residual Jacobian and one global damping/acceptance decision.
 
@@ -275,7 +283,7 @@ function lm_invert!(problem,layout::ControlMapLayout{T},context;
         evaluated=evaluate_objective!(problem,layout,saved.parameters,context)
         isapprox(evaluated.components.total,saved.objective;rtol=1e-10,atol=1e-12) || error("LM restart objective differs from checkpoint")
         radius=_resumed_radius(options,restored,T,context)
-        saved,evaluated
+        _resume_damping!(saved,options,context),evaluated
     else
         parameters=mpi_broadcast(isroot(context) ? project_parameters!(T.(initial),layout) : nothing,context)
         evaluated=evaluate_objective!(problem,layout,parameters,context)
