@@ -5,11 +5,21 @@
 const _LINE_SHIFT_WARNING_M_S=2000.0
 const _FE_LINES_M=(6173.334e-10,6301.501e-10,6302.494e-10)
 """Wavelengths [m, air] of the lines checked. `:air`: laboratory, the FFNO's (`FFNO_REFERENCE_NM`) and Fe I 6173,
-6301, 6302. `:atom`: the FFNO lines from their atom files' level energies (`atom_lines`, see `ffno_atom_lines`), as
-`[physics] line_center = "atom"` synthesizes them, and the Fe I lines."""
+6301, 6302. `:atom`: the FFNO lines at their atom files' level energies (`atom_lines`, see `ffno_atom_lines`), as
+`[physics] line_center = "atom"` synthesizes them, and the Fe I lines. The components of a sublevel atom's line (the
+hydrogen fine structure, a few km/s apart) count as their parent line, at its wavelength in the atom's energies: the
+observed core is their blend, and the nearest component would take up part of a real shift."""
 _checked_lines()=[1e-9.*reduce(vcat,collect.(values(FFNO_REFERENCE_NM)));_FE_LINES_M...]
 _checked_lines(line_center::Symbol,atom_lines)=line_center===:atom ?
-    [[1e-9*_vacuum_to_air_nm(l.atom_vacuum_nm) for l in atom_lines];_FE_LINES_M...] : _checked_lines()
+    [unique(1e-9*_vacuum_to_air_nm(_parent_atom_vacuum_nm(l)) for l in atom_lines);_FE_LINES_M...] : _checked_lines()
+"""The vacuum wavelength [nm] in the atom's energies of a line's parent: the line's own for an ordinary atom; for a
+sublevel atom's component (its reference is its parent's laboratory wavelength plus its offset from the parent in the
+atom's energies, `ffno_atom_lines`) the atom wavelength less that offset. Without a laboratory wavelength the line's own."""
+function _parent_atom_vacuum_nm(line::FFNOLine)
+    line.reference_vacuum_nm===nothing && return line.atom_vacuum_nm
+    laboratory=_reference_vacuum_nm(line.atomic_number,line.reference_vacuum_nm)
+    laboratory===nothing ? line.atom_vacuum_nm : line.atom_vacuum_nm-(line.reference_vacuum_nm-laboratory)
+end
 
 """The core of a line profile: the vertex of the parabola through its lowest sample and that sample's neighbours, or
 `nothing` when the lowest sample is an end of the window."""

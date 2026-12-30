@@ -248,7 +248,7 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
                 "$species FFNO populations have $(size(populations[species],4)) levels; its atom has $(line.level_count)"))
             model=build_muspel_line_model(atmosphere,atom_files[species],line.line_index,line.lower_level,line.upper_level;
                 neutral_hydrogen=hydrogen_state(),
-                center_nm=line_center===:air ? line.reference_vacuum_nm : nothing,
+                center_nm=line_center===:atom ? nothing : line.reference_vacuum_nm,
                 population_limit=species in given_species ? 0.0 : population_limit,no_inversion=no_inversion && !(species in given_species),
                 lower_fraction=line.lower_fraction,upper_fraction=line.upper_fraction)
             if polarized

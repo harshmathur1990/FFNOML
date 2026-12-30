@@ -65,6 +65,7 @@ import Muspel
         @test lc(:air).center_nm≈FFNOInversion._air_to_vacuum_nm(656.28)
         @test lc(:atom).center_nm==Float64(lc(:atom).line.λ0)
         @test lc(:air).center_nm!=lc(:atom).center_nm
+        @test lc(:reference).center_nm==lc(:air).center_nm                                          # the former name, from Julia
         for mode in (:air,:atom)
             m=lc(mode); chi=zeros(nz,3); eta=zeros(nz,3)
             FFNOInversion.add_opacity_emissivity!(chi,eta,m,(m.center_nm.+[-0.01,0.0,0.01]).*1e-9,atmosphere,1,1,levels(1e23))

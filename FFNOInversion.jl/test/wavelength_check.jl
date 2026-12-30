@@ -47,5 +47,12 @@ import FFNOInversion as SG
         @test_logs (:info, r"from the atom file's 6562\.96") (:info,) SG._check_line_shifts(first.([h3d, c3d]), last.([h3d, c3d]);
             line_center=:atom, atom_lines=lines)
         @test SG._line_shift(h3d...; line_center=:atom) === nothing                                           # no atom lines known
+        # the fine-structure atom: its Hα components (-4 to +5 km/s) count as the parent line, at the parent's atom wavelength
+        fs = ffno_atom_lines(Dict(:H => joinpath(atoms, "atom.h_fs_tiago2.yaml")))
+        near = [l for l in fs if abs(l.atom_vacuum_nm - 656.46) < 0.1]; @test length(near) > 1
+        @test only(unique(SG._parent_atom_vacuum_nm(l) for l in near)) ≈ SG._air_to_vacuum_nm(ha / 10) rtol = 1e-7
+        for v in (3000.0, -3000.0, 1000.0)
+            @test SG._line_shift(observed("fs$(Int(v))", ha, v, 0.0)...; line_center=:atom, atom_lines=fs).shift ≈ v atol = 100
+        end
     end
 end
