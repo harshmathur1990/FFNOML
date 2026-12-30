@@ -79,8 +79,8 @@ function _check_line_shifts(datasets,observations;line_center::Symbol=:air,atom_
     if length(found)>1
         low=argmin(x->x[2].shift,found);high=argmax(x->x[2].shift,found);spread=high[2].shift-low[2].shift
         spread>_LINE_SHIFT_WARNING_M_S && @warn "observations $(low[1]) and $(high[1]): their wavelength zeros differ by "*
-            "$(km(spread)) km/s. One velocity cannot fit both and no later subtraction removes it: correct the wavelengths of the data "*
-            "(or, if the data were made with the atom files' wavelengths, set [physics] line_center = \"atom\")"
+            "$(km(spread)) km/s. One velocity cannot fit both and no later subtraction removes it: correct the wavelengths of the data"*
+            (line_center===:atom ? "" : " (or, if the data were made with the atom files' wavelengths, set [physics] line_center = \"atom\")")
     end
     found
 end

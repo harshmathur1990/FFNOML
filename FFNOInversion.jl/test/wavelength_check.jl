@@ -46,6 +46,10 @@ import FFNOInversion as SG
         @test_logs (:warn,) (:info,) (:warn, r"zeros differ by 8\.[3-5].*line_center = \"atom\"") warned(h3d, c3d)
         @test_logs (:info, r"from the atom file's 6562\.96") (:info,) SG._check_line_shifts(first.([h3d, c3d]), last.([h3d, c3d]);
             line_center=:atom, atom_lines=lines)
+        # already under line_center = "atom", a spread does not suggest setting it
+        far = observed("far", ca, 6000.0, 0.0)
+        @test_logs (:info,) (:warn,) (:warn, r"zeros differ by 4\.\d+ km/s[^(]*$") SG._check_line_shifts(first.([h3d, far]), last.([h3d, far]);
+            line_center=:atom, atom_lines=lines)
         # a window without FFNO lines (Kurucz only) keeps the laboratory wavelengths under line_center = "atom"
         @test SG._line_shift(h3d...; line_center=:atom).source == "laboratory"
         @test SG._line_shift(h3d...; line_center=:atom).shift ≈ SG._line_shift(h3d...).shift
