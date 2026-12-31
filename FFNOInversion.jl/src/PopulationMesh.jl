@@ -136,16 +136,12 @@ predict_populations!(out,::MeshFeaturesOnly,atmosphere,cache=nothing)=error("pop
 
 const _LN10=log(10.0)
 
-"""ln P with ln rho(ln T, ln P) = `lnrho` (Newton on the HSEMHS table)."""
+"""ln P with ln rho(ln T, ln P) = `lnrho` on the HSEMHS table (`lnP_from_lnrho`, Thermodynamics.jl); an error unless it
+converged. A `Differential` (T, rho) gives the implicit derivative of the solution."""
 function _mesh_lnP(eos,lnT,lnrho)
-    lnP=lnrho+log(1.380649e-23*exp(lnT)/eos.mass_per_H)
-    for _ in 1:50
-        r,d,_=WittBifrostEOS.lnrho_dY(eos,lnT,lnP)
-        isfinite(r)&&isfinite(d)&&d>0 || throw(NonFiniteFeaturesError(
-            "population mesh: EOS table has no state at T=$(exp(lnT)) K, rho=$(exp(lnrho))"))
-        step=(lnrho-r)/d; lnP+=step
-        abs(step)<1e-12 && return lnP
-    end
+    lnP,status=lnP_from_lnrho(eos,lnT,lnrho)
+    status===:ok || throw(NonFiniteFeaturesError(
+        "population mesh: EOS table has no state at T=$(exp(_primal(lnT))) K, rho=$(exp(_primal(lnrho))) ($status)"))
     lnP
 end
 
