@@ -34,6 +34,7 @@
 #                             past the limit (the runtime part 2 (K + 35) + 60 s more, K = min(15, this / 4), for its
 #                             GPU steps' cleanup on the nodes)
 #   HSEMHS_EOS_TABLE (required), HSEMHS_NLTE_EOS_TABLE: the HSEMHS EOS tables (FFNOInversion.jl/test/README.md)
+#   FFNO_STIC_ORACLE_ROOT     a STiC checkout for the continuum-opacity oracle test (test/continuum_opacity.jl; skipped without)
 #   FFNOML_TEST_H_CHECKPOINT, FFNOML_TEST_MODEL_DIR: a trained H checkpoint and the model directory (H/, CA/) for the
 #                             Python tests that need them (skipped without)
 #   REGRESSION_MODEL_RUN_DIR  runtime part: a run directory whose training_FFNO3D_zscale_expand_lognlte/ holds the H and
@@ -62,7 +63,7 @@ kill_after=${REGRESSION_KILL_AFTER:-60}
 [[ -n "${HSEMHS_EOS_TABLE:-}" ]] || { echo "set HSEMHS_EOS_TABLE (the HSEMHS EOS table) or REGRESSION_ENV" >&2; exit 2; }
 # the test data, passed to every host
 data=""
-for name in HSEMHS_EOS_TABLE HSEMHS_NLTE_EOS_TABLE FFNOML_TEST_H_CHECKPOINT FFNOML_TEST_MODEL_DIR FFNOML_DATA_DIR; do
+for name in HSEMHS_EOS_TABLE HSEMHS_NLTE_EOS_TABLE FFNOML_TEST_H_CHECKPOINT FFNOML_TEST_MODEL_DIR FFNOML_DATA_DIR FFNO_STIC_ORACLE_ROOT; do
     [[ -n "${!name:-}" ]] && data+="export ${name}=$(printf %q "${!name}"); "
 done
 
