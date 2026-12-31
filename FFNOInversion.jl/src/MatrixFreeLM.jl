@@ -1,21 +1,6 @@
 """Dot product for replicated controls: root decides, without an erroneous MPI sum over copies."""
 _control_dot(a,b,context)=mpi_broadcast(isroot(context) ? dot(a,b) : nothing,context)
 
-"""The root's radius-limited step of `raw` (`_radius_step`) on every rank, in `out`: the scale factor first, through an
-object broadcast (a non-finite direction then fails on every rank, none left in the vector's broadcast), then the step,
-filled on the root and sent with DistributedBridge's buffer broadcast, without serializing it. `raw` is used on the root
-only. Returns `(out, alpha)`; `out` holds the step until the next call."""
-function _broadcast_radius_step!(out::Vector{T},raw,radius,context::ParallelContext) where T
-    root=isroot(context)
-    magnitude=root ? norm(raw,Inf) : zero(T)
-    alpha=mpi_broadcast(root ? (isfinite(magnitude) ? (magnitude>0 && magnitude>radius ? T(radius)/magnitude : one(T)) :
-        T(NaN)) : nothing,context)
-    isfinite(alpha) || throw(ArgumentError("search direction is non-finite"))
-    root && (out.=raw.*alpha)              # alpha = 1 copies raw exactly, as _radius_step does
-    DistributedBridge.broadcast_buffer!(out,context.bridge;root=context.root)
-    return out,alpha
-end
-
 struct LMBlockFamily
     members::Vector{Int}
     nx::Int
@@ -278,9 +263,6 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
     state.converged || (state.termination=:running);longest=0.0
     # damping_floor_rule = median: the free entries of D are copied here and partially sorted, allocated once per run
     floor_scratch=options.damping_floor_rule===:median ? Vector{T}(undef,layout.parameter_count) : T[]
-    # the radius-limited step of every trial and line-search doubling, broadcast from the root into this vector, allocated
-    # once per run: an object broadcast of a vector of millions of controls serializes it on every call
-    step_buffer=Vector{T}(undef,layout.parameter_count)
     debug=_lm_debug_dump(options,problem,layout,context)
     block_min=isempty(blocks) ? 0 : minimum(length,blocks)
     block_max=isempty(blocks) ? 0 : maximum(length,blocks)
@@ -364,7 +346,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
                 isroot(context) && _log_line(context,_raw_step_report(layout,raw,radius))
             end
             rawnorm=norm(raw,Inf)
-            direction,alpha=_broadcast_radius_step!(step_buffer,raw,radius,context)
+            direction,alpha=mpi_broadcast(isroot(context) ? _radius_step(raw,radius) : nothing,context)
             candidate=clamp.(x.+direction,lower,upper);delta=candidate.-x;step=norm(delta,Inf)
             limited=norm(direction,Inf);clipped=count(candidate.!=x.+direction)
             if step<=options.step_tolerance;state.termination=:step_tolerance;break;end
@@ -427,7 +409,7 @@ function matrix_free_lm_invert!(problem,layout::ControlMapLayout{T},context;
                     s=T(options.maximum_scaled_step);longest_step=min(T(options.line_search_max_step)*s,rawnorm)
                     while 2s<=longest_step*(1+sqrt(eps(T))) && stop()===:none &&
                             state.forward_evaluations<options.maximum_forward_evaluations
-                        s*=2;longer,_=_broadcast_radius_step!(step_buffer,expand,s,context)    # direction is not used past here
+                        s*=2;longer,_=mpi_broadcast(isroot(context) ? _radius_step(expand,s) : nothing,context)
                         trial_parameters=_physical_from_scaled(layout,clamp.(x.+longer,lower,upper))
                         trial=evaluate_objective!(problem,layout,trial_parameters,context);state.forward_evaluations+=1
                         trial_total=T(trial.components.total)

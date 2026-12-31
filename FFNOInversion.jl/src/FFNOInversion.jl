@@ -12,7 +12,6 @@ using Sockets
 using TOML
 import FITSIO
 import MPI
-import DistributedBridge
 import HSEMHS
 import WittBifrostEOS
 import FFTW

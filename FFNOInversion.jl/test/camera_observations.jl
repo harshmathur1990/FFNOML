@@ -115,7 +115,7 @@ function camera_solver_fixture(context=serial_context(options=ParallelOptions(th
     # Internal padding must not participate in the objective.
     packedweights=zeros(op.packed_shape)
     for r in op.ranges;packedweights[r].=1;end
-    localweights=distribute_field(Float64,isroot(context) ? packedweights : nothing,op.packed_shape,context).values
+    localweights=distribute_field(Float64,isroot(context) ? packedweights : nothing,op.packed_shape,context;tag=1950).values
     obs=ObservationCube(obs.spectrum,obs.sigma,localweights)
     problem=DistributedInversionProblem(model,ws,dist,obs,base.regularization,40e3,40e3,context)
     (;problem,layout=f.layout,context)

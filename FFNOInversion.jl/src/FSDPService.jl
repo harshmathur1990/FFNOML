@@ -448,7 +448,7 @@ function launch_fsdp_population_models(specs::AbstractVector{FSDPModelSpec},cont
     end
     isempty(predicted) && return CompositeDistributedPopulationModel(models)
     client=launch_gpu!(RootGPUCoordinator(() -> launch_fsdp_service(predicted;kwargs...);
-        launcher_rank=gpu_launcher_rank(context)),context)
+        launcher_rank=context.root),context)
     # every rank: each builds the mesh features of its own columns
     eos=population_mesh!==nothing ? WittBifrostEOS.load_table(population_mesh.eos_table_file;model=population_mesh.eos_model) : nothing
     for spec in predicted
@@ -467,7 +467,7 @@ function _close_fsdp_services_collectively!(services,context)
     for index in 1:count
         coordinator=RootGPUCoordinator(() -> begin
             close_fsdp_service!(services[index]); true
-        end;launcher_rank=gpu_launcher_rank(context))
+        end;launcher_rank=context.root)
         launch_gpu!(coordinator,context)
     end
     nothing

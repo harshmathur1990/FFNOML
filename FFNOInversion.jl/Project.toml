@@ -7,7 +7,6 @@ authors = ["FFNOML contributors"]
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 AtomicData = "6b77412b-f4b7-4495-8b9c-778517285205"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
-DistributedBridge = "64202314-daea-4b2d-9f4c-7f5aafdeda5f"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 FITSIO = "525bcba6-941b-5504-bd06-fd0dc1a4d2eb"
 HDF5 = "f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f"
@@ -26,7 +25,6 @@ WittBifrostEOS = "ae47c4ec-14cd-4845-8eff-b40a9f32171b"
 YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 
 [sources]
-DistributedBridge = {rev = "5dd72fba4df8d77992f41c535a261824420e2918", url = "https://github.com/harshmathur1990/DistributedBridge.git"}
 HSEMHS = {rev = "b7be7230e142ecfc0474a9cb4ae0d98dafbe774a", subdir = "HSEMHS", url = "https://github.com/harshmathur1990/1DHSE3dMHS.git"}
 WittBifrostEOS = {rev = "568577a94f8ffc4469d6beb0c4f728948c2c72ca", url = "https://github.com/harshmathur1990/WittBifrostEOS.git"}
 Muspel = {rev = "01ec68da389be75c9ce31494a910095d3590499a", url = "https://github.com/harshmathur1990/Muspel.jl.git"}

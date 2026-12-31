@@ -13,7 +13,6 @@ cd FFNOML
 | PyTorch ≥ 2.4 with CUDA | Install the cluster's own CUDA build first; FSDP and NCCL are needed for multi-GPU training and prediction. |
 | NumPy, SciPy, h5py, matplotlib, tqdm | installed with the package |
 | [helita](https://github.com/ITA-Solar/helita) | reads MULTI3D outputs; installed with the package |
-| [DistributedBridge](https://github.com/harshmathur1990/DistributedBridge) (`distributed-bridge`) | the FFNO service's slab transfers between ranks; installed with the package, pinned to a commit in `pyproject.toml` |
 
 Into an environment that already has a CUDA PyTorch:
 
@@ -21,12 +20,7 @@ Into an environment that already has a CUDA PyTorch:
 pip install -e .
 ```
 
-or, without installing, run from the repository root (`python -m ffno.pipeline ...`) or put the root on `PYTHONPATH`;
-the dependencies above must then be installed, DistributedBridge at the commit `pyproject.toml` names:
-
-```bash
-pip install "distributed-bridge @ git+https://github.com/harshmathur1990/DistributedBridge.git@b7971f8e4c98656b26bb6ebca7aaa069f8e30d62#subdirectory=python"
-```
+or, without installing, run from the repository root (`python -m ffno.pipeline ...`) or put the root on `PYTHONPATH`.
 Trained checkpoints are not part of the repository.
 
 Check:

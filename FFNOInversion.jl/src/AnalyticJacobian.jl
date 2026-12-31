@@ -147,7 +147,7 @@ _regularization_buffers(problem,atmosphere)=
 function _gather_spectral_array(problem,value,context)
     tile=problem.distributed.tile; grid=problem.distributed.global_grid
     shape=(size(value,1),size(value,2),length(grid.x),length(grid.y))
-    gathered=gather_field(_field(value,tile,shape),context)
+    gathered=gather_field(_field(value,tile,shape),context;tag=867)
     mpi_broadcast(gathered,context)
 end
 
