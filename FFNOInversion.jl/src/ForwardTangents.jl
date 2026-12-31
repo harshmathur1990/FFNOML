@@ -103,17 +103,17 @@ function predict_distributed_populations_jvp!(out,backend::RootDistributedPopula
     tile=distributed.tile;root=isroot(context);e=exchange
     _rank_mesh_derivatives(backend,distributed,context) && return _rank_mesh_jvp!(out,backend,distributed,d,context,e)
     _feature_tangent!(e.features,distributed.local_atmosphere,d)
-    gather_field!(root ? e.global_features : e.features,e.features,tile,context,e.scratch;tag=871)
-    gather_field!(root ? e.global_z : d.z,d.z,tile,context,e.scratch;tag=872)
+    gather_field!(root ? e.global_features : e.features,e.features,tile,context,e.scratch)
+    gather_field!(root ? e.global_z : d.z,d.z,tile,context,e.scratch)
     global_atmosphere=_gathered_atmosphere!(e,distributed,context)
     value=_exchange_populations(e,distributed.global_grid,backend.levels,context)
     coordinator=RootGPUCoordinator(()->begin
         fill!(value,0)
         population_jvp_geometry!(value,backend.root_model,global_atmosphere,e.global_features,e.global_z)
         nothing
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     launch_gpu!(coordinator,context)
-    distribute_levels!(out,value,tile,context,_packed_tiles(e,value,context);tag=873)
+    distribute_levels!(out,value,tile,context,_packed_tiles(e,value,context))
     out
 end
 function predict_distributed_populations_jvp!(out::AbstractDict,backend::CompositeDistributedPopulationModel,distributed,d,context;
