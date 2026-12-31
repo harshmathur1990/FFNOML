@@ -1,6 +1,11 @@
 using FFNOInversion
 # the bytes one transfer_plan cache hit allocates (a function, so the measurement sees no global or captured binding)
 hit_allocations(c,d,grid)=@allocated FFNOInversion.transfer_plan(c,Float64,d,grid;threads=true)
+# the bytes of one execution of each in-place transfer, threads on (the production settings)
+wrapper_allocations(dst,src,t,c,s,::Val{:gather_field})=@allocated FFNOInversion.gather_field!(dst,src,t,c,s)
+wrapper_allocations(dst,src,t,c,s,::Val{:distribute_field})=@allocated FFNOInversion.distribute_field!(dst,src,t,c,s)
+wrapper_allocations(dst,src,t,c,s,::Val{:gather_levels})=@allocated FFNOInversion.gather_levels!(dst,src,t,c,s)
+wrapper_allocations(dst,src,t,c,s,::Val{:distribute_levels})=@allocated FFNOInversion.distribute_levels!(dst,src,t,c,s)
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
 try
@@ -70,6 +75,20 @@ try
         hit==0 || error("a transfer plan cache hit allocated $hit bytes")
     end
 
+    # The in-place transfers as production calls them (threaded plans) allocate nothing per execution after a warm-up,
+    # on any rank, for arrays below a packing task's share of values.
+    let t=field.tile, lx=length(t.xrange), ly=length(t.yrange), root=isroot(context), n=4, levels=3
+        g=root ? rand(n,shape[2],shape[3]) : zeros(0,0,0); x=zeros(n,lx,ly); s=zeros(root ? n*shape[2]*shape[3] : 0)
+        pg=root ? rand(n,shape[2],shape[3],levels) : zeros(0,0,0,0); px=zeros(n,lx,ly,levels)
+        packed=zeros(root ? n*shape[2]*shape[3]*levels : 0)
+        for (dst,src,buffer,op) in ((g,x,s,:gather_field),(x,root ? g : nothing,s,:distribute_field),
+                                    (pg,px,packed,:gather_levels),(px,root ? pg : nothing,packed,:distribute_levels))
+            wrapper_allocations(dst,src,t,context,buffer,Val(op))
+            bytes=wrapper_allocations(dst,src,t,context,buffer,Val(op))
+            bytes==0 || error("$op allocated $bytes bytes per execution on rank $(context.rank)")
+        end
+    end
+
     # More distinct plans than the 109 tags the plans once had below the literal tags, and than the cache holds: the
     # least recently used plans are dropped alike on every rank (the cache never exceeds its capacity), every transfer is
     # still right, and the tagged transfers, on a communicator of their own, still work afterwards.
@@ -85,6 +104,28 @@ try
         g=reshape(collect(Float64,1:2*shape[2]*shape[3]),2,shape[2],shape[3]); x=zeros(2,lx,ly)
         F.distribute_field!(x,root ? g : nothing,t,context,zeros(root ? 2*shape[2]*shape[3] : 0);tag=201)
         x==g[:,t.xrange,t.yrange] || error("the tagged distribute_field! after 130 plans differs on rank $(context.rank)")
+    end
+    # A magnetic atmosphere with optional fields: gather_atmosphere (allocating) and a first gather_atmosphere! (no earlier
+    # destination on rank 0, where it allocates one) must return the original on rank 0, every rank running the same
+    # transfers, and a second gather_atmosphere! must refill rank 0's destination in place.
+    let nz=5, nx=shape[2], ny=shape[3], root=isroot(context)
+        grid=Grid3D(VerticalAxis(:log10tau500,collect(range(-6.0,1.0;length=nz))),4e4 .*(0:nx-1),5e4 .*(0:ny-1),ViewGeometry())
+        f(c)=[c+k+10i+100j for k in 1:nz,i in 1:nx,j in 1:ny]
+        original=Atmosphere3D(grid,f(5e3),f(1.0),f(2.0),f(3.0),f(4.0);magnetic_field=MagneticField3D(f(0.1),f(0.2),f(0.3)),
+            pgas=f(10.0),ne=f(20.0))
+        distributed=distribute_atmosphere(Float64,root ? original : nothing,context)
+        same(b)=b.temperature==original.temperature && b.vturb==original.vturb && b.pgas==original.pgas &&
+            b.ne==original.ne && b.rho===nothing && b.magnetic_field.Bx==original.magnetic_field.Bx &&
+            b.magnetic_field.Bz==original.magnetic_field.Bz
+        gathered=gather_atmosphere(distributed,context)
+        root ? (same(gathered) || error("gather_atmosphere of a magnetic atmosphere differs")) :
+               (gathered===nothing || error("gather_atmosphere returned an atmosphere on rank $(context.rank)"))
+        scratch=zeros(nz*nx*ny)
+        first_=FFNOInversion.gather_atmosphere!(nothing,distributed,context,scratch)
+        root && !same(first_) && error("a first gather_atmosphere! differs")
+        root && fill!(first_.temperature,0)
+        again=FFNOInversion.gather_atmosphere!(first_,distributed,context,scratch)
+        root && (again===first_ && same(again) || error("a second gather_atmosphere! did not refill its destination"))
     end
     # `tag`, which distribute_field and gather_field took before the plans, is still accepted (and ignored)
     let again=gather_field(distribute_field(Float64,isroot(context) ? global_values : nothing,shape,context;tag=7),context;tag=8)

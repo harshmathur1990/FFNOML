@@ -296,7 +296,7 @@ function distribute_field(::Type{T},root_values,global_shape::NTuple{N,Int},
         return DistributedField(_tile_array(root_values,tile),global_shape,tile)
     end
     values=Array{T}(undef,local_shape)
-    plan=transfer_plan(context,T,global_shape,tile.process_grid)
+    plan=transfer_plan(context,T,global_shape,tile.process_grid;threads=true)    # the key of distribute_field!'s plan
     # a root without values, or with the wrong shape, aborts the job inside the scatter (the other ranks wait in it)
     source=isroot(context) && root_values isa AbstractArray && !(root_values isa Array{T}) ? Array{T}(root_values) : root_values
     DistributedBridge.scatter!(values,isroot(context) ? source : nothing,plan)
@@ -310,7 +310,7 @@ function gather_field(field::DistributedField,context::ParallelContext;tag::Unio
     _assert_mpi_thread(context)
     context.enabled || return copy(field.values)
     T=eltype(field.values)
-    plan=transfer_plan(context,T,field.global_shape,field.tile.process_grid)
+    plan=transfer_plan(context,T,field.global_shape,field.tile.process_grid;threads=true)   # the key of gather_field!'s
     values=field.values isa Array ? field.values : Array{T}(field.values)
     result=isroot(context) ? Array{T}(undef,field.global_shape) : nothing
     DistributedBridge.gather!(result,values,plan)
@@ -331,6 +331,15 @@ function _threaded_copy!(dst::AbstractArray,src::AbstractArray)
         Threads.@spawn selectdim(dst,n,part).=selectdim(src,n,part)
     end
     dst
+end
+
+# `scratch` when it can be a sequential plan's packing buffer for `local_array`'s field: a Vector{T} of at least the
+# largest rank's tile (the plan would refuse a shorter one); else nothing, and the plan keeps a buffer of its own
+function _lendable(scratch,::Type{T},local_array::AbstractArray,tile::Tile2D,context::ParallelContext) where T
+    scratch isa Vector{T} || return nothing
+    layout=DistributedBridge.CartesianLayout(context.size,(tile.global_nx,tile.global_ny);grid=tile.process_grid)
+    largest=maximum(r->prod(DistributedBridge.local_size(layout,r)),0:context.size-1)
+    length(scratch)>=prod(size(local_array)[1:end-2];init=1)*largest ? scratch : nothing
 end
 
 # the global size of a field whose tile is `local_array` (its leading dimensions whole, the last two the tile's)
@@ -388,7 +397,7 @@ function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Ti
     if tag===nothing
         T=eltype(values)
         plan=transfer_plan(context,T,_global_dims(values,tile),tile.process_grid;threads=true,
-            buffer=scratch isa Vector{T} ? scratch : nothing)
+            buffer=_lendable(scratch,T,values,tile,context))
         DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
         return destination
     end
@@ -423,7 +432,7 @@ function distribute_field!(destination::AbstractArray,root_values,tile::Tile2D,c
     if tag===nothing
         T=eltype(destination)
         plan=transfer_plan(context,T,_global_dims(destination,tile),tile.process_grid;threads=true,
-            buffer=scratch isa Vector{T} ? scratch : nothing)
+            buffer=_lendable(scratch,T,destination,tile,context))
         DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
         return destination
     end

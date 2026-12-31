@@ -43,41 +43,37 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
 end
 
-"""Collect final output state on rank 0 only."""
-function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelContext)
-    a=distributed.local_atmosphere; g=distributed.global_grid
-    shape=(nlevels(g),length(g.x),length(g.y)); tile=distributed.tile
-    gather(value)=gather_field(_field(value,tile,shape),context)
-    temperature=gather(a.temperature); vx=gather(a.vx); vy=gather(a.vy)
-    vz=gather(a.vz); vturb=gather(a.vturb)
-    pgas=a.pgas===nothing ? nothing : gather(a.pgas)
-    rho=a.rho===nothing ? nothing : gather(a.rho)
-    ne=a.ne===nothing ? nothing : gather(a.ne)
-    z=a.z===nothing ? nothing : gather(a.z)
-    logtau500=a.logtau500===nothing ? nothing : gather(a.logtau500)
-    chi500=a.chi500===nothing ? nothing : gather(a.chi500)
-    h_neutral=a.h_neutral===nothing ? nothing : gather(a.h_neutral)
-    h_proton=a.h_proton===nothing ? nothing : gather(a.h_proton)
-    B=if a.magnetic_field===nothing
-        nothing
-    else
-        bx=gather(a.magnetic_field.Bx,330); by=gather(a.magnetic_field.By,331); bz=gather(a.magnetic_field.Bz,332)
-        isroot(context) ? MagneticField3D(bx,by,bz) : nothing
-    end
-    isroot(context) ? Atmosphere3D(g,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights) : nothing
-end
+"""Collect final output state on rank 0 only (`gather_atmosphere!` into a new atmosphere: every rank runs the same
+transfers)."""
+gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelContext) =
+    gather_atmosphere!(nothing,distributed,context,Float64[])
 
 const _GATHERED_FIELDS=(:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
 _same_fields(a::Atmosphere3D,b::Atmosphere3D)=all(name->(getfield(a,name)===nothing)==(getfield(b,name)===nothing),
     _GATHERED_FIELDS) && (a.magnetic_field===nothing)==(b.magnetic_field===nothing)
 
-"""In-place `gather_atmosphere` (the same messages): rank 0 refills `destination`, an earlier gather, through `scratch`
-(at least one tile of one field) and returns it; it allocates a new one only when `destination` is `nothing` or holds
-other fields. Other ranks send and return `nothing`."""
+"""Rank 0's new global atmosphere for the gathers of `distributed`: the fields the local atmosphere has, zero, on the
+global grid. Made with the type's own constructor, which does not check the values (a zero temperature): the gathers fill
+them next."""
+function _global_atmosphere(distributed::DistributedAtmosphere)
+    a=distributed.local_atmosphere; g=distributed.global_grid
+    shape=(nlevels(g),length(g.x),length(g.y))
+    global_(value)=value===nothing ? nothing : zeros(eltype(value),shape)
+    B=a.magnetic_field===nothing ? nothing :
+        MagneticField3D(global_(a.magnetic_field.Bx),global_(a.magnetic_field.By),global_(a.magnetic_field.Bz))
+    temperature=global_(a.temperature)
+    Atmosphere3D{eltype(temperature),typeof(temperature),typeof(B)}(g,temperature,global_(a.vx),global_(a.vy),global_(a.vz),
+        global_(a.vturb),B,global_(a.pgas),global_(a.rho),global_(a.ne),global_(a.z),global_(a.logtau500),
+        global_(a.chi500),global_(a.h_neutral),global_(a.h_proton),a.column_heights)
+end
+
+"""In-place `gather_atmosphere`: rank 0 refills `destination`, an earlier gather, and returns it; when `destination` is
+`nothing` or holds other fields it allocates a new one first (on rank 0 only: every rank then runs the same in-place
+gathers, so their transfer plans and messages match). `scratch` (at least one tile of one field) is lent to the plans as
+the root's packing buffer when it fits. Other ranks send and return `nothing`."""
 function gather_atmosphere!(destination,distributed::DistributedAtmosphere,context::ParallelContext,scratch::AbstractVector)
     a=distributed.local_atmosphere; root=isroot(context)
-    root && (destination===nothing || !_same_fields(destination,a)) && return gather_atmosphere(distributed,context)
+    root && (destination===nothing || !_same_fields(destination,a)) && (destination=_global_atmosphere(distributed))
     for name in _GATHERED_FIELDS
         value=getfield(a,name)
         value===nothing || gather_field!(root ? getfield(destination,name) : value,value,distributed.tile,context,scratch)
