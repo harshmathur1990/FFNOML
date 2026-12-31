@@ -33,7 +33,8 @@ height; the reference is fixed at the start (`align_reference = "initial"`) so t
 
 ### Prescribed density and electron density (in development)
 
-`DensityCorrectionBackend` (`src/DensityBackend.jl`; not yet selectable from a configuration file) keeps the input's ρ
+`DensityCorrectionBackend` (`src/DensityBackend.jl`; selected by `[density]`,
+[Configuration](configuration.md#density-electron_density-densitygeometry)) keeps the input's ρ
 and nₑ fixed while T changes. On every evaluation it computes:
 
 - P(T, ρ), by inverting the EOS table;
@@ -59,8 +60,9 @@ density at (T, P), here with P = P(T, ρ):
 | FFNO input feature 5, log₁₀ nₑ | prescribed nₑ (`atmosphere.ne`) | `src/PopulationModels.jl`, `src/PopulationMesh.jl` |
 | Population mesh, deep and corona extensions | EOS table nₑ at (T, P(T, ρ)) beyond the column's ends | `src/PopulationMesh.jl` `_mesh_deep!`, `_mesh_corona!` |
 
-Kurucz LTE lines with the LTE EOS would therefore mix two electron densities. A prescribed-nₑ configuration must
-either reject them or route them through the given-nₑ entry. The hydrogen ionisation stays the EOS's at (T, P), so
+Kurucz LTE lines with the LTE EOS would therefore mix two electron densities: a `[density]` configuration refuses
+them, and allows them with `eos_model = "nlte"`, whose entry takes the given nₑ. The Wittmann LTE continuum is never
+enabled by a configuration. The hydrogen ionisation stays the EOS's at (T, P), so
 the prescribed nₑ enters χ₅₀₀ and the continuum only through the continuum's own nₑ dependence, not through n_HI or
 n_p.
 

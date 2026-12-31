@@ -608,14 +608,23 @@ function _load_run_config(path,cfg,observed_files)
     end
     # Forward only: ne, rho, pgas and hydrogen_populations in any combination. Any of them spares HSEMHS: what they don't fix comes from the
     # synthesis Wittmann EOS (set_given_inputs!, GivenAtmosphereBackend). HSEMHS solves only when none is given, and for every inversion.
+    # [density] instead selects the prescribed-density backend (DensityCorrectionBackend), in inversions too: rho and ne as given.
     has_populations=haskey(datasets,"hydrogen_populations")
-    given=any(k->haskey(datasets,k),("ne","rho","pgas","hydrogen_populations"))
-    given || haskey(cfg,"equilibrium") || throw(ArgumentError("missing required configuration section [equilibrium] (backend = \"HSEMHS\", model, eos_table_file, ...)"))
-    equilibrium = given ? _given_equilibrium_config(get(cfg,"equilibrium",Dict{String,Any}()),vertical_coordinate,dirname(abspath(path))) :
+    density=haskey(cfg,"density")
+    density || !haskey(cfg,"electron_density") || throw(ArgumentError("[electron_density] needs [density] (the prescribed-density backend)"))
+    for key in ("z_reference_m","top_column_mass")
+        density || !haskey(datasets,key) || throw(ArgumentError("datasets.$key needs [density] (the prescribed-density backend)"))
+    end
+    density && snapshot && throw(ArgumentError("[density] needs an HDF5 atmosphere (atmos_model_format = \"hdf5\"), not \"$model_format\""))
+    given=!density && any(k->haskey(datasets,k),("ne","rho","pgas","hydrogen_populations"))
+    given || density || haskey(cfg,"equilibrium") || throw(ArgumentError("missing required configuration section [equilibrium] (backend = \"HSEMHS\", model, eos_table_file, ...)"))
+    equilibrium = density ? _density_equilibrium_config(cfg,datasets,vertical_coordinate,dirname(abspath(path));file=atmosphere_source,
+            storage_order,time_index=Int(get(inputs,"time_index",1))) :
+        given ? _given_equilibrium_config(get(cfg,"equilibrium",Dict{String,Any}()),vertical_coordinate,dirname(abspath(path))) :
         _equilibrium_config(cfg["equilibrium"],vertical_coordinate,dirname(abspath(path)))
     if haskey(datasets,"z_columns_m")
-        forward_only && given && vertical_coordinate===:z_m || throw(ArgumentError(
-            "datasets.z_columns_m requires a given-atmosphere forward run on z"))
+        (forward_only && given || density) && vertical_coordinate===:z_m || throw(ArgumentError(
+            "datasets.z_columns_m requires a run on z with a given atmosphere (forward) or [density]"))
     end
     atmosphere = AtmosphereInputConfig{Float64}(atmosphere_source,storage_order,
         vertical_coordinate,vertical_dataset,x_dataset,y_dataset,
@@ -628,15 +637,18 @@ function _load_run_config(path,cfg,observed_files)
         model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing,
         observer_velocity,observer_field)
 
-    forward_only || !has_populations || throw(ArgumentError(
+    density && equilibrium.eos_model=="lte" && any(source.mode===:kurucz_lte for region in regions for source in region.sources) &&
+        throw(ArgumentError(_DENSITY_KURUCZ_LTE_REFUSAL))
+    # with [density] the datasets were checked by _density_equilibrium_config
+    density || forward_only || !has_populations || throw(ArgumentError(
         "atmosphere.datasets.hydrogen_populations is for forward synthesis only: an inversion always takes the density from the EOS"))
-    forward_only || !haskey(datasets,"ne") || throw(ArgumentError(
+    density || forward_only || !haskey(datasets,"ne") || throw(ArgumentError(
         "atmosphere.datasets.ne is for forward synthesis only: an inversion always takes the electron density from the EOS"))
-    forward_only || !haskey(datasets,"rho") || throw(ArgumentError(
+    density || forward_only || !haskey(datasets,"rho") || throw(ArgumentError(
         "atmosphere.datasets.rho is for forward synthesis only: an inversion always takes the density from the EOS"))
-    forward_only || !haskey(datasets,"pgas") || throw(ArgumentError(
+    density || forward_only || !haskey(datasets,"pgas") || throw(ArgumentError(
         "atmosphere.datasets.pgas is for forward synthesis only: an inversion always takes the pressure from the equilibrium"))
-    forward_only || !given || throw(ArgumentError(
+    density || forward_only || !given || throw(ArgumentError(
         "atmosphere.datasets.$(haskey(datasets,"rho") ? "rho" : "hydrogen_populations") is for forward synthesis only: an inversion always takes the density from the EOS"))
     observed=nothing; weights=nothing
     if !forward_only && !has_datasets(multi_camera)
@@ -816,10 +828,15 @@ function dry_run_summary(config::RunConfig)
     nsources=sum(length(r.sources) for r in config.regions)
     controlvars=join(getfield.(config.controls,:variable),',')
     solver_name=config.solver isa LBFGSSolverOptions ? "bounded_lbfgs" : config.solver isa LMSolverOptions ? "lm" : "prototype_pattern_search"
-    "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file)$(config.initial_controls_checkpoint===nothing ? "" : " initial_controls_checkpoint=$(config.initial_controls_checkpoint)") atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) formal_solver=$(_formal_solver_name(config.formal_solver)) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=HSEMHS:$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
+    "mode=$(config.mode) observation_input=$(config.observed===nothing ? "none" : config.observed.file) atmosphere_input=$(config.atmosphere.file)$(config.initial_controls_checkpoint===nothing ? "" : " initial_controls_checkpoint=$(config.initial_controls_checkpoint)") atmosphere_storage_order=$(config.atmosphere.storage_order) synthesis_output=$(config.outputs.synthesis_file) intensity_units=$(config.outputs.intensity_units) wavelength_frame=$(config.outputs.wavelength_frame) atmosphere_output=$(config.outputs.atmosphere_file) time_index=$(config.time_index) vertical_coordinate=$(config.atmosphere.vertical_coordinate) vertical_dataset=$(config.atmosphere.vertical_dataset) nodes_unit=$(vertical_unit(config.atmosphere.vertical_coordinate)) dx_m=$(config.synthesis.dx_m) dy_m=$(config.synthesis.dy_m) spectral_regions=$(length(config.regions)) spectral_sources=$nsources synthesis_wavelengths=$nlambda full_grid_psf=true zero_weight_exclusion=true stokes=$(join(config.stokes.components,',')) formal_solver=$(_formal_solver_name(config.formal_solver)) redistribution=$(config.redistribution) continuum_populations=$(config.continuum_populations) line_center=$(config.line_center) equilibrium=$(config.equilibrium.backend=="density" ? "density" : "HSEMHS"):$(hsemhs_mode_name(config.equilibrium.mode)) eos_table=$(config.equilibrium.eos_table_file) eos_model=$(config.equilibrium.eos_model) controls=$controlvars solver=$solver_name max_iterations=$(config.solver.max_iterations) checkpoint=$(config.solver.checkpoint_path) regularized=$(join(regvars,',')) mpi=$(config.parallel.enabled) decomposition=$(config.parallel.decomposition) threads_per_rank=$(config.parallel.threads_per_rank) gpu_launcher_rank=$(config.parallel.gpu_launcher_rank) gpu_connect_timeout_seconds=$(config.parallel.gpu_connect_timeout_seconds) gpu_status_timeout_seconds=$(config.parallel.gpu_status_timeout_seconds) gpu_diagnostic_interval_seconds=$(config.parallel.gpu_diagnostic_interval_seconds)"*
         (has_inclined_views(config.multi_camera) ? " views=$(join(config.multi_camera.view_names,','))" : "")*
+        _density_summary(config.equilibrium)*
         (config.given_populations===nothing ? "" : " given_populations=$(join(sort!(string.(collect(keys(config.given_populations.files)))),',')) given_format=$(config.given_populations.format) given_orientation=$(config.given_populations.orientation)")
 end
+
+_density_summary(eq)=eq.backend=="density" ? (d=eq.density; " density_reference=$(d.reference) density_correction=$(d.correction) "*
+    "electron_density=$(d.electron_density) anchor=$(d.anchor) anchor_value=$(something(d.anchor_value,"default")) "*
+    "reference_heights=$(d.reference_heights) chi500=$(d.chi500) top_column_mass=$(d.top_column_mass)") : ""
 
 function checkpoint!(path::AbstractString,state;manifest::CapabilityManifest=CapabilityManifest())
     destination=abspath(path); mkpath(dirname(destination))

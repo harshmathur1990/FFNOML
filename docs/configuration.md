@@ -68,7 +68,10 @@ The velocity is `vx`, `vy`, `vz` (the local frame: z up, x and y the box axes) o
 zero when absent). The field is `Bx`, `By`, `Bz` or, in the observer's frame, `Blos`, `Bhor` and `azi` (the transverse
 strength and its azimuth on the sky from the image's +x axis, radians), all three or none. Forward runs may also map `ne`, `rho`, `pgas` and `hydrogen_populations`: then the
 equilibrium is not solved and what is given is used as is ([A given atmosphere](io.md#a-given-atmosphere)).
-`z_columns_m` gives every column its own heights (forward, given atmosphere, on z).
+`z_columns_m` gives every column its own heights (forward, given atmosphere, on z; or any run with `[density]` on z).
+With [`[density]`](#density-electron_density-densitygeometry) an inversion too maps `rho` and `ne` (required), and on
+log τ or log m optionally `z_reference_m`; `top_column_mass` on log τ or z ([Inputs and
+outputs](io.md#a-prescribed-density-density)). `pgas` and `hydrogen_populations` are refused with `[density]`.
 
 ## `[equilibrium]`
 
@@ -117,6 +120,36 @@ optical depth assigned above the top level: an exponential tail, half a cell, or
 `rk_tol` (1e-6), `n_sub_max` (64) and `H_max_m` (5 Mm) control HSEMHS's integrator: substeps per cell, adaptive
 refinement to the tolerance, the most substeps, the largest scale height. The defaults are accurate; raise `n_sub_max`
 only if HSEMHS reports unresolved cells.
+
+## `[density]`, `[electron_density]`, `[density.geometry]`
+
+In development ([Physics](physics.md#prescribed-density-and-electron-density-in-development)). A `[density]` section
+selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ and nₑ are the input's and
+stay fixed while T changes; P = P(T, ρ) from the EOS table; χ₅₀₀ from the 500 nm continuum with the prescribed nₑ; z,
+τ₅₀₀ and m are integrated along the native axis (trapezoids in z). Without `[density]` nothing changes. The table says
+which quantities still use the EOS's own nₑ.
+
+| Key | Values (default first) | |
+|---|---|---|
+| `[density] reference` | `"prescribed"` | the input's `rho`; `"hse"` and `"mhs"` are not implemented yet |
+| `[density] correction` | `"none"` | `"delta_logrho"` is not implemented yet |
+| `[electron_density] source` | `"prescribed"` | required section; the input's `ne`; `"eos"` is not implemented yet |
+| `[density.geometry] anchor` | `"native_level"`, `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights) |
+| `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | the native level of `"native_level"`, in the axis's unit; must lie inside the axis |
+| `[density.geometry] reference_heights` | `"dataset"` with `z_reference_m`, else `"zero"` (logged) | the height of the anchor level in each column: `"dataset"`, `"initial"` (the input's heights; an input on log τ or log m has none) or `"zero"`; not with `"tau_unity"` |
+| `[density.geometry] chi500` | `"continuum"`, `"eos_table"` | `"eos_table"` is experimental (warned): it carries the EOS's nₑ |
+| `[density.geometry] top_column_mass` | `"initial"`, `"hydrostatic"` | log τ and z: m₁ frozen at the start (`top_column_mass` dataset, else P₁/(μg) of the initial state) or P₁/(μg) of every state; it changes only m |
+
+`[equilibrium]` then takes only `eos_table_file` (required), `eos_model` and `gravity_m_s2`; `model`, `backend`,
+`on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors. The geometry keys are in
+`[density.geometry]` because the top-level `geometry` key ([[observations]] geometry) is a string.
+
+Refused combinations: Kurucz LTE lines with `eos_model = "lte"` (their lower levels take Wittmann's own nₑ; with
+`"nlte"` they take the prescribed one); `anchor = "tau_unity"` (or any anchor key, or `z_reference_m`) on z;
+`anchor_value` with `"tau_unity"` or `"top"`; `top_column_mass` on log m; the `top_column_mass` dataset with
+`"hydrostatic"`; `z_reference_m` with `reference_heights` other than `"dataset"`; a snapshot (`atmos_model_format`)
+input. Spherical views with columns along an inclined main view stay refused, as without `[density]`. The submission
+preflight makes the same checks of these sections and of the datasets' shapes.
 
 ## `[grid]`
 

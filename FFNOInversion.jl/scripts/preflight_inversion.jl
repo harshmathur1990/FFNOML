@@ -89,7 +89,9 @@ function _validate_hdf5_inputs(config,run_dir)
         selected[:temperature]
     end
 
-    _required_file("HSEMHS EOS table",config.equilibrium.eos_table_file)
+    # [density]: the checks read_inversion_inputs makes of its datasets, by the same function
+    FFNOInversion.check_density_inputs(config,atmosphere_path)
+    _required_file(config.equilibrium.backend=="density" ? "EOS table" : "HSEMHS EOS table",config.equilibrium.eos_table_file)
     config.mode===:forward && return atmosphere_path,nothing,atmosphere_shape
     # [[observations]]: loading the configuration has opened every file and checked what it holds
     FFNOInversion.has_datasets(config.multi_camera) && return atmosphere_path,join(unique(d["observation"]["file"] for d in config.multi_camera.datasets
@@ -307,7 +309,7 @@ _eos_description(model)=model=="nlte" ? "NLTE (HSEMHS eos.model = nlte: hydrogen
 """The configuration as the run will use it: every section with its resolved values."""
 function _configuration_details(io,config,run_dir)
     eq=config.equilibrium
-    given_atmosphere=config.atmosphere.ne_dataset!==nothing
+    given_atmosphere=config.atmosphere.ne_dataset!==nothing && eq.backend!="density"
     println(io,"  Equilibrium:")
     if given_atmosphere
         println(io,"    given atmosphere: nₑ",config.atmosphere.rho_dataset===nothing ? "" : ", ρ",
@@ -317,6 +319,14 @@ function _configuration_details(io,config,run_dir)
         " on_nonconvergence=",eq.on_nonconvergence)
     println(io,"    EOS:            ",_eos_description(eq.eos_model))
     println(io,"    EOS table:      ",_file_description(_run_path(run_dir,eq.eos_table_file)))
+    if eq.density!==nothing
+        d=eq.density
+        println(io,"    density: reference=",d.reference," correction=",d.correction," electron density=",d.electron_density,
+            " (rho and ne from the input; P from the EOS table at (T, rho))")
+        println(io,"    geometry: anchor=",d.anchor," anchor_value=",something(d.anchor_value,"default")," (",d.anchor_value_source,
+            ") reference heights=",d.reference_heights," (",d.reference_heights_source,") chi500=",d.chi500,
+            " top column mass=",d.top_column_mass)
+    end
     eq.column===nothing || println(io,"    column options: ",_short(eq.column))
     eq.poisson===nothing || println(io,"    poisson options: ",_short(eq.poisson))
     a=config.atmosphere

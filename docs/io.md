@@ -26,7 +26,10 @@ Vertical columns on one of three axes, chosen by `[atmosphere] vertical_coordina
 | `vx`, `vy`, `vz`, or `vlos` with `vx_sky`, `vy_sky` | as temperature | m s⁻¹ | required: the local frame (z up, x and y the box axes) or [the observer's frame](views.md#the-observers-frame) (vlos positive toward the observer; vx_sky, vy_sky zero when absent) |
 | `vturb` | as temperature | m s⁻¹ | optional, zero when absent |
 | `Bx`, `By`, `Bz`, or `Blos`, `Bhor`, `azi` | as temperature | T (azi in radians) | optional, all three or none; local or the observer's frame |
-| `ne`, `rho`, `pgas` | as temperature | m⁻³, kg m⁻³, Pa | optional, forward only |
+| `ne`, `rho`, `pgas` | as temperature | m⁻³, kg m⁻³, Pa | optional, forward only; `ne` and `rho` also in inversions with `[density]` |
+| `z_reference_m` | (y, x), time optional first | m | optional, `[density]` on log τ or log m: the height of the anchor level in each column |
+| `top_column_mass` | (y, x), time optional first | kg m⁻² | optional, `[density]` on log τ or z: m₁, the column mass above the top level along the columns |
+| `z_columns_m` | as temperature | m | optional, on z: every column's own heights (given atmosphere, forward; or `[density]`) |
 | `hydrogen_populations` | (level, z, y, x), time optional first | m⁻³ | optional, forward only; the last level the protons |
 
 The shapes are as NumPy writes them; set `storage_order = "python"` for such files. The vertical axis may run either
@@ -55,6 +58,19 @@ thermodynamic state; the EOS is LTE, so values it fills in can differ from a non
 
 The heights follow from ρ and χ₅₀₀, and every column has z(τ₅₀₀ = 1) = 0. On a log τ axis the axis must fit the
 given state. These runs also write `column_mass`.
+
+### A prescribed density (`[density]`)
+
+With [`[density]`](configuration.md#density-electron_density-densitygeometry) the input's `rho` and `ne` are kept as
+they are while T changes, in an inversion too; P comes from the EOS table at (T, ρ), χ₅₀₀ from the continuum with the
+prescribed nₑ, and the coordinates the axis does not give from trapezoids in z along the columns. On log τ and log m
+the heights are fixed by an anchor: by default the native level (log τ₅₀₀ = 0, or the mean log m of the initial
+τ₅₀₀ = 1 surface) at `z_reference_m` in each column, or at zero without that dataset (logged: a corrugation of the
+input is then not kept). The atmosphere file then holds `column_mass` (kg m⁻²) and `logtau500` as the backend
+reconstructed them, and root attributes `equilibrium_backend = "density"` and `density_*`: the mode, the anchor (type,
+value and where it came from), the reference heights and their source, the χ₅₀₀ source, the quadrature, the μ
+convention and the top column mass. Which quantities still use the EOS's own nₑ is in
+[Physics](physics.md#prescribed-density-and-electron-density-in-development).
 
 ### Simulation snapshots
 

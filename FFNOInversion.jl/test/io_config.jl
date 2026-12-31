@@ -92,3 +92,181 @@ using TOML
         @test_throws ArgumentError restore_checkpoint(checkpoint;expected=CapabilityManifest(prd=true))
     end
 end
+
+using HDF5
+
+# [density], [electron_density], [density.geometry]: what each key accepts and refuses, on each native coordinate, and
+# that a configuration without [density] parses as before.
+@testset "Configuration of the prescribed-density backend" begin
+    F=FFNOInversion
+    mktempdir() do dir
+        nz,nx,ny=5,3,2; file=joinpath(dir,"a.h5")
+        h5open(file,"w") do f
+            f["zm"]=collect(range(1e6,0.0;length=nz)); f["lm"]=collect(range(-3.0,0.5;length=nz)); f["lt"]=collect(range(-5.0,0.5;length=nz))
+            f["x"]=4.8e4 .* collect(0:nx-1); f["y"]=4.8e4 .* collect(0:ny-1)
+        end
+        axes=Dict("log10tau500"=>("logtau500","lt","log_tau_nodes",[-3.0,0.0]),"log10m"=>("log10m","lm","log_m_nodes",[-2.0,0.0]),
+            "z"=>("z_m","zm","z_nodes_m",[8e5,1e5]))
+        function base(kind;density=true)
+            key,name,nodes,values=axes[kind]
+            datasets=Dict{String,Any}(key=>name,"x_m"=>"x","y_m"=>"y","temperature"=>"t","vx"=>"vx","vy"=>"vy","vz"=>"vz","rho"=>"rho","ne"=>"ne")
+            c=Dict{String,Any}("mode"=>"inversion",
+                "inputs"=>Dict{String,Any}("initial_atmosphere_file"=>file,"observation_file"=>file),
+                "outputs"=>Dict{String,Any}("synthesis_file"=>joinpath(dir,"s.h5"),"atmosphere_file"=>joinpath(dir,"o.h5")),
+                "atmosphere"=>Dict{String,Any}("vertical_coordinate"=>kind,"datasets"=>datasets),
+                "equilibrium"=>Dict{String,Any}("eos_table_file"=>"eos.h5"),
+                "regions"=>[Dict{String,Any}("start_angstrom"=>6562.0,"step_angstrom"=>0.1,"count"=>5,"normalization"=>1.0,"psf_type"=>"none",
+                    "sources"=>[Dict{String,Any}("mode"=>"ffno")])],
+                "physics"=>Dict{String,Any}("redistribution"=>"non_prd"),
+                "observation"=>Dict{String,Any}("stokes"=>["I"],"datasets"=>Dict{String,Any}("intensity"=>"i","sigma"=>"s",
+                    "wavelength_weights"=>"w","spatial_weights"=>"sw")),
+                "inversion"=>Dict{String,Any}("controls"=>[Dict{String,Any}("variable"=>"temperature",nodes=>values,"control_nx"=>1,
+                    "control_ny"=>1,"lower"=>2000.0,"upper"=>2.0e4,"scale"=>1000.0)]),
+                "solver"=>Dict{String,Any}("method"=>"lbfgs","max_iterations"=>1),
+                "parallel"=>Dict{String,Any}("enabled"=>false,"threads_per_rank"=>1))
+            if density
+                c["density"]=Dict{String,Any}("reference"=>"prescribed","correction"=>"none")
+                c["electron_density"]=Dict{String,Any}("source"=>"prescribed")
+            else
+                delete!(datasets,"rho"); delete!(datasets,"ne")
+                c["equilibrium"]=Dict{String,Any}("model"=>"column_hse","eos_table_file"=>"eos.h5")
+                kind=="z" && (c["equilibrium"]["column_z"]=Dict{String,Any}("P_ref_pa"=>1e4))
+            end
+            c
+        end
+        n=Ref(0)
+        function load(c)
+            p=joinpath(dir,"c$(n[]+=1).toml"); open(io->TOML.print(io,c),p,"w"); F.load_expanded_config(p)
+        end
+        refusal(c)=try load(c); "" catch e; e isa ArgumentError || rethrow(); sprint(showerror,e) end
+        geometry!(c,pairs...)=(g=get!(c["density"],"geometry",Dict{String,Any}()); for (k,v) in pairs; g[k]=v; end; c)
+        datasets!(c,pairs...)=(for (k,v) in pairs; c["atmosphere"]["datasets"][k]=v; end; c)
+        modes=Dict("log10tau500"=>:density_ltau,"log10m"=>:density_logm,"z"=>:density_z)
+
+        # accepted: the defaults on each axis
+        for kind in ("log10tau500","log10m","z")
+            cfg=load(base(kind)); eq=cfg.equilibrium; d=eq.density
+            @test eq.backend=="density" && eq.model===:density && eq.mode===modes[kind] && eq.eos_table_file==normpath(joinpath(dir,"eos.h5"))
+            @test eq.gravity_m_s2==274.0 && eq.eos_model=="lte" && eq.column===nothing && eq.poisson===nothing
+            @test d.reference===:prescribed && d.correction===:none && d.electron_density===:prescribed && d.chi500===:continuum
+            @test cfg.atmosphere.rho_dataset=="rho" && cfg.atmosphere.ne_dataset=="ne" && cfg.mode===:inversion
+            @test occursin("equilibrium=density:density-",dry_run_summary(cfg)) && occursin("anchor=",dry_run_summary(cfg))
+            if kind=="z"
+                @test d.anchor===:none && d.reference_heights===:none && d.top_column_mass===:initial
+            else
+                @test d.anchor===:native_level && d.anchor_value===nothing && d.reference_heights===:zero
+                @test occursin("default: zero",d.reference_heights_source)
+                @test occursin(kind=="log10m" ? "tau500 = 1" : "log10 tau500 = 0",d.anchor_value_source)
+                @test d.top_column_mass===(kind=="log10m" ? :axis : :initial)
+            end
+            # selecting [density] also in a forward run; with the NLTE EOS Kurucz lines take the prescribed nₑ
+            c=base(kind); c["solver"]["max_iterations"]=0; @test load(c).mode===:forward
+            c=base(kind); c["equilibrium"]["eos_model"]="nlte"; c["equilibrium"]["gravity_m_s2"]=270.0
+            push!(c["regions"],Dict{String,Any}("start_angstrom"=>6301.0,"step_angstrom"=>0.1,"count"=>3,"normalization"=>1.0,
+                "psf_type"=>"none","sources"=>[Dict{String,Any}("mode"=>"kurucz_lte","linelist_file"=>"k.list")]))
+            e=load(c).equilibrium; @test e.eos_model=="nlte" && e.gravity_m_s2==270.0
+            # Kurucz LTE lines with the LTE EOS mix two electron densities
+            c["equilibrium"]["eos_model"]="lte"; @test occursin("Wittmann's own electron pressure",refusal(c))
+            # refused everywhere
+            for (mutate,message) in (
+                    (c->c["density"]["reference"]="hse","not implemented before PR 4"),
+                    (c->c["density"]["reference"]="mhs","not implemented before PR 4"),
+                    (c->c["density"]["reference"]="other","must be \"prescribed\""),
+                    (c->c["density"]["correction"]="delta_logrho","not implemented before PR 3"),
+                    (c->c["electron_density"]["source"]="eos","not implemented before PR 2"),
+                    (c->delete!(c,"electron_density"),"needs [electron_density]"),
+                    (c->c["density"]["unknown"]=1,"unknown key(s) in [density]"),
+                    (c->c["electron_density"]["unknown"]=1,"unknown key(s) in [electron_density]"),
+                    (c->geometry!(c,"unknown"=>1),"unknown key(s) in [density.geometry]"),
+                    (c->geometry!(c,"chi500"=>"other"),"chi500 must be"),
+                    (c->geometry!(c,"chi500"=>1),"must be a string"),
+                    (c->delete!(c["atmosphere"]["datasets"],"rho"),"needs the density: map datasets.rho"),
+                    (c->delete!(c["atmosphere"]["datasets"],"ne"),"needs the electron density: map datasets.ne"),
+                    (c->datasets!(c,"pgas"=>"p"),"datasets.pgas is not allowed with [density]"),
+                    (c->datasets!(c,"hydrogen_populations"=>"hp"),"datasets.hydrogen_populations is not allowed with [density]"),
+                    (c->c["equilibrium"]["model"]="column_hse","only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["backend"]="HSEMHS","only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["on_nonconvergence"]="abort","only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["poisson"]=Dict{String,Any}(),"only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["column_ltau"]=Dict{String,Any}(),"only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["column_z"]=Dict{String,Any}(),"only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->c["equilibrium"]["column_logm"]=Dict{String,Any}(),"only gravity_m_s2, eos_table_file, eos_model apply"),
+                    (c->delete!(c["equilibrium"],"eos_table_file"),"needs [equilibrium] eos_table_file"),
+                    (c->delete!(c,"equilibrium"),"needs [equilibrium] eos_table_file"),
+                    (c->c["equilibrium"]["eos_model"]="other","eos_model must be"),
+                    (c->c["equilibrium"]["gravity_m_s2"]=-1.0,"gravity_m_s2 must be positive"))
+                c=base(kind); mutate(c)
+                r=refusal(c); occursin(message,r) || @info "unexpected refusal" kind message r
+                @test occursin(message,r)
+            end
+            c=base(kind); datasets!(c,"top_column_mass"=>"m1"); kind=="log10m" ? @test(occursin("does not apply on a log10m axis",refusal(c))) :
+                @test(load(c).equilibrium.density.top_column_mass_dataset=="m1")
+            c=base(kind); geometry!(c,"top_column_mass"=>"hydrostatic")
+            kind=="log10m" ? @test(occursin("top_column_mass does not apply on a log10m axis",refusal(c))) :
+                @test(load(c).equilibrium.density.top_column_mass===:hydrostatic)
+            if kind!="log10m"
+                datasets!(c,"top_column_mass"=>"m1"); @test occursin("remove one",refusal(c))
+                c=base(kind); geometry!(c,"top_column_mass"=>"other"); @test occursin("top_column_mass must be",refusal(c))
+            end
+            c=base(kind); geometry!(c,"chi500"=>"eos_table"); @test load(c).equilibrium.density.chi500===:eos_table
+        end
+        # the anchor: τ and m axes
+        for kind in ("log10tau500","log10m")
+            c=base(kind); geometry!(c,"anchor_value"=>-1.0); d=load(c).equilibrium.density
+            @test d.anchor_value==-1.0 && occursin("configured",d.anchor_value_source)
+            c=base(kind); datasets!(c,"z_reference_m"=>"zr"); d=load(c).equilibrium.density
+            @test d.reference_heights===:dataset && d.z_reference_dataset=="zr" && occursin("default: datasets.z_reference_m",d.reference_heights_source)
+            geometry!(c,"reference_heights"=>"dataset"); @test load(c).equilibrium.density.reference_heights===:dataset
+            geometry!(c,"reference_heights"=>"zero"); @test occursin("would not use it",refusal(c))
+            c=base(kind); geometry!(c,"reference_heights"=>"zero"); @test load(c).equilibrium.density.reference_heights===:zero
+            c=base(kind); geometry!(c,"reference_heights"=>"dataset"); @test occursin("needs datasets.z_reference_m",refusal(c))
+            c=base(kind); geometry!(c,"reference_heights"=>"initial"); @test occursin("needs heights in the input atmosphere",refusal(c))
+            c=base(kind); geometry!(c,"reference_heights"=>"other"); @test occursin("reference_heights must be",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"tau_unity"); d=load(c).equilibrium.density
+            @test d.anchor===:tau_unity && d.reference_heights===:none
+            geometry!(c,"anchor_value"=>0.0); @test occursin("takes none",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"tau_unity","reference_heights"=>"zero"); @test occursin("takes no reference heights",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"tau_unity"); datasets!(c,"z_reference_m"=>"zr"); @test occursin("takes no reference heights",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"top"); datasets!(c,"z_reference_m"=>"zr"); d=load(c).equilibrium.density
+            @test d.anchor===:top && d.reference_heights===:dataset
+            geometry!(c,"anchor_value"=>0.0); @test occursin("takes none",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"other"); @test occursin("anchor must be",refusal(c))
+            c=base(kind); geometry!(c,"anchor_value"=>"zero"); @test occursin("finite number",refusal(c))
+            c=base(kind); datasets!(c,"z_columns_m"=>"zc"); @test occursin("z_columns_m requires a run on z",refusal(c))
+        end
+        # the z axis: the heights are the grid
+        for (key,value) in (("anchor","tau_unity"),("anchor","native_level"),("anchor","top"),("anchor_value",0.0),("reference_heights","zero"))
+            c=base("z"); geometry!(c,key=>value)
+            @test occursin(value=="tau_unity" ? "anchor = \"tau_unity\" on a z axis" : "does not apply on a z axis",refusal(c))
+        end
+        c=base("z"); datasets!(c,"z_reference_m"=>"zr"); @test occursin("z_reference_m does not apply on a z axis",refusal(c))
+        c=base("z"); datasets!(c,"z_columns_m"=>"zc"); @test load(c).atmosphere.column_z_dataset=="zc"        # in an inversion too
+        # without [density]
+        for kind in ("log10tau500","log10m","z")
+            c=base(kind;density=false); c["electron_density"]=Dict{String,Any}("source"=>"prescribed")
+            @test occursin("[electron_density] needs [density]",refusal(c))
+            for key in ("z_reference_m","top_column_mass")
+                c=base(kind;density=false); datasets!(c,key=>"m"); @test occursin("datasets.$key needs [density]",refusal(c))
+            end
+            for key in ("rho","ne")                           # an inversion still takes them from the EOS
+                c=base(kind;density=false); datasets!(c,key=>key); @test occursin("forward synthesis only",refusal(c))
+            end
+            # backward compatibility: the same EquilibriumConfig as the HSEMHS parser gives, no density, the same summary
+            c=base(kind;density=false); cfg=load(c); eq=cfg.equilibrium
+            old=F._equilibrium_config(c["equilibrium"],cfg.atmosphere.vertical_coordinate,dir)
+            @test eq.density===nothing && eq.backend=="HSEMHS"
+            same=all(fieldnames(EquilibriumConfig)) do f
+                a,b=getfield(eq,f),getfield(old,f); a==b || (a isa Union{F.HSEMHS.ColumnZOptions,F.HSEMHS.ColumnTauOptions} && repr(a)==repr(b))
+            end
+            @test same
+            s=dry_run_summary(cfg)
+            @test occursin("equilibrium=HSEMHS:column-hse-",s) && !occursin("density_reference",s) && !occursin("equilibrium=density",s)
+        end
+        for name in ("example_intensity_nonprd.toml","inversion.toml","inversion_z.toml","forward.toml","forward_z.toml","forward_logm.toml")
+            p=joinpath(@__DIR__,"configs",name)
+            cfg=try F.load_expanded_config(p) catch; nothing end
+            cfg===nothing && continue
+            @test cfg.equilibrium.density===nothing && cfg.equilibrium.backend!="density" && !occursin("density_reference",dry_run_summary(cfg))
+        end
+    end
+end

@@ -21,7 +21,7 @@ struct InversionModelFactory{L,B}
     build_model::B
 end
 
-struct InversionRunResult{S,Y,A,P,O,V,W}
+struct InversionRunResult{S,Y,A,P,O,V,W,E}
     solver::S
     synthesis::Y
     atmosphere::A
@@ -29,9 +29,12 @@ struct InversionRunResult{S,Y,A,P,O,V,W}
     objective::O
     provenance::V
     views::W         # `_gather_views`: every view's spectra and the inclined views' ray atmospheres, or nothing
+    equilibrium_outputs::E    # `gather_equilibrium_outputs`: the backend's own output fields (the density backend's column mass), or nothing
 end
 InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance)=
-    InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,nothing)
+    InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,nothing,nothing)
+InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views)=
+    InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views,nothing)
 
 function _read_dataset(file,path)
     haskey(file,path) || throw(ArgumentError("HDF5 dataset not found: $path"))
@@ -86,6 +89,15 @@ function _log10m_si_offset(dataset)
     throw(ArgumentError("log10m: unknown units \"$units\" (kg m-2 or g cm-2)"))
 end
 
+"""The input's native vertical axis as in the file (log10 m in kg m^-2), from the open atmosphere file."""
+function _read_native_axis(file,config)
+    vertical_raw=_from_atmosphere_storage(_read_dataset(file,config.atmosphere.vertical_dataset),config.atmosphere.storage_order)
+    vertical=ndims(vertical_raw)==1 ? vec(vertical_raw) :
+        vec(_time_slice(vertical_raw,config.time_index,1,string(config.atmosphere.vertical_dataset)))
+    config.atmosphere.vertical_coordinate===:log10m && (vertical=vertical.+_log10m_si_offset(file[config.atmosphere.vertical_dataset]))
+    vertical
+end
+
 """Output dataset of a native vertical axis."""
 _native_axis_dataset(kind)=kind===:z_m ? "z_m" : kind===:log10m ? "log10m" : "logtau_500"
 
@@ -105,13 +117,10 @@ function read_inversion_inputs(config::RunConfig{T}) where T
     observed=fitted ? _read_observation_file(config) : nothing
     # rotated here ([observation] rotation = "ffno"): the detector is the observation's, or a forward run's atmosphere
     detector=observed===nothing ? nothing : size(observed.intensity)[3:4]
+    config.equilibrium.backend=="density" && check_density_inputs(config,config.atmosphere.file)
     atmosphere_data=model_format===:iris ? (atmosphere=read_iris_atmosphere(config),) : model_format===:multi3d ? (atmosphere=read_multi3d_atmosphere(config),) : h5open(config.atmosphere.file,"r") do file
         storage_order=config.atmosphere.storage_order; kind=config.atmosphere.vertical_coordinate
-        vertical_raw=_from_atmosphere_storage(
-            _read_dataset(file,config.atmosphere.vertical_dataset),storage_order)
-        vertical=ndims(vertical_raw)==1 ? vec(vertical_raw) :
-            vec(_time_slice(vertical_raw,config.time_index,1,string(config.atmosphere.vertical_dataset)))
-        kind===:log10m && (vertical=vertical.+_log10m_si_offset(file[config.atmosphere.vertical_dataset]))
+        vertical=_read_native_axis(file,config)
         temperature=_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
             _read_dataset(file,config.atmosphere.temperature_dataset),storage_order),
             config.time_index,3,"temperature"))
@@ -164,6 +173,9 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         rotation=_image_rotation(config,something(detector,(nx,ny)),(nx,ny))
         if rotation!==nothing
             config.atmosphere.column_z_dataset===nothing || throw(ArgumentError("column heights are not rotated: give them on the rotated grid"))
+            density=config.equilibrium.density
+            density===nothing || (density.z_reference_dataset===nothing && density.top_column_mass_dataset===nothing) || throw(ArgumentError(
+                "the per-column maps of [density] (z_reference_m, top_column_mass) are not rotated: give the atmosphere on the rotated grid"))
             # turning the image turns the sky vectors by β about the line of sight; a local horizontal vector of a box
             # aligned with the unrotated detector has no such meaning (the footprints are foreshortened along the tilt)
             (observer_v || (all(iszero,vx) && all(iszero,vy))) && (observer_b || magnetic===nothing ||
@@ -207,6 +219,8 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         check_coordinate_consistency(atmosphere)
         config.equilibrium.backend=="given" && set_given_inputs!(atmosphere;rho=rho===nothing ? nothing : flip(rho),
             pgas=pgas===nothing ? nothing : flip(pgas),hydrogen=hydrogen===nothing ? nothing : flip(hydrogen))
+        # a prescribed density ([density]): ρ and nₑ as they are, the backend's references
+        config.equilibrium.backend=="density" && (atmosphere.rho=flip(rho))
         (atmosphere=atmosphere,)
     end
     config.mode===:forward && return InversionInputBundle(atmosphere_data.atmosphere,nothing)
@@ -492,6 +506,18 @@ function _write_normal_atmosphere(file,config,result)
         file["column_mass"]=_with_time_zyx(given_column_mass(atmosphere,config.equilibrium.gravity_m_s2))
         attributes(file["column_mass"])["units"]="kg m^-2"
     end
+    # the equilibrium backend's own fields: the density backend's column mass (its logtau500 is the atmosphere's) and
+    # where its coordinates come from
+    extra=result.equilibrium_outputs
+    if extra isa AbstractDict
+        if haskey(extra,"column_mass")
+            file["column_mass"]=_with_time_zyx(extra["column_mass"])
+            attributes(file["column_mass"])["units"]="kg m^-2"
+        end
+        for (key,value) in get(extra,"attributes",Dict{String,Any}())
+            attributes(file)[key]=value
+        end
+    end
     attributes(file)["axis_order"]="time,z,y,x; populations=level,z,y,x"
     attributes(file)["vertical_coordinate"]=string(kind)
     attributes(file)["vertical_unit"]=vertical_unit(kind)
@@ -604,7 +630,8 @@ function run_inversion!(config::RunConfig,root_inputs,
             gathered=_run_phase(context,"gather") do
                 InversionRunResult(nothing,gather_spectrum(workspace.output,distributed,context),
                     gather_atmosphere(distributed,context),_gather_populations(workspace.populations,distributed,context),
-                    nothing,provenance,_gather_views(config,model,workspace,distributed,context))
+                    nothing,provenance,_gather_views(config,model,workspace,distributed,context),
+                    gather_equilibrium_outputs(model.equilibrium,distributed,context))
             end
             log_memory(context,model.populations); _end_log_section()
             return gathered
@@ -644,9 +671,10 @@ function run_inversion!(config::RunConfig,root_inputs,
         objective=held===nothing ? _run_phase(()->evaluate_objective!(problem,layout,final_parameters,context),context,"final") : held
         _forward_stage(context,"final total=$(objective.components.total) data=$(objective.components.data) "*
             "regularization=$(objective.components.regularization)")
-        synthesis,atmosphere,populations=_run_phase(context,"gather") do
+        synthesis,atmosphere,populations,equilibrium_outputs=_run_phase(context,"gather") do
             gather_spectrum(workspace.output,distributed,context),gather_atmosphere(distributed,context),
-                _gather_populations(workspace.populations,distributed,context)
+                _gather_populations(workspace.populations,distributed,context),
+                gather_equilibrium_outputs(model.equilibrium,distributed,context)
         end
         solver_capabilities=config.solver isa LMSolverOptions ? ["analytic_jacobian","lm"] : ["matrix_free_vjp","lbfgs"]
         provenance=parallel_provenance(context,distributed.tile;capabilities=vcat(_synthesis_capabilities(config),["non_prd",
@@ -655,7 +683,7 @@ function run_inversion!(config::RunConfig,root_inputs,
         _population_service_provenance!(provenance,model.populations)
         _end_log_section()
         views=_run_phase(()->_gather_views(config,model,workspace,distributed,context),context,"gather views")
-        InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views)
+        InversionRunResult(solver,synthesis,atmosphere,populations,objective,provenance,views,equilibrium_outputs)
     catch exception
         abort_on_rank_failure(exception,catch_backtrace(),context)
         rethrow()

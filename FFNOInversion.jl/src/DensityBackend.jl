@@ -45,8 +45,12 @@ Settings of a `DensityCorrectionBackend` (what `[density]`, `[electron_density]`
   of log₁₀ m at the initial τ = 1 surface (reduced once over the ranks, then frozen).
 - `reference_heights`: `:auto` (default: `:initial` if the input carries z, else `:zero`), `:initial`, `:zero`, or a
   matrix [m] (source `:dataset`): the global (nx, ny) map or this rank's tile.
-- `top_column_mass` (τ and z modes): `:hydrostatic` (default: m₁ = P₁/(μ g) of the initial state, once) or a scalar or
-  matrix [kg m⁻²] of the initial atmosphere (global map or tile).
+- `top_column_mass` (τ and z modes): `:initial` (default: m₁ = P₁/(μ g) of the initial state, once, then frozen),
+  `:hydrostatic` (m₁ = P₁/(μ g) of every reconstruction's own P₁), or a scalar or matrix [kg m⁻²] of the initial
+  atmosphere (global map or tile; frozen). m₁ enters only m (and nothing on the τ or m axes' z, nor z mode's τ, whose top
+  closure is a length), so neither policy changes the tangent or the adjoint.
+- `anchor_value_source`, `reference_heights_source`: free text for the provenance and the log (the configuration's
+  reason for the default it took), recorded as given.
 - `reference = :prescribed`, `correction = :none`, `electron_density = :prescribed`: the only values of this version.
 """
 Base.@kwdef struct DensityBackendOptions
@@ -59,7 +63,9 @@ Base.@kwdef struct DensityBackendOptions
     anchor::Symbol=:default
     anchor_value::Union{Nothing,Float64}=nothing
     reference_heights::Any=:auto
-    top_column_mass::Any=:hydrostatic
+    top_column_mass::Any=:initial
+    anchor_value_source::String=""
+    reference_heights_source::String=""
     reference::Symbol=:prescribed
     correction::Symbol=:none
     electron_density::Symbol=:prescribed
@@ -148,6 +154,8 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
             "chi500 = \"eos_table\" carries the EOS's own electron density, not the prescribed one: it needs the explicit experimental flag"))
         opt.anchor in (:default,:native_level,:tau_unity,:top) || throw(ArgumentError("anchor must be native_level, tau_unity or top, got :$(opt.anchor)"))
         vertical_coordinate(a.grid)===:z_m && opt.anchor ∉ (:default,) && throw(ArgumentError("a z grid has no anchor: its heights are the grid"))
+        opt.top_column_mass isa Union{Real,AbstractMatrix} || opt.top_column_mass in (:initial,:hydrostatic) || throw(ArgumentError(
+            "top_column_mass must be :initial, :hydrostatic, a number or a matrix, got $(repr(opt.top_column_mass))"))
         table=if opt.eos_table isa WittBifrostEOS.EOSTable
             opt.eos_table
         else
@@ -186,8 +194,10 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     # m₁ (τ and z modes), frozen
     top_source="axis"
     if mode!==:log10m
-        if opt.top_column_mass===:hydrostatic
-            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="hydrostatic P1/(mu g) of the initial state"
+        if opt.top_column_mass===:initial
+            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="hydrostatic P1/(mu g) of the initial state, frozen"
+        elseif opt.top_column_mass===:hydrostatic
+            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="hydrostatic P1/(mu g) of every reconstruction"
         else
             set_top_column_mass!(vertical,_tile_matrix(opt.top_column_mass,distributed,"top_column_mass")); top_source="the initial atmosphere"
         end
@@ -200,10 +210,31 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     provenance["density_reference"]="prescribed"; provenance["density_correction"]="none"; provenance["electron_density"]="prescribed"
     provenance["chi500_source"]=opt.chi500===:continuum ? "muspel_continuum_prescribed_ne" : "eos_table_experimental"
     provenance["anchor"]=describe_anchor(b.anchor); provenance["top_column_mass"]=top_source
+    merge!(provenance,_density_anchor_provenance(b.anchor,opt))
+    provenance["quadrature"]="trapezoid in z"
+    provenance["mu"]=vertical.mu
+    provenance["mu_convention"]="tau500 and m along the atmosphere's columns, cosine mu = $(vertical.mu) (the line of sight on "*
+        "log tau500 and log m axes; vertical, mu = 1, on z): dz = -mu dtau/chi500, dm = rho |dz|/mu"
     isempty(opt.eos_table_file) || (provenance["eos_table_file"]=abspath(opt.eos_table_file))
     _log_line(context,"EQUILIBRIUM density backend $(provenance["mode"]): rho and ne prescribed, P from the EOS table, chi500 "*
-        "$(provenance["chi500_source"]); $(provenance["anchor"]); top column mass: $top_source")
+        "$(provenance["chi500_source"]); $(provenance["anchor"])"*
+        (isempty(opt.anchor_value_source) ? "" : " (anchor level: $(opt.anchor_value_source))")*
+        (isempty(opt.reference_heights_source) ? "" : " (reference heights: $(opt.reference_heights_source))")*
+        "; top column mass: $top_source")
     b
+end
+
+"""The anchor's provenance entries: type, level, where the level and the reference heights come from."""
+function _density_anchor_provenance(anchor,opt)
+    p=Dict{String,Any}()
+    p["anchor_type"]=anchor===nothing ? "none" : anchor isa NativeLevelAnchor ? "native_level" : anchor isa TauUnityAnchor ? "tau_unity" : "top"
+    p["anchor_value"]=anchor isa NativeLevelAnchor ? anchor.value : NaN
+    p["anchor_value_source"]=anchor isa NativeLevelAnchor ? (isempty(opt.anchor_value_source) ?
+        (opt.anchor_value===nothing ? "default" : "configured") : opt.anchor_value_source) : "none"
+    p["reference_heights"]=anchor isa Union{NativeLevelAnchor,TopAnchor} ? string(anchor.source) : "none"
+    p["reference_heights_source"]=anchor isa Union{NativeLevelAnchor,TopAnchor} ? (isempty(opt.reference_heights_source) ?
+        _reference_source_text(anchor.source) : opt.reference_heights_source) : "none"
+    p
 end
 
 """The anchor (frozen): τ and m modes per `opt.anchor`; z mode none. Collective in m mode without `anchor_value`."""
@@ -290,8 +321,15 @@ end
 
 _density_field!(a,name,like)=(getfield(a,name)===nothing && setfield!(a,name,similar(like)); getfield(a,name))
 
-"""Coordinates and the atmosphere's fields from a valid state; stamps T."""
+"""Coordinates and the atmosphere's fields from a valid state; stamps T. With `top_column_mass = :hydrostatic` m₁ is
+first set from this state's P₁ (in place)."""
 function _density_finish!(b::DensityCorrectionBackend,a)
+    if b.mode!==:log10m && b.options.top_column_mass===:hydrostatic
+        mt=b.vertical.m_top; P=b.pressure.P; s=1/(b.vertical.mu*b.gravity)
+        @inbounds for y in axes(mt,2), x in axes(mt,1)
+            mt[x,y]=P[1,x,y]*s
+        end
+    end
     reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,b.anchor)
     T=a.temperature
     copyto!(_density_field!(a,:rho,T),b.rho_reference); copyto!(_density_field!(a,:ne,T),b.ne_reference)
@@ -398,4 +436,117 @@ function density_backend_bytes(b::DensityCorrectionBackend)
         b.pressure.status,b.chi500.chi_T,b.chi500.chi_P,b.chi500.chi_ne,b.chi500.status,b.vertical.z,b.vertical.tau,b.vertical.m,
         b.vertical.m_top,b.vertical.top_length,b.vertical.anchor_level,b.vertical.scratch)
     sum(sizeof,arrays)+(b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? sizeof(b.anchor.z_reference) : 0)
+end
+
+# ---------------------------------------------------------------------------------------------------------------------
+# configuration, inputs and outputs: [density] (DensityConfig in EquilibriumConfig.density) to a prepared backend
+# ---------------------------------------------------------------------------------------------------------------------
+
+"""
+    read_density_column_map(file, dataset, storage_order, time_index, label; shape=nothing, positive=false) -> Matrix{Float64}
+
+A per-column map of the initial atmosphere file: (y, x), time optional first, as the atmosphere's 3-D fields are stored
+(`storage_order = "python"` reverses the dimensions), returned as (x, y). Checks the global (nx, ny) `shape`, finiteness
+and, with `positive`, positivity. The density backend's `z_reference_m` [m] and `top_column_mass` [kg m⁻²].
+"""
+function read_density_column_map(file::AbstractString,dataset::AbstractString,storage_order::Symbol,time_index::Integer,label::AbstractString;
+        shape=nothing,positive::Bool=false)
+    isfile(file) || throw(ArgumentError("initial atmosphere file not found: $file"))
+    raw=h5open(f->_read_dataset(f,dataset),file,"r")
+    m=Matrix{Float64}(permutedims(_time_slice(_from_atmosphere_storage(raw,storage_order),time_index,2,"$label ($dataset)"),(2,1)))
+    shape===nothing || size(m)==Tuple(shape) || throw(DimensionMismatch(
+        "$label ($dataset) covers (x, y) = $(size(m)) columns; the atmosphere has $(Tuple(shape)) (a (y, x) dataset, time optional first)"))
+    all(isfinite,m) || throw(ArgumentError("$label ($dataset) must be finite"))
+    positive && !all(>(0),m) && throw(ArgumentError("$label ($dataset) must be positive"))
+    m
+end
+
+"""
+    density_backend_options(eq::EquilibriumConfig, nx, ny) -> DensityBackendOptions
+
+The backend's options of a `[density]` configuration (`eq.backend == "density"`) for an atmosphere of (nx, ny) columns
+(the global map): the per-column maps read from the initial atmosphere file.
+"""
+function density_backend_options(eq::EquilibriumConfig,nx::Integer,ny::Integer)
+    d=eq.density; d isa DensityConfig || throw(ArgumentError("the equilibrium configuration is not a [density] one"))
+    reference=d.reference_heights===:dataset ? read_density_column_map(d.map_file,d.z_reference_dataset,d.storage_order,d.time_index,
+        "reference heights z_reference_m";shape=(nx,ny)) : d.reference_heights===:initial ? :initial : :zero
+    top=d.top_column_mass_dataset!==nothing ? read_density_column_map(d.map_file,d.top_column_mass_dataset,d.storage_order,d.time_index,
+        "top column mass";shape=(nx,ny),positive=true) : d.top_column_mass===:hydrostatic ? :hydrostatic : :initial
+    DensityBackendOptions(;eos_table_file=eq.eos_table_file,eos_model=eq.eos_model,gravity_m_s2=eq.gravity_m_s2,chi500=d.chi500,
+        experimental_eos_table_chi500=d.chi500===:eos_table,anchor=d.anchor===:none ? :default : d.anchor,anchor_value=d.anchor_value,
+        reference_heights=reference,top_column_mass=top,anchor_value_source=d.anchor_value_source,
+        reference_heights_source=d.reference_heights_source,reference=d.reference,correction=d.correction,electron_density=d.electron_density)
+end
+
+"""
+    prepare_density_equilibrium(eq::EquilibriumConfig, distributed, context; synthesis_eos=nothing) -> DensityCorrectionBackend
+
+Collective: the backend of a `[density]` configuration (what `prepare_equilibrium` returns for it). Every rank reads the
+per-column maps (small, global) and takes its tile.
+"""
+function prepare_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;synthesis_eos=nothing)
+    local options
+    g=distributed.global_grid
+    _density_agree(()->(options=density_backend_options(eq,length(g.x),length(g.y))),context,"reading the density backend's inputs")
+    prepare_density_equilibrium(options,distributed,context;synthesis_eos)
+end
+
+"""
+    check_density_inputs(config, atmosphere_file) -> nothing
+
+The checks of a `[density]` run's inputs that need the atmosphere file and no EOS (the submission preflight and
+`read_inversion_inputs` both run them, so they agree): `rho` and `ne` have the temperature's shape; the per-column maps
+have its (y, x) shape and valid values; a native-level `anchor_value` lies inside the vertical axis.
+"""
+function check_density_inputs(config,atmosphere_file::AbstractString)
+    eq=config.equilibrium; eq.backend=="density" || return nothing
+    d=eq.density; a=config.atmosphere
+    h5open(atmosphere_file,"r") do file
+        haskey(file,a.temperature_dataset) || throw(ArgumentError("HDF5 dataset not found: $(a.temperature_dataset)"))
+        storage(shape)=a.storage_order===:python ? Tuple(reverse(shape)) : Tuple(shape)
+        selected(shape,n,label)=length(shape)==n ? shape : length(shape)==n+1 ? Base.tail(shape) :
+            throw(DimensionMismatch("$label needs $n dimensions, optionally preceded by time; got $shape"))
+        tshape=selected(storage(size(file[a.temperature_dataset])),3,"temperature")
+        for (dataset,label) in ((a.rho_dataset,"mass density"),(a.ne_dataset,"electron density"))
+            dataset===nothing && continue
+            haskey(file,dataset) || throw(ArgumentError("HDF5 dataset not found: $dataset ($label)"))
+            s=selected(storage(size(file[dataset])),3,label)
+            s==tshape || throw(DimensionMismatch("$label $dataset has shape $s (z, y, x); the temperature has $tshape"))
+        end
+        if d.anchor===:native_level && d.anchor_value!==nothing
+            axis=_read_native_axis(file,config)
+            lo,hi=extrema(axis)
+            lo<=d.anchor_value<=hi || throw(ArgumentError("[density.geometry] anchor_value = $(d.anchor_value) lies outside the "*
+                "input's $(a.vertical_coordinate) axis [$lo, $hi]"))
+        end
+    end
+    shape=h5open(file->begin
+        s=size(file[a.temperature_dataset]); s=a.storage_order===:python ? Tuple(reverse(s)) : Tuple(s)
+        (s[end],s[end-1])
+    end,atmosphere_file,"r")
+    d.z_reference_dataset===nothing || read_density_column_map(atmosphere_file,d.z_reference_dataset,a.storage_order,config.time_index,
+        "reference heights z_reference_m";shape)
+    d.top_column_mass_dataset===nothing || read_density_column_map(atmosphere_file,d.top_column_mass_dataset,a.storage_order,
+        config.time_index,"top column mass";shape,positive=true)
+    nothing
+end
+
+"""Fields of an equilibrium backend for the atmosphere output, gathered to rank 0 (collective): none by default; the
+density backend's column mass [kg m⁻²]."""
+gather_equilibrium_outputs(backend,distributed,context)=nothing
+function gather_equilibrium_outputs(b::DensityCorrectionBackend,distributed,context)
+    g=distributed.global_grid
+    m=gather_field(DistributedField(b.vertical.m,(nlevels(g),length(g.x),length(g.y)),distributed.tile),context;tag=337)
+    isroot(context) ? Dict{String,Any}("column_mass"=>m,"attributes"=>density_output_attributes(b.provenance)) : nothing
+end
+
+"""HDF5 attributes of a density-backend atmosphere output: where its coordinates come from."""
+function density_output_attributes(p::AbstractDict)
+    out=Dict{String,Any}("equilibrium_backend"=>"density")
+    for key in ("mode","anchor_type","anchor_value","anchor_value_source","reference_heights","reference_heights_source",
+            "chi500_source","quadrature","mu","mu_convention","top_column_mass","density_reference","electron_density","eos_model","gravity_m_s2")
+        haskey(p,key) && (out["density_"*key]=p[key])
+    end
+    out
 end
