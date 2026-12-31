@@ -6,6 +6,8 @@ wrapper_allocations(dst,src,t,c,s,::Val{:gather_field})=@allocated FFNOInversion
 wrapper_allocations(dst,src,t,c,s,::Val{:distribute_field})=@allocated FFNOInversion.distribute_field!(dst,src,t,c,s)
 wrapper_allocations(dst,src,t,c,s,::Val{:gather_levels})=@allocated FFNOInversion.gather_levels!(dst,src,t,c,s)
 wrapper_allocations(dst,src,t,c,s,::Val{:distribute_levels})=@allocated FFNOInversion.distribute_levels!(dst,src,t,c,s)
+# the bytes of one broadcast of an LM step (the root's radius-limited step into every rank's buffer)
+step_allocations(out,raw,radius,c)=@allocated FFNOInversion._broadcast_radius_step!(out,raw,radius,c)
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
 try
@@ -87,6 +89,24 @@ try
             bytes=wrapper_allocations(dst,src,t,context,buffer,Val(op))
             bytes==0 || error("$op allocated $bytes bytes per execution on rank $(context.rank)")
         end
+    end
+
+    # The LM step broadcast at the inversion's control count (3,175,200): the root's _radius_step on every rank, bit for
+    # bit, cut to the radius or not; per call only the scale factor's object broadcast allocates (a few hundred bytes),
+    # where an object broadcast of the vector allocated tens of MiB; a non-finite direction fails on every rank.
+    let n=3_175_200, root=isroot(context), out=zeros(n)
+        raw=root ? collect(range(-3.0,2.0;length=n)) : nothing
+        for radius in (1.0,10.0)
+            step,alpha=FFNOInversion._broadcast_radius_step!(out,raw,radius,context)
+            expected=FFNOInversion._radius_step(collect(range(-3.0,2.0;length=n)),radius)
+            step===out && step==expected[1] && alpha==expected[2] || error("LM step broadcast differs (radius $radius)")
+        end
+        step_allocations(out,raw,1.0,context)
+        bytes=step_allocations(out,raw,1.0,context)
+        bytes<=4096 || error("an LM step broadcast allocated $bytes bytes on rank $(context.rank)")
+        bad=root ? [1.0,NaN] : nothing
+        failed=try FFNOInversion._broadcast_radius_step!(zeros(2),bad,1.0,context); false catch e; e isa ArgumentError || rethrow(); true end
+        failed || error("a non-finite LM step was not refused on rank $(context.rank)")
     end
 
     # More distinct plans than the 109 tags the plans once had below the literal tags, and than the cache holds: the
