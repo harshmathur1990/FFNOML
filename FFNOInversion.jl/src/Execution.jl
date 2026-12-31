@@ -532,20 +532,20 @@ end
 function _gather_populations(populations,distributed,context)
     grid=distributed.global_grid; tile=distributed.tile; nz=nlevels(grid)
     nx=length(grid.x); ny=length(grid.y)
-    gather_one(value,tag)=begin
+    gather_one(value)=begin
         packed=permutedims(value,(1,4,2,3))
-        global_packed=gather_field(_field(packed,tile,(nz,size(value,4),nx,ny)),context;tag=tag)
+        global_packed=gather_field(_field(packed,tile,(nz,size(value,4),nx,ny)),context)
         isroot(context) ? permutedims(global_packed,(1,3,4,2)) : nothing
     end
     if populations isa AbstractDict
         gathered=Dict{Symbol,Any}()
         for (offset,species) in enumerate(sort!(collect(keys(populations));by=string))
-            value=gather_one(populations[species],block_tag(780,87,offset))    # 781-866, below tag 867
+            value=gather_one(populations[species])
             isroot(context) && (gathered[species]=value)
         end
         return isroot(context) ? gathered : nothing
     end
-    gather_one(populations,779)
+    gather_one(populations)
 end
 
 """Execute the sole MPI/hybrid two-input/two-output inversion route.

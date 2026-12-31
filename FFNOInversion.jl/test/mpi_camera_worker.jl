@@ -36,7 +36,7 @@ try
     model=HybridForwardModel(base.model.populations,NonPRD(),synth,op,base.model.equilibrium,CapabilityManifest())
     forward!(ws,model,dist,context)
     weights=zeros(op.packed_shape);for r in op.ranges;weights[r].=1;end
-    localweights=distribute_field(Float64,isroot(context) ? weights : nothing,op.packed_shape,context;tag=1950).values
+    localweights=distribute_field(Float64,isroot(context) ? weights : nothing,op.packed_shape,context).values
     obs=ObservationCube(SpectralCube(1.01 .*ws.output.data,ws.output.wavelength_m,ws.output.stokes),ones(size(ws.output.data)),localweights)
     problem=DistributedInversionProblem(model,ws,dist,obs,base.regularization,40e3,40e3,context)
     p=initial_parameters(f.layout)

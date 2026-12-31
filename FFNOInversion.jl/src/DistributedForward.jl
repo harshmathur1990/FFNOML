@@ -19,21 +19,21 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     else nothing end,context)
     shape=metadata.shape; tile=local_tile(context,shape[2],shape[3])
     getroot(name)=isroot(context) ? getfield(root_atmosphere,name) : nothing
-    temperature=distribute_field(T,getroot(:temperature),shape,context;tag=301).values
-    vx=distribute_field(T,getroot(:vx),shape,context;tag=302).values
-    vy=distribute_field(T,getroot(:vy),shape,context;tag=303).values
-    vz=distribute_field(T,getroot(:vz),shape,context;tag=304).values
-    vturb=distribute_field(T,getroot(:vturb),shape,context;tag=305).values
-    optional(name,flag,tag)=flag ? distribute_field(T,getroot(name),shape,context;tag=tag).values : nothing
-    pgas=optional(:pgas,metadata.pgas,306); rho=optional(:rho,metadata.rho,307)
-    ne=optional(:ne,metadata.ne,308); z=optional(:z,metadata.z,309)
-    logtau500=optional(:logtau500,metadata.logtau500,313); chi500=optional(:chi500,metadata.chi500,314)
-    h_neutral=optional(:h_neutral,metadata.h_neutral,315); h_proton=optional(:h_proton,metadata.h_proton,316)
+    temperature=distribute_field(T,getroot(:temperature),shape,context).values
+    vx=distribute_field(T,getroot(:vx),shape,context).values
+    vy=distribute_field(T,getroot(:vy),shape,context).values
+    vz=distribute_field(T,getroot(:vz),shape,context).values
+    vturb=distribute_field(T,getroot(:vturb),shape,context).values
+    optional(name,flag)=flag ? distribute_field(T,getroot(name),shape,context).values : nothing
+    pgas=optional(:pgas,metadata.pgas); rho=optional(:rho,metadata.rho)
+    ne=optional(:ne,metadata.ne); z=optional(:z,metadata.z)
+    logtau500=optional(:logtau500,metadata.logtau500); chi500=optional(:chi500,metadata.chi500)
+    h_neutral=optional(:h_neutral,metadata.h_neutral); h_proton=optional(:h_proton,metadata.h_proton)
     B=if metadata.magnetic
         rootB=isroot(context) ? root_atmosphere.magnetic_field : nothing
-        bx=distribute_field(T,isroot(context) ? rootB.Bx : nothing,shape,context;tag=310).values
-        by=distribute_field(T,isroot(context) ? rootB.By : nothing,shape,context;tag=311).values
-        bz=distribute_field(T,isroot(context) ? rootB.Bz : nothing,shape,context;tag=312).values
+        bx=distribute_field(T,isroot(context) ? rootB.Bx : nothing,shape,context).values
+        by=distribute_field(T,isroot(context) ? rootB.By : nothing,shape,context).values
+        bz=distribute_field(T,isroot(context) ? rootB.Bz : nothing,shape,context).values
         MagneticField3D(bx,by,bz)
     else nothing end
     local_grid=Grid3D(metadata.grid.vertical,copy(metadata.grid.x[tile.xrange]),copy(metadata.grid.y[tile.yrange]),
@@ -43,50 +43,45 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
 end
 
-"""Collect final output state on rank 0 only."""
-function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelContext)
-    a=distributed.local_atmosphere; g=distributed.global_grid
-    shape=(nlevels(g),length(g.x),length(g.y)); tile=distributed.tile
-    gather(value,tag)=gather_field(_field(value,tile,shape),context;tag=tag)
-    temperature=gather(a.temperature,321); vx=gather(a.vx,322); vy=gather(a.vy,323)
-    vz=gather(a.vz,324); vturb=gather(a.vturb,325)
-    pgas=a.pgas===nothing ? nothing : gather(a.pgas,326)
-    rho=a.rho===nothing ? nothing : gather(a.rho,327)
-    ne=a.ne===nothing ? nothing : gather(a.ne,328)
-    z=a.z===nothing ? nothing : gather(a.z,329)
-    logtau500=a.logtau500===nothing ? nothing : gather(a.logtau500,333)
-    chi500=a.chi500===nothing ? nothing : gather(a.chi500,334)
-    h_neutral=a.h_neutral===nothing ? nothing : gather(a.h_neutral,335)
-    h_proton=a.h_proton===nothing ? nothing : gather(a.h_proton,336)
-    B=if a.magnetic_field===nothing
-        nothing
-    else
-        bx=gather(a.magnetic_field.Bx,330); by=gather(a.magnetic_field.By,331); bz=gather(a.magnetic_field.Bz,332)
-        isroot(context) ? MagneticField3D(bx,by,bz) : nothing
-    end
-    isroot(context) ? Atmosphere3D(g,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights) : nothing
-end
+"""Collect final output state on rank 0 only (`gather_atmosphere!` into a new atmosphere: every rank runs the same
+transfers)."""
+gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelContext) =
+    gather_atmosphere!(nothing,distributed,context,Float64[])
 
-const _GATHERED_FIELDS=((:temperature,321),(:vx,322),(:vy,323),(:vz,324),(:vturb,325),(:pgas,326),(:rho,327),(:ne,328),
-    (:z,329),(:logtau500,333),(:chi500,334),(:h_neutral,335),(:h_proton,336))
-_same_fields(a::Atmosphere3D,b::Atmosphere3D)=all(((name,_),)->(getfield(a,name)===nothing)==(getfield(b,name)===nothing),
+const _GATHERED_FIELDS=(:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
+_same_fields(a::Atmosphere3D,b::Atmosphere3D)=all(name->(getfield(a,name)===nothing)==(getfield(b,name)===nothing),
     _GATHERED_FIELDS) && (a.magnetic_field===nothing)==(b.magnetic_field===nothing)
 
-"""In-place `gather_atmosphere` (the same messages): rank 0 refills `destination`, an earlier gather, through `scratch`
-(at least one tile of one field) and returns it; it allocates a new one only when `destination` is `nothing` or holds
-other fields. Other ranks send and return `nothing`."""
+"""Rank 0's new global atmosphere for the gathers of `distributed`: the fields the local atmosphere has, zero, on the
+global grid. Made with the type's own constructor, which does not check the values (a zero temperature): the gathers fill
+them next."""
+function _global_atmosphere(distributed::DistributedAtmosphere)
+    a=distributed.local_atmosphere; g=distributed.global_grid
+    shape=(nlevels(g),length(g.x),length(g.y))
+    global_(value)=value===nothing ? nothing : zeros(eltype(value),shape)
+    B=a.magnetic_field===nothing ? nothing :
+        MagneticField3D(global_(a.magnetic_field.Bx),global_(a.magnetic_field.By),global_(a.magnetic_field.Bz))
+    temperature=global_(a.temperature)
+    Atmosphere3D{eltype(temperature),typeof(temperature),typeof(B)}(g,temperature,global_(a.vx),global_(a.vy),global_(a.vz),
+        global_(a.vturb),B,global_(a.pgas),global_(a.rho),global_(a.ne),global_(a.z),global_(a.logtau500),
+        global_(a.chi500),global_(a.h_neutral),global_(a.h_proton),a.column_heights)
+end
+
+"""In-place `gather_atmosphere`: rank 0 refills `destination`, an earlier gather, and returns it; when `destination` is
+`nothing` or holds other fields it allocates a new one first (on rank 0 only: every rank then runs the same in-place
+gathers, so their transfer plans and messages match). `scratch` (at least one tile of one field) is lent to the plans as
+the root's packing buffer when it fits. Other ranks send and return `nothing`."""
 function gather_atmosphere!(destination,distributed::DistributedAtmosphere,context::ParallelContext,scratch::AbstractVector)
     a=distributed.local_atmosphere; root=isroot(context)
-    root && (destination===nothing || !_same_fields(destination,a)) && return gather_atmosphere(distributed,context)
-    for (name,tag) in _GATHERED_FIELDS
+    root && (destination===nothing || !_same_fields(destination,a)) && (destination=_global_atmosphere(distributed))
+    for name in _GATHERED_FIELDS
         value=getfield(a,name)
-        value===nothing || gather_field!(root ? getfield(destination,name) : value,value,distributed.tile,context,scratch;tag)
+        value===nothing || gather_field!(root ? getfield(destination,name) : value,value,distributed.tile,context,scratch)
     end
     if a.magnetic_field!==nothing
-        for (name,tag) in ((:Bx,330),(:By,331),(:Bz,332))
+        for name in (:Bx,:By,:Bz)
             value=getfield(a.magnetic_field,name)
-            gather_field!(root ? getfield(destination.magnetic_field,name) : value,value,distributed.tile,context,scratch;tag)
+            gather_field!(root ? getfield(destination.magnetic_field,name) : value,value,distributed.tile,context,scratch)
         end
     end
     root || return nothing
@@ -152,11 +147,11 @@ function _predict_root!(out,backend::RootDistributedPopulationModel,distributed,
             return nothing                       # rejected before anything reached the GPU service
         end
         populations
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     global_populations=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? global_populations===nothing : nothing,context) && return nothing
     predicted=time()
-    _distribute_levels!(out,global_populations,backend,distributed.tile,context;tag=350)
+    _distribute_levels!(out,global_populations,backend,distributed.tile,context)
     r(t)=round(t;digits=1)
     _forward_stage(context,"populations root seconds gather=$(r(gathered-started)) predict=$(r(predicted-gathered)) "*
         "scatter=$(r(time()-predicted))")
@@ -165,10 +160,10 @@ end
 
 """Each rank's tile of the root's populations (n, nx, ny, levels) into `out` (n, lx, ly, levels), one message per rank
 (`distribute_levels!`) through the model's packed buffer on the root, kept between forwards: no permuted copies."""
-function _distribute_levels!(out,root_populations,backend,tile,context;tag)
+function _distribute_levels!(out,root_populations,backend,tile,context)
     T=eltype(out)
     buffer=context.enabled && isroot(context) ? _packed_buffer!(backend.packed,T,length(root_populations)) : T[]
-    distribute_levels!(out,root_populations,tile,context,buffer;tag=tag)
+    distribute_levels!(out,root_populations,tile,context,buffer)
 end
 _packed_buffer!(buffers,::Type{T},n) where T=(b=get!(()->T[],buffers,T)::Vector{T}; length(b)<n && resize!(b,n); b)
 
@@ -190,7 +185,7 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     features=allreduce_max(time()-started,context)
     built=time()
     global_features=isroot(context) ? _mesh_buffer(model,:global_features,Float64,6,nm,nx,ny) : f
-    gather_field!(global_features,f,distributed.tile,context,_gather_scratch(model,distributed,context,6nm);tag=351)
+    gather_field!(global_features,f,distributed.tile,context,_gather_scratch(model,distributed,context,6nm))
     gathered=time()
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
@@ -200,12 +195,12 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
             e isa NonFiniteFeaturesError || rethrow()
             nothing                              # rejected before anything reached the GPU service
         end
-    end;launcher_rank=context.root)
+    end;launcher_rank=gpu_launcher_rank(context))
     pm=launch_gpu!(coordinator,context)
     mpi_broadcast(isroot(context) ? pm===nothing : nothing,context) && return nothing
     predicted=time()
     local_pm=_mesh_buffer(model,:rank_populations,eltype(out),nm,size(a.temperature,2),size(a.temperature,3),levels)
-    _distribute_levels!(local_pm,pm,backend,distributed.tile,context;tag=352)
+    _distribute_levels!(local_pm,pm,backend,distributed.tile,context)
     scattered=time()
     _mesh_to_columns!(out,model.mesh,local_pm,a.z,model.interpolation===:cubic;make=_spline_pool(model,levels,size(a.z,1)))
     columns=allreduce_max(time()-scattered,context)
@@ -509,15 +504,15 @@ end
 
 function gather_spectrum(cube::SpectralCube,distributed::DistributedAtmosphere,context::ParallelContext)
     shape=(size(cube.data,1),size(cube.data,2),length(distributed.global_grid.x),length(distributed.global_grid.y))
-    values=gather_field(_field(cube.data,distributed.tile,shape),context;tag=360)
+    values=gather_field(_field(cube.data,distributed.tile,shape),context)
     isroot(context) ? SpectralCube(values,cube.wavelength_m,cube.stokes) : nothing
 end
 
 function distribute_observation(::Type{T},root_observation,global_shape::NTuple{4,Int},
                                 wavelength,stokes,context::ParallelContext) where T<:AbstractFloat
-    spectrum=distribute_field(T,isroot(context) ? root_observation.spectrum.data : nothing,global_shape,context;tag=370).values
-    sigma=distribute_field(T,isroot(context) ? root_observation.sigma : nothing,global_shape,context;tag=371).values
-    weights=distribute_field(T,isroot(context) ? root_observation.inversion_weights : nothing,global_shape,context;tag=372).values
+    spectrum=distribute_field(T,isroot(context) ? root_observation.spectrum.data : nothing,global_shape,context).values
+    sigma=distribute_field(T,isroot(context) ? root_observation.sigma : nothing,global_shape,context).values
+    weights=distribute_field(T,isroot(context) ? root_observation.inversion_weights : nothing,global_shape,context).values
     ObservationCube(SpectralCube(spectrum,T.(wavelength),stokes),sigma,weights)
 end
 

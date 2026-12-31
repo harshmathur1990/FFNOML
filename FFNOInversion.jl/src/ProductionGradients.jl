@@ -630,7 +630,7 @@ function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
     tile=distributed.tile; root=isroot(context); e=exchange
     _rank_mesh_derivatives(backend,distributed,context) && return _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
     global_bar=_exchange_populations(e,distributed.global_grid,backend.levels,context)
-    gather_levels!(global_bar,population_bar,tile,context,_packed_tiles(e,global_bar,context);tag=720)
+    gather_levels!(global_bar,population_bar,tile,context,_packed_tiles(e,global_bar,context))
     global_atmosphere=_gathered_atmosphere!(e,distributed,context)
     coordinator=RootGPUCoordinator(() -> begin
         backend.root_model===nothing && error("rank 0 has no FFNO population model")
@@ -639,8 +639,8 @@ function predict_distributed_populations_vjp!(bar::AtmosphereCotangent,
         nothing
     end;launcher_rank=context.root)
     launch_gpu!(coordinator,context)
-    distribute_field!(e.features,root ? e.global_features : nothing,tile,context,e.scratch;tag=721)
-    distribute_field!(e.z,root ? e.global_z : nothing,tile,context,e.scratch;tag=722)
+    distribute_field!(e.features,root ? e.global_features : nothing,tile,context,e.scratch)
+    distribute_field!(e.z,root ? e.global_z : nothing,tile,context,e.scratch)
     _features_to_atmosphere_vjp!(bar,e.features,e.z,distributed.local_atmosphere)
 end
 
