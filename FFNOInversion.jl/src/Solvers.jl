@@ -514,8 +514,10 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)
     end
-    # an MHS solve that did not converge ([equilibrium] on_nonconvergence = "reject_trial"): an infeasible trial
-    if !forward_result.valid && forward_result.reason===:equilibrium && forward_result.equilibrium.reason===:not_converged
+    # an MHS solve that did not converge ([equilibrium] on_nonconvergence = "reject_trial"), or a prescribed-density state
+    # outside the EOS tables: an infeasible trial (`equilibrium_rejects_trial`)
+    if !forward_result.valid && forward_result.reason===:equilibrium &&
+            equilibrium_rejects_trial(problem.model.equilibrium,forward_result.equilibrium)
         T=eltype(parameters)
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)

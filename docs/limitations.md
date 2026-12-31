@@ -22,6 +22,9 @@
 * bf16 in the services is for forward runs only; its derivatives are not validated for inversions.
 * A service of several ranks streams a map that does not fit its GPUs more slowly than one process with the same GPUs:
   its ranks exchange the 2D FFTs' transposes. On one machine, run it as one process (the default).
+* With a prescribed nₑ (the density backend, in development), four inputs still use the EOS's electron density at
+  (T, P): the hydrogen ionisation, neutral-H broadening, the LTE Kurucz populations of the LTE EOS and the population
+  mesh's extensions. See [What a run computes](physics.md#prescribed-density-and-electron-density-in-development).
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

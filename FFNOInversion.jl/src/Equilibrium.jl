@@ -34,6 +34,11 @@ struct EquilibriumOutcome
     detail::Any
 end
 
+"""Whether an invalid `EquilibriumOutcome` rejects the trial (the solver treats it as infeasible, J = Inf) instead of
+stopping the run: a Poisson solve that did not converge (`[equilibrium] on_nonconvergence = "reject_trial"`). Backends
+add their own reasons."""
+equilibrium_rejects_trial(backend,outcome::EquilibriumOutcome)=outcome.reason===:not_converged
+
 # ---------------------------------------------------------------------------------------------------------------------
 # configuration
 # ---------------------------------------------------------------------------------------------------------------------

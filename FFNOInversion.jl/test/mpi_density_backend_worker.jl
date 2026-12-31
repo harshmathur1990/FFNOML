@@ -1,0 +1,67 @@
+using Test
+using FFNOInversion
+using LinearAlgebra
+import Muspel
+import WittBifrostEOS
+
+# The prescribed-density backend across ranks: `mpiexec -n R julia --project test/mpi_density_backend_worker.jl` (R = 1,
+# 2, 3; x slabs, nx = 7 gives uneven splits). Rank 0 also runs the backend serially on the whole map and broadcasts the
+# result; every rank compares its tile's reconstruction, tangent and adjoint with it, and the collective rejection of a
+# trial that leaves the table on one rank only. Uses the NLTE table's hydrogen (no Wittmann library to build).
+
+const TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","")
+isfile(TABLE) || error("set HSEMHS_NLTE_EOS_TABLE")
+include(joinpath(@__DIR__,"density_backend_atmospheres.jl"))
+
+context=initialize_parallel(options=ParallelOptions(enabled=true,decomposition=:x_slabs,min_columns_per_rank=1,
+    threads_per_rank=Threads.nthreads()))
+R=context.size
+tab=WittBifrostEOS.load_table(TABLE;model="nlte")
+nx,ny=7,3
+
+"""Fields, tangent and adjoint of a backend on its distributed atmosphere, the direction and cotangents from global indices."""
+function evaluate(b,d,ctx)
+    a=d.local_atmosphere; xr=d.tile.xrange; yr=d.tile.yrange
+    g(p)=[sin(p+0.7k+1.3(first(xr)+i-1)+0.5(first(yr)+j-1)) for k in axes(a.temperature,1),i in axes(a.temperature,2),j in axes(a.temperature,3)]
+    t=AtmosphereCotangent(a); t.temperature.=0.01 .* a.temperature .* g(0.1)
+    equilibrium_jvp!(t,b,d,ctx)
+    bar=AtmosphereCotangent(a); bar.pgas.=g(0.2)./a.pgas; bar.chi500.=g(0.3)./a.chi500; bar.z.=g(0.4)./1e5
+    equilibrium_vjp!(bar,b,d,ctx)
+    (pgas=copy(a.pgas),chi500=copy(a.chi500),z=copy(a.z),logtau500=copy(a.logtau500),dpgas=copy(t.pgas),dchi500=copy(t.chi500),
+        dz=copy(t.z),Tbar=copy(bar.temperature))
+end
+
+ts=@testset "density backend n=$R" begin
+    for (kind,opts) in ((:log10tau500,(;)),(:log10m,(;)),(:log10m,(;anchor=:tau_unity)),(:z_m,(;)))
+        options=DensityBackendOptions(;eos_table=tab,eos_model="nlte",opts...)
+        root=isroot(context) ? density_test_atmosphere(tab,kind;nx,ny) : nothing
+        serial=if isroot(context)
+            sc=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads()))
+            sd=distribute_atmosphere(Float64,deepcopy(root),sc)
+            sb=prepare_density_equilibrium(options,sd,sc)
+            (fields=evaluate(sb,sd,sc),anchor=sb.anchor===nothing ? NaN : hasproperty(sb.anchor,:value) ? sb.anchor.value : NaN)
+        else
+            nothing
+        end
+        serial=mpi_broadcast(serial,context)
+        d=distribute_atmosphere(Float64,root,context)
+        b=prepare_density_equilibrium(options,d,context)
+        @test isnan(serial.anchor) || isapprox(b.anchor.value,serial.anchor;rtol=1e-14)
+        mine=evaluate(b,d,context); xr=d.tile.xrange; yr=d.tile.yrange
+        for f in propertynames(mine)
+            ref=getproperty(serial.fields,f)[:,xr,yr]; e=maximum(abs.(getproperty(mine,f).-ref))/max(maximum(abs,ref),1e-300)
+            e<1e-12 || @info "rank difference" kind opts f R e
+            @test e<1e-12
+        end
+        @test mine.pgas==serial.fields.pgas[:,xr,yr] && mine.chi500==serial.fields.chi500[:,xr,yr]   # column-local: bitwise
+        # a trial outside the table on the last rank only: rejected on every rank, then the next valid one is correct
+        a=d.local_atmosphere; T0=copy(a.temperature)
+        context.rank==context.size-1 && (a.temperature[3,1,1]=40.0)
+        o=reconstruct_equilibrium!(b,d,context)
+        @test !o.valid && o.reason===:eos_out_of_envelope && o.detail.out_of_table==1
+        copyto!(a.temperature,T0)
+        @test reconstruct_equilibrium!(b,d,context).valid && a.pgas==mine.pgas && a.z==mine.z
+    end
+end
+isroot(context) && println("MPI_DENSITY_BACKEND_DONE ranks=$R")
+finalize_parallel!(context)

@@ -31,6 +31,39 @@ T, B or the velocities. A failure (outside the table, a column that folds) stops
 not depend on the number of controls. With `align = "ptot"` the columns are shifted so that one total pressure is at one
 height; the reference is fixed at the start (`align_reference = "initial"`) so that the heights stay differentiable.
 
+### Prescribed density and electron density (in development)
+
+`DensityCorrectionBackend` (`src/DensityBackend.jl`; not yet selectable from a configuration file) keeps the input's ρ
+and nₑ fixed while T changes. On every evaluation it computes:
+
+- P(T, ρ), by inverting the EOS table;
+- χ₅₀₀, from Muspel's continuum at 500 nm with the prescribed nₑ;
+- the coordinates z, τ₅₀₀ and m along the native axis, with an anchor fixed at the start.
+
+Its tangent and adjoint are exact.
+
+A prescribed nₑ does not reach every quantity. The rest of the forward model still uses the EOS's own electron
+density at (T, P), here with P = P(T, ρ):
+
+| Quantity | Electron density used | Code |
+|---|---|---|
+| χ₅₀₀ (default) | prescribed nₑ (`α_cont(T, nₑ, n_HI, n_p)`) | `ext/FFNOInversionMuspelExt.jl` `_chi500_point` |
+| χ₅₀₀, EOS table (experimental flag only) | EOS nₑ (the table's χ₅₀₀(T, P)) | `src/Thermodynamics.jl` `chi500_table!` |
+| Muspel spectral continuum | prescribed nₑ | `ext/FFNOInversionMuspelExt.jl` `add_opacity_emissivity!` (`atmosphere.ne`) |
+| Wittmann LTE continuum | EOS nₑ (Wittmann's Pₑ at T, P); not used by the default synthesis (`include_continuum = false`) | `src/ContinuumOpacity.jl`, `src/LinePhysics.jl` `continuum_state` |
+| Hydrogen ionisation n_HI, n_p (no given populations) | EOS at (T, P): Wittmann-Kurucz, or the NLTE table with `eos_model = "nlte"`; nₑ is not an input | `src/LinePhysics.jl` `eos_neutral_hydrogen!`, `eos_protons`; `src/NativeEOSDerivatives.jl` |
+| Stark (electron) broadening, FFNO and Kurucz lines | prescribed nₑ | `ext/FFNOInversionMuspelExt.jl` (`calc_broadening(γ, T, nₑ, n_HI)`, `gstark · atmosphere.ne`); `src/LinePhysics.jl` |
+| Neutral-H (van der Waals, Barklem) broadening | EOS n_HI at (T, P) | `ext/FFNOInversionMuspelExt.jl` `_line_neutral`; `src/LinePhysics.jl` |
+| Kurucz LTE lower-level populations, LTE EOS | **EOS nₑ**: Wittmann's own Pₑ at (T, P) (`witt_kurucz_populations` takes no nₑ) | `src/LinePhysics.jl` `_kurucz_line_lower!` |
+| Kurucz LTE lower-level populations, NLTE EOS | prescribed nₑ (`witt_kurucz_populations_given_ne`) | `src/LinePhysics.jl` `_kurucz_line_lower!` |
+| FFNO input feature 5, log₁₀ nₑ | prescribed nₑ (`atmosphere.ne`) | `src/PopulationModels.jl`, `src/PopulationMesh.jl` |
+| Population mesh, deep and corona extensions | EOS table nₑ at (T, P(T, ρ)) beyond the column's ends | `src/PopulationMesh.jl` `_mesh_deep!`, `_mesh_corona!` |
+
+Kurucz LTE lines with the LTE EOS would therefore mix two electron densities. A prescribed-nₑ configuration must
+either reject them or route them through the given-nₑ entry. The hydrogen ionisation stays the EOS's at (T, P), so
+the prescribed nₑ enters χ₅₀₀ and the continuum only through the continuum's own nₑ dependence, not through n_HI or
+n_p.
+
 ## Population mesh
 
 The networks were trained on simulation grids: one set of heights for every column, 12–30 km spacing through the
