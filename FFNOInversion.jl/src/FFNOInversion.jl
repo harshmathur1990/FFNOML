@@ -42,6 +42,7 @@ include("PolarizedOpacity.jl")
 include("AnalyticScalars.jl")
 include("NativeEOSDerivatives.jl")
 include("Thermodynamics.jl")
+include("VerticalReconstruction.jl")
 include("AtomLines.jl")
 include("ModelConfig.jl")
 include("Synthesis.jl")
@@ -106,6 +107,10 @@ export diagnostic_event!, diagnostic_checkpoint!, set_diagnostic_context!, recor
 export AbstractEOS, WittmannEOS, IdealGasEOS, thermodynamics!
 export lnP_from_lnrho, PressureWorkspace, pressure_from_density!, pressure_jvp!, pressure_vjp!
 export Chi500Workspace, chi500_continuum!, table_lnchi500, chi500_table!
+export AbstractVerticalReconstruction, TrapezoidReconstruction, VerticalReconstructionWorkspace, reconstruct_vertical!
+export reconstruct_vertical_jvp!, reconstruct_vertical_vjp!, VerticalAnchor, NativeLevelAnchor, TauUnityAnchor, TopAnchor
+export cumulative_height!, cumulative_height_jvp!, cumulative_height_vjp!, cumulative_trapezoid!, cumulative_trapezoid_jvp!
+export cumulative_trapezoid_vjp!, set_top_column_mass!, hydrostatic_top_column_mass!, describe_anchor, tau_unity_log10m!
 export ContinuumState, continuum_state, continuum_extinction_cm, continuum_extinction_m
 export AbstractEquilibriumBackend, EquilibriumConfig, EquilibriumOutcome, HSEMHSBackend
 export prepare_equilibrium, reconstruct_equilibrium!, close_equilibrium!, set_equilibrium_record!, equilibrium_vjp!, supports_equilibrium_adjoint
