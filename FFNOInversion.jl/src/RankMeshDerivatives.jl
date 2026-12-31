@@ -74,14 +74,14 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
     # rank 0 gathers into the forward's kept array (`_predict_from_rank_meshes!`) and builds the request atmosphere at
     # once, so that a later forward may overwrite it
     root && (s.global_f=_mesh_buffer(model,:global_features,Float64,6,nm,nx,ny))
-    gather_field!(root ? s.global_f : s.f,s.f,tile,context,s.scratch64)
+    gather_field!(root ? s.global_f : s.f,s.f,tile,context,s.scratch64;tag=870)
     pm=launch_gpu!(RootGPUCoordinator(() -> begin
         p=_mesh_populations(backend.root_model,grid,s.global_f,T,levels)
         s.version=backend.root_model.last_version   # the last forward's key when the features are its own: SAME_INPUTS
         _rank_mesh_request(s,backend,grid)
         p
     end;launcher_rank=context.root),context)
-    distribute_levels!(s.pm,root ? pm : nothing,tile,context,_packed_buffer!(backend.packed,T,root ? length(pm) : 0))
+    distribute_levels!(s.pm,root ? pm : nothing,tile,context,_packed_buffer!(backend.packed,T,root ? length(pm) : 0);tag=869)
     key=_copy_fields!(s.key===nothing ? nothing : (s.mesh,s.key),model.mesh,inputs); s.mesh=key[1]; s.key=key[2]
     s
 end
@@ -100,7 +100,7 @@ function _rank_mesh_jvp!(out,backend,distributed,d,context,e)
     a=distributed.local_atmosphere; tile=distributed.tile; root=isroot(context); grid=distributed.global_grid
     _feature_tangent!(e.features,a,d)
     _mesh_tangents!(s.fm_dot,model,a,s.f,e.features,d.z)
-    gather_field!(root ? s.global_fm_dot : s.fm_dot,s.fm_dot,tile,context,s.scratch32)
+    gather_field!(root ? s.global_fm_dot : s.fm_dot,s.fm_dot,tile,context,s.scratch32;tag=874)
     launch_gpu!(RootGPUCoordinator(() -> begin
         inner=backend.root_model.inner; fill!(s.global_pm_d,0)
         set_population_inputs_key!(inner,s.version)
@@ -108,7 +108,7 @@ function _rank_mesh_jvp!(out,backend,distributed,d,context,e)
         nothing
     end;launcher_rank=context.root),context)
     distribute_levels!(s.pm_w,root ? s.global_pm_d : nothing,tile,context,
-        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0))
+        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0);tag=875)
     _mesh_back_map_jvp!(out,model,a,s.pm,s.pm_w,d.z)
 end
 
@@ -119,14 +119,14 @@ function _rank_mesh_vjp!(bar,backend,distributed,population_bar,context,e)
     _mesh_back_map_vjp!(fill!(s.pm_d,0),e.z,model,a,s.pm,population_bar)
     s.pm_w===s.pm_d || (s.pm_w.=s.pm_d)    # rounded as rank 0 would round it for the service
     gather_levels!(s.global_pm_d,s.pm_w,tile,context,
-        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0))
+        _packed_buffer!(backend.packed,eltype(s.pm_w),root ? length(s.global_pm_d) : 0);tag=876)
     launch_gpu!(RootGPUCoordinator(() -> begin
         inner=backend.root_model.inner; fill!(s.global_fm_bar,0); fill!(s.global_zm_bar,0)
         set_population_inputs_key!(inner,s.version)
         population_vjp_fixed_heights!(s.global_fm_bar,s.global_zm_bar,inner,_rank_mesh_request(s,backend,grid),s.global_pm_d)
         nothing
     end;launcher_rank=context.root),context)
-    distribute_field!(s.fm_bar,root ? s.global_fm_bar : nothing,tile,context,s.scratch)
+    distribute_field!(s.fm_bar,root ? s.global_fm_bar : nothing,tile,context,s.scratch;tag=877)
     _mesh_columns_vjp!(e.features,e.z,model,a,s.f,s.fm_bar)
     _features_to_atmosphere_vjp!(bar,e.features,e.z,a)
 end

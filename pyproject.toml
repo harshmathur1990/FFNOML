@@ -10,8 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Harsh Mathur" }]
 requires-python = ">=3.10"
-# PyTorch with CUDA comes from the cluster's own install (see the README); helita reads MULTI3D outputs; the FFNO
-# service's slab transfers come from DistributedBridge, pinned to a commit until its v0.1.0
+# PyTorch with CUDA comes from the cluster's own install (see the README); helita reads MULTI3D outputs
 dependencies = [
     "torch>=2.4",
     "numpy",
@@ -20,7 +19,6 @@ dependencies = [
     "matplotlib",
     "tqdm",
     "helita @ git+https://github.com/ITA-Solar/helita.git",
-    "distributed-bridge @ git+https://github.com/harshmathur1990/DistributedBridge.git@b7971f8e4c98656b26bb6ebca7aaa069f8e30d62#subdirectory=python",
 ]
 
 [tool.setuptools.packages.find]

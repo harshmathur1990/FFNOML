@@ -57,11 +57,10 @@ end
 
     # src/: the views' channels 0-11 once each, a field loop (index i) on the even ones and a level loop (index l) on the
     # odd ones, channel 12 (the camera operator) with the indices 1-4. A literal tag names one exchange: it occurs once,
-    # except a send and its receive, and the allocating and in-place versions of one exchange (the halos). The transfers
-    # on DistributedBridge TransferPlans (Phase 4a) have no literal tag: the library reserves their tags, on its own
-    # communicator.
+    # except the defaults of Parallel.jl, a send and its receive, and the allocating and in-place versions of one exchange
+    # (the halos; gather_atmosphere and gather_atmosphere!)
     channel_uses=[[(c,iseven(c) ? "i" : "l") for c in 0:11];[(12,string(k)) for k in 1:4]]
-    repeated=Dict((t=>4 for t in (201:204...,211:214...))...,(t=>2 for t in (2123,2124,2131))...)
+    repeated=Dict(110=>3,111=>3,(t=>4 for t in (201:204...,211:214...))...,(t=>2 for t in (321:336...,2123,2124,2131))...)
     src=joinpath(pkgdir(FFNOInversion),"src")
     sources=Dict(f=>read(joinpath(src,f),String) for f in readdir(src) if endswith(f,".jl"))
     @test mpi_tag_problems(sources;channel_uses,repeated)==String[]
@@ -72,10 +71,10 @@ end
     for (what,variant) in (
             ("a channel's loop moved onto another's block",changed("MultiCameraRuntime.jl","_view_tag(5,l)","_view_tag(4,l)")),
             ("a views' channel used in another file",extra("f(;tag=_view_tag( 3 , l ))")),
-            ("a block_tag block over a views' channel",extra("f(;tag=block_tag( 3500 , 10 , k ))")),
+            ("a second block_tag block over the first",extra("f(;tag=block_tag( 780 , 87 , k ))")),
             ("a block_tag block equal to the camera's",extra("f(;tag=block_tag(15000,1000,k))")),
-            ("a spaced tag duplicating another",changed("ProductionGradients.jl","context;tag=710)","context;tag = 2201)")),
-            ("a positional tag duplicating a halo tag",extra("optional(:pgas,metadata.pgas,201)")),
+            ("a spaced positional tag duplicating another",
+                changed("DistributedForward.jl","optional(:pgas,metadata.pgas,306)","optional(:pgas, metadata.pgas, 301)")),
             ("a literal tag in another file",extra("f(;tag = 2201)")),
             ("a literal tag inside a block",extra("f(;tag=3005)")))
         @test (what,isempty(mpi_tag_problems(variant;channel_uses,repeated)))==(what,false)
