@@ -23,23 +23,28 @@ nx,ny=7,3
 function evaluate(b,d,ctx)
     a=d.local_atmosphere; xr=d.tile.xrange; yr=d.tile.yrange
     g(p)=[sin(p+0.7k+1.3(first(xr)+i-1)+0.5(first(yr)+j-1)) for k in axes(a.temperature,1),i in axes(a.temperature,2),j in axes(a.temperature,3)]
+    field=a.magnetic_field!==nothing
     t=AtmosphereCotangent(a); t.temperature.=0.01 .* a.temperature .* g(0.1)
+    field && (t.magnetic_field.Bx.=0.01 .* g(0.5); t.magnetic_field.Bz.=0.01 .* g(0.6))
     equilibrium_jvp!(t,b,d,ctx)
     bar=AtmosphereCotangent(a); bar.pgas.=g(0.2)./a.pgas; bar.chi500.=g(0.3)./a.chi500; bar.z.=g(0.4)./1e5
     equilibrium_vjp!(bar,b,d,ctx)
     (pgas=copy(a.pgas),chi500=copy(a.chi500),z=copy(a.z),logtau500=copy(a.logtau500),dpgas=copy(t.pgas),dchi500=copy(t.chi500),
-        dz=copy(t.z),Tbar=copy(bar.temperature))
+        dz=copy(t.z),Tbar=copy(bar.temperature),Bxbar=field ? copy(bar.magnetic_field.Bx) : zeros(size(a.z)),
+        Bzbar=field ? copy(bar.magnetic_field.Bz) : zeros(size(a.z)))
 end
 
 ts=@testset "density backend n=$R" begin
-    for (kind,opts) in ((:log10tau500,(;)),(:log10m,(;)),(:log10m,(;anchor=:tau_unity)),(:z_m,(;)))
+    for (kind,opts,field) in ((:log10tau500,(;),false),(:log10tau500,(;),true),(:log10m,(;),true),(:log10m,(;anchor=:native_level),false),
+            (:log10tau500,(;anchor=:native_level),true),(:log10m,(;anchor=:tau_unity),false),(:z_m,(;),false))
         options=DensityBackendOptions(;eos_table=tab,eos_model="nlte",opts...)
-        root=isroot(context) ? density_test_atmosphere(tab,kind;nx,ny) : nothing
+        root=isroot(context) ? density_test_atmosphere(tab,kind;nx,ny,field) : nothing
         serial=if isroot(context)
             sc=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads()))
             sd=distribute_atmosphere(Float64,deepcopy(root),sc)
             sb=prepare_density_equilibrium(options,sd,sc)
-            (fields=evaluate(sb,sd,sc),anchor=sb.anchor===nothing ? NaN : hasproperty(sb.anchor,:value) ? sb.anchor.value : NaN)
+            (fields=evaluate(sb,sd,sc),anchor=sb.anchor===nothing ? NaN : hasproperty(sb.anchor,:value) ? sb.anchor.value : NaN,
+                state=equilibrium_run_state(sb))
         else
             nothing
         end
@@ -47,6 +52,15 @@ ts=@testset "density backend n=$R" begin
         d=distribute_atmosphere(Float64,root,context)
         b=prepare_density_equilibrium(options,d,context)
         @test isnan(serial.anchor) || isapprox(b.anchor.value,serial.anchor;rtol=1e-14)
+        # the collective frozen values: P_ref (a median over all columns), the gauge (a mean), the gathered maps
+        mystate=mpi_broadcast(equilibrium_run_state(b),context)
+        @test mystate.ln_ptot_reference===serial.state.ln_ptot_reference || (isnan(mystate.ln_ptot_reference) && isnan(serial.state.ln_ptot_reference))
+        @test isnan(mystate.ptot_gauge_m) ? isnan(serial.state.ptot_gauge_m) : isapprox(mystate.ptot_gauge_m,serial.state.ptot_gauge_m;rtol=1e-12)
+        @test mystate.top_column_mass==serial.state.top_column_mass
+        mystate.z_reference===nothing || @test maximum(abs.(mystate.z_reference.-serial.state.z_reference))<=1e-9*maximum(abs,serial.state.z_reference)
+        # a restart on R ranks from the serial run's checkpointed state: each rank takes its tile, the state is the serial one
+        @test restore_equilibrium_run_state!(b,serial.state,d,context)
+        @test reconstruct_equilibrium!(b,d,context).valid
         mine=evaluate(b,d,context); xr=d.tile.xrange; yr=d.tile.yrange
         for f in propertynames(mine)
             ref=getproperty(serial.fields,f)[:,xr,yr]; e=maximum(abs.(getproperty(mine,f).-ref))/max(maximum(abs,ref),1e-300)

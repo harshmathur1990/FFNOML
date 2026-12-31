@@ -47,9 +47,26 @@
 #                       tangent and adjoint are those of the current bracket (one-sided at a crossing). In τ mode it
 #                       equals NativeLevelAnchor(log τ = 0, z_ref = 0).
 #   TopAnchor           z₁ = z_ref(x, y): the top level at the reference height.
+#   TotalPressureAnchor HSEMHS's `align_ptot!` with a fixed reference: every column is shifted so that the total pressure
+#                       P_tot = P + B²/(2μ₀) equals P_ref at z = 0, then all columns by one frozen gauge g₀:
+#                       z = ẑ − z_r − g₀. P_ref and g₀ are fixed once (the caller: P_ref the median bottom P_tot of the
+#                       initial state, g₀ the mean initial z(τ = 1) after the alignment, as HSEMHS gauges) and never
+#                       recomputed from a trial state. z_r is found as HSEMHS finds it, scanning UP from the bottom
+#                       level n while P_tot(k − 1) ≥ P_ref, on ln P_tot:
+#                         - the bottom already below P_ref (P_tot(n) < P_ref; the reference lies below the column):
+#                           hydrostatic extrapolation with the bottom's gas scale height, z_r = z_n − (ln P_ref − ln
+#                           P_tot,n) P_n/(g ρ_n)                                                        (level code n+1)
+#                         - every level at or above P_ref (the reference lies above the column top): z_r = z₁ (code 1)
+#                         - otherwise the crossing between k − 1 and k, linear in ln P_tot (code k, 2 ≤ k ≤ n). With
+#                           several crossings this is the deepest one: the first met going up from the bottom.
+#                       The alignment height is the vertical height of the point where the column (on slanted columns
+#                       the ray, as HSEMHS's inclined τ and m columns) reaches P_ref, and g is vertical gravity, as in
+#                       HSEMHS. The shift depends on P (hence on T through P(T, ρ)), on B, and on ρ_n (code n+1 only);
+#                       it never changes ρ. Within one bracket the shift is smooth; it kinks where the crossing changes
+#                       levels (as `TauUnityAnchor`), and the derivatives are those of the current bracket.
 # z_ref is the per-column reference height of the anchored level (initial corrugation); where it comes from is recorded
-# in the anchor (`source`: :dataset, :initial or :zero) and reported by `describe_anchor`, so a flattened corrugation is
-# never silent.
+# in the anchor (`source`: :dataset, :initial, :alignment or :zero) and reported by `describe_anchor`, so a flattened
+# corrugation is never silent.
 #
 # Exact derivatives: the tangents of the height and trapezoid recurrences are prefix recurrences; their transposes are
 # suffix sums (G_k = Σ_{j ≥ k} ẑ̄_j). Nothing is differentiated numerically.
@@ -183,7 +200,7 @@ struct NativeLevelAnchor <: VerticalAnchor
 end
 function NativeLevelAnchor(kind::Symbol,axis::AbstractVector{<:Real},value::Real,z_reference::AbstractMatrix{<:Real};source::Symbol=:dataset)
     kind in (:log10tau500,:log10m) || throw(ArgumentError("a native-level anchor needs a log10tau500 or log10m axis, got :$kind"))
-    source in (:dataset,:initial,:zero) || throw(ArgumentError("reference-height source must be :dataset, :initial or :zero, got :$source"))
+    source in _REFERENCE_SOURCES || throw(ArgumentError("reference-height source must be one of $(_REFERENCE_SOURCES), got :$source"))
     v=Float64(value); n=length(axis)
     (isfinite(v) && axis[1]<=v<=axis[n]) || throw(ArgumentError(
         "anchor level $v [$(vertical_unit(kind))] lies outside the axis [$(axis[1]), $(axis[n])]"))
@@ -217,22 +234,83 @@ struct TopAnchor <: VerticalAnchor
     source::Symbol
 end
 function TopAnchor(z_reference::AbstractMatrix{<:Real};source::Symbol=:dataset)
-    source in (:dataset,:initial,:zero) || throw(ArgumentError("reference-height source must be :dataset, :initial or :zero, got :$source"))
+    source in _REFERENCE_SOURCES || throw(ArgumentError("reference-height source must be one of $(_REFERENCE_SOURCES), got :$source"))
     all(isfinite,z_reference) || throw(ArgumentError("reference heights must be finite"))
     TopAnchor(Matrix{Float64}(z_reference),source)
 end
 
+"""μ₀ [N A⁻²] of the magnetic pressure B²/(2μ₀): HSEMHS's (CODATA 2018), so the alignment is HSEMHS's."""
+const _PTOT_MU0=HSEMHS.MU0
+
+"""
+    TotalPressureAnchor(nx, ny; ln_reference, gravity, pressure, rho, field=nothing, gauge=0.0)
+
+HSEMHS's total-pressure alignment with a fixed reference (file header): z = ẑ − z_r − `gauge`, z_r the height where
+P_tot = P + B²/(2μ₀) reaches exp(`ln_reference`) [Pa] in the column. `pressure` (P [Pa]) and `rho` (ρ [kg m⁻³]) are the
+caller's (nz, nx, ny) arrays of the state being reconstructed (read by `apply_anchor!`), `field` its
+`MagneticField3D` [T] or `nothing` (B = 0); `gravity` [m s⁻²] the vertical g of the extrapolation below a column.
+`ln_reference` and `gauge` [m] are frozen by the caller (set once; a restart sets them back). `apply_anchor!` keeps, per
+column, P_tot and B at the bracket's two levels (`column`), so the tangent and adjoint are those of the last
+reconstruction even if the caller's field changes afterwards.
+"""
+mutable struct TotalPressureAnchor{F<:Union{Nothing,MagneticField3D{Float64,Array{Float64,3}}}} <: VerticalAnchor
+    ln_reference::Float64
+    gravity::Float64
+    gauge::Float64
+    pressure::Array{Float64,3}
+    rho::Array{Float64,3}
+    field::F
+    column::Array{Float64,3}         # (8, nx, ny): P_tot at the bracket's upper and lower level, B (3) at each
+end
+function TotalPressureAnchor(nx::Integer,ny::Integer;ln_reference::Real,gravity::Real,pressure::Array{Float64,3},rho::Array{Float64,3},
+        field::Union{Nothing,MagneticField3D{Float64,Array{Float64,3}}}=nothing,gauge::Real=0.0)
+    (isfinite(ln_reference) && isfinite(gravity) && gravity>0 && isfinite(gauge)) || throw(ArgumentError(
+        "the total-pressure anchor needs a finite ln P_ref, a positive gravity and a finite gauge"))
+    size(pressure)==size(rho) && size(pressure,2)==nx && size(pressure,3)==ny || throw(DimensionMismatch(
+        "P $(size(pressure)), ρ $(size(rho)), tile $((nx,ny))"))
+    field===nothing || size(field.Bx)==size(pressure) || throw(DimensionMismatch("B $(size(field.Bx)), P $(size(pressure))"))
+    TotalPressureAnchor(Float64(ln_reference),Float64(gravity),Float64(gauge),pressure,rho,field,zeros(8,nx,ny))
+end
+
+"""P_tot = P + B²/(2μ₀) [Pa] at level k of column (x, y)."""
+@inline _ptot(a::TotalPressureAnchor{Nothing},k,x,y)=@inbounds a.pressure[k,x,y]
+@inline function _ptot(a::TotalPressureAnchor,k,x,y)
+    B=a.field
+    @inbounds a.pressure[k,x,y]+(B.Bx[k,x,y]^2+B.By[k,x,y]^2+B.Bz[k,x,y]^2)/(2_PTOT_MU0)
+end
+"""Keeps P_tot and B of level k in the column's bracket slot (1: the upper level, 2: the lower)."""
+@inline function _keep_bracket!(a::TotalPressureAnchor,slot,k,x,y)
+    o=slot==1 ? 0 : 1; b=slot==1 ? 3 : 6
+    @inbounds begin
+        a.column[1+o,x,y]=_ptot(a,k,x,y)
+        if a.field===nothing
+            a.column[b,x,y]=0.0; a.column[b+1,x,y]=0.0; a.column[b+2,x,y]=0.0
+        else
+            a.column[b,x,y]=a.field.Bx[k,x,y]; a.column[b+1,x,y]=a.field.By[k,x,y]; a.column[b+2,x,y]=a.field.Bz[k,x,y]
+        end
+    end
+    nothing
+end
+
+const _REFERENCE_SOURCES=(:dataset,:initial,:alignment,:zero)
 _reference_source_text(s::Symbol)=s===:dataset ? "the z_reference_m dataset" : s===:initial ?
-    "the initial atmosphere's heights" : "zero in every column (no reference heights given: any input corrugation of this level is NOT kept)"
+    "the initial atmosphere's heights" : s===:alignment ? "the initial atmosphere's heights under the total-pressure alignment "*
+    "(P_tot = P_ref at z = 0, mean z(tau500 = 1) = 0), once at preparation" :
+    "zero in every column (no reference heights given: any input corrugation of this level is NOT kept)"
 """One line for the run log: the anchor, its level and where its reference heights come from."""
 describe_anchor(a::NativeLevelAnchor)="native-level anchor at $(a.kind) = $(a.value); reference heights from $(_reference_source_text(a.source))"*
     " (range $(minimum(a.z_reference)) to $(maximum(a.z_reference)) m)"
 describe_anchor(::TauUnityAnchor)="tau-unity anchor: z(tau500 = 1) = 0 in every column (derivative kinks where tau = 1 crosses a level)"
 describe_anchor(a::TopAnchor)="top anchor: z at the top level from $(_reference_source_text(a.source))"*
     " (range $(minimum(a.z_reference)) to $(maximum(a.z_reference)) m)"
+describe_anchor(a::TotalPressureAnchor)="total-pressure anchor: P + B^2/(2 mu0) = P_ref = $(exp(a.ln_reference)) Pa at z = 0 in every "*
+    "column (HSEMHS's align_ptot!, deepest crossing; below the column: hydrostatic extrapolation; above: z1 = 0), then a "*
+    "frozen gauge of $(a.gauge) m (the initial mean z(tau500 = 1)); B "*(a.field===nothing ? "= 0" : "from the atmosphere")
 describe_anchor(::Nothing)="no anchor: the z grid (and any column heights) is kept exactly"
 
 _check_anchor_tile(::TauUnityAnchor,nx,ny)=nothing
+_check_anchor_tile(a::TotalPressureAnchor,nx,ny)=size(a.column,2)==nx && size(a.column,3)==ny || throw(DimensionMismatch(
+    "the total-pressure anchor covers $(size(a.column)[2:3]) columns, the tile $((nx,ny))"))
 _check_anchor_tile(a::Union{NativeLevelAnchor,TopAnchor},nx,ny)=size(a.z_reference)==(nx,ny) || throw(DimensionMismatch(
     "the anchor's reference heights cover $(size(a.z_reference)) columns, the tile $((nx,ny))"))
 
@@ -268,6 +346,103 @@ function apply_anchor!(z::AbstractVector,a::TopAnchor,tau,x::Integer,y::Integer)
     zr=a.z_reference[x,y]
     @inbounds for k in eachindex(z); z[k]+=zr; end
     0
+end
+function apply_anchor!(z::AbstractVector,a::TotalPressureAnchor,tau,x::Integer,y::Integer)
+    n=length(z); lref=a.ln_reference
+    @inbounds begin
+        lb=log(_ptot(a,n,x,y))
+        if lb<lref                                           # the reference below the column: hydrostatic extrapolation
+            level=n+1; zr=z[n]-(lref-lb)*a.pressure[n,x,y]/(a.gravity*a.rho[n,x,y])
+            _keep_bracket!(a,1,n,x,y); _keep_bracket!(a,2,n,x,y)
+        else
+            k=n
+            while k>1 && log(_ptot(a,k-1,x,y))>=lref
+                k-=1
+            end
+            level=k
+            if k==1                                          # the reference above the column top
+                zr=z[1]; _keep_bracket!(a,1,1,x,y); _keep_bracket!(a,2,1,x,y)
+            else
+                _keep_bracket!(a,1,k-1,x,y); _keep_bracket!(a,2,k,x,y)
+                l0=log(a.column[1,x,y]); l1=log(a.column[2,x,y])
+                zr=z[k-1]+(z[k]-z[k-1])*(lref-l0)/(l1-l0)
+            end
+        end
+        c=zr+a.gauge
+        for j in 1:n; z[j]-=c; end
+    end
+    level
+end
+
+"""δ ln P_tot at a kept bracket slot from δP at level k and δB (`nothing`: zero)."""
+@inline function _dlnptot(a::TotalPressureAnchor,slot,k,x,y,dP,dB)
+    o=slot==1 ? 0 : 1; b=slot==1 ? 3 : 6
+    @inbounds begin
+        d=dP===nothing ? 0.0 : dP[k,x,y]
+        if dB!==nothing
+            d+=(a.column[b,x,y]*dB.Bx[k,x,y]+a.column[b+1,x,y]*dB.By[k,x,y]+a.column[b+2,x,y]*dB.Bz[k,x,y])/_PTOT_MU0
+        end
+        d/a.column[1+o,x,y]
+    end
+end
+"""Adds the cotangent `w` of ln P_tot at a kept bracket slot to P̄ and B̄ at level k (`nothing` skips one)."""
+@inline function _lnptot_vjp!(Pb,Bb,a::TotalPressureAnchor,slot,k,x,y,w)
+    o=slot==1 ? 0 : 1; b=slot==1 ? 3 : 6
+    @inbounds begin
+        s=w/a.column[1+o,x,y]
+        Pb===nothing || (Pb[k,x,y]+=s)
+        if Bb!==nothing
+            Bb.Bx[k,x,y]+=s*a.column[b,x,y]/_PTOT_MU0; Bb.By[k,x,y]+=s*a.column[b+1,x,y]/_PTOT_MU0
+            Bb.Bz[k,x,y]+=s*a.column[b+2,x,y]/_PTOT_MU0
+        end
+    end
+    nothing
+end
+
+"""
+    total_pressure_anchor_jvp(anchor, dz_hat, z, level, x, y, dP, dB, drho) -> δc
+
+Tangent of the total-pressure anchor's shift c = −z_r − gauge (gauge and P_ref frozen) from δẑ, δP, δB and δρ (each
+`nothing`: zero) of column (x, y); `z` the anchored heights and `level` the code `apply_anchor!` returned (file header).
+"""
+@inline function total_pressure_anchor_jvp(a::TotalPressureAnchor,dzh::AbstractVector,z::AbstractVector,level::Integer,x,y,dP,dB,dr)
+    n=length(dzh); lref=a.ln_reference
+    @inbounds if level==1
+        dzr=dzh[1]
+    elseif level>n
+        P=a.pressure[n,x,y]; r=a.rho[n,x,y]; lb=log(a.column[1,x,y]); s=P/(a.gravity*r)
+        dlnq=(dP===nothing ? 0.0 : dP[n,x,y]/P)-(dr===nothing ? 0.0 : dr[n,x,y]/r)    # δ ln(P/ρ)
+        dzr=dzh[n]+s*(_dlnptot(a,1,n,x,y,dP,dB)-(lref-lb)*dlnq)
+    else
+        k=level; l0=log(a.column[1,x,y]); l1=log(a.column[2,x,y]); D=l1-l0; θ=(lref-l0)/D; dz=z[k]-z[k-1]
+        dzr=(1-θ)*dzh[k-1]+θ*dzh[k]+dz*((θ-1)*_dlnptot(a,1,k-1,x,y,dP,dB)-θ*_dlnptot(a,2,k,x,y,dP,dB))/D
+    end
+    -dzr
+end
+
+"""
+    total_pressure_anchor_vjp!(zh_bar, P_bar, B_bar, rho_bar, anchor, z, level, x, y, c_bar)
+
+Transpose of `total_pressure_anchor_jvp`: the shift's cotangent c̄ (= Σ z̄) to ẑ̄, P̄, B̄ and ρ̄ (accumulated; `nothing`
+skips one) of column (x, y).
+"""
+@inline function total_pressure_anchor_vjp!(zhb::AbstractVector,Pb,Bb,rb,a::TotalPressureAnchor,z::AbstractVector,level::Integer,x,y,cb::Real)
+    n=length(zhb); lref=a.ln_reference; zrb=-cb
+    @inbounds if level==1
+        zhb[1]+=zrb
+    elseif level>n
+        P=a.pressure[n,x,y]; r=a.rho[n,x,y]; lb=log(a.column[1,x,y]); s=P/(a.gravity*r)
+        zhb[n]+=zrb
+        _lnptot_vjp!(Pb,Bb,a,1,n,x,y,zrb*s)
+        Pb===nothing || (Pb[n,x,y]-=zrb*s*(lref-lb)/P)
+        rb===nothing || (rb[n,x,y]+=zrb*s*(lref-lb)/r)
+    else
+        k=level; l0=log(a.column[1,x,y]); l1=log(a.column[2,x,y]); D=l1-l0; θ=(lref-l0)/D; dz=z[k]-z[k-1]
+        zhb[k-1]+=(1-θ)*zrb; zhb[k]+=θ*zrb
+        _lnptot_vjp!(Pb,Bb,a,1,k-1,x,y,zrb*dz*(θ-1)/D)
+        _lnptot_vjp!(Pb,Bb,a,2,k,x,y,-zrb*dz*θ/D)
+    end
+    nothing
 end
 
 """
@@ -481,23 +656,26 @@ function _reconstruct_column!(::TrapezoidReconstruction,ws,chi,rho,anchor,x,y)
 end
 
 """
-    reconstruct_vertical_jvp!(dz, dtau, dm, ws, mode, axis, χ, ρ, dχ, dρ, anchor) -> nothing
+    reconstruct_vertical_jvp!(dz, dtau, dm, ws, mode, axis, χ, ρ, dχ, dρ, anchor; dpressure=nothing, dfield=nothing) -> nothing
 
 Tangent of `reconstruct_vertical!` at its last state (same χ, ρ, anchor): δz, δτ, δm (overwritten; `nothing` skips an
-output) from δχ, δρ (`nothing`: zero). τ mode δτ = 0, m mode δm = 0, z mode δz = 0 (written as zeros). m₁ and the
-z-mode L are frozen. Threaded over columns; no allocation.
+output) from δχ, δρ (`nothing`: zero), and for a `TotalPressureAnchor` δP (`dpressure`, (nz, nx, ny)) and δB (`dfield`,
+a `MagneticField3D`; `nothing`: zero). τ mode δτ = 0, m mode δm = 0, z mode δz = 0 (written as zeros). m₁, the z-mode L,
+P_ref and the gauge are frozen. Threaded over columns; no allocation.
 """
 function reconstruct_vertical_jvp!(dz,dtau,dm,ws::VerticalReconstructionWorkspace,mode::Symbol,axis::AbstractVector,chi::AbstractArray{<:Real,3},
-        rho::AbstractArray{<:Real,3},dchi,drho,anchor)
+        rho::AbstractArray{<:Real,3},dchi,drho,anchor;dpressure=nothing,dfield=nothing)
     _check_reconstruction(ws,mode,axis,chi,rho,anchor)
     _check_tile(ws,:dz,dz); _check_tile(ws,:dtau,dtau); _check_tile(ws,:dm,dm); _check_tile(ws,:dchi,dchi); _check_tile(ws,:drho,drho)
+    _check_tile(ws,:dpressure,dpressure); _check_tile(ws,:dfield,dfield===nothing ? nothing : dfield.Bx)
+    ext=(dpressure,dfield)
     _,nx,ny=size(ws.z); n=nx*ny; chunks=size(ws.scratch,3)
     if Threads.nthreads()==1 || n==1
-        for c in 1:n; _jvp_column!(ws.operator,dz,dtau,dm,ws,chi,rho,dchi,drho,anchor,1,(c-1)%nx+1,(c-1)÷nx+1); end
+        for c in 1:n; _jvp_column!(ws.operator,dz,dtau,dm,ws,chi,rho,dchi,drho,anchor,ext,1,(c-1)%nx+1,(c-1)÷nx+1); end
     else
         Threads.@threads :static for chunk in 1:chunks
             for c in chunk:chunks:n
-                _jvp_column!(ws.operator,dz,dtau,dm,ws,chi,rho,dchi,drho,anchor,chunk,(c-1)%nx+1,(c-1)÷nx+1)
+                _jvp_column!(ws.operator,dz,dtau,dm,ws,chi,rho,dchi,drho,anchor,ext,chunk,(c-1)%nx+1,(c-1)÷nx+1)
             end
         end
     end
@@ -509,14 +687,20 @@ _column(a,x,y)=@view a[:,x,y]
 _zero!(::Nothing)=nothing
 _zero!(v)=fill!(v,0.0)
 
-function _jvp_column!(::TrapezoidReconstruction,dz3,dtau3,dm3,ws,chi,rho,dchi,drho,anchor,chunk,x,y)
+# the anchors' shift tangent: the total-pressure anchor also takes δP and δB (`ext`) and the column's position
+@inline _anchor_shift_jvp(anchor,dz,z,tau,dt,level,x,y,dr,ext)=anchor_jvp(anchor,dz,z,tau,dt,level)
+@inline _anchor_shift_jvp(a::TotalPressureAnchor,dz,z,tau,dt,level,x,y,dr,ext)=total_pressure_anchor_jvp(a,dz,z,level,x,y,ext[1],ext[2],dr)
+@inline _anchor_shift_vjp!(zhb,tt,anchor,z,tau,csum,level,x,y,rb,ext)=anchor_vjp!(zhb,tt,anchor,z,tau,csum,level)
+@inline _anchor_shift_vjp!(zhb,tt,a::TotalPressureAnchor,z,tau,csum,level,x,y,rb,ext)=total_pressure_anchor_vjp!(zhb,ext[1],ext[2],rb,a,z,level,x,y,csum)
+
+function _jvp_column!(::TrapezoidReconstruction,dz3,dtau3,dm3,ws,chi,rho,dchi,drho,anchor,ext,chunk,x,y)
     mu=ws.mu; s=ws.s; z=@view ws.z[:,x,y]; tau=@view ws.tau[:,x,y]
     c=@view chi[:,x,y]; r=@view rho[:,x,y]; dc=_column(dchi,x,y); dr=_column(drho,x,y)
     dz=dz3===nothing ? @view(ws.scratch[:,1,chunk]) : @view(dz3[:,x,y])
     dtau=_column(dtau3,x,y); dm=_column(dm3,x,y)
     if ws.mode===:log10tau500
         cumulative_height_jvp!(dz,s,c,dc,mu)
-        dcs=anchor_jvp(anchor,dz,z,tau,nothing,ws.anchor_level[x,y])
+        dcs=_anchor_shift_jvp(anchor,dz,z,tau,nothing,ws.anchor_level[x,y],x,y,drho,ext)
         @inbounds for k in eachindex(dz); dz[k]+=dcs; end
         _zero!(dtau)
         dm===nothing || cumulative_trapezoid_jvp!(dm,r,z,dr,dz,mu,0.0)
@@ -528,7 +712,7 @@ function _jvp_column!(::TrapezoidReconstruction,dz3,dtau3,dm3,ws,chi,rho,dchi,dr
         if dtau!==nothing || anchor isa TauUnityAnchor
             cumulative_trapezoid_jvp!(dt,c,z,dc,dz,mu,dt1)
         end
-        dcs=anchor_jvp(anchor,dz,z,tau,dt,ws.anchor_level[x,y])
+        dcs=_anchor_shift_jvp(anchor,dz,z,tau,dt,ws.anchor_level[x,y],x,y,drho,ext)
         @inbounds for k in eachindex(dz); dz[k]+=dcs; end
         _zero!(dm)
     else
@@ -540,31 +724,34 @@ function _jvp_column!(::TrapezoidReconstruction,dz3,dtau3,dm3,ws,chi,rho,dchi,dr
 end
 
 """
-    reconstruct_vertical_vjp!(chi_bar, rho_bar, ws, mode, axis, χ, ρ, z_bar, tau_bar, m_bar, anchor) -> nothing
+    reconstruct_vertical_vjp!(chi_bar, rho_bar, ws, mode, axis, χ, ρ, z_bar, tau_bar, m_bar, anchor;
+                              pressure_bar=nothing, field_bar=nothing) -> nothing
 
-Transpose of `reconstruct_vertical_jvp!`: χ̄ and ρ̄ (accumulated; `nothing` skips one) from z̄, τ̄, m̄ (`nothing`: zero).
+Transpose of `reconstruct_vertical_jvp!`: χ̄ and ρ̄ (accumulated; `nothing` skips one) from z̄, τ̄, m̄ (`nothing`: zero);
+with a `TotalPressureAnchor` also P̄ (`pressure_bar`) and B̄ (`field_bar`, a `MagneticField3D`), accumulated.
 Per column: ẑ̄ = z̄ plus the anchor's transpose (and, for `TauUnityAnchor` in m mode, its τ̄), then the trapezoid's
 transpose (τ̄ or m̄ → w̄, ẑ̄, q̄₁), then the height's (ẑ̄ → w̄). Threaded over columns; no allocation.
 """
 function reconstruct_vertical_vjp!(chi_bar,rho_bar,ws::VerticalReconstructionWorkspace,mode::Symbol,axis::AbstractVector,chi::AbstractArray{<:Real,3},
-        rho::AbstractArray{<:Real,3},z_bar,tau_bar,m_bar,anchor)
+        rho::AbstractArray{<:Real,3},z_bar,tau_bar,m_bar,anchor;pressure_bar=nothing,field_bar=nothing)
     _check_reconstruction(ws,mode,axis,chi,rho,anchor)
     _check_tile(ws,:chi_bar,chi_bar); _check_tile(ws,:rho_bar,rho_bar); _check_tile(ws,:z_bar,z_bar); _check_tile(ws,:tau_bar,tau_bar)
-    _check_tile(ws,:m_bar,m_bar)
+    _check_tile(ws,:m_bar,m_bar); _check_tile(ws,:pressure_bar,pressure_bar); _check_tile(ws,:field_bar,field_bar===nothing ? nothing : field_bar.Bx)
+    ext=(pressure_bar,field_bar)
     _,nx,ny=size(ws.z); n=nx*ny; chunks=size(ws.scratch,3)
     if Threads.nthreads()==1 || n==1
-        for c in 1:n; _vjp_column!(ws.operator,chi_bar,rho_bar,ws,chi,rho,z_bar,tau_bar,m_bar,anchor,1,(c-1)%nx+1,(c-1)÷nx+1); end
+        for c in 1:n; _vjp_column!(ws.operator,chi_bar,rho_bar,ws,chi,rho,z_bar,tau_bar,m_bar,anchor,ext,1,(c-1)%nx+1,(c-1)÷nx+1); end
     else
         Threads.@threads :static for chunk in 1:chunks
             for c in chunk:chunks:n
-                _vjp_column!(ws.operator,chi_bar,rho_bar,ws,chi,rho,z_bar,tau_bar,m_bar,anchor,chunk,(c-1)%nx+1,(c-1)÷nx+1)
+                _vjp_column!(ws.operator,chi_bar,rho_bar,ws,chi,rho,z_bar,tau_bar,m_bar,anchor,ext,chunk,(c-1)%nx+1,(c-1)÷nx+1)
             end
         end
     end
     nothing
 end
 
-function _vjp_column!(::TrapezoidReconstruction,chi_bar3,rho_bar3,ws,chi,rho,z_bar3,tau_bar3,m_bar3,anchor,chunk,x,y)
+function _vjp_column!(::TrapezoidReconstruction,chi_bar3,rho_bar3,ws,chi,rho,z_bar3,tau_bar3,m_bar3,anchor,ext,chunk,x,y)
     mu=ws.mu; s=ws.s; z=@view ws.z[:,x,y]; tau=@view ws.tau[:,x,y]
     c=@view chi[:,x,y]; r=@view rho[:,x,y]
     cb=_column(chi_bar3,x,y); rb=_column(rho_bar3,x,y)
@@ -586,7 +773,7 @@ function _vjp_column!(::TrapezoidReconstruction,chi_bar3,rho_bar3,ws,chi,rho,z_b
     end
     level=ws.anchor_level[x,y]
     if ws.mode===:log10tau500
-        anchor_vjp!(zhb,nothing,anchor,z,tau,csum,level)
+        _anchor_shift_vjp!(zhb,nothing,anchor,z,tau,csum,level,x,y,rho_bar3,ext)
         mb===nothing || cumulative_trapezoid_vjp!(rb,zhb,r,z,mb,mu)          # m̄₁ dropped: m₁ is frozen
         cb===nothing || cumulative_height_vjp!(cb,s,c,zhb,mu)
     else
@@ -597,7 +784,7 @@ function _vjp_column!(::TrapezoidReconstruction,chi_bar3,rho_bar3,ws,chi,rho,z_b
         else
             @inbounds for k in eachindex(tt); tt[k]=tb[k]; end
         end
-        anchor_vjp!(zhb,tt,anchor,z,tau,csum,level)
+        _anchor_shift_vjp!(zhb,tt,anchor,z,tau,csum,level,x,y,rho_bar3,ext)
         t1=cumulative_trapezoid_vjp!(cb,zhb,c,z,tt,mu)
         @inbounds begin
             cb===nothing || (cb[1]+=t1*s[1]/r[1])
@@ -653,6 +840,26 @@ function native_level_heights!(dest::AbstractMatrix,a::NativeLevelAnchor,z::Abst
     size(dest)==(size(z,2),size(z,3)) || throw(DimensionMismatch("destination $(size(dest)), heights $(size(z))"))
     for y in axes(z,3), x in axes(z,2)
         dest[x,y]=a.j_lo==a.j_hi ? z[a.j_hi,x,y] : a.f_lo*z[a.j_lo,x,y]+a.f_hi*z[a.j_hi,x,y]
+    end
+    dest
+end
+
+"""
+    tau_unity_heights!(dest, ws) -> dest
+
+z [m] at τ₅₀₀ = 1 in every column of the last reconstruction (an (nx, ny) matrix), interpolated linearly in log₁₀ τ between
+the two levels around it and extrapolated from the end segments, as HSEMHS's `interp_lt` (its gauge `gauge!`): the
+initial mean of these heights is the total-pressure anchor's frozen gauge.
+"""
+function tau_unity_heights!(dest::AbstractMatrix,ws::VerticalReconstructionWorkspace)
+    nz,nx,ny=size(ws.tau)
+    size(dest)==(nx,ny) || throw(DimensionMismatch("destination $(size(dest)), tile $((nx,ny))"))
+    for y in 1:ny, x in 1:nx
+        lt(k)=ws.mode===:log10tau500 ? ws.axis[k] : log10(ws.tau[k,x,y])
+        k=1
+        while k<nz-1 && lt(k+1)<=0.0; k+=1; end                 # searchsortedlast(lt, 0) clamped to 1:nz-1
+        t=(0.0-lt(k))/(lt(k+1)-lt(k))
+        dest[x,y]=(1-t)*ws.z[k,x,y]+t*ws.z[k+1,x,y]
     end
     dest
 end

@@ -449,6 +449,21 @@ end
 
 # Camera datasets are part of the mapping, so a restart with other datasets, views or data is rejected: `camera` holds the
 # operator and the data, `camera_operator` the operator alone.
+"""The problem's equilibrium backend, or nothing."""
+_problem_equilibrium(problem)=hasproperty(problem,:model) && hasproperty(problem.model,:equilibrium) ? problem.model.equilibrium : nothing
+"""What every solver checkpoint keeps of the equilibrium backend (`equilibrium_run_state`; only rank 0 writes)."""
+_checkpoint_equilibrium_state(problem)=equilibrium_run_state(_problem_equilibrium(problem))
+"""A restart (collective, after the checkpoint is read and broadcast): the equilibrium backend's frozen boundary values
+back from the checkpoint's `payload` (`restore_equilibrium_run_state!`). The prepared initial equilibrium and the last
+evaluation are then not reused."""
+function _restore_checkpoint_equilibrium!(problem,payload,context)
+    state=hasproperty(payload,:equilibrium_state) ? payload.equilibrium_state : nothing
+    backend=_problem_equilibrium(problem)
+    restore_equilibrium_run_state!(backend,state,problem.distributed,context) || return false
+    problem.prepared_initial_available[]=false; problem.evaluated[]=nothing
+    true
+end
+
 function _checkpoint_mapping(problem)
     m=(mapping=problem.correction_signature,reference_id=problem.reference_id)
     problem.model.observation isa CameraObservation || return m
@@ -651,7 +666,8 @@ function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
     if isroot(context)
         mkpath(dirname(abspath(path)))
-        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state);
+        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state,
+            equilibrium_state=_checkpoint_equilibrium_state(problem));
             manifest=manifest)
     end
     barrier(context); path
@@ -666,9 +682,10 @@ function _restore_prototype_checkpoint(path,layout,manifest,context,problem)
         state_payload.kind===:phase5_prototype || throw(ArgumentError("checkpoint is not a Phase 5 prototype state"))
         _same_layout(state_payload.layout_signature,layout,problem) || throw(ArgumentError(
             "checkpoint control-map layout differs from requested layout"))
-        state_payload.state
+        state_payload
     end
-    payload
+    _restore_checkpoint_equilibrium!(problem,payload,context)
+    payload.state
 end
 
 function _candidate(layout,state,coordinate,direction)

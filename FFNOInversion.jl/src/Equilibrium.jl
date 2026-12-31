@@ -516,13 +516,13 @@ struct DensityConfig
     reference::Symbol                         # :prescribed
     correction::Symbol                        # :none
     electron_density::Symbol                  # :prescribed
-    anchor::Symbol                            # :native_level, :tau_unity, :top; :none on z
+    anchor::Symbol                            # :total_pressure, :native_level, :tau_unity, :top; :none on z
     anchor_value::Union{Nothing,Float64}      # native-coordinate value; nothing: the default
     anchor_value_source::String
     reference_heights::Symbol                 # :dataset, :initial, :zero; :none (z, or the tau-unity anchor)
     reference_heights_source::String          # why (the default taken, or "configured")
     chi500::Symbol                            # :continuum or :eos_table (experimental)
-    top_column_mass::Symbol                   # :initial or :hydrostatic; :axis on log m
+    top_column_mass::Symbol                   # :dataset (datasets.top_column_mass) or :initial (P1/(mu g) once), frozen; :axis on log m
     map_file::String
     storage_order::Symbol
     time_index::Int
@@ -601,7 +601,12 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
             "heights: z_columns_m)"))
         anchor=:none; value=nothing; value_source="none"; reference=:none; reference_source="none (z axis)"
     else
-        anchor=_density_choice(geometry,"anchor","density.geometry","native_level",("native_level","tau_unity","top"),Dict{String,String}())
+        # the default anchor: native level when the reference heights are given (z_reference_m), else total pressure
+        default_anchor=has_zref ? "native_level" : "total_pressure"
+        anchor=_density_choice(geometry,"anchor","density.geometry",default_anchor,("total_pressure","native_level","tau_unity","top"),
+            Dict{String,String}())
+        anchor_source=haskey(geometry,"anchor") ? "configured" : has_zref ? "default: datasets.z_reference_m is given" :
+            "default: no datasets.z_reference_m"
         value=nothing; value_source="none"
         if haskey(geometry,"anchor_value")
             anchor===:native_level || throw(ArgumentError("[density.geometry] anchor_value is the level of anchor = "*
@@ -613,33 +618,31 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
             value_source=mass ? "default: the mean log10 m over all columns of the initial tau500 = 1 surface" :
                 "default: log10 tau500 = 0"
         end
-        if anchor===:tau_unity
+        if anchor in (:tau_unity,:total_pressure)
+            what=anchor===:tau_unity ? "puts z(tau500 = 1) = 0 in every column" :
+                "aligns every column on the reference total pressure (P_tot = P_ref at z = 0)"
             haskey(geometry,"reference_heights") && throw(ArgumentError("[density.geometry] reference_heights: anchor = "*
-                "\"tau_unity\" puts z(tau500 = 1) = 0 in every column and takes no reference heights"))
-            has_zref && throw(ArgumentError("datasets.z_reference_m: anchor = \"tau_unity\" takes no reference heights"))
-            reference=:none; reference_source="none (tau-unity anchor)"
+                "\"$anchor\" $what and takes no reference heights"))
+            has_zref && throw(ArgumentError("datasets.z_reference_m: anchor = \"$anchor\" $what and takes no reference heights "*
+                "(remove the dataset, or use anchor = \"native_level\")"))
+            reference=:none; reference_source="none ($(anchor===:tau_unity ? "tau-unity" : "total-pressure") anchor)"
         else
-            # an input on log tau500 or log m carries no heights (datasets.z_m and z_columns_m are z-axis inputs)
-            input_heights=false
             if haskey(geometry,"reference_heights")
-                reference=_density_choice(geometry,"reference_heights","density.geometry","zero",("dataset","initial","zero"),Dict{String,String}())
+                reference=_density_choice(geometry,"reference_heights","density.geometry","initial",("dataset","initial","zero"),Dict{String,String}())
                 reference===:dataset && !has_zref && throw(ArgumentError("[density.geometry] reference_heights = \"dataset\" "*
                     "needs datasets.z_reference_m (the height of the anchor level in every column, (y, x) [m])"))
                 reference!==:dataset && has_zref && throw(ArgumentError("datasets.z_reference_m is given but [density.geometry] "*
                     "reference_heights = \"$reference\" would not use it: remove one"))
-                reference===:initial && !input_heights && throw(ArgumentError("[density.geometry] reference_heights = \"initial\" "*
-                    "needs heights in the input atmosphere; an input on $(vertical_coordinate) has none (give datasets.z_reference_m, "*
-                    "or reference_heights = \"zero\")"))
                 reference_source="configured: $reference"
             elseif has_zref
                 reference=:dataset; reference_source="default: datasets.z_reference_m is given"
-            elseif input_heights
-                reference=:initial; reference_source="default: the input atmosphere's heights"
             else
-                reference=:zero; reference_source="default: zero in every column (no datasets.z_reference_m, and an input on "*
-                    "$(vertical_coordinate) carries no heights)"
+                # an input on log tau500 or log m carries no heights: the initial total-pressure alignment's, once
+                reference=:initial; reference_source="default: the initial atmosphere's heights (an input on "*
+                    "$(vertical_coordinate) has none: those of the total-pressure alignment at preparation)"
             end
         end
+        value_source=anchor_source*"; "*value_source
     end
     top=if mass
         haskey(geometry,"top_column_mass") && throw(ArgumentError("[density.geometry] top_column_mass does not apply on a log10m "*
@@ -647,10 +650,14 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
         has_m1 && throw(ArgumentError("datasets.top_column_mass does not apply on a log10m axis: the top column mass is the axis"))
         :axis
     else
-        t=_density_choice(geometry,"top_column_mass","density.geometry","initial",("initial","hydrostatic"),Dict{String,String}())
-        t===:hydrostatic && has_m1 && throw(ArgumentError("datasets.top_column_mass is the initial m1: [density.geometry] "*
-            "top_column_mass = \"hydrostatic\" takes m1 from every state's pressure instead; remove one"))
-        t
+        if haskey(geometry,"top_column_mass")
+            t=get(geometry,"top_column_mass",nothing)
+            lowercase(string(t))=="hydrostatic" && throw(ArgumentError("[density.geometry] top_column_mass = \"hydrostatic\" was "*
+                "removed: m1 is determined once at the start (datasets.top_column_mass, else P1/(mu g) of the initial state) and "*
+                "frozen; remove the key"))
+            _density_choice(geometry,"top_column_mass","density.geometry","initial",("initial",),Dict{String,String}())
+        end
+        has_m1 ? :dataset : :initial
     end
     mode=height ? :density_z : mass ? :density_logm : :density_ltau
     density=DensityConfig(density_reference,correction,electron,anchor,value,value_source,reference,reference_source,chi500,top,String(file),

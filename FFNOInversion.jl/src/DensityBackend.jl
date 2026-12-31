@@ -10,7 +10,9 @@
 # Data ownership. The backend owns, taken once at preparation and never changed:
 #   rho_reference, ne_reference   copies of the input ρ [kg m⁻³] and nₑ [m⁻³]
 #   the EOS table, the hydrogen state (Wittmann-Kurucz, or the NLTE table's) and the 500 nm continuum model
-#   the anchor and its reference heights, m₁ (in `vertical.m_top`), g
+#   the anchor and its reference heights (or, total-pressure anchor, P_ref and the gauge), m₁ (in `vertical.m_top`), g
+# These frozen boundary values are written into every solver checkpoint (`equilibrium_run_state`) and set back from it on
+# a restart (`restore_equilibrium_run_state!`), never recomputed from the restarted atmosphere.
 # and, overwritten by every reconstruction, the partials (pressure.P_T, chi500.chi_T, chi500.chi_P), its own χ₅₀₀ (`chi`),
 # the coordinates (`vertical`) and a copy of the temperature they belong to (`temperature_stamp`). A reconstruction
 # copies rho_reference and ne_reference into `a.rho` and `a.ne`, and writes `a.pgas`, `a.chi500`, `a.z` and
@@ -20,15 +22,17 @@
 #
 # Derivatives (ρ and nₑ prescribed: δρ = δnₑ = 0). Partials of χ₅₀₀ are at fixed P (Thermodynamics.jl), so the pressure
 # dependence enters once, through P_T = ∂P/∂T|ρ:
-#   tangent   δP = P_T δT,  δρ = 0,  δnₑ = 0,  δχ = χ_T δT + χ_P δP,  δz = R_z(δχ) (reconstruct_vertical_jvp!)
-#   adjoint   χ̄ = bar.chi500 + R_zᵀ(bar.z),  P̄ = bar.pgas + χ_P χ̄,  T̄ += χ_T χ̄ + P_T P̄
+#   tangent   δP = P_T δT,  δρ = 0,  δnₑ = 0,  δχ = χ_T δT + χ_P δP,  δz = R_z(δχ) + A(δP, δB) (reconstruct_vertical_jvp!)
+#   adjoint   χ̄ = bar.chi500 + R_zᵀ(bar.z),  P̄ = bar.pgas + χ_P χ̄ + A_Pᵀ(bar.z),  T̄ += χ_T χ̄ + P_T P̄,  B̄ += A_Bᵀ(bar.z)
 # R_z: τ mode, the height recurrence and the anchor; m mode, zero with a native-level (or top) anchor (z depends on ρ
-# only), the τ = 1 crossing with TauUnityAnchor; z mode, zero (the grid). bar.rho and bar.ne are dropped: ρ and nₑ do not
-# depend on the controls. τ off a τ axis and m are not in the tangent or cotangent (nothing in the spectrum uses them:
+# only), the τ = 1 crossing with TauUnityAnchor; z mode, zero (the grid). A: the total-pressure anchor's shift, through
+# P_tot = P + B²/(2μ₀) at the crossing (TotalPressureAnchor; zero otherwise), so with that anchor a magnetic control gets
+# its height derivative too. bar.rho and bar.ne are dropped: ρ and nₑ do not depend on the controls. τ off a τ axis and m are not in the tangent or cotangent (nothing in the spectrum uses them:
 # the m-axis formal solution integrates in m with weight m/ρ, the z-axis one along z).
 #
 # Collectives: only the failure counts of every reconstruction and, once at preparation, the m-mode anchor level (the
-# mean over all columns of all ranks). Everything else is column-local, so any decomposition (x slabs, 2-D) works.
+# mean over all columns of all ranks), P_ref (the median over all columns), the gauge (a mean over all columns) and the
+# global maps a checkpoint keeps. Everything else is column-local, so any decomposition (x slabs, 2-D) works.
 # ---------------------------------------------------------------------------------------------------------------------
 
 """
@@ -40,15 +44,17 @@ Settings of a `DensityCorrectionBackend` (what `[density]`, `[electron_density]`
 - `gravity_m_s2` (274): g of the hydrostatic top column mass.
 - `chi500`: `:continuum` (default; Muspel at 500 nm with the prescribed nₑ) or `:eos_table`, which needs
   `experimental_eos_table_chi500 = true` (it carries the EOS's own nₑ, not the prescribed one) and warns.
-- `anchor`: `:default` (τ and m modes: native level; z mode: none), `:native_level`, `:tau_unity` or `:top`;
+- `anchor`: `:default` (τ and m modes: `:native_level` when `reference_heights` is a matrix (the z_reference_m dataset),
+  else `:total_pressure`; z mode: none), `:total_pressure`, `:native_level`, `:tau_unity` or `:top`;
   `anchor_value`: the native level (log₁₀ τ₅₀₀ or log₁₀ m [kg m⁻²]); default τ mode 0, m mode the mean over all columns
   of log₁₀ m at the initial τ = 1 surface (reduced once over the ranks, then frozen).
-- `reference_heights`: `:auto` (default: `:initial` if the input carries z, else `:zero`), `:initial`, `:zero`, or a
-  matrix [m] (source `:dataset`): the global (nx, ny) map or this rank's tile.
-- `top_column_mass` (τ and z modes): `:initial` (default: m₁ = P₁/(μ g) of the initial state, once, then frozen),
-  `:hydrostatic` (m₁ = P₁/(μ g) of every reconstruction's own P₁), or a scalar or matrix [kg m⁻²] of the initial
-  atmosphere (global map or tile; frozen). m₁ enters only m (and nothing on the τ or m axes' z, nor z mode's τ, whose top
-  closure is a length), so neither policy changes the tangent or the adjoint.
+- `reference_heights` (native level and top anchors): `:auto` (default: `:initial`), `:initial` (the input's heights
+  when it carries z, else the initial atmosphere's heights under the total-pressure alignment: source `:alignment`),
+  `:zero`, or a matrix [m] (source `:dataset`): the global (nx, ny) map or this rank's tile.
+- `top_column_mass` (τ and z modes): `:initial` (default: m₁ = P₁/(μ g) of the initial state, once), or a scalar or
+  matrix [kg m⁻²] of the initial atmosphere (global map or tile); frozen either way, through every trial and restart.
+  m₁ enters only m (and nothing on the τ or m axes' z, nor z mode's τ, whose top closure is a length), so it is not in the
+  tangent or the adjoint (δm₁ = 0).
 - `anchor_value_source`, `reference_heights_source`: free text for the provenance and the log (the configuration's
   reason for the default it took), recorded as given.
 - `reference = :prescribed`, `correction = :none`, `electron_density = :prescribed`: the only values of this version.
@@ -96,8 +102,10 @@ mutable struct DensityCorrectionBackend{H,C,A<:Union{Nothing,VerticalAnchor}} <:
     stamped::Bool                                   # the last reconstruction was valid and the partials belong to the stamp
     chi_bar::Array{Float64,3}                       # adjoint scratch: χ̄ total
     rho_bar::Nothing                                # ρ̄ of the reconstruction (dropped here: ρ prescribed)
+    p_bar::Array{Float64,3}                         # adjoint scratch: the total-pressure anchor's P̄ (empty with other anchors)
     counts::Vector{Int}                             # out_of_table, not_converged, χ₅₀₀ out_of_range, hydrogen_failed
     provenance::Dict{String,Any}
+    run_state::Any                                  # the frozen boundary values for checkpoints (`equilibrium_run_state`)
 end
 
 const _DENSITY_MODE_NAMES=Dict(:log10tau500=>"density-ltau",:log10m=>"density-logm",:z_m=>"density-z")
@@ -152,10 +160,13 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
         opt.chi500 in (:continuum,:eos_table) || throw(ArgumentError("chi500 must be :continuum or :eos_table, got :$(opt.chi500)"))
         opt.chi500===:eos_table && !opt.experimental_eos_table_chi500 && throw(ArgumentError(
             "chi500 = \"eos_table\" carries the EOS's own electron density, not the prescribed one: it needs the explicit experimental flag"))
-        opt.anchor in (:default,:native_level,:tau_unity,:top) || throw(ArgumentError("anchor must be native_level, tau_unity or top, got :$(opt.anchor)"))
+        opt.anchor in (:default,:total_pressure,:native_level,:tau_unity,:top) || throw(ArgumentError(
+            "anchor must be total_pressure, native_level, tau_unity or top, got :$(opt.anchor)"))
+        a.magnetic_field===nothing || a.magnetic_field isa MagneticField3D{Float64,Array{Float64,3}} || throw(ArgumentError(
+            "the density backend needs the magnetic field as Float64 arrays"))
         vertical_coordinate(a.grid)===:z_m && opt.anchor ∉ (:default,) && throw(ArgumentError("a z grid has no anchor: its heights are the grid"))
-        opt.top_column_mass isa Union{Real,AbstractMatrix} || opt.top_column_mass in (:initial,:hydrostatic) || throw(ArgumentError(
-            "top_column_mass must be :initial, :hydrostatic, a number or a matrix, got $(repr(opt.top_column_mass))"))
+        opt.top_column_mass isa Union{Real,AbstractMatrix} || opt.top_column_mass===:initial || throw(ArgumentError(
+            "top_column_mass must be :initial, a number or a matrix (m1 is frozen at preparation), got $(repr(opt.top_column_mass))"))
         table=if opt.eos_table isa WittBifrostEOS.EOSTable
             opt.eos_table
         else
@@ -185,25 +196,25 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     vertical=VerticalReconstructionWorkspace(mode,axis,nx,ny;mu=reconstruction_mu(a.grid.view),column_z)
     b=DensityCorrectionBackend(opt,mode,axis,table,hydrogen,continuum,opt.gravity_m_s2,copy(a.rho),copy(a.ne),nothing,
         PressureWorkspace(nz,nx,ny),Chi500Workspace(nz,nx,ny),fill(NaN,nz,nx,ny),vertical,nothing,fill(NaN,nz,nx,ny),false,
-        zeros(nz,nx,ny),nothing,zeros(Int,4),provenance)
+        zeros(nz,nx,ny),nothing,zeros(0,0,0),zeros(Int,4),provenance,nothing)
     # the initial state: outside the tables is an error here, not a rejected trial
     _density_state!(b,a.temperature)
     _density_reduce!(b.counts,context)
     any(!iszero,b.counts) && throw(ArgumentError("the initial atmosphere has no state with the prescribed density: "*
         join(_density_messages(b.counts),"; ")))
     # m₁ (τ and z modes), frozen
-    top_source="axis"
+    top_source="the axis (log10 m: m1 is the native coordinate)"
     if mode!==:log10m
         if opt.top_column_mass===:initial
-            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="hydrostatic P1/(mu g) of the initial state, frozen"
-        elseif opt.top_column_mass===:hydrostatic
-            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="hydrostatic P1/(mu g) of every reconstruction"
+            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="P1/(mu g) of the initial state, frozen"
         else
-            set_top_column_mass!(vertical,_tile_matrix(opt.top_column_mass,distributed,"top_column_mass")); top_source="the initial atmosphere"
+            set_top_column_mass!(vertical,_tile_matrix(opt.top_column_mass,distributed,"top_column_mass"))
+            top_source="the top_column_mass of the initial atmosphere, frozen"
         end
     end
-    anchor=_density_anchor(b,opt,distributed,context,initial_z)
-    b=DensityCorrectionBackend((n===:anchor ? anchor : getfield(b,n) for n in fieldnames(DensityCorrectionBackend))...)
+    anchor,alignment=_density_anchor(b,opt,distributed,context,initial_z)
+    b=DensityCorrectionBackend((n===:anchor ? anchor : n===:p_bar && anchor isa TotalPressureAnchor ? zeros(nz,nx,ny) : getfield(b,n)
+        for n in fieldnames(DensityCorrectionBackend))...)
     # the initial equilibrium into the atmosphere
     _density_finish!(b,a)
     provenance["mode"]=_DENSITY_MODE_NAMES[mode]; provenance["gravity_m_s2"]=b.gravity; provenance["eos_model"]=opt.eos_model
@@ -211,6 +222,8 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     provenance["chi500_source"]=opt.chi500===:continuum ? "muspel_continuum_prescribed_ne" : "eos_table_experimental"
     provenance["anchor"]=describe_anchor(b.anchor); provenance["top_column_mass"]=top_source
     merge!(provenance,_density_anchor_provenance(b.anchor,opt))
+    alignment===nothing || merge!(provenance,alignment)
+    b.run_state=_density_run_state(b,distributed,context)
     provenance["quadrature"]="trapezoid in z"
     provenance["mu"]=vertical.mu
     provenance["mu_convention"]="tau500 and m along the atmosphere's columns, cosine mu = $(vertical.mu) (the line of sight on "*
@@ -218,6 +231,8 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     isempty(opt.eos_table_file) || (provenance["eos_table_file"]=abspath(opt.eos_table_file))
     _log_line(context,"EQUILIBRIUM density backend $(provenance["mode"]): rho and ne prescribed, P from the EOS table, chi500 "*
         "$(provenance["chi500_source"]); $(provenance["anchor"])"*
+        (alignment===nothing ? "" : " (P_ref: $(alignment["ptot_reference_source"]); columns with the reference below their "*
+            "bottom: $(alignment["ptot_columns_below"]), above their top: $(alignment["ptot_columns_above"]))")*
         (isempty(opt.anchor_value_source) ? "" : " (anchor level: $(opt.anchor_value_source))")*
         (isempty(opt.reference_heights_source) ? "" : " (reference heights: $(opt.reference_heights_source))")*
         "; top column mass: $top_source")
@@ -227,21 +242,59 @@ end
 """The anchor's provenance entries: type, level, where the level and the reference heights come from."""
 function _density_anchor_provenance(anchor,opt)
     p=Dict{String,Any}()
-    p["anchor_type"]=anchor===nothing ? "none" : anchor isa NativeLevelAnchor ? "native_level" : anchor isa TauUnityAnchor ? "tau_unity" : "top"
+    p["anchor_type"]=anchor===nothing ? "none" : anchor isa NativeLevelAnchor ? "native_level" : anchor isa TauUnityAnchor ? "tau_unity" :
+        anchor isa TotalPressureAnchor ? "total_pressure" : "top"
     p["anchor_value"]=anchor isa NativeLevelAnchor ? anchor.value : NaN
     p["anchor_value_source"]=anchor isa NativeLevelAnchor ? (isempty(opt.anchor_value_source) ?
         (opt.anchor_value===nothing ? "default" : "configured") : opt.anchor_value_source) : "none"
     p["reference_heights"]=anchor isa Union{NativeLevelAnchor,TopAnchor} ? string(anchor.source) : "none"
     p["reference_heights_source"]=anchor isa Union{NativeLevelAnchor,TopAnchor} ? (isempty(opt.reference_heights_source) ?
-        _reference_source_text(anchor.source) : opt.reference_heights_source) : "none"
+        _reference_source_text(anchor.source) : opt.reference_heights_source*"; "*_reference_source_text(anchor.source)) : "none"
     p
 end
 
-"""The anchor (frozen): τ and m modes per `opt.anchor`; z mode none. Collective in m mode without `anchor_value`."""
+"""The anchor kind `opt.anchor` selects (τ and m modes): the default is the native level when reference heights are given
+as a map (the z_reference_m dataset), else the total-pressure alignment."""
+_density_anchor_kind(opt)=opt.anchor===:default ? (opt.reference_heights isa AbstractMatrix ? :native_level : :total_pressure) : opt.anchor
+
+"""Median of `v` (type 7, HSEMHS's `gquantiles` at p = 1/2)."""
+function _density_median(v::AbstractVector{Float64})
+    s=sort(v); n=length(s); h=(n-1)*0.5+1; k1=clamp(floor(Int,h),1,n); k2=min(k1+1,n)
+    s[k1]+(h-k1)*(s[k2]-s[k1])
+end
+
+"""
+    _total_pressure_alignment(b, distributed, context) -> (anchor, provenance)
+
+Collective, once, from the initial state (P of `b.pressure`, ρ, the atmosphere's B): P_ref = the median over all columns
+of all ranks of the bottom level's P_tot (HSEMHS's `align_reference = "initial"`), the alignment on it, then the gauge =
+the mean over all columns of z(τ = 1) of the aligned heights (HSEMHS's `gauge!`), both frozen in the returned anchor. The
+workspace holds the aligned, ungauged reconstruction afterwards.
+"""
+function _total_pressure_alignment(b,distributed,context)
+    a=distributed.local_atmosphere; nz,nx,ny=size(b.chi); g=distributed.global_grid
+    anchor=TotalPressureAnchor(nx,ny;ln_reference=0.0,gravity=b.gravity,pressure=b.pressure.P,rho=b.rho_reference,field=a.magnetic_field)
+    bottom=[log(_ptot(anchor,nz,x,y)) for x in 1:nx, y in 1:ny]
+    all_bottoms=gather_field(DistributedField(bottom,(length(g.x),length(g.y)),distributed.tile),context;tag=338)
+    lref=mpi_broadcast(isroot(context) ? _density_median(vec(all_bottoms)) : nothing,context)
+    anchor.ln_reference=lref
+    reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,anchor)
+    heights=tau_unity_heights!(zeros(nx,ny),b.vertical)
+    anchor.gauge=allreduce_sum(sum(heights),context)/allreduce_sum(nx*ny,context)
+    below=allreduce_sum(count(==(nz+1),b.vertical.anchor_level),context); above=allreduce_sum(count(==(1),b.vertical.anchor_level),context)
+    p=Dict{String,Any}("ptot_reference_pa"=>exp(lref),"ptot_reference_ln_pa"=>lref,"ptot_gauge_m"=>anchor.gauge,
+        "ptot_reference_source"=>"the median bottom total pressure of the initial atmosphere ($(exp(lref)) Pa), frozen",
+        "ptot_columns_below"=>below,"ptot_columns_above"=>above,"ptot_field"=>a.magnetic_field===nothing ? "none (B = 0)" : "the atmosphere's")
+    anchor,p
+end
+
+"""The anchor (frozen) and the alignment's provenance (or nothing): τ and m modes per `opt.anchor`; z mode none.
+Collective (the m-mode default level, P_ref and the gauge)."""
 function _density_anchor(b,opt,distributed,context,initial_z)
-    mode=b.mode; mode===:z_m && return nothing
-    _,nx,ny=size(b.chi); kind=opt.anchor===:default ? :native_level : opt.anchor
-    kind===:tau_unity && return TauUnityAnchor()
+    mode=b.mode; mode===:z_m && return nothing,nothing
+    _,nx,ny=size(b.chi); kind=_density_anchor_kind(opt)
+    kind===:tau_unity && return TauUnityAnchor(),nothing
+    kind===:total_pressure && return _total_pressure_alignment(b,distributed,context)
     value=if kind===:native_level
         if opt.anchor_value!==nothing
             opt.anchor_value
@@ -257,26 +310,33 @@ function _density_anchor(b,opt,distributed,context,initial_z)
         nothing
     end
     source=opt.reference_heights
-    source===:auto && (source=initial_z===nothing ? :zero : :initial)
+    source===:auto && (source=:initial)
+    alignment=nothing
+    level_heights(z)=kind===:native_level ? native_level_heights!(zeros(nx,ny),NativeLevelAnchor(mode,b.axis,value,zeros(nx,ny);source=:zero),z) :
+        Matrix{Float64}(z[1,:,:])
     zref,src=if source===:zero
         zeros(nx,ny),:zero
     elseif source===:initial
-        initial_z===nothing && throw(ArgumentError("reference_heights = \"initial\" needs heights in the input atmosphere"))
-        if kind===:native_level
-            native_level_heights!(zeros(nx,ny),NativeLevelAnchor(mode,b.axis,value,zeros(nx,ny);source=:zero),initial_z),:initial
+        if initial_z!==nothing
+            level_heights(initial_z),:initial
         else
-            Matrix{Float64}(initial_z[1,:,:]),:initial
+            # no input heights: the initial atmosphere's heights under the total-pressure alignment (HSEMHS's), once
+            _,alignment=_total_pressure_alignment(b,distributed,context)
+            ws=b.vertical; gauge=alignment["ptot_gauge_m"]
+            for i in eachindex(ws.z); ws.z[i]-=gauge; end
+            level_heights(ws.z),:alignment
         end
     else
         _tile_matrix(source,distributed,"reference_heights"),:dataset
     end
-    kind===:top && return TopAnchor(zref;source=src)
-    try
+    kind===:top && return TopAnchor(zref;source=src),alignment
+    anchor=try
         NativeLevelAnchor(mode,b.axis,value,zref;source=src)
     catch e
         e isa ArgumentError || rethrow()
         throw(ArgumentError("density backend anchor: $(e.msg); set anchor_value inside the axis, or another anchor"))
     end
+    anchor,alignment
 end
 
 """P and χ₅₀₀ (with their partials) of temperature `T` at the prescribed ρ and nₑ, and the local failure counts in
@@ -321,15 +381,19 @@ end
 
 _density_field!(a,name,like)=(getfield(a,name)===nothing && setfield!(a,name,similar(like)); getfield(a,name))
 
-"""Coordinates and the atmosphere's fields from a valid state; stamps T. With `top_column_mass = :hydrostatic` m₁ is
-first set from this state's P₁ (in place)."""
+"""The total-pressure anchor reads the atmosphere's present field (the same object type as at preparation)."""
+_bind_density_field!(anchor,a)=nothing
+function _bind_density_field!(anchor::TotalPressureAnchor{F},a) where F
+    B=a.magnetic_field
+    B isa F || throw(ArgumentError("the atmosphere's magnetic field is $(B===nothing ? "absent" : "present") but was "*
+        "$(F===Nothing ? "absent" : "present") when the density backend was prepared"))
+    anchor.field=B
+    nothing
+end
+
+"""Coordinates and the atmosphere's fields from a valid state; stamps T. m₁ is never changed here (frozen)."""
 function _density_finish!(b::DensityCorrectionBackend,a)
-    if b.mode!==:log10m && b.options.top_column_mass===:hydrostatic
-        mt=b.vertical.m_top; P=b.pressure.P; s=1/(b.vertical.mu*b.gravity)
-        @inbounds for y in axes(mt,2), x in axes(mt,1)
-            mt[x,y]=P[1,x,y]*s
-        end
-    end
+    _bind_density_field!(b.anchor,a)
     reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,b.anchor)
     T=a.temperature
     copyto!(_density_field!(a,:rho,T),b.rho_reference); copyto!(_density_field!(a,:ne,T),b.ne_reference)
@@ -391,9 +455,11 @@ supports_equilibrium_tangent(::DensityCorrectionBackend)=true
 """
     equilibrium_jvp!(d, backend::DensityCorrectionBackend, distributed, context) -> d
 
-From `d.temperature` (δT): d.pgas = P_T δT, d.rho = d.ne = 0, d.chi500 = χ_T δT + χ_P δP (χ_T at fixed P; P enters once,
-through δP), d.z = the coordinates' tangent of δχ (τ mode; m mode only with TauUnityAnchor, otherwise exactly 0; z mode 0).
-Column-local, no allocation; throws if the temperature is not that of the last valid reconstruction.
+From `d.temperature` (δT) and, with the total-pressure anchor, `d.magnetic_field` (δB): d.pgas = P_T δT, d.rho = d.ne = 0,
+d.chi500 = χ_T δT + χ_P δP (χ_T at fixed P; P enters once, through δP), d.z = the coordinates' tangent of δχ (τ mode; m
+mode only with TauUnityAnchor, otherwise exactly 0; z mode 0) plus the total-pressure anchor's shift tangent from δP and δB
+(a uniform translation of each column). Column-local, no allocation; throws if the temperature is not that of the last
+valid reconstruction.
 """
 function equilibrium_jvp!(d,b::DensityCorrectionBackend,distributed,context)
     _check_density_stamp(b,distributed.local_atmosphere.temperature)
@@ -404,38 +470,127 @@ function equilibrium_jvp!(d,b::DensityCorrectionBackend,distributed,context)
     @inbounds for i in eachindex(dchi,dT,dP)
         dchi[i]=chiT[i]*dT[i]+chiP[i]*dP[i]
     end
-    reconstruct_vertical_jvp!(d.z,nothing,nothing,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,dchi,nothing,b.anchor)
+    reconstruct_vertical_jvp!(d.z,nothing,nothing,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,dchi,nothing,b.anchor;
+        _anchor_tangent_inputs(b.anchor,d)...)
     d
 end
+_anchor_tangent_inputs(anchor,d)=(;)
+_anchor_tangent_inputs(anchor::TotalPressureAnchor{Nothing},d)=(dpressure=d.pgas,)
+_anchor_tangent_inputs(anchor::TotalPressureAnchor,d)=(dpressure=d.pgas,dfield=d.magnetic_field)
 
 """
     equilibrium_vjp!(bar, backend::DensityCorrectionBackend, distributed, context) -> :exact
 
-χ̄ = bar.chi500 + (coordinates' transpose of bar.z), P̄ = bar.pgas + χ_P χ̄, bar.temperature += χ_T χ̄ + P_T P̄. bar.rho and
-bar.ne are dropped (prescribed, independent of the controls); bar itself is not changed but for its temperature.
-Column-local, no allocation; throws if the temperature is not that of the last valid reconstruction.
+χ̄ = bar.chi500 + (coordinates' transpose of bar.z), P̄ = bar.pgas + χ_P χ̄ (+ the total-pressure anchor's P̄ from bar.z),
+bar.temperature += χ_T χ̄ + P_T P̄, and with the total-pressure anchor and a field bar.magnetic_field += its B̄. bar.rho and
+bar.ne are dropped (prescribed, independent of the controls); bar itself is not changed but for its temperature (and
+magnetic field). Column-local, no allocation; throws if the temperature is not that of the last valid reconstruction.
 """
 function equilibrium_vjp!(bar,b::DensityCorrectionBackend,distributed,context)
     _check_density_stamp(b,distributed.local_atmosphere.temperature)
     cb=copyto!(b.chi_bar,bar.chi500)
-    reconstruct_vertical_vjp!(cb,b.rho_bar,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,bar.z,nothing,nothing,b.anchor)
-    chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; PT=b.pressure.P_T; Tb=bar.temperature; Pb=bar.pgas
-    @inbounds for i in eachindex(Tb,cb,Pb)
-        c=cb[i]; Tb[i]+=chiT[i]*c+PT[i]*(Pb[i]+chiP[i]*c)
+    if b.anchor isa TotalPressureAnchor
+        fill!(b.p_bar,0.0)
+        reconstruct_vertical_vjp!(cb,b.rho_bar,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,bar.z,nothing,nothing,b.anchor;
+            pressure_bar=b.p_bar,field_bar=b.anchor.field===nothing ? nothing : bar.magnetic_field)
+        _density_temperature_bar!(bar.temperature,cb,bar.pgas,b.p_bar,b)
+    else
+        reconstruct_vertical_vjp!(cb,b.rho_bar,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,bar.z,nothing,nothing,b.anchor)
+        _density_temperature_bar!(bar.temperature,cb,bar.pgas,nothing,b)
     end
     :exact
+end
+function _density_temperature_bar!(Tb,cb,Pb,Ab,b)
+    chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; PT=b.pressure.P_T
+    @inbounds for i in eachindex(Tb,cb,Pb)
+        c=cb[i]; Tb[i]+=chiT[i]*c+PT[i]*(Pb[i]+chiP[i]*c+(Ab===nothing ? 0.0 : Ab[i]))
+    end
+    nothing
 end
 
 """The synthesis's hydrogen: the NLTE table's state with eos_model = "nlte" (the one χ₅₀₀ used), else `nothing`
 (the synthesis EOS's Wittmann-Kurucz state, the same library χ₅₀₀ used)."""
 synthesis_hydrogen(b::DensityCorrectionBackend)=b.options.eos_model=="nlte" ? b.hydrogen : nothing
 
+# ---------------------------------------------------------------------------------------------------------------------
+# frozen boundary values in solver checkpoints
+# ---------------------------------------------------------------------------------------------------------------------
+
+"""
+    equilibrium_run_state(backend) -> NamedTuple or nothing
+
+What a solver checkpoint keeps of an equilibrium backend so that a restart continues with the same frozen boundary values
+rather than recomputing them from the restarted atmosphere: `nothing` for every backend but the density backend, whose
+state (on rank 0, which writes checkpoints) holds the anchor (type, native level, the global reference-height map, or
+ln P_ref and the gauge) and the global m₁ map. `restore_equilibrium_run_state!` sets them back.
+"""
+equilibrium_run_state(backend)=nothing
+equilibrium_run_state(b::DensityCorrectionBackend)=b.run_state
+
+_anchor_type_name(anchor)=anchor===nothing ? "none" : anchor isa NativeLevelAnchor ? "native_level" : anchor isa TauUnityAnchor ?
+    "tau_unity" : anchor isa TotalPressureAnchor ? "total_pressure" : "top"
+
+"""The backend's frozen boundary values with the per-column maps gathered to rank 0 (collective; `nothing` on other ranks)."""
+function _density_run_state(b::DensityCorrectionBackend,distributed,context)
+    g=distributed.global_grid; shape=(length(g.x),length(g.y))
+    gathered(m,tag)=gather_field(DistributedField(m,shape,distributed.tile),context;tag)
+    zref=b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? gathered(b.anchor.z_reference,339) : nothing
+    m1=b.mode===:log10m ? nothing : gathered(b.vertical.m_top,340)
+    isroot(context) || return nothing
+    (kind=:density_backend,version=1,mode=b.mode,anchor=_anchor_type_name(b.anchor),
+        anchor_value=b.anchor isa NativeLevelAnchor ? b.anchor.value : NaN,
+        ln_ptot_reference=b.anchor isa TotalPressureAnchor ? b.anchor.ln_reference : NaN,
+        ptot_gauge_m=b.anchor isa TotalPressureAnchor ? b.anchor.gauge : NaN,
+        z_reference=zref,top_column_mass=m1)
+end
+
+"""
+    restore_equilibrium_run_state!(backend, state, distributed, context) -> Bool
+
+Sets the frozen boundary values of a restarted run back from its checkpoint's `state` (`equilibrium_run_state`); every
+rank takes its tile of the global maps. Returns whether anything was restored. A density backend refuses a checkpoint
+without its state or with another mode or anchor; other backends refuse a checkpoint that has one.
+"""
+function restore_equilibrium_run_state!(backend,state,distributed,context)
+    state===nothing && return false
+    throw(ArgumentError("the checkpoint was written by a run with the prescribed-density backend ([density]); this run has none"))
+end
+function restore_equilibrium_run_state!(b::DensityCorrectionBackend,state,distributed,context)
+    state===nothing && throw(ArgumentError("the checkpoint has no frozen boundary values of the density backend (P_ref, the "*
+        "gauge, m1, the reference heights): it was written without [density] or before they were kept; start a fresh run"))
+    hasproperty(state,:kind) && state.kind===:density_backend && state.version==1 || throw(ArgumentError(
+        "the checkpoint's equilibrium state is not a density-backend state of version 1"))
+    state.mode===b.mode || throw(ArgumentError("the checkpoint's density backend is on $(state.mode), this run's on $(b.mode)"))
+    name=_anchor_type_name(b.anchor)
+    state.anchor==name || throw(ArgumentError("the checkpoint's density backend has the $(state.anchor) anchor, this run the $name anchor"))
+    before=(ln=b.anchor isa TotalPressureAnchor ? b.anchor.ln_reference : NaN,gauge=b.anchor isa TotalPressureAnchor ? b.anchor.gauge : NaN,
+        m1=copy(b.vertical.m_top))
+    if b.anchor isa TotalPressureAnchor
+        b.anchor.ln_reference=state.ln_ptot_reference; b.anchor.gauge=state.ptot_gauge_m
+    elseif b.anchor isa NativeLevelAnchor
+        b.anchor=NativeLevelAnchor(b.mode,b.axis,state.anchor_value,_tile_matrix(state.z_reference,distributed,"the checkpoint's reference heights");
+            source=b.anchor.source)
+    elseif b.anchor isa TopAnchor
+        copyto!(b.anchor.z_reference,_tile_matrix(state.z_reference,distributed,"the checkpoint's reference heights"))
+    end
+    b.mode===:log10m || copyto!(b.vertical.m_top,_tile_matrix(state.top_column_mass,distributed,"the checkpoint's top column mass"))
+    b.stamped=false
+    b.run_state=isroot(context) ? state : nothing
+    dm1=b.mode===:log10m ? 0.0 : maximum(abs.(b.vertical.m_top./before.m1.-1))
+    _log_line(context,"EQUILIBRIUM density backend: frozen boundary values restored from the checkpoint, not recomputed"*
+        (b.anchor isa TotalPressureAnchor ? ": P_ref $(exp(state.ln_ptot_reference)) Pa (the initial atmosphere's: $(exp(before.ln)) Pa), "*
+            "gauge $(state.ptot_gauge_m) m (initial: $(before.gauge) m)" : ": anchor $(state.anchor)")*
+        (b.mode===:log10m ? "" : "; m1 (largest relative change from the initial atmosphere's on rank 0: $(dm1))"))
+    true
+end
+
 """Persistent bytes of the backend's per-point arrays on this rank (workspaces, references, stamp, scratch)."""
 function density_backend_bytes(b::DensityCorrectionBackend)
     arrays=(b.rho_reference,b.ne_reference,b.chi,b.temperature_stamp,b.chi_bar,b.pressure.P,b.pressure.P_T,b.pressure.P_rho,
         b.pressure.status,b.chi500.chi_T,b.chi500.chi_P,b.chi500.chi_ne,b.chi500.status,b.vertical.z,b.vertical.tau,b.vertical.m,
-        b.vertical.m_top,b.vertical.top_length,b.vertical.anchor_level,b.vertical.scratch)
-    sum(sizeof,arrays)+(b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? sizeof(b.anchor.z_reference) : 0)
+        b.vertical.m_top,b.vertical.top_length,b.vertical.anchor_level,b.vertical.scratch,b.p_bar)
+    sum(sizeof,arrays)+(b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? sizeof(b.anchor.z_reference) : 0)+
+        (b.anchor isa TotalPressureAnchor ? sizeof(b.anchor.column) : 0)
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -470,9 +625,9 @@ The backend's options of a `[density]` configuration (`eq.backend == "density"`)
 function density_backend_options(eq::EquilibriumConfig,nx::Integer,ny::Integer)
     d=eq.density; d isa DensityConfig || throw(ArgumentError("the equilibrium configuration is not a [density] one"))
     reference=d.reference_heights===:dataset ? read_density_column_map(d.map_file,d.z_reference_dataset,d.storage_order,d.time_index,
-        "reference heights z_reference_m";shape=(nx,ny)) : d.reference_heights===:initial ? :initial : :zero
+        "reference heights z_reference_m";shape=(nx,ny)) : d.reference_heights===:zero ? :zero : :initial
     top=d.top_column_mass_dataset!==nothing ? read_density_column_map(d.map_file,d.top_column_mass_dataset,d.storage_order,d.time_index,
-        "top column mass";shape=(nx,ny),positive=true) : d.top_column_mass===:hydrostatic ? :hydrostatic : :initial
+        "top column mass";shape=(nx,ny),positive=true) : :initial
     DensityBackendOptions(;eos_table_file=eq.eos_table_file,eos_model=eq.eos_model,gravity_m_s2=eq.gravity_m_s2,chi500=d.chi500,
         experimental_eos_table_chi500=d.chi500===:eos_table,anchor=d.anchor===:none ? :default : d.anchor,anchor_value=d.anchor_value,
         reference_heights=reference,top_column_mass=top,anchor_value_source=d.anchor_value_source,
@@ -545,7 +700,8 @@ end
 function density_output_attributes(p::AbstractDict)
     out=Dict{String,Any}("equilibrium_backend"=>"density")
     for key in ("mode","anchor_type","anchor_value","anchor_value_source","reference_heights","reference_heights_source",
-            "chi500_source","quadrature","mu","mu_convention","top_column_mass","density_reference","electron_density","eos_model","gravity_m_s2")
+            "chi500_source","quadrature","mu","mu_convention","top_column_mass","density_reference","electron_density","eos_model","gravity_m_s2",
+            "ptot_reference_pa","ptot_gauge_m","ptot_reference_source","ptot_columns_below","ptot_columns_above")
         haskey(p,key) && (out["density_"*key]=p[key])
     end
     out

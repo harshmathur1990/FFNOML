@@ -111,6 +111,7 @@ export Chi500Workspace, chi500_continuum!, table_lnchi500, chi500_table!
 export AbstractVerticalReconstruction, TrapezoidReconstruction, VerticalReconstructionWorkspace, reconstruct_vertical!
 export reconstruct_vertical_jvp!, reconstruct_vertical_vjp!, VerticalAnchor, NativeLevelAnchor, TauUnityAnchor, TopAnchor
 export DensityBackendOptions, DensityCorrectionBackend, prepare_density_equilibrium, equilibrium_jvp!, equilibrium_rejects_trial
+export TotalPressureAnchor, tau_unity_heights!, equilibrium_run_state, restore_equilibrium_run_state!
 export cumulative_height!, cumulative_height_jvp!, cumulative_height_vjp!, cumulative_trapezoid!, cumulative_trapezoid_jvp!
 export cumulative_trapezoid_vjp!, set_top_column_mass!, hydrostatic_top_column_mass!, describe_anchor, tau_unity_log10m!
 export ContinuumState, continuum_state, continuum_extinction_cm, continuum_extinction_m

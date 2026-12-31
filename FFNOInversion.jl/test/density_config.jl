@@ -92,15 +92,20 @@ zr=[1.0e4*(x-1)-3.0e3*(y-1) for x in 1:nx,y in 1:ny]; m1=[2.0e-3*(1+0.1x+0.05y) 
     @test b.provenance["quadrature"]=="trapezoid in z" && b.provenance["mu"]==1.0 && occursin("dm = rho |dz|/mu",b.provenance["mu_convention"])
     if kind===:z_m
         @test b.anchor===nothing && b.provenance["anchor_type"]=="none" && occursin("no anchor",log)
-        @test b.provenance["top_column_mass"]=="hydrostatic P1/(mu g) of the initial state, frozen"
+        @test b.provenance["top_column_mass"]=="P1/(mu g) of the initial state, frozen" && occursin("top column mass: P1/(mu g)",log)
     else
-        @test b.anchor isa NativeLevelAnchor && b.anchor.source===:zero && b.provenance["anchor_type"]=="native_level"
-        @test occursin("reference heights: default: zero in every column",log)
-        @test b.provenance["reference_heights_source"]==cfg.equilibrium.density.reference_heights_source
+        # default: the total-pressure alignment (no z_reference_m), P_ref and the gauge logged and in the provenance
+        @test b.anchor isa TotalPressureAnchor && b.provenance["anchor_type"]=="total_pressure"
+        @test occursin("total-pressure anchor",log) && occursin("P_ref: the median bottom total pressure",log)
+        @test b.provenance["ptot_reference_pa"]==exp(b.anchor.ln_reference) && b.provenance["ptot_gauge_m"]==b.anchor.gauge
+        # configured native level without z_reference_m: the initial aligned heights at that level
+        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor"=>"native_level"),tag="nl_$kind")
+        bn,_,logn=_dc_prepare(c,eos,context)
+        @test bn.anchor isa NativeLevelAnchor && bn.anchor.source===:alignment && occursin("total-pressure alignment",logn)
         if kind===:log10tau500
-            @test b.anchor.value==0.0 && occursin("anchor level: default: log10 tau500 = 0",log)
+            @test bn.anchor.value==0.0 && occursin("default: log10 tau500 = 0",logn)
         else
-            @test occursin("tau500 = 1",b.provenance["anchor_value_source"]) && isfinite(b.anchor.value)
+            @test occursin("tau500 = 1",bn.provenance["anchor_value_source"]) && isfinite(bn.anchor.value)
         end
     end
     @test reconstruct_equilibrium!(b,d,context).valid
@@ -118,20 +123,21 @@ zr=[1.0e4*(x-1)-3.0e3*(y-1) for x in 1:nx,y in 1:ny]; m1=[2.0e-3*(1+0.1x+0.05y) 
     @test h5read(out,"logtau500")≈FFNOInversion._with_time_zyx(a.logtau500) rtol=1e-14
     attrs=h5open(f->Dict(k=>read(attributes(f)[k]) for k in keys(attributes(f))),out)
     @test attrs["equilibrium_backend"]=="density" && attrs["density_mode"]==mode && attrs["density_quadrature"]=="trapezoid in z"
-    @test attrs["density_anchor_type"]==(kind===:z_m ? "none" : "native_level") && haskey(attrs,"density_mu_convention")
+    @test attrs["density_anchor_type"]==(kind===:z_m ? "none" : "total_pressure") && haskey(attrs,"density_mu_convention")
+    kind===:z_m || @test attrs["density_ptot_reference_pa"]==exp(b.anchor.ln_reference)
     @test attrs["density_chi500_source"]=="muspel_continuum_prescribed_ne" && haskey(attrs,"density_top_column_mass")
     @test haskey(attrs,"density_reference_heights_source") && haskey(attrs,"density_anchor_value_source")
-    # top_column_mass: hydrostatic follows the state (only m changes), a dataset is frozen
+    # top_column_mass: P1/(mu g) of the initial state or the dataset, frozen either way; "hydrostatic" is refused
     if kind!==:log10m
-        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("top_column_mass"=>"hydrostatic"),tag="h_$kind")
-        bh,dh,_=_dc_prepare(c,eos,context); m0=copy(bh.vertical.m_top); z0=copy(dh.local_atmosphere.z)
-        dh.local_atmosphere.temperature.*=1.02; @test reconstruct_equilibrium!(bh,dh,context).valid
-        @test bh.vertical.m_top≈dh.local_atmosphere.pgas[1,:,:]./274.0 rtol=1e-14; @test bh.vertical.m_top!=m0
+        @test_throws ArgumentError _dc_config(dir,path,kind;geometry=Dict{String,Any}("top_column_mass"=>"hydrostatic"),tag="h_$kind")
         bi,di,_=_dc_prepare(cfg,eos,context); mi=copy(bi.vertical.m_top)
+        @test mi==di.local_atmosphere.pgas[1,:,:]./274.0
         di.local_atmosphere.temperature.*=1.02; @test reconstruct_equilibrium!(bi,di,context).valid
-        @test bi.vertical.m_top==mi && di.local_atmosphere.z==dh.local_atmosphere.z     # z does not depend on m1
+        @test bi.vertical.m_top==mi && bi.vertical.m[1,:,:]==mi
         c=_dc_config(dir,path,kind;datasets=Dict{String,Any}("top_column_mass"=>"m1"),tag="m_$kind")
-        bm,_,_=_dc_prepare(c,eos,context); @test bm.vertical.m_top==m1 && bm.provenance["top_column_mass"]=="the initial atmosphere"
+        bm,_,logm=_dc_prepare(c,eos,context)
+        @test bm.vertical.m_top==m1 && occursin("top_column_mass of the initial atmosphere, frozen",bm.provenance["top_column_mass"])
+        @test occursin("top column mass: the top_column_mass of the initial atmosphere",logm)
         c=_dc_config(dir,path,kind;datasets=Dict{String,Any}("top_column_mass"=>"negative"),tag="n_$kind")
         @test_throws ArgumentError read_inversion_inputs(c)
     end
@@ -151,9 +157,9 @@ zr=[1.0e4*(x-1)-3.0e3*(y-1) for x in 1:nx,y in 1:ny]; m1=[2.0e-3*(1+0.1x+0.05y) 
         c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor"=>"top"),datasets=Dict{String,Any}("z_reference_m"=>"zr"),tag="p_$kind")
         bp,dp,_=_dc_prepare(c,eos,context); @test bp.anchor isa TopAnchor; @test dp.local_atmosphere.z[1,:,:]≈zr rtol=1e-12
         v=kind===:log10tau500 ? -1.0 : 0.0
-        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor_value"=>v),tag="v_$kind")
+        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor"=>"native_level","anchor_value"=>v),tag="v_$kind")
         bv,_,logv=_dc_prepare(c,eos,context); @test bv.anchor.value==v && occursin("configured",logv)
-        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor_value"=>50.0),tag="o_$kind")
+        c=_dc_config(dir,path,kind;geometry=Dict{String,Any}("anchor"=>"native_level","anchor_value"=>50.0),tag="o_$kind")
         @test occursin("lies outside",try read_inversion_inputs(c); "" catch e; sprint(showerror,e) end)
     else
         # column heights in a z inversion
@@ -246,12 +252,13 @@ end
             else
                 @test verdicts(kind;datasets="z_reference_m = \"zr\"")=="accepted"
                 @test occursin("covers (x, y)",verdicts(kind;datasets="z_reference_m = \"bad\""))
-                @test occursin("lies outside",verdicts(kind;geometry="anchor_value = 50.0"))
+                @test occursin("lies outside",verdicts(kind;geometry="anchor = \"native_level\"\nanchor_value = 50.0"))
                 @test verdicts(kind;geometry="anchor = \"tau_unity\"")=="accepted"
             end
             if kind!==:log10m
                 @test verdicts(kind;datasets="top_column_mass = \"m1\"")=="accepted"
                 @test occursin("must be positive",verdicts(kind;datasets="top_column_mass = \"negative\""))
+                @test occursin("was removed",verdicts(kind;geometry="top_column_mass = \"hydrostatic\""))
             end
         end
     end

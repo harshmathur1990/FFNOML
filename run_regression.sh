@@ -6,7 +6,7 @@
 #   julia    FFNOInversion.jl: Pkg.test(), the full Julia suite                            CPU host
 #   mpi      FFNOInversion.jl/test/mpi_*_worker.jl on 1-4 ranks, compared across rank      CPU host
 #            counts (camera views, also on columns along an inclined main view, HSEMHS
-#            columns, rank meshes, coordinates, spherical views on 1-3 ranks and 1-8 threads,
+#            columns, rank meshes, coordinates, the prescribed-density backend, spherical views on 1-3 ranks and 1-8 threads,
 #            spherical inversions, analytic LM, GPU-control failure and timeout); every check
 #            runs, and the log lists each that failed
 #   python   the ffno package's tests (tests/, unittest): FSDP service, batched backend,   NVIDIA GPU host
@@ -117,6 +117,7 @@ part_mpi() {
         for r in 1 2 3; do check \$mpiexec -n \$r ${m} test/mpi_rank_mesh_worker.jl ${o}/rank_mesh; done
         check ${m} test/mpi_rank_mesh_compare.jl ${o}/rank_mesh
         for r in 1 2 3; do check \$mpiexec -n \$r ${m} test/mpi_coordinates_worker.jl; done
+        for r in 1 2 3; do check \$mpiexec -n \$r ${m} test/mpi_density_backend_worker.jl; done
         for r in 1 2 3; do check \$mpiexec -n \$r ${m} test/mpi_spherical_worker.jl ${o}/spherical; done
         for t in 1 8; do check \$mpiexec -n 1 ${julia} --project=. --startup-file=no --threads=\$t test/mpi_spherical_worker.jl ${o}/spherical; done
         check ${m} test/mpi_spherical_compare.jl ${o}/spherical

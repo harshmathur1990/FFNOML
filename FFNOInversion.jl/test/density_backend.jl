@@ -24,18 +24,25 @@ _db_fields(a)=(pgas=copy(a.pgas),rho=copy(a.rho),ne=copy(a.ne),chi500=copy(a.chi
 _db_dT(T)=[0.01*T[k,x,y]*sin(0.41k+1.3x-0.7y) for k in axes(T,1),x in axes(T,2),y in axes(T,3)]
 _db_rel(a,b)=norm(a.-b)/max(norm(b),1e-300)
 
-"""Reconstruct at T, return copies of the fields (the backend's outcome must be valid)."""
-function _db_at!(b,d,ctx,T)
-    copyto!(d.local_atmosphere.temperature,T)
+"""Reconstruct at T (and the field B, a tuple of three arrays, when given), return copies of the fields (the backend's
+outcome must be valid)."""
+function _db_at!(b,d,ctx,T,B=nothing)
+    a=d.local_atmosphere; copyto!(a.temperature,T)
+    B===nothing || (copyto!(a.magnetic_field.Bx,B[1]); copyto!(a.magnetic_field.By,B[2]); copyto!(a.magnetic_field.Bz,B[3]))
     o=reconstruct_equilibrium!(b,d,ctx); @test o.valid
-    _db_fields(d.local_atmosphere)
+    _db_fields(a)
 end
 
-"""Tangent against central differences of reconstruct_equilibrium! and the dot test; returns (fd errors, dot error)."""
+"""Tangent against central differences of reconstruct_equilibrium! and the dot test; returns (fd errors, dot error). With a
+magnetic field the field moves too (δB through the total-pressure anchor; no effect with the other anchors)."""
 function _db_check_derivatives(b,d,ctx;rng=MersenneTwister(7),h=1e-3)
-    a=d.local_atmosphere; T0=copy(a.temperature); dT=_db_dT(T0)
-    plus=_db_at!(b,d,ctx,T0.+h.*dT); minus=_db_at!(b,d,ctx,T0.-h.*dT); base=_db_at!(b,d,ctx,T0)
+    a=d.local_atmosphere; T0=copy(a.temperature); dT=_db_dT(T0); field=a.magnetic_field!==nothing
+    B0=field ? (copy(a.magnetic_field.Bx),copy(a.magnetic_field.By),copy(a.magnetic_field.Bz)) : nothing
+    dB=field ? map(v->0.01 .* sin.(0.3 .* reshape(1:length(v),size(v)) .+ 0.1sum(v)),B0) : nothing
+    Bat(e)=field ? map((v,dv)->v.+e.*dv,B0,dB) : nothing
+    plus=_db_at!(b,d,ctx,T0.+h.*dT,Bat(h)); minus=_db_at!(b,d,ctx,T0.-h.*dT,Bat(-h)); base=_db_at!(b,d,ctx,T0,Bat(0.0))
     t=AtmosphereCotangent(a); t.temperature.=dT; t.rho.=NaN; t.ne.=NaN
+    field && (t.magnetic_field.Bx.=dB[1]; t.magnetic_field.By.=dB[2]; t.magnetic_field.Bz.=dB[3])
     equilibrium_jvp!(t,b,d,ctx)
     err=Dict{Symbol,Float64}()
     for name in (:pgas,:chi500,:z)
@@ -60,7 +67,7 @@ function _db_check_derivatives(b,d,ctx;rng=MersenneTwister(7),h=1e-3)
     @test equilibrium_vjp!(bar,b,d,ctx)===:exact
     @test (bar.pgas,bar.chi500,bar.z)==saved                          # the cotangent's inputs are not changed
     lhs=dot(t.pgas,bar.pgas)+dot(t.chi500,bar.chi500)+dot(t.z,bar.z)+dot(t.rho,bar.rho)+dot(t.ne,bar.ne)
-    rhs=dot(dT,bar.temperature)
+    rhs=dot(dT,bar.temperature)+(field ? dot(dB[1],bar.magnetic_field.Bx)+dot(dB[2],bar.magnetic_field.By)+dot(dB[3],bar.magnetic_field.Bz) : 0.0)
     err,abs(lhs-rhs)/max(abs(lhs),abs(rhs))
 end
 
@@ -99,7 +106,10 @@ eos=WittmannEOS(WittBifrostEOS.build_libwitt(dir),joinpath(@__DIR__,"..","..","s
     @test f1==f1b
     # invariants under T: τ mode log τ is the axis; m mode with the native-level anchor and z mode keep z bitwise
     kind===:log10tau500 && @test f2.logtau500==f1.logtau500==repeat(reshape(b.axis,:,1,1),1,4,3)
-    kind===:log10tau500 || @test f2.z==f1.z
+    kind===:z_m && @test f2.z==f1.z
+    # m mode, default total-pressure anchor: T moves each column as a whole (the spacing is ρ's), to rounding
+    kind===:log10m && @test b.anchor isa TotalPressureAnchor && f2.z!=f1.z &&
+        maximum(abs.(diff(f2.z;dims=1).-diff(f1.z;dims=1)))<=1e-12*maximum(abs,f1.z)
     # an invalid trial: T out of the table in two columns, rejected collectively; the next valid evaluation is correct
     Tbad=copy(T1); Tbad[3,2,1]=50.0; Tbad[5:7,4,3].=60.0
     copyto!(a.temperature,Tbad); bad=reconstruct_equilibrium!(b,d,ctx)
@@ -120,17 +130,22 @@ eos=WittmannEOS(WittBifrostEOS.build_libwitt(dir),joinpath(@__DIR__,"..","..","s
     # missing ρ, and options of later versions
     @test_throws ArgumentError _db_prepare(tab,eos,_db_atmosphere(tab,kind);correction=:delta_logrho)
     @test_throws ArgumentError _db_prepare(tab,eos,_db_atmosphere(tab,kind);chi500=:eos_table)
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_atmosphere(tab,kind);top_column_mass=:hydrostatic)   # removed
 end
 
-@testset "Density backend: exact tangent and adjoint ($kind, $(name))" for (kind,name,opts,view) in (
-        (:log10tau500,"native level 0",(;),ViewGeometry()),
-        (:log10tau500,"tau unity, mu 0.7",(;anchor=:tau_unity),ViewGeometry(mu=0.7)),
-        (:log10tau500,"top",(;anchor=:top),ViewGeometry()),
-        (:log10m,"native level (initial tau = 1)",(;),ViewGeometry()),
-        (:log10m,"tau unity",(;anchor=:tau_unity),ViewGeometry()),
-        (:z_m,"grid",(;),ViewGeometry()),
-        (:z_m,"grid, mu 0.6",(;),ViewGeometry(mu=0.6)))
-    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind;view);opts...)
+@testset "Density backend: exact tangent and adjoint ($kind, $(name))" for (kind,name,opts,view,field) in (
+        (:log10tau500,"total pressure (default)",(;),ViewGeometry(),false),
+        (:log10tau500,"total pressure, field, inclined mu 0.7",(;),ViewGeometry(0.7,30.0,:inclined),true),
+        (:log10tau500,"native level 0",(;anchor=:native_level),ViewGeometry(),false),
+        (:log10tau500,"tau unity, mu 0.7",(;anchor=:tau_unity),ViewGeometry(mu=0.7),false),
+        (:log10tau500,"top",(;anchor=:top),ViewGeometry(),false),
+        (:log10m,"total pressure (default)",(;),ViewGeometry(),false),
+        (:log10m,"total pressure, field, inclined mu 0.6",(;),ViewGeometry(0.6,250.0,:inclined),true),
+        (:log10m,"native level (initial tau = 1)",(;anchor=:native_level),ViewGeometry(),true),
+        (:log10m,"tau unity",(;anchor=:tau_unity),ViewGeometry(),false),
+        (:z_m,"grid",(;),ViewGeometry(),false),
+        (:z_m,"grid, mu 0.6",(;),ViewGeometry(mu=0.6),true))
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind;view,field);opts...)
     err,dot_err=_db_check_derivatives(b,d,ctx)
     @info "density backend derivatives ($kind, $name)" fd_rel_pgas=err[:pgas] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] fd_rel_logtau500=err[:logtau500] dot_rel=dot_err
     @test err[:pgas]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && err[:logtau500]<1e-7
@@ -139,10 +154,16 @@ end
         t=AtmosphereCotangent(d.local_atmosphere); t.temperature.=_db_dT(d.local_atmosphere.temperature)
         equilibrium_jvp!(t,b,d,ctx); @test all(iszero,t.z)              # z does not move with T
     end
+    if kind===:log10m && b.anchor isa TotalPressureAnchor               # T and B translate each column: δ(z_k − z_{k−1}) = 0
+        a=d.local_atmosphere; t=AtmosphereCotangent(a); t.temperature.=_db_dT(a.temperature)
+        field && (t.magnetic_field.Bz.=0.01)
+        equilibrium_jvp!(t,b,d,ctx)
+        @test all(t.z[k,x,y]===t.z[1,x,y] for k in axes(t.z,1),x in axes(t.z,2),y in axes(t.z,3)) && any(!iszero,t.z)
+    end
 end
 
 @testset "Density backend: no allocation after warm-up ($kind)" for kind in (:log10tau500,:log10m,:z_m)
-    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind;nx=8,ny=6);anchor=kind===:log10m ? :tau_unity : :default)
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind;nx=8,ny=6,field=true))
     a=d.local_atmosphere; t=AtmosphereCotangent(a); t.temperature.=_db_dT(a.temperature); bar=AtmosphereCotangent(a)
     bar.pgas.=1 ./a.pgas; bar.chi500.=1 ./a.chi500; bar.z.=1e-5
     kernel=_db_bytes(()->_db_kernel!(b,d,ctx))
@@ -200,18 +221,26 @@ end
     end
     # the global map is sliced to the tile; a wrong shape is an error
     @test_throws DimensionMismatch _db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);reference_heights=zeros(5,5))
-    # :auto: zero without input heights (logged), the initial heights with them (the population-mesh fixture's τ grid)
-    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500))
+    # zero (logged); :auto without input heights: those of the initial total-pressure alignment; with them, the input's
+    # (the population-mesh fixture's τ grid)
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);anchor=:native_level,reference_heights=:zero)
     @test b.anchor isa NativeLevelAnchor && b.anchor.source===:zero && b.anchor.value==0.0 && occursin("NOT kept",b.provenance["anchor"])
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);anchor=:native_level)
+    bt,dt,_=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500))
+    @test b.anchor.source===:alignment && occursin("total-pressure alignment",b.provenance["reference_heights_source"])
+    @test maximum(abs.(b.anchor.z_reference.-DB.native_level_heights!(zeros(4,3),b.anchor,dt.local_atmosphere.z)))<=1e-9*
+        maximum(abs,dt.local_atmosphere.z)                                                                 # the aligned initial heights
+    @test maximum(abs.(d.local_atmosphere.z.-dt.local_atmosphere.z))<=1e-9*maximum(abs,dt.local_atmosphere.z)
+    @test haskey(b.provenance,"ptot_reference_pa")
     fx=mesh_test_atmosphere(;nx=3,ny=2); zin=copy(fx.z); fx.logtau500=nothing
-    b,d,ctx=_db_prepare(tab,eos,fx)
+    b,d,ctx=_db_prepare(tab,eos,fx;anchor=:native_level)
     expected=DB.native_level_heights!(zeros(3,2),b.anchor,zin)
     @test b.anchor.source===:initial && b.anchor.z_reference==expected
     @test maximum(abs.(DB.native_level_heights!(zeros(3,2),b.anchor,d.local_atmosphere.z).-expected))<1e-7
     @test length(unique(expected))>1                                     # the fixture's corrugation is kept
     err,dot_err=_db_check_derivatives(b,d,ctx); @test err[:z]<1e-7 && err[:pgas]<1e-7 && dot_err<1e-10
     # m mode default level: the mean over all columns of log₁₀ m at the initial τ = 1 surface, frozen
-    am=_db_atmosphere(tab,:log10m); b,d,ctx=_db_prepare(tab,eos,am)
+    am=_db_atmosphere(tab,:log10m); b,d,ctx=_db_prepare(tab,eos,am;anchor=:native_level)
     probe=VerticalReconstructionWorkspace(:log10m,b.axis,4,3;mu=1.0)
     reconstruct_vertical!(probe,:log10m,b.axis,b.chi,b.rho_reference,TauUnityAnchor())
     T1=copy(d.local_atmosphere.temperature); f=_db_at!(b,d,ctx,T1)
@@ -219,9 +248,80 @@ end
     v=b.anchor.value; _db_at!(b,d,ctx,T1.*1.03); @test b.anchor.value==v
     # top column mass given (τ and z modes) instead of hydrostatic
     b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);top_column_mass=2e-3)
-    @test all(==(2e-3),b.vertical.m_top) && b.provenance["top_column_mass"]=="the initial atmosphere"
+    @test all(==(2e-3),b.vertical.m_top) && occursin("top_column_mass of the initial atmosphere, frozen",b.provenance["top_column_mass"])
+    # the reference-height map selects the native-level anchor by default; without it the total-pressure anchor
+    @test _db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);reference_heights=zr)[1].anchor isa NativeLevelAnchor
+    @test _db_prepare(tab,eos,_db_atmosphere(tab,:log10m))[1].anchor isa TotalPressureAnchor
     # the z-grid anchor setting is rejected
     @test_throws ArgumentError _db_prepare(tab,eos,_db_atmosphere(tab,:z_m);anchor=:tau_unity)
+end
+
+@testset "Density backend: total-pressure anchor, P_ref and gauge frozen ($kind)" for kind in (:log10tau500,:log10m)
+    a0=_db_atmosphere(tab,kind;nx=5,ny=4,field=true); B=a0.magnetic_field
+    b,d,ctx=_db_prepare(tab,eos,a0); a=d.local_atmosphere; nz=size(a.temperature,1)
+    @test b.anchor isa TotalPressureAnchor && b.provenance["anchor_type"]=="total_pressure"
+    # P_ref: the median over all columns of the initial bottom P_tot (HSEMHS's align_reference = "initial")
+    ptot(P)=P.+(B.Bx.^2 .+B.By.^2 .+B.Bz.^2)./(2DB._PTOT_MU0)
+    bottoms=sort(vec(log.(ptot(a.pgas))[nz,:,:])); n=length(bottoms)
+    @test b.anchor.ln_reference==(bottoms[n÷2]+0.5*(bottoms[n÷2+1]-bottoms[n÷2])) && b.provenance["ptot_reference_pa"]==exp(b.anchor.ln_reference)
+    # the gauge: the initial mean z(τ = 1) is zero; P_tot = P_ref at z = 0 in every column the reference crosses
+    @test abs(sum(tau_unity_heights!(zeros(5,4),b.vertical)))/20<=1e-9*maximum(abs,a.z)
+    lp=log.(ptot(a.pgas)); lref=b.anchor.ln_reference
+    for x in 1:5,y in 1:4
+        k=b.vertical.anchor_level[x,y]; 2<=k<=nz || continue
+        θ=(lref-lp[k-1,x,y])/(lp[k,x,y]-lp[k-1,x,y]); @test abs((1-θ)*a.z[k-1,x,y]+θ*a.z[k,x,y]+b.anchor.gauge)<=1e-9*maximum(abs,a.z)
+    end
+    # frozen: T and B changes, an invalid trial and the return leave P_ref, the gauge and m₁ bitwise
+    frozen=(b.anchor.ln_reference,b.anchor.gauge,copy(b.vertical.m_top)); T1=copy(a.temperature); f1=_db_fields(a)
+    B1=(copy(a.magnetic_field.Bx),copy(a.magnetic_field.By),copy(a.magnetic_field.Bz))
+    _db_at!(b,d,ctx,T1.*1.04,(B1[1].*1.2,B1[2],B1[3])); _db_at!(b,d,ctx,T1,B1)
+    Tbad=copy(T1); Tbad[2,1,1]=50.0; copyto!(a.temperature,Tbad); @test !reconstruct_equilibrium!(b,d,ctx).valid
+    f1b=_db_at!(b,d,ctx,T1)
+    @test (b.anchor.ln_reference,b.anchor.gauge,b.vertical.m_top)==frozen && f1b==f1     # bitwise: nothing accumulates
+    # the field is required where it was given at preparation
+    @test_throws ArgumentError DB._bind_density_field!(b.anchor,(magnetic_field=nothing,))
+end
+
+@testset "Density backend: m₁ fixed at preparation ($kind)" for kind in (:log10tau500,:z_m)
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind)); a=d.local_atmosphere
+    m1=copy(b.vertical.m_top)
+    @test m1==a.pgas[1,:,:]./(b.vertical.mu*b.gravity) && occursin("P1/(mu g) of the initial state, frozen",b.provenance["top_column_mass"])
+    T1=copy(a.temperature); P1=a.pgas[1,:,:]
+    for T in (T1.*1.05,T1.*(1 .+ 0.1 .* sin.(reshape(1:length(T1),size(T1)))))
+        f=_db_at!(b,d,ctx,T); @test b.vertical.m_top==m1 && b.vertical.m[1,:,:]==m1 && f.pgas[1,:,:]!=P1   # P₁ moves, m₁ does not
+    end
+    copyto!(a.temperature,T1); a.temperature[1,2,2]=40.0; @test !reconstruct_equilibrium!(b,d,ctx).valid
+    @test b.vertical.m_top==m1
+    _db_at!(b,d,ctx,T1); @test b.vertical.m_top==m1 && b.vertical.m[1,:,:]==m1
+    t=AtmosphereCotangent(a); t.temperature.=_db_dT(T1); equilibrium_jvp!(t,b,d,ctx)
+    dm=zeros(size(T1)); reconstruct_vertical_jvp!(nothing,nothing,dm,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,t.chi500,nothing,b.anchor)
+    @test all(iszero,dm[1,:,:])                                                  # δm₁ = 0
+end
+
+@testset "Density backend: frozen boundary values kept for a restart ($kind, $(opts))" for (kind,opts) in (
+        (:log10tau500,(;)),(:log10m,(;)),(:log10tau500,(;anchor=:native_level)),(:log10m,(;anchor=:top)),(:z_m,(;)))
+    b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind;field=true);opts...)
+    state=equilibrium_run_state(b)
+    @test state.kind===:density_backend && state.mode===kind && state.anchor==DB._anchor_type_name(b.anchor)
+    kind===:log10m ? (@test state.top_column_mass===nothing) : (@test state.top_column_mass==b.vertical.m_top)
+    f0=_db_at!(b,d,ctx,copy(d.local_atmosphere.temperature))
+    # a run that prepared other values (as from another initial atmosphere) gets the checkpoint's back, not recomputed
+    other=_db_atmosphere(tab,kind;field=true); other.temperature.*=1.03; other.rho.*=1.1
+    b2,d2,_=_db_prepare(tab,eos,other;opts...)
+    copyto!(d2.local_atmosphere.temperature,d.local_atmosphere.temperature); d2.local_atmosphere.rho.=d.local_atmosphere.rho
+    b2.rho_reference.=b.rho_reference
+    @test !isequal(equilibrium_run_state(b2),state)
+    @test restore_equilibrium_run_state!(b2,state,d2,ctx)
+    @test isequal(equilibrium_run_state(b2),state) && !b2.stamped
+    @test_throws ArgumentError equilibrium_jvp!(AtmosphereCotangent(d2.local_atmosphere),b2,d2,ctx)      # reconstruct first
+    f2=_db_at!(b2,d2,ctx,copy(d.local_atmosphere.temperature))
+    @test f2==f0                                                                   # the same frozen values: the same state
+    # refusals: no state, another mode or anchor; other backends refuse a density state
+    @test_throws ArgumentError restore_equilibrium_run_state!(b2,nothing,d2,ctx)
+    @test_throws ArgumentError restore_equilibrium_run_state!(b2,merge(state,(anchor="tau_unity",)),d2,ctx)
+    @test_throws ArgumentError restore_equilibrium_run_state!(b2,merge(state,(mode=:other,)),d2,ctx)
+    @test_throws ArgumentError restore_equilibrium_run_state!(nothing,state,d2,ctx)
+    @test !restore_equilibrium_run_state!(nothing,nothing,d2,ctx)
 end
 
 @testset "Density backend: experimental EOS-table χ₅₀₀" begin

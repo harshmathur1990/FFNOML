@@ -154,9 +154,8 @@ using HDF5
             if kind=="z"
                 @test d.anchor===:none && d.reference_heights===:none && d.top_column_mass===:initial
             else
-                @test d.anchor===:native_level && d.anchor_value===nothing && d.reference_heights===:zero
-                @test occursin("default: zero",d.reference_heights_source)
-                @test occursin(kind=="log10m" ? "tau500 = 1" : "log10 tau500 = 0",d.anchor_value_source)
+                @test d.anchor===:total_pressure && d.anchor_value===nothing && d.reference_heights===:none
+                @test occursin("default: no datasets.z_reference_m",d.anchor_value_source)
                 @test d.top_column_mass===(kind=="log10m" ? :axis : :initial)
             end
             # selecting [density] also in a forward run; with the NLTE EOS Kurucz lines take the prescribed nₑ
@@ -200,28 +199,39 @@ using HDF5
                 @test occursin(message,r)
             end
             c=base(kind); datasets!(c,"top_column_mass"=>"m1"); kind=="log10m" ? @test(occursin("does not apply on a log10m axis",refusal(c))) :
-                @test(load(c).equilibrium.density.top_column_mass_dataset=="m1")
+                @test(load(c).equilibrium.density.top_column_mass_dataset=="m1" && load(c).equilibrium.density.top_column_mass===:dataset)
+            # m₁ is fixed at the start: the per-evaluation "hydrostatic" option is gone
             c=base(kind); geometry!(c,"top_column_mass"=>"hydrostatic")
             kind=="log10m" ? @test(occursin("top_column_mass does not apply on a log10m axis",refusal(c))) :
-                @test(load(c).equilibrium.density.top_column_mass===:hydrostatic)
+                @test(occursin("\"hydrostatic\" was removed",refusal(c)))
             if kind!="log10m"
-                datasets!(c,"top_column_mass"=>"m1"); @test occursin("remove one",refusal(c))
+                c=base(kind); geometry!(c,"top_column_mass"=>"initial"); @test load(c).equilibrium.density.top_column_mass===:initial
                 c=base(kind); geometry!(c,"top_column_mass"=>"other"); @test occursin("top_column_mass must be",refusal(c))
             end
             c=base(kind); geometry!(c,"chi500"=>"eos_table"); @test load(c).equilibrium.density.chi500===:eos_table
         end
         # the anchor: τ and m axes
         for kind in ("log10tau500","log10m")
-            c=base(kind); geometry!(c,"anchor_value"=>-1.0); d=load(c).equilibrium.density
-            @test d.anchor_value==-1.0 && occursin("configured",d.anchor_value_source)
+            # the default anchor: total pressure; native level when z_reference_m is given; explicit configuration first
+            c=base(kind); geometry!(c,"anchor_value"=>-1.0); @test occursin("takes none",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"native_level","anchor_value"=>-1.0); d=load(c).equilibrium.density
+            @test d.anchor===:native_level && d.anchor_value==-1.0 && occursin("configured",d.anchor_value_source)
+            @test d.reference_heights===:initial && occursin("total-pressure alignment",d.reference_heights_source)
             c=base(kind); datasets!(c,"z_reference_m"=>"zr"); d=load(c).equilibrium.density
+            @test d.anchor===:native_level && occursin("default: datasets.z_reference_m",d.anchor_value_source)
             @test d.reference_heights===:dataset && d.z_reference_dataset=="zr" && occursin("default: datasets.z_reference_m",d.reference_heights_source)
+            geometry!(c,"anchor"=>"total_pressure"); @test occursin("takes no reference heights",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"total_pressure"); d=load(c).equilibrium.density
+            @test d.anchor===:total_pressure && occursin("configured",d.anchor_value_source)
+            geometry!(c,"reference_heights"=>"zero"); @test occursin("takes no reference heights",refusal(c))
+            c=base(kind); datasets!(c,"z_reference_m"=>"zr")
             geometry!(c,"reference_heights"=>"dataset"); @test load(c).equilibrium.density.reference_heights===:dataset
             geometry!(c,"reference_heights"=>"zero"); @test occursin("would not use it",refusal(c))
-            c=base(kind); geometry!(c,"reference_heights"=>"zero"); @test load(c).equilibrium.density.reference_heights===:zero
-            c=base(kind); geometry!(c,"reference_heights"=>"dataset"); @test occursin("needs datasets.z_reference_m",refusal(c))
-            c=base(kind); geometry!(c,"reference_heights"=>"initial"); @test occursin("needs heights in the input atmosphere",refusal(c))
-            c=base(kind); geometry!(c,"reference_heights"=>"other"); @test occursin("reference_heights must be",refusal(c))
+            nl(c)=geometry!(c,"anchor"=>"native_level")
+            c=nl(base(kind)); geometry!(c,"reference_heights"=>"zero"); @test load(c).equilibrium.density.reference_heights===:zero
+            c=nl(base(kind)); geometry!(c,"reference_heights"=>"dataset"); @test occursin("needs datasets.z_reference_m",refusal(c))
+            c=nl(base(kind)); geometry!(c,"reference_heights"=>"initial"); @test load(c).equilibrium.density.reference_heights===:initial
+            c=nl(base(kind)); geometry!(c,"reference_heights"=>"other"); @test occursin("reference_heights must be",refusal(c))
             c=base(kind); geometry!(c,"anchor"=>"tau_unity"); d=load(c).equilibrium.density
             @test d.anchor===:tau_unity && d.reference_heights===:none
             geometry!(c,"anchor_value"=>0.0); @test occursin("takes none",refusal(c))
@@ -231,11 +241,11 @@ using HDF5
             @test d.anchor===:top && d.reference_heights===:dataset
             geometry!(c,"anchor_value"=>0.0); @test occursin("takes none",refusal(c))
             c=base(kind); geometry!(c,"anchor"=>"other"); @test occursin("anchor must be",refusal(c))
-            c=base(kind); geometry!(c,"anchor_value"=>"zero"); @test occursin("finite number",refusal(c))
+            c=base(kind); geometry!(c,"anchor"=>"native_level","anchor_value"=>"zero"); @test occursin("finite number",refusal(c))
             c=base(kind); datasets!(c,"z_columns_m"=>"zc"); @test occursin("z_columns_m requires a run on z",refusal(c))
         end
         # the z axis: the heights are the grid
-        for (key,value) in (("anchor","tau_unity"),("anchor","native_level"),("anchor","top"),("anchor_value",0.0),("reference_heights","zero"))
+        for (key,value) in (("anchor","tau_unity"),("anchor","native_level"),("anchor","top"),("anchor","total_pressure"),("anchor_value",0.0),("reference_heights","zero"))
             c=base("z"); geometry!(c,key=>value)
             @test occursin(value=="tau_unity" ? "anchor = \"tau_unity\" on a z axis" : "does not apply on a z axis",refusal(c))
         end
