@@ -183,6 +183,27 @@ try
     result=launch_gpu!(coordinator,context)
     isroot(context) && result != :ok && error("root GPU coordinator result differs")
     allreduce_sum(launched[],context)==1 || error("GPU launcher ran on more than one rank")
+    # Adaptive meshes: feature gathers of several mesh lengths (up and down) through `_gather_scratch` lend one grow-only
+    # Vector to every length's plan, so the cached plans keep one allocation, not one obsolete buffer per length.
+    let F=FFNOInversion, t=field.tile, model=(;buffers=Dict{Symbol,Any}()), lengths=(30,50,20,40)
+        distributed=(;global_grid=(;x=1:shape[2],y=1:shape[3]),tile=t)
+        lx,ly=length(t.xrange),length(t.yrange); scratches=Any[]
+        for nm in lengths
+            scratch=F._gather_scratch(model,distributed,context,6nm); push!(scratches,scratch)
+            f=fill(Float64(nm),6,nm,lx,ly); global_f=isroot(context) ? zeros(6,nm,shape[2],shape[3]) : f
+            F.gather_field!(global_f,f,t,context,scratch)
+            isroot(context) && !all(==(nm),global_f) && error("feature gather of mesh length $nm")
+        end
+        all(s->s===scratches[1],scratches) || error("the gather scratch was replaced when the mesh length changed")
+        if isroot(context) && context.size>1
+            plans=[F.transfer_plan(context,Float64,(6,nm,shape[2],shape[3]),t.process_grid;threads=true) for nm in lengths]
+            all(p->p.buffer===scratches[1],plans) || error("a mesh length's plan keeps a buffer of its own")
+            length(scratches[1])==6*maximum(lengths)*maximum(length(tile_for_rank(shape[2],shape[3],q,context.size;
+                grid=t.process_grid).xrange)*length(tile_for_rank(shape[2],shape[3],q,context.size;grid=t.process_grid).yrange)
+                for q in 0:context.size-1) || error("the gather scratch is not the largest length's")
+        end
+    end
+
     isroot(context) && println("MPI_HYBRID_OK ranks=$(context.size) threads=$(Threads.nthreads())")
 finally
     finalize_parallel!(context)

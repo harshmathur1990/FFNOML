@@ -210,12 +210,13 @@ function _predict_from_rank_meshes!(out,backend,distributed,context)
     out
 end
 
-"""The kept scratch of a gather of `per_column` values per column: the largest rank's tile."""
+"""The kept scratch of a gather of `per_column` values per column: at least the largest rank's tile. Grow-only and shared
+by the transfer plans of every adaptive mesh length (`_grow_buffer!`)."""
 function _gather_scratch(model,distributed,context,per_column)
     g=distributed.global_grid; nx,ny=length(g.x),length(g.y)
     tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
         (tile_for_rank(nx,ny,r,context.size;grid=distributed.tile.process_grid) for r in 0:context.size-1))
-    _mesh_buffer(model,:gather_scratch,Float64,per_column*tilemax)
+    _grow_buffer!(model,:gather_scratch,Float64,per_column*tilemax)
 end
 
 """`_mesh_for!` over the ranks: the adaptive mesh from the extent and needed spacing of every rank's columns."""
