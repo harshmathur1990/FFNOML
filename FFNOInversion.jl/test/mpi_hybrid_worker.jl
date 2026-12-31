@@ -1,4 +1,6 @@
 using FFNOInversion
+# the bytes one transfer_plan cache hit allocates (a function, so the measurement sees no global or captured binding)
+hit_allocations(c,d,grid)=@allocated FFNOInversion.transfer_plan(c,Float64,d,grid;threads=true)
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
 try
@@ -62,6 +64,31 @@ try
         back=root ? zeros(n,shape[2],shape[3]) : zeros(0,0,0)
         F.gather_field!(back,planned.+1,t,context,scratch)
         root && back!=g.+1 && error("the planned gather_field! differs from the scattered field")
+        # a cache hit allocates nothing (measured inside a function: a call through the script's globals boxes)
+        hit_allocations(context,(n,shape[2],shape[3]),t.process_grid)
+        hit=hit_allocations(context,(n,shape[2],shape[3]),t.process_grid)
+        hit==0 || error("a transfer plan cache hit allocated $hit bytes")
+    end
+
+    # More distinct plans than the 109 tags the plans once had below the literal tags, and than the cache holds: the
+    # least recently used plans are dropped alike on every rank (the cache never exceeds its capacity), every transfer is
+    # still right, and the tagged transfers, on a communicator of their own, still work afterwards.
+    let F=FFNOInversion, t=field.tile, lx=length(t.xrange), ly=length(t.yrange), root=isroot(context)
+        for k in 1:130
+            g=reshape(collect(Float64,1:k*shape[2]*shape[3]),k,shape[2],shape[3]).+k
+            x=zeros(k,lx,ly)
+            F.distribute_field!(x,root ? g : nothing,t,context,zeros(root ? k*shape[2]*shape[3] : 0))
+            x==g[:,t.xrange,t.yrange] || error("plan $k: wrong tile on rank $(context.rank)")
+            length(context.plans)<=F.PLAN_CACHE_CAPACITY || error("the plan cache holds $(length(context.plans)) plans")
+        end
+        length(context.plans)==F.PLAN_CACHE_CAPACITY || error("the plan cache did not fill: $(length(context.plans))")
+        g=reshape(collect(Float64,1:2*shape[2]*shape[3]),2,shape[2],shape[3]); x=zeros(2,lx,ly)
+        F.distribute_field!(x,root ? g : nothing,t,context,zeros(root ? 2*shape[2]*shape[3] : 0);tag=201)
+        x==g[:,t.xrange,t.yrange] || error("the tagged distribute_field! after 130 plans differs on rank $(context.rank)")
+    end
+    # `tag`, which distribute_field and gather_field took before the plans, is still accepted (and ignored)
+    let again=gather_field(distribute_field(Float64,isroot(context) ? global_values : nothing,shape,context;tag=7),context;tag=8)
+        isroot(context) && again!=global_values && error("distribute_field/gather_field with a tag differ")
     end
 
     # Execute the package forward model on rank-owned tiles and reassemble the

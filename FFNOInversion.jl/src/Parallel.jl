@@ -27,8 +27,13 @@ end
 """The ranks of a run and their communicator (a `DistributedBridge.Context`, in `bridge`), with FFNO's options. `root` is
 the rank that gathers and scatters the run's fields; the rank that runs the GPU launcher is `gpu_launcher_rank(context)`,
 an option of its own (`launch_gpu!` requires the two to be the same rank, since the launcher works on the gathered
-fields). `comm` is the bridge context's own duplicate of `MPI.COMM_WORLD` (`nothing` on a serial context): every MPI call
-of FFNOML goes through it. `plans` caches the run's `DistributedBridge.TransferPlan`s (`transfer_plan`)."""
+fields).
+
+Two communicators, so that the two kinds of message never share a tag space: the bridge's own (its duplicate of
+`MPI.COMM_WORLD`), on which DistributedBridge's collectives and `TransferPlan`s communicate, each plan with a tag the
+library reserves; and `comm`, a duplicate of that one made here (`nothing` on a serial context), for FFNOML's own MPI calls
+with literal tags (halos, the camera and spherical views), which have not moved to DistributedBridge yet. `plans` caches
+the run's plans (`transfer_plan`)."""
 struct ParallelContext{C}
     enabled::Bool
     rank::Int
@@ -39,12 +44,14 @@ struct ParallelContext{C}
     initializing_thread::Int
     options::ParallelOptions
     bridge::DistributedBridge.Context
-    plans::Dict{UInt64,Any}
+    plans::Any                  # a PlanCache (defined below)
 end
-ParallelContext(bridge::DistributedBridge.Context,root::Int,options::ParallelOptions) =
-    ParallelContext(DistributedBridge.isparallel(bridge),DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),
-        root,DistributedBridge.isparallel(bridge) ? DistributedBridge.communicator(bridge) : nothing,bridge.owns_mpi,
-        bridge.thread,options,bridge,Dict{UInt64,Any}())
+function ParallelContext(bridge::DistributedBridge.Context,root::Int,options::ParallelOptions)
+    parallel=DistributedBridge.isparallel(bridge)
+    comm=parallel ? MPI.Comm_dup(DistributedBridge.communicator(bridge)) : nothing      # collective, on every rank
+    ParallelContext(parallel,DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),root,comm,bridge.owns_mpi,
+        bridge.thread,options,bridge,PlanCache())
+end
 
 """The rank that runs the GPU launcher (`parallel.gpu_launcher_rank`)."""
 gpu_launcher_rank(context::ParallelContext) = context.options.gpu_launcher_rank
@@ -101,9 +108,16 @@ function initialize_parallel(;options=ParallelOptions())
     ParallelContext(bridge,options.gpu_launcher_rank,options)
 end
 
-"""Free the context's communicator, and finalize MPI if this context initialized it (serial contexts too). Close
-equilibrium backends first: they own communicators."""
-finalize_parallel!(context::ParallelContext) = DistributedBridge.finalize_parallel!(context.bridge)
+"""Free the context's communicators (its plans first), and finalize MPI if this context initialized it (serial contexts
+too). Close equilibrium backends first: they own communicators. Safe to call more than once."""
+function finalize_parallel!(context::ParallelContext)
+    if context.bridge.open
+        _assert_mpi_thread(context)
+        empty!(context.plans)
+        context.comm!==nothing && MPI.Initialized() && !MPI.Finalized() && MPI.free(context.comm)
+    end
+    DistributedBridge.finalize_parallel!(context.bridge)
+end
 
 _assert_mpi_thread(context::ParallelContext) = DistributedBridge.assert_mpi_thread(context.bridge)
 
@@ -208,32 +222,58 @@ function block_tag(base::Int,width::Int,index::Int)
     base+index
 end
 
-# The tags below 110 belong to the context's TransferPlans (DistributedBridge hands them out from 1, one per plan); the
-# exchanges not yet on DistributedBridge (halos, the camera and spherical views) use literal tags of 110 and more.
-const _LEGACY_TAG_FLOOR=110
+"""The most plans a context keeps. A fixed-mesh inversion uses a few tens; a workload that keeps changing shapes (an
+adaptive population mesh) drops its least recently used plans beyond this, so their packing buffers can be freed."""
+const PLAN_CACHE_CAPACITY=64
+
+mutable struct _CachedPlan
+    key::Any
+    plan::Any
+    used::Int                   # the cache's clock at the last use
+end
+
+"""The plans of a context, by a hash of their key, with a clock for least-recently-used eviction."""
+mutable struct PlanCache
+    entries::Dict{UInt64,_CachedPlan}
+    clock::Int
+    capacity::Int
+end
+PlanCache(capacity::Int=PLAN_CACHE_CAPACITY) = PlanCache(Dict{UInt64,_CachedPlan}(),0,capacity)
+Base.length(cache::PlanCache) = length(cache.entries)
+Base.empty!(cache::PlanCache) = (empty!(cache.entries); cache)
 
 """The context's `DistributedBridge.TransferPlan` for arrays of element type `T` and global size `global_dims` whose
 dimensions `axes` are the (x, y) of the `grid` decomposition: made at the first call and kept on the context.
 
-Making a plan is collective, so the cache is hit or missed alike on every rank: the key is made of these arguments only,
-which every rank of a collective transfer knows (the global size, not a rank's tile). `buffer` (a `Vector{T}`, used on the
-root only) is lent to the plan when it is made and kept by it: a later call with another buffer reuses the plan and its
-first buffer, which only ever holds packing scratch. A lookup allocates nothing."""
+Making a plan is collective, so the cache must change alike on every rank: the key is made of these arguments only, which
+every rank of a collective transfer knows (the global size, not a rank's tile), and the eviction depends only on the
+sequence of keys, the same on every rank. When the cache holds `PLAN_CACHE_CAPACITY` plans, a new one replaces the least
+recently used, whose packing buffer can then be freed. `buffer` (a `Vector{T}`, used on the root only) is lent to the plan
+when it is made and kept by it while the plan is cached: a later call with another buffer reuses the plan and its first
+buffer, which only ever holds packing scratch. Each plan takes one MPI tag of the bridge's communicator for good (32767
+in all); FFNOML's literal tags are on a communicator of their own. A lookup allocates nothing."""
 function transfer_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int};
                        axes::NTuple{2,Int}=(N-1,N),schedule::Symbol=:sequential,threads::Bool=false,
                        buffer::Union{Nothing,Vector{T}}=nothing) where {T,N}
+    cache=context.plans::PlanCache
     key=(T,global_dims,grid,axes,schedule,threads)
     h=hash(key)
-    entry=get(context.plans,h,nothing)
+    cache.clock+=1
+    entry=get(cache.entries,h,nothing)
     if entry!==nothing
-        first(entry)==key || error("transfer plan cache: hash collision between $(first(entry)) and $key")
-        return last(entry)::DistributedBridge.TransferPlan{T,N}
+        entry.key isa typeof(key) && entry.key::typeof(key)==key ||          # typed: no allocation
+            error("transfer plan cache: hash collision between $(entry.key) and $key")
+        entry.used=cache.clock
+        return entry.plan::DistributedBridge.TransferPlan{T,N}
     end
     layout=DistributedBridge.CartesianLayout(context.size,(global_dims[axes[1]],global_dims[axes[2]]);grid=grid)
     plan=DistributedBridge.TransferPlan(context.bridge,layout,T,global_dims;axes=axes,schedule=schedule,threads=threads,
         buffer=isroot(context) ? buffer : nothing)
-    plan.tag<_LEGACY_TAG_FLOOR || error("transfer plan tag $(plan.tag) reaches the literal tags from $_LEGACY_TAG_FLOOR")
-    context.plans[h]=key=>plan
+    if length(cache.entries)>=cache.capacity
+        oldest=argmin(e->e.used,values(cache.entries))
+        delete!(cache.entries,hash(oldest.key))
+    end
+    cache.entries[h]=_CachedPlan(key,plan,cache.clock)
     plan
 end
 
@@ -242,9 +282,12 @@ end
 Only `context.root` supplies `root_values` (converted to an `Array{T}` there if it is not one); every rank receives one
 contiguous, typed tile, through the context's sequential `TransferPlan` for the shape. Metadata may be broadcast
 separately, but atmospheric payloads are never serialized as Julia objects.
+
+`tag` is accepted for callers written before the plans, and ignored (deprecated): the plan has a tag of its own.
 """
 function distribute_field(::Type{T},root_values,global_shape::NTuple{N,Int},
-                          context::ParallelContext) where {T<:Number,N}
+                          context::ParallelContext;tag::Union{Nothing,Integer}=nothing) where {T<:Number,N}
+    tag===nothing || Base.depwarn("distribute_field: `tag` is ignored; the transfer plan has a tag of its own",:distribute_field)
     _assert_mpi_thread(context)
     tile=local_tile(context,global_shape[N-1],global_shape[N])
     local_shape=(global_shape[1:N-2]...,length(tile.xrange),length(tile.yrange))
@@ -260,8 +303,10 @@ function distribute_field(::Type{T},root_values,global_shape::NTuple{N,Int},
     DistributedField(values,global_shape,tile)
 end
 
-"""Gather a typed distributed field through the context's sequential `TransferPlan`. Only root receives a global array."""
-function gather_field(field::DistributedField,context::ParallelContext)
+"""Gather a typed distributed field through the context's sequential `TransferPlan`. Only root receives a global array.
+`tag` is accepted and ignored (deprecated), as in `distribute_field`."""
+function gather_field(field::DistributedField,context::ParallelContext;tag::Union{Nothing,Integer}=nothing)
+    tag===nothing || Base.depwarn("gather_field: `tag` is ignored; the transfer plan has a tag of its own",:gather_field)
     _assert_mpi_thread(context)
     context.enabled || return copy(field.values)
     T=eltype(field.values)
