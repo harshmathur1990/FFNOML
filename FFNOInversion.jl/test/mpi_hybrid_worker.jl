@@ -37,13 +37,31 @@ try
         for l in 1:levels
             F.distribute_field!(@view(by_level[:,:,:,l]),root ? @view(pops[:,:,:,l]) : nothing,t,context,scratch;tag=40)
         end
-        F.distribute_levels!(at_once,pops,t,context,packed;tag=41)
+        F.distribute_levels!(at_once,pops,t,context,packed)
         at_once==by_level || error("distribute_levels! differs from distribute_field! by level on rank $(context.rank)")
         back=root ? zeros(n,shape[2],shape[3],levels) : nothing
-        F.gather_levels!(back,at_once.+0.5,t,context,packed;tag=42)
+        F.gather_levels!(back,at_once.+0.5,t,context,packed)
         root && back != pops.+0.5 && error("gather_levels! differs from the scattered field")
         big=reshape(collect(Float64,1:3*2^19),3,2^19); copied=similar(big)
         F._threaded_copy!(copied,big)==big || error("_threaded_copy! over several tasks differs")
+    end
+
+    # Without a tag the in-place transfers go through the context's cached DistributedBridge TransferPlans: the same
+    # tiles as the tagged path of the views, one plan per shape (a second call makes none), and the gather back.
+    let F=FFNOInversion, n=4, t=field.tile, lx=length(t.xrange), ly=length(t.yrange)
+        root=isroot(context)
+        g=root ? reshape(collect(Float64,1:n*shape[2]*shape[3]),n,shape[2],shape[3]) : nothing
+        scratch=zeros(root ? n*shape[2]*shape[3] : 0)
+        planned=zeros(n,lx,ly); tagged=zeros(n,lx,ly)
+        F.distribute_field!(planned,g,t,context,scratch)
+        F.distribute_field!(tagged,g,t,context,scratch;tag=43)
+        planned==tagged || error("the planned distribute_field! differs from the tagged one on rank $(context.rank)")
+        plans=length(context.plans)
+        F.distribute_field!(planned,g,t,context,scratch)
+        length(context.plans)==plans || error("a second distribute_field! of the same shape made a new plan")
+        back=root ? zeros(n,shape[2],shape[3]) : zeros(0,0,0)
+        F.gather_field!(back,planned.+1,t,context,scratch)
+        root && back!=g.+1 && error("the planned gather_field! differs from the scattered field")
     end
 
     # Execute the package forward model on rank-owned tiles and reassemble the
@@ -61,7 +79,7 @@ try
         IdentityObservation(),CapabilityManifest())
     local_spectrum=forward!(workspace,model,local_atmosphere)
     spectrum_field=DistributedField(local_spectrum.data,(length(wave),1,shape[2],shape[3]),tile)
-    global_spectrum=gather_field(spectrum_field,context;tag=112)
+    global_spectrum=gather_field(spectrum_field,context)
     if isroot(context)
         global_grid=Grid3D(logtau,collect(1.0:shape[2]),collect(1.0:shape[3]))
         zero_global=zeros(shape)
