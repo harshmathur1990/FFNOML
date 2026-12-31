@@ -32,8 +32,8 @@ fields).
 Two communicators, so that the two kinds of message never share a tag space: the bridge's own (its duplicate of
 `MPI.COMM_WORLD`), on which DistributedBridge's collectives and `TransferPlan`s communicate, each plan with a tag the
 library reserves; and `comm`, a duplicate of that one made here (`nothing` on a serial context), for FFNOML's own MPI calls
-with literal tags (halos, the camera and spherical views), which have not moved to DistributedBridge yet. `plans` caches
-the run's plans (`transfer_plan`)."""
+with literal tags (the camera and spherical views), which have not moved to DistributedBridge yet. `plans` caches the
+run's plans (`transfer_plan`, `halo_plan`)."""
 struct ParallelContext{C}
     enabled::Bool
     rank::Int
@@ -255,25 +255,48 @@ in all); FFNOML's literal tags are on a communicator of their own. A lookup allo
 function transfer_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int};
                        axes::NTuple{2,Int}=(N-1,N),schedule::Symbol=:sequential,threads::Bool=false,
                        buffer::Union{Nothing,Vector{T}}=nothing) where {T,N}
-    cache=context.plans::PlanCache
     key=(T,global_dims,grid,axes,schedule,threads)
-    h=hash(key)
-    cache.clock+=1
-    entry=get(cache.entries,h,nothing)
-    if entry!==nothing
-        entry.key isa typeof(key) && entry.key::typeof(key)==key ||          # typed: no allocation
-            error("transfer plan cache: hash collision between $(entry.key) and $key")
-        entry.used=cache.clock
-        return entry.plan::DistributedBridge.TransferPlan{T,N}
-    end
+    plan=_cached_plan(context,key)
+    plan===nothing || return plan::DistributedBridge.TransferPlan{T,N}
     layout=DistributedBridge.CartesianLayout(context.size,(global_dims[axes[1]],global_dims[axes[2]]);grid=grid)
-    plan=DistributedBridge.TransferPlan(context.bridge,layout,T,global_dims;axes=axes,schedule=schedule,threads=threads,
-        buffer=isroot(context) ? buffer : nothing)
+    _cache_plan!(context,key,DistributedBridge.TransferPlan(context.bridge,layout,T,global_dims;axes=axes,
+        schedule=schedule,threads=threads,buffer=isroot(context) ? buffer : nothing))
+end
+
+"""The context's `DistributedBridge.HaloExchangePlan` for arrays of element type `T` and global size `global_dims` whose
+last two dimensions are the (x, y) of the `grid` decomposition, padded by `width = (wx, wy)` with edge replication at the
+domain's boundaries: made at the first call and kept on the context, in the cache of `transfer_plan` and under its rules
+(the key: these arguments, which every rank of a collective exchange knows). A lookup allocates nothing."""
+function halo_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int},
+                   width::NTuple{2,Int}) where {T,N}
+    key=(:halo,T,global_dims,grid,width)
+    plan=_cached_plan(context,key)
+    plan===nothing || return plan::DistributedBridge.HaloExchangePlan{T,N}
+    layout=DistributedBridge.CartesianLayout(context.size,(global_dims[N-1],global_dims[N]);grid=grid)
+    _cache_plan!(context,key,DistributedBridge.HaloExchangePlan(context.bridge,layout,T,global_dims;width=width,
+        boundary=:replicate))
+end
+
+# The cached plan of `key`, or nothing; a hit marks it used
+function _cached_plan(context::ParallelContext,key)
+    cache=context.plans::PlanCache
+    cache.clock+=1
+    entry=get(cache.entries,hash(key),nothing)
+    entry===nothing && return nothing
+    entry.key isa typeof(key) && entry.key::typeof(key)==key ||          # typed: no allocation
+        error("plan cache: hash collision between $(entry.key) and $key")
+    entry.used=cache.clock
+    entry.plan
+end
+
+# `plan` cached under `key`, replacing the least recently used plan when the cache is full; returns the plan
+function _cache_plan!(context::ParallelContext,key,plan)
+    cache=context.plans::PlanCache
     if length(cache.entries)>=cache.capacity
         oldest=argmin(e->e.used,values(cache.entries))
         delete!(cache.entries,hash(oldest.key))
     end
-    cache.entries[h]=_CachedPlan(key,plan,cache.clock)
+    cache.entries[hash(key)]=_CachedPlan(key,plan,cache.clock)
     plan
 end
 
@@ -460,59 +483,16 @@ _rank_at(tile::Tile2D,cx::Int,cy::Int) =
 
 The final two axes are spatial. X boundaries are exchanged first, then Y
 boundaries including the new X halos, which also transfers corner values.
-Physical domain boundaries use edge replication.
+Physical domain boundaries use edge replication. Through the context's
+`DistributedBridge.HaloExchangePlan` for the shape and width (`halo_plan`).
 """
 function exchange_halos(field::DistributedField,context::ParallelContext,width::Int)
     width >= 0 || throw(ArgumentError("halo width must be non-negative"))
     width==0 && return copy(field.values)
-    lx,ly=size(field.values,ndims(field.values)-1),size(field.values,ndims(field.values))
-    width<=min(lx,ly) || throw(ArgumentError("halo width exceeds local tile extent"))
-    lead=size(field.values)[1:end-2]
-    padded=Array{eltype(field.values)}(undef,(lead...,lx+2width,ly+2width))
-    center=(ntuple(_->Colon(),length(lead))...,width+1:width+lx,width+1:width+ly)
-    @views padded[center...].=field.values
-    cx,cy=field.tile.coordinates
-    left=_rank_at(field.tile,cx-1,cy); right=_rank_at(field.tile,cx+1,cy)
-    prefix=ntuple(_->Colon(),length(lead))
-
-    left_recv=Array{eltype(field.values)}(undef,(lead...,width,ly))
-    right_recv=similar(left_recv)
-    if context.enabled
-        _assert_mpi_thread(context)
-        send_right=copy(@view field.values[prefix...,lx-width+1:lx,:])
-        send_left=copy(@view field.values[prefix...,1:width,:])
-        left===nothing && (@views left_recv.=field.values[prefix...,1:1,:])
-        right===nothing && (@views right_recv.=field.values[prefix...,lx:lx,:])
-        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
-            source=something(left,MPI.PROC_NULL),recvtag=201)
-        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
-            source=something(right,MPI.PROC_NULL),recvtag=202)
-    else
-        @views left_recv.=field.values[prefix...,1:1,:]
-        @views right_recv.=field.values[prefix...,lx:lx,:]
-    end
-    @views padded[prefix...,1:width,width+1:width+ly].=left_recv
-    @views padded[prefix...,width+lx+1:width+lx+width,width+1:width+ly].=right_recv
-
-    down=_rank_at(field.tile,cx,cy-1); up=_rank_at(field.tile,cx,cy+1)
-    lower_recv=Array{eltype(field.values)}(undef,(lead...,lx+2width,width))
-    upper_recv=similar(lower_recv)
-    if context.enabled
-        send_up=copy(@view padded[prefix...,:,width+ly-width+1:width+ly])
-        send_down=copy(@view padded[prefix...,:,width+1:width+width])
-        down===nothing && (@views lower_recv.=padded[prefix...,:,width+1:width+1])
-        up===nothing && (@views upper_recv.=padded[prefix...,:,width+ly:width+ly])
-        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
-            source=something(down,MPI.PROC_NULL),recvtag=203)
-        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
-            source=something(up,MPI.PROC_NULL),recvtag=204)
-    else
-        @views lower_recv.=padded[prefix...,:,width+1:width+1]
-        @views upper_recv.=padded[prefix...,:,width+ly:width+ly]
-    end
-    @views padded[prefix...,:,1:width].=lower_recv
-    @views padded[prefix...,:,width+ly+1:width+ly+width].=upper_recv
-    padded
+    T=eltype(field.values)
+    plan=halo_plan(context,T,field.global_shape,field.tile.process_grid,(width,width))
+    values=field.values isa Array ? field.values : Array{T}(field.values)
+    DistributedBridge.exchange_halos!(Array{T}(undef,DistributedBridge.padded_dims(plan)),values,plan)
 end
 
 """
@@ -522,148 +502,37 @@ X, the reverse of the forward); at a physical boundary the replicated edge row o
 """
 function exchange_halos_vjp(padded_bar::AbstractArray,tile::Tile2D,context::ParallelContext,width::Int)
     width==0 && return copy(padded_bar)
-    P=copy(padded_bar)
-    lead=size(P)[1:end-2]; prefix=ntuple(_->Colon(),length(lead))
-    lx=size(P,ndims(P)-1)-2width; ly=size(P,ndims(P))-2width
-    cx,cy=tile.coordinates
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    lower=copy(@view P[prefix...,:,1:width]); upper=copy(@view P[prefix...,:,width+ly+1:width+ly+width])
-    from_up=zeros(eltype(P),size(lower)); from_down=zeros(eltype(P),size(upper))
-    if context.enabled
-        _assert_mpi_thread(context)
-        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
-            source=something(up,MPI.PROC_NULL),recvtag=213)
-        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
-            source=something(down,MPI.PROC_NULL),recvtag=214)
-    end
-    # my upper boundary rows were the lower halo of `up`; my lower boundary rows the upper halo of `down`
-    up===nothing ? (@views P[prefix...,:,width+ly:width+ly].+=sum(upper;dims=ndims(P))) :
-        (@views P[prefix...,:,width+ly-width+1:width+ly].+=from_up)
-    down===nothing ? (@views P[prefix...,:,width+1:width+1].+=sum(lower;dims=ndims(P))) :
-        (@views P[prefix...,:,width+1:width+width].+=from_down)
-    rows=width+1:width+ly
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    lefth=copy(@view P[prefix...,1:width,rows]); righth=copy(@view P[prefix...,width+lx+1:width+lx+width,rows])
-    from_right=zeros(eltype(P),size(lefth)); from_left=zeros(eltype(P),size(righth))
-    if context.enabled
-        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
-            source=something(right,MPI.PROC_NULL),recvtag=211)
-        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
-            source=something(left,MPI.PROC_NULL),recvtag=212)
-    end
-    right===nothing ? (@views P[prefix...,width+lx:width+lx,rows].+=sum(righth;dims=ndims(P)-1)) :
-        (@views P[prefix...,width+lx-width+1:width+lx,rows].+=from_right)
-    left===nothing ? (@views P[prefix...,width+1:width+1,rows].+=sum(lefth;dims=ndims(P)-1)) :
-        (@views P[prefix...,width+1:width+width,rows].+=from_left)
-    return P[prefix...,width+1:width+lx,rows]
+    T=eltype(padded_bar); lead=size(padded_bar)[1:end-2]
+    plan=halo_plan(context,T,(lead...,tile.global_nx,tile.global_ny),tile.process_grid,(width,width))
+    DistributedBridge.exchange_halos_adjoint!(Array{T}(undef,DistributedBridge.local_dims(plan)),Array{T}(padded_bar),plan)
 end
 
-"""Buffers of `exchange_halos!` and `exchange_halos_vjp!` for one nz×lx×ly tile and halo width, allocated once."""
+"""Buffers of `exchange_halos!` and `exchange_halos_vjp!` for one nz×lx×ly tile and halo width, allocated once (the
+messages' buffers are the halo plan's)."""
 struct HaloWork{T}
     width::Int
     padded::Array{T,3}          # nz×(lx+2width)×(ly+2width)
-    xstrips::NTuple{4,Array{T,3}}   # nz×width×ly: send and receive strips of the X stage
-    ystrips::NTuple{4,Array{T,3}}   # nz×(lx+2width)×width: those of the Y stage
+    centre::Array{T,3}          # nz×lx×ly: the cotangent `exchange_halos_vjp!` returns, or a copy of a block not an Array{T,3}
 end
 function HaloWork(::Type{T},nz::Int,lx::Int,ly::Int,width::Int) where T
     width<=min(lx,ly) || throw(ArgumentError("halo width exceeds local tile extent"))
-    x()=zeros(T,nz,width,ly); y()=zeros(T,nz,lx+2width,width)
-    HaloWork{T}(width,zeros(T,nz,lx+2width,ly+2width),(x(),x(),x(),x()),(y(),y(),y(),y()))
+    HaloWork{T}(width,zeros(T,nz,lx+2width,ly+2width),zeros(T,nz,lx,ly))
 end
 
 """In-place `exchange_halos` of a rank's nz×lx×ly `values` into `work.padded` (returned), with the same messages."""
-function exchange_halos!(work::HaloWork,values::AbstractArray{<:Any,3},tile::Tile2D,context::ParallelContext)
-    width=work.width; padded=work.padded; nz,lx,ly=size(values)
-    size(padded)==(nz,lx+2width,ly+2width) || throw(DimensionMismatch("halo buffers are for another tile"))
-    @views padded[:,width+1:width+lx,width+1:width+ly].=values
-    cx,cy=tile.coordinates
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    send_right,send_left,left_recv,right_recv=work.xstrips
-    if context.enabled
-        _assert_mpi_thread(context)
-        @views send_right.=values[:,lx-width+1:lx,:]; @views send_left.=values[:,1:width,:]
-        left===nothing && (@views left_recv.=values[:,1:1,:])
-        right===nothing && (@views right_recv.=values[:,lx:lx,:])
-        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
-            source=something(left,MPI.PROC_NULL),recvtag=201)
-        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
-            source=something(right,MPI.PROC_NULL),recvtag=202)
-    else
-        @views left_recv.=values[:,1:1,:]
-        @views right_recv.=values[:,lx:lx,:]
-    end
-    @views padded[:,1:width,width+1:width+ly].=left_recv
-    @views padded[:,width+lx+1:width+lx+width,width+1:width+ly].=right_recv
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    send_up,send_down,lower_recv,upper_recv=work.ystrips
-    if context.enabled
-        @views send_up.=padded[:,:,width+ly-width+1:width+ly]; @views send_down.=padded[:,:,width+1:width+width]
-        down===nothing && (@views lower_recv.=padded[:,:,width+1:width+1])
-        up===nothing && (@views upper_recv.=padded[:,:,width+ly:width+ly])
-        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
-            source=something(down,MPI.PROC_NULL),recvtag=203)
-        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
-            source=something(up,MPI.PROC_NULL),recvtag=204)
-    else
-        @views lower_recv.=padded[:,:,width+1:width+1]
-        @views upper_recv.=padded[:,:,width+ly:width+ly]
-    end
-    @views padded[:,:,1:width].=lower_recv
-    @views padded[:,:,width+ly+1:width+ly+width].=upper_recv
-    padded
+function exchange_halos!(work::HaloWork{T},values::AbstractArray{<:Any,3},tile::Tile2D,context::ParallelContext) where T
+    width=work.width; nz,lx,ly=size(values)
+    size(work.padded)==(nz,lx+2width,ly+2width) || throw(DimensionMismatch("halo buffers are for another tile"))
+    plan=halo_plan(context,T,(nz,tile.global_nx,tile.global_ny),tile.process_grid,(width,width))
+    block=values isa Array{T,3} ? values : copyto!(work.centre,values)
+    DistributedBridge.exchange_halos!(work.padded,block,plan)
 end
 
-"""In-place `exchange_halos_vjp`: `work.padded` holds the cotangent of the padded copy and is overwritten; returns a
-view of its centre, the cotangent of the rank's own values."""
-function exchange_halos_vjp!(work::HaloWork,tile::Tile2D,context::ParallelContext)
-    width=work.width; P=work.padded
-    lx=size(P,2)-2width; ly=size(P,3)-2width
-    cx,cy=tile.coordinates
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    lower,upper,from_up,from_down=work.ystrips
-    @views lower.=P[:,:,1:width]; @views upper.=P[:,:,width+ly+1:width+ly+width]
-    fill!(from_up,0); fill!(from_down,0)
-    if context.enabled
-        _assert_mpi_thread(context)
-        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
-            source=something(up,MPI.PROC_NULL),recvtag=213)
-        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
-            source=something(down,MPI.PROC_NULL),recvtag=214)
-    end
-    # my upper boundary rows were the lower halo of `up`; my lower boundary rows the upper halo of `down`
-    up===nothing ? _add_strip_sum!(P,upper,3,width+ly) : (@views P[:,:,width+ly-width+1:width+ly].+=from_up)
-    down===nothing ? _add_strip_sum!(P,lower,3,width+1) : (@views P[:,:,width+1:width+width].+=from_down)
-    rows=width+1:width+ly
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    lefth,righth,from_right,from_left=work.xstrips
-    @views lefth.=P[:,1:width,rows]; @views righth.=P[:,width+lx+1:width+lx+width,rows]
-    fill!(from_right,0); fill!(from_left,0)
-    if context.enabled
-        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
-            source=something(right,MPI.PROC_NULL),recvtag=211)
-        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
-            source=something(left,MPI.PROC_NULL),recvtag=212)
-    end
-    right===nothing ? _add_strip_sum!(P,righth,2,width+lx;rows) :
-        (@views P[:,width+lx-width+1:width+lx,rows].+=from_right)
-    left===nothing ? _add_strip_sum!(P,lefth,2,width+1;rows) : (@views P[:,width+1:width+width,rows].+=from_left)
-    @view P[:,width+1:width+lx,rows]
-end
-"""P[.., index, ..] += sum of `strip` over `dimension` (2: x, rows `rows` of y; 3: y), as `sum(strip;dims)` would."""
-function _add_strip_sum!(P,strip,dimension,index;rows=axes(P,3))
-    w=size(strip,dimension)
-    if dimension==3
-        for i in axes(strip,2),k in axes(strip,1)
-            s=strip[k,i,1]; for o in 2:w; s+=strip[k,i,o]; end
-            P[k,i,index]+=s
-        end
-    else
-        for (j,jj) in enumerate(rows),k in axes(strip,1)
-            s=strip[k,1,j]; for o in 2:w; s+=strip[k,o,j]; end
-            P[k,index,jj]+=s
-        end
-    end
-    P
+"""In-place `exchange_halos_vjp`: `work.padded` holds the cotangent of the padded copy and is overwritten; returns
+`work.centre`, the cotangent of the rank's own values."""
+function exchange_halos_vjp!(work::HaloWork{T},tile::Tile2D,context::ParallelContext) where T
+    plan=halo_plan(context,T,(size(work.padded,1),tile.global_nx,tile.global_ny),tile.process_grid,(work.width,work.width))
+    DistributedBridge.exchange_halos_adjoint!(work.centre,work.padded,plan)
 end
 
 """Copy one rank-local atmosphere. The returned object owns no global arrays."""

@@ -177,57 +177,27 @@ function _convolve_axis_vjp(output_bar::AbstractArray{T,4},kernel,axis::Int) whe
     input_bar
 end
 
-function _distributed_spatial_vjp(output_bar::AbstractArray{T,4},kernel,axis::Int,
-        distributed::DistributedAtmosphere,context::ParallelContext;tag::Int) where T
+"""The cotangent of a PSF convolution along `axis` (3: x, 4: y) of a distributed spectrum: each product spread over the
+kernel's neighbourhood in a padded block (padded along `axis` only), whose halos go back to the neighbouring ranks
+through the context's halo plan (`exchange_halos_vjp` of a one-axis halo; the replicated edge sums its halo at a
+boundary). `distributed`: anything with the rank's `tile` (a `DistributedAtmosphere`)."""
+function _distributed_spatial_vjp(output_bar::AbstractArray{T,4},kernel,axis::Int,distributed,
+        context::ParallelContext) where T
     radius=(length(kernel)-1)÷2; radius==0 && return copy(output_bar)
+    axis in (3,4) || throw(ArgumentError("distributed spatial VJP axis must be 3 or 4"))
     lx,ly=size(output_bar,3),size(output_bar,4)
-    radius<=min(lx,ly) || throw(ArgumentError("PSF radius exceeds local tile extent"))
-    padded=zeros(T,size(output_bar,1),size(output_bar,2),lx+2radius,ly+2radius)
+    rx,ry=axis==3 ? (radius,0) : (0,radius)
+    tile=distributed.tile
+    plan=halo_plan(context,T,(size(output_bar,1),size(output_bar,2),tile.global_nx,tile.global_ny),tile.process_grid,(rx,ry))
+    padded=zeros(T,size(output_bar,1),size(output_bar,2),lx+2rx,ly+2ry)
     for l in axes(output_bar,1),s in axes(output_bar,2),i in 1:lx,j in 1:ly
         for offset in -radius:radius
-            ii=axis==3 ? i+radius+offset : i+radius
-            jj=axis==4 ? j+radius+offset : j+radius
+            ii=axis==3 ? i+radius+offset : i
+            jj=axis==4 ? j+radius+offset : j
             padded[l,s,ii,jj]+=kernel[offset+radius+1]*output_bar[l,s,i,j]
         end
     end
-    local_bar=copy(@view padded[:,:,radius+1:radius+lx,radius+1:radius+ly])
-    tile=distributed.tile; cx,cy=tile.coordinates
-    if axis==3
-        left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-        send_left=copy(@view padded[:,:,1:radius,radius+1:radius+ly])
-        send_right=copy(@view padded[:,:,radius+lx+1:radius+lx+radius,radius+1:radius+ly])
-        if context.enabled
-            _assert_mpi_thread(context)
-            from_right=zeros(T,size(send_left)); from_left=zeros(T,size(send_right))
-            MPI.Sendrecv!(send_left,from_right,context.comm;dest=something(left,MPI.PROC_NULL),
-                sendtag=tag,source=something(right,MPI.PROC_NULL),recvtag=tag)
-            MPI.Sendrecv!(send_right,from_left,context.comm;dest=something(right,MPI.PROC_NULL),
-                sendtag=tag+1,source=something(left,MPI.PROC_NULL),recvtag=tag+1)
-            right===nothing || (@views local_bar[:,:,lx-radius+1:lx,:].+=from_right)
-            left===nothing || (@views local_bar[:,:,1:radius,:].+=from_left)
-        end
-        if left===nothing; @views local_bar[:,:,1:1,:].+=sum(send_left,dims=3); end
-        if right===nothing; @views local_bar[:,:,lx:lx,:].+=sum(send_right,dims=3); end
-    elseif axis==4
-        down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-        send_down=copy(@view padded[:,:,radius+1:radius+lx,1:radius])
-        send_up=copy(@view padded[:,:,radius+1:radius+lx,radius+ly+1:radius+ly+radius])
-        if context.enabled
-            _assert_mpi_thread(context)
-            from_up=zeros(T,size(send_down)); from_down=zeros(T,size(send_up))
-            MPI.Sendrecv!(send_down,from_up,context.comm;dest=something(down,MPI.PROC_NULL),
-                sendtag=tag,source=something(up,MPI.PROC_NULL),recvtag=tag)
-            MPI.Sendrecv!(send_up,from_down,context.comm;dest=something(up,MPI.PROC_NULL),
-                sendtag=tag+1,source=something(down,MPI.PROC_NULL),recvtag=tag+1)
-            up===nothing || (@views local_bar[:,:,:,ly-radius+1:ly].+=from_up)
-            down===nothing || (@views local_bar[:,:,:,1:radius].+=from_down)
-        end
-        if down===nothing; @views local_bar[:,:,:,1:1].+=sum(send_down,dims=4); end
-        if up===nothing; @views local_bar[:,:,:,ly:ly].+=sum(send_up,dims=4); end
-    else
-        throw(ArgumentError("distributed spatial VJP axis must be 3 or 4"))
-    end
-    local_bar
+    DistributedBridge.exchange_halos_adjoint!(Array{T}(undef,size(output_bar)),padded,plan)
 end
 
 function observation_vjp!(intrinsic_bar,output_bar,::IdentityObservation,
@@ -245,8 +215,8 @@ function observation_vjp!(intrinsic_bar,output_bar,model::GaussianPSFObservation
     kx=_kernel(T,T(model.spatial_fwhm_x_m),T(model.dx_m))
     spectral_kernel=model.spectral_fwhm_m==0 ? T[one(T)] :
         _kernel(T,T(model.spectral_fwhm_m),_uniform_spacing(intrinsic.wavelength_m))
-    ybar=_distributed_spatial_vjp(output_bar,ky,4,distributed,context;tag=710)
-    xbar=_distributed_spatial_vjp(ybar,kx,3,distributed,context;tag=712)
+    ybar=_distributed_spatial_vjp(output_bar,ky,4,distributed,context)
+    xbar=_distributed_spatial_vjp(ybar,kx,3,distributed,context)
     copyto!(intrinsic_bar,_convolve_axis_vjp(xbar,spectral_kernel,1))
 end
 

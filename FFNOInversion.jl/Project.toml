@@ -26,7 +26,7 @@ WittBifrostEOS = "ae47c4ec-14cd-4845-8eff-b40a9f32171b"
 YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 
 [sources]
-DistributedBridge = {rev = "39c8dd51417eca8d76d388c63584ade839bc80dd", url = "https://github.com/harshmathur1990/DistributedBridge.git"}
+DistributedBridge = {rev = "48811bc35bd2a0af182900df42673e9c915d89ab", url = "https://github.com/harshmathur1990/DistributedBridge.git"}
 HSEMHS = {rev = "b7be7230e142ecfc0474a9cb4ae0d98dafbe774a", subdir = "HSEMHS", url = "https://github.com/harshmathur1990/1DHSE3dMHS.git"}
 WittBifrostEOS = {rev = "568577a94f8ffc4469d6beb0c4f728948c2c72ca", url = "https://github.com/harshmathur1990/WittBifrostEOS.git"}
 Muspel = {rev = "01ec68da389be75c9ce31494a910095d3590499a", url = "https://github.com/harshmathur1990/Muspel.jl.git"}

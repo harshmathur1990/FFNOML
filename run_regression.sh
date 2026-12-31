@@ -124,6 +124,7 @@ part_mpi() {
         check \$mpiexec -n 1 ${julia} --project=. --startup-file=no --threads=8 test/mpi_spherical_inversion_worker.jl ${o}/spherical_inversion
         check ${m} test/mpi_spherical_inversion_compare.jl ${o}/spherical_inversion
         check \$mpiexec -n 4 ${m} test/mpi_hybrid_worker.jl
+        for r in 1 2 3 4; do check expect \"MPI_HALO_OK ranks=\$r\" \$mpiexec -n \$r ${m} test/mpi_halo_worker.jl; done
         # an injected launcher error reaches every rank, and the next launch succeeds
         for r in 1 2 4; do check expect \"MPI_PHASE4_FAILURE_RECOVERY_OK ranks=\$r\" \$mpiexec -n \$r ${m} test/mpi_phase4_failure_worker.jl; done
         check ${m} scripts/validate_analytic_lm_mpi.jl

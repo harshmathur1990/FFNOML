@@ -183,8 +183,8 @@ version = "1.11.0"
 
 [[deps.DistributedBridge]]
 deps = ["MPI"]
-git-tree-sha1 = "4c5b9414dd8373a7021594510b799ac796e9b7cc"
-repo-rev = "39c8dd51417eca8d76d388c63584ade839bc80dd"
+git-tree-sha1 = "051db5bc7db3c38129ddc2fabf7cdf13daabf60c"
+repo-rev = "48811bc35bd2a0af182900df42673e9c915d89ab"
 repo-url = "https://github.com/harshmathur1990/DistributedBridge.git"
 uuid = "64202314-daea-4b2d-9f4c-7f5aafdeda5f"
 version = "0.1.0-DEV"
