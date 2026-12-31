@@ -134,21 +134,110 @@ which quantities still use the EOS's own nₑ.
 | `[density] reference` | `"prescribed"` | the input's `rho`; `"hse"` and `"mhs"` are not implemented yet |
 | `[density] correction` | `"none"` | `"delta_logrho"` is not implemented yet |
 | `[electron_density] source` | `"prescribed"` | required section; the input's `ne`; `"eos"` is not implemented yet |
-| `[density.geometry] anchor` | `"native_level"`, `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights) |
-| `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | the native level of `"native_level"`, in the axis's unit; must lie inside the axis |
-| `[density.geometry] reference_heights` | `"dataset"` with `z_reference_m`, else `"zero"` (logged) | the height of the anchor level in each column: `"dataset"`, `"initial"` (the input's heights; an input on log τ or log m has none) or `"zero"`; not with `"tau_unity"` |
+| `[density.geometry] anchor` | `"total_pressure"`; `"native_level"` when `z_reference_m` is given; also `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights); a configured anchor overrides the default |
+| `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | `"native_level"` only: its level, in the axis's unit; must lie inside the axis |
+| `[density.geometry] reference_heights` | `"dataset"` with `z_reference_m`, else `"initial"` | `"native_level"` and `"top"` only: the height of the anchored level in each column; `"initial"`: the initial atmosphere's heights under the total-pressure alignment (an input on log τ or log m has none of its own), `"zero"`: flat (logged) |
 | `[density.geometry] chi500` | `"continuum"`, `"eos_table"` | `"eos_table"` is experimental (warned): it carries the EOS's nₑ |
-| `[density.geometry] top_column_mass` | `"initial"`, `"hydrostatic"` | log τ and z: m₁ frozen at the start (`top_column_mass` dataset, else P₁/(μg) of the initial state) or P₁/(μg) of every state; it changes only m |
+| `[density.geometry] top_column_mass` | `"initial"` | log τ and z: m₁ is fixed once at the start (the `top_column_mass` dataset, else P₁/(μ g) of the initial state) and frozen; `"hydrostatic"` was removed |
+
+**Anchors** (log τ and log m). The native axis fixes every column's spacing; the anchor fixes its absolute height (the
+corrugation between columns), [Physics](physics.md#coordinates-on-the-native-axis-and-the-anchors):
+
+- `"total_pressure"` (default without `z_reference_m`): HSEMHS's alignment. Each column is shifted so that
+  P_tot = P + B²/(2μ₀) equals one reference P_ref at z = 0, and then all columns by one gauge that puts the initial mean
+  height of τ₅₀₀ = 1 at zero. P is that of the present (T, ρ); ρ is not changed. P_ref is the median over all columns of
+  the initial atmosphere's bottom P_tot (HSEMHS's `align_reference = "initial"`); P_ref and the gauge are fixed once at
+  the start and never recomputed, also not on a restart, which takes them from the checkpoint. A temperature or field
+  change then moves each column as a whole (on log m its spacing is ρ's alone), with exact derivatives.
+- `"native_level"` (default with `z_reference_m`): the height of one native level (`anchor_value`) stays at its
+  reference height in each column (`z_reference_m`, or the initial aligned heights). On log m with ρ prescribed, z then
+  does not move at all.
+- `"tau_unity"`: z(τ₅₀₀ = 1) = 0 in every column (its derivative kinks where τ = 1 crosses a level). `"top"`: the top level
+  at the reference heights.
+
+Precedence: a configured `anchor` is used as given; without it the `z_reference_m` dataset selects `"native_level"`,
+its absence `"total_pressure"`. Contradictions are errors: `z_reference_m` or `reference_heights` with
+`"total_pressure"` or `"tau_unity"`, `anchor_value` with any anchor but `"native_level"`.
+
+**Top column mass m₁** (log τ and z). m (output and later column-mass terms) is integrated down from m₁, the mass
+above the top level along the columns. It is fixed once at the start: the `top_column_mass` dataset when given, else
+P₁/(μ g) of the initial state (the log says which), and kept through every iteration, rejected trial and restart (the
+checkpoint holds it), so δm₁ = 0. On log m, m₁ is the axis.
+
+Examples (only the density-specific parts; the rest as in `examples/inversion/inversion.toml`):
+
+```toml
+# log tau: total-pressure alignment (default), m1 from the initial state
+[atmosphere]
+vertical_coordinate = "log10tau500"
+[atmosphere.datasets]
+logtau500 = "logtau_500"
+temperature = "temperature"
+rho = "rho"                            # kg m^-3, prescribed
+ne = "ne"                              # m^-3, prescribed
+# Bx, By, Bz = ...                     # enter P_tot = P + B^2/(2 mu0) of the alignment
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+eos_model = "nlte"                     # Kurucz LTE lines need it with [density]
+gravity_m_s2 = 274.0
+[density]
+reference = "prescribed"
+correction = "none"
+[electron_density]
+source = "prescribed"
+# [density.geometry]                   # all defaults
+# anchor = "total_pressure"
+```
+
+```toml
+# log m: the initial heights of one native level kept (z_reference_m), so z does not move with T
+[atmosphere]
+vertical_coordinate = "log10m"
+[atmosphere.datasets]
+log10m = "log10m"
+temperature = "temperature"
+rho = "rho"
+ne = "ne"
+z_reference_m = "z_reference"          # (y, x) [m]: the height of the anchor level in each column
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+[density]
+[electron_density]
+source = "prescribed"
+[density.geometry]
+anchor = "native_level"                # the default with z_reference_m
+anchor_value = 0.5                     # log10 m [kg m^-2] of the anchored level
+```
+
+```toml
+# z: the heights are the grid (no anchor); m1 from a dataset
+[atmosphere]
+vertical_coordinate = "z"
+[atmosphere.datasets]
+z_m = "z"
+x_m = "x"
+y_m = "y"
+temperature = "temperature"
+rho = "rho"
+ne = "ne"
+top_column_mass = "m1"                 # (y, x) [kg m^-2], optional
+# z_columns_m = "z_columns"            # every column's own heights
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+[density]
+[electron_density]
+source = "prescribed"
+```
 
 `[equilibrium]` then takes only `eos_table_file` (required), `eos_model` and `gravity_m_s2`; `model`, `backend`,
 `on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors. The geometry keys are in
 `[density.geometry]` because the top-level `geometry` key ([[observations]] geometry) is a string.
 
 Refused combinations: Kurucz LTE lines with `eos_model = "lte"` (their lower levels take Wittmann's own nₑ; with
-`"nlte"` they take the prescribed one); `anchor = "tau_unity"` (or any anchor key, or `z_reference_m`) on z;
-`anchor_value` with `"tau_unity"` or `"top"`; `top_column_mass` on log m; the `top_column_mass` dataset with
-`"hydrostatic"`; `z_reference_m` with `reference_heights` other than `"dataset"`; a snapshot (`atmos_model_format`)
-input. Spherical views with columns along an inclined main view stay refused, as without `[density]`. The submission
+`"nlte"` they take the prescribed one); any anchor key, or `z_reference_m`, on z; `anchor_value` with any anchor but
+`"native_level"`; `z_reference_m` or `reference_heights` with `"total_pressure"` or `"tau_unity"`; `top_column_mass` on
+log m; `top_column_mass = "hydrostatic"`; `z_reference_m` with `reference_heights` other than `"dataset"`; a snapshot
+(`atmos_model_format`) input. Spherical views with columns along an inclined main view stay refused, as without `[density]`. The submission
 preflight makes the same checks of these sections and of the datasets' shapes.
 
 ## `[grid]`

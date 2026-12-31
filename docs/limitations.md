@@ -25,6 +25,11 @@
 * With a prescribed nₑ (the density backend, in development), four inputs still use the EOS's electron density at
   (T, P): the hydrogen ionisation, neutral-H broadening, the LTE Kurucz populations of the LTE EOS and the population
   mesh's extensions. See [What a run computes](physics.md#prescribed-density-and-electron-density-in-development).
+* The density backend (in development) on log τ and log m: the default total-pressure alignment assumes lateral
+  balance of P + B²/(2μ₀) at one height for the column offsets (not for ρ); its derivative kinks where the reference's
+  crossing moves to another level, and columns whose bottom lies below the reference are placed by a hydrostatic
+  extrapolation. P_ref and m₁ are those of the initial atmosphere for the whole run. Only temperature and magnetic
+  controls enter it (ρ and nₑ are prescribed); column mass and τ off the τ axis reach no spectrum yet.
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

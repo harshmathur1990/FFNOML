@@ -43,6 +43,50 @@ and nₑ fixed while T changes. On every evaluation it computes:
 
 Its tangent and adjoint are exact.
 
+#### Coordinates on the native axis and the anchors
+
+The coordinate the axis does not give is integrated along each column by trapezoids in z (`src/VerticalReconstruction.jl`).
+τ₅₀₀ and m are line-of-sight quantities, along the columns, whose direction makes the angle arccos μ with the vertical
+(μ of the main view; μ = 1 on z grids and for vertical columns); z is always vertical height. So dτ = χ₅₀₀ |dz|/μ and
+dm = ρ |dz|/μ:
+
+| Native axis | z | τ₅₀₀ | m |
+|---|---|---|---|
+| log τ₅₀₀ | z_k = z_{k−1} − 2μ Δτ_k/(χ_k + χ_{k−1}), plus the anchor's shift | the axis (bitwise) | trapezoid of ρ from m₁ |
+| log m | z_k = z_{k−1} − 2μ Δm_k/(ρ_k + ρ_{k−1}), plus the anchor's shift | trapezoid of χ₅₀₀ from τ₁ = (χ₁/ρ₁) m₁ | the axis |
+| z | the grid (or each column's heights), never changed | trapezoid from τ₁ = χ₁ L/μ (L half the top cell) | trapezoid of ρ from m₁ |
+
+Slanted columns (an inclined main view with columns along its rays, x = ξ + t z) are integrated along the ray, with the
+same formulas; the ray's horizontal displacement does not enter.
+
+The recurrences fix a column's spacing; one constant per column, its absolute height, is the anchor's:
+
+- **Total pressure** (default without `z_reference_m`): HSEMHS's `align_ptot!` with a fixed reference. P_tot =
+  P(T, ρ) + B²/(2μ₀) is followed up from the bottom level while it stays at or above P_ref; the column is shifted so that
+  the crossing, linear in ln P_tot between the two levels around it, is at z = 0. With several crossings this is the
+  deepest; when even the bottom is below P_ref the height is extrapolated below the column with the bottom's gas scale
+  height, z_r = z_n − (ln P_ref − ln P_tot,n) P_n/(g ρ_n), and when the whole column is at or above P_ref its top level is
+  put at zero, as in HSEMHS (whose implementation the tests compare with). On slanted columns the height is that of the
+  point where the ray reaches P_ref, with vertical gravity, as HSEMHS does for its inclined τ and m columns. Then all
+  columns are shifted by one gauge, the initial mean height of τ₅₀₀ = 1 (HSEMHS's `gauge!`, here fixed). P_ref (the
+  median over all columns of the initial bottom P_tot) and the gauge are fixed at the start and kept in the checkpoints:
+  never recomputed from a trial or from a restarted atmosphere. The shift depends on T (through P(T, ρ)) and on B, and its
+  tangent and adjoint include both, so a magnetic control gets the heights' share of its derivative. It kinks where the
+  crossing changes level, as the τ = 1 anchor does.
+- **Native level** (default with `z_reference_m`): z at one native level, interpolated in τ or m between its two
+  levels, held at its reference height. On log m with a prescribed ρ, z then depends on ρ alone: δz = 0 for any change
+  of T. With the total-pressure anchor on log m, a change of T translates each column, δ(z_k − z_{k−1}) = 0.
+- **τ = 1** and **top**: z(τ₅₀₀ = 1) = 0 in each column, or the top level at the reference heights.
+
+The total-pressure alignment is a mechanical-equilibrium assumption on the column offsets only: it supposes lateral
+balance of total pressure at one height. It does not change ρ, which stays the input's, nor the spacing within a
+column. A test that must keep the input's exact geometry should run on z, or give `z_reference_m`.
+
+m₁, the column mass above the top level (log τ and z), is fixed once at the start: the `top_column_mass` dataset, else
+P₁/(μ g) of the initial state, hydrostatic material above the top along the column. It is never recomputed from a
+trial's pressure, so it introduces no hydrostatic constraint into the inversion, and δm₁ = 0. m enters no spectrum in
+this version (the log m formal solution integrates in m with weight m/ρ).
+
 A prescribed nₑ does not reach every quantity. The rest of the forward model still uses the EOS's own electron
 density at (T, P), here with P = P(T, ρ):
 
