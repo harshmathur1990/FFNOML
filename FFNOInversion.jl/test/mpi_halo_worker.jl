@@ -1,7 +1,7 @@
 using FFNOInversion
 import MPI
 # The halos on DistributedBridge HaloExchangePlans (Phase 4b) against FFNOML's hand-written exchanges they replace (kept
-# here as the reference, with their literal tags on the context's own communicator): the padded copy, the in-place
+# here as the reference, with their literal tags on a communicator of this test's own): the padded copy, the in-place
 # exchange, both cotangents and the PSF's one-axis cotangent, bit for bit, for widths 1 and 2 and leading dimensions of
 # one and two; the dot-product identity of each adjoint pair, summed over the ranks; no allocation in the in-place
 # exchanges (the LM products) after a warm-up. Run on 1-4 ranks.
@@ -21,9 +21,9 @@ function old_exchange_halos(values,tile,context,width)
     left===nothing && (@views left_recv.=values[prefix...,1:1,:])
     right===nothing && (@views right_recv.=values[prefix...,lx:lx,:])
     if context.enabled
-        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
+        MPI.Sendrecv!(send_right,left_recv,reference_comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
             source=something(left,MPI.PROC_NULL),recvtag=201)
-        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
+        MPI.Sendrecv!(send_left,right_recv,reference_comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
             source=something(right,MPI.PROC_NULL),recvtag=202)
     end
     @views padded[prefix...,1:width,width+1:width+ly].=left_recv
@@ -34,9 +34,9 @@ function old_exchange_halos(values,tile,context,width)
     down===nothing && (@views lower_recv.=padded[prefix...,:,width+1:width+1])
     up===nothing && (@views upper_recv.=padded[prefix...,:,width+ly:width+ly])
     if context.enabled
-        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
+        MPI.Sendrecv!(send_up,lower_recv,reference_comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
             source=something(down,MPI.PROC_NULL),recvtag=203)
-        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
+        MPI.Sendrecv!(send_down,upper_recv,reference_comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
             source=something(up,MPI.PROC_NULL),recvtag=204)
     end
     @views padded[prefix...,:,1:width].=lower_recv
@@ -53,9 +53,9 @@ function old_exchange_halos_vjp(padded_bar,tile,context,width)
     lower=copy(@view P[prefix...,:,1:width]); upper=copy(@view P[prefix...,:,width+ly+1:width+ly+width])
     from_up=zeros(eltype(P),size(lower)); from_down=zeros(eltype(P),size(upper))
     if context.enabled
-        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
+        MPI.Sendrecv!(lower,from_up,reference_comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
             source=something(up,MPI.PROC_NULL),recvtag=213)
-        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
+        MPI.Sendrecv!(upper,from_down,reference_comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
             source=something(down,MPI.PROC_NULL),recvtag=214)
     end
     up===nothing ? (@views P[prefix...,:,width+ly:width+ly].+=sum(upper;dims=ndims(P))) :
@@ -67,9 +67,9 @@ function old_exchange_halos_vjp(padded_bar,tile,context,width)
     lefth=copy(@view P[prefix...,1:width,rows]); righth=copy(@view P[prefix...,width+lx+1:width+lx+width,rows])
     from_right=zeros(eltype(P),size(lefth)); from_left=zeros(eltype(P),size(righth))
     if context.enabled
-        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
+        MPI.Sendrecv!(lefth,from_right,reference_comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
             source=something(right,MPI.PROC_NULL),recvtag=211)
-        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
+        MPI.Sendrecv!(righth,from_left,reference_comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
             source=something(left,MPI.PROC_NULL),recvtag=212)
     end
     right===nothing ? (@views P[prefix...,width+lx:width+lx,rows].+=sum(righth;dims=ndims(P)-1)) :
@@ -93,9 +93,9 @@ function old_spatial_vjp(output_bar::AbstractArray{T,4},kernel,axis,tile,context
         send_right=copy(@view padded[:,:,radius+lx+1:radius+lx+radius,radius+1:radius+ly])
         if context.enabled
             from_right=zeros(T,size(send_left)); from_left=zeros(T,size(send_right))
-            MPI.Sendrecv!(send_left,from_right,context.comm;dest=something(left,MPI.PROC_NULL),
+            MPI.Sendrecv!(send_left,from_right,reference_comm;dest=something(left,MPI.PROC_NULL),
                 sendtag=tag,source=something(right,MPI.PROC_NULL),recvtag=tag)
-            MPI.Sendrecv!(send_right,from_left,context.comm;dest=something(right,MPI.PROC_NULL),
+            MPI.Sendrecv!(send_right,from_left,reference_comm;dest=something(right,MPI.PROC_NULL),
                 sendtag=tag+1,source=something(left,MPI.PROC_NULL),recvtag=tag+1)
             right===nothing || (@views local_bar[:,:,lx-radius+1:lx,:].+=from_right)
             left===nothing || (@views local_bar[:,:,1:radius,:].+=from_left)
@@ -108,9 +108,9 @@ function old_spatial_vjp(output_bar::AbstractArray{T,4},kernel,axis,tile,context
         send_up=copy(@view padded[:,:,radius+1:radius+lx,radius+ly+1:radius+ly+radius])
         if context.enabled
             from_up=zeros(T,size(send_down)); from_down=zeros(T,size(send_up))
-            MPI.Sendrecv!(send_down,from_up,context.comm;dest=something(down,MPI.PROC_NULL),
+            MPI.Sendrecv!(send_down,from_up,reference_comm;dest=something(down,MPI.PROC_NULL),
                 sendtag=tag,source=something(up,MPI.PROC_NULL),recvtag=tag)
-            MPI.Sendrecv!(send_up,from_down,context.comm;dest=something(up,MPI.PROC_NULL),
+            MPI.Sendrecv!(send_up,from_down,reference_comm;dest=something(up,MPI.PROC_NULL),
                 sendtag=tag+1,source=something(down,MPI.PROC_NULL),recvtag=tag+1)
             up===nothing || (@views local_bar[:,:,:,ly-radius+1:ly].+=from_up)
             down===nothing || (@views local_bar[:,:,:,1:radius].+=from_down)
@@ -125,6 +125,7 @@ forward_allocations(work,v,tile,c)=@allocated F.exchange_halos!(work,v,tile,c)
 adjoint_allocations(work,tile,c)=@allocated F.exchange_halos_vjp!(work,tile,c)
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads()))
+reference_comm=MPI.Comm_dup(F.DistributedBridge.communicator(context.bridge))   # the reference exchanges' literal tags
 r=context.rank
 check(condition,what)=condition || error("rank $r: $what")
 total(x)=allreduce_sum(x,context)
@@ -166,8 +167,9 @@ try
         forward=F._convolve_padded_owned(exchange_halos(field,context,radius),kernel,axis,size(x,3),size(x,4))
         check(same_dot(forward,out_bar,x,bar),"PSF dot-product identity (axis $axis radius $radius)")
     end
-    MPI.Barrier(context.comm)
+    MPI.Barrier(reference_comm)
     isroot(context) && println("MPI_HALO_OK ranks=$(context.size)")
 finally
+    MPI.free(reference_comm)
     finalize_parallel!(context)
 end

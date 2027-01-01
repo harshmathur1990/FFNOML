@@ -29,17 +29,14 @@ the rank that gathers and scatters the run's fields; the rank that runs the GPU 
 an option of its own (`launch_gpu!` requires the two to be the same rank, since the launcher works on the gathered
 fields).
 
-Two communicators, so that the two kinds of message never share a tag space: the bridge's own (its duplicate of
-`MPI.COMM_WORLD`), on which DistributedBridge's collectives and `TransferPlan`s communicate, each plan with a tag the
-library reserves; and `comm`, a duplicate of that one made here (`nothing` on a serial context), for FFNOML's own MPI calls
-with literal tags (the camera and spherical views), which have not moved to DistributedBridge yet. `plans` caches the
-run's plans (`transfer_plan`, `halo_plan`)."""
-struct ParallelContext{C}
+Every message goes through DistributedBridge, on the bridge's communicator (its duplicate of `MPI.COMM_WORLD`): its
+collectives, and its plans, each with a tag the library reserves. `plans` caches the run's plans (`transfer_plan`,
+`halo_plan`; the spherical views keep theirs on their engines)."""
+struct ParallelContext
     enabled::Bool
     rank::Int
     size::Int
     root::Int
-    comm::C
     owns_mpi::Bool
     initializing_thread::Int
     options::ParallelOptions
@@ -47,10 +44,8 @@ struct ParallelContext{C}
     plans::Any                  # a PlanCache (defined below)
 end
 function ParallelContext(bridge::DistributedBridge.Context,root::Int,options::ParallelOptions)
-    parallel=DistributedBridge.isparallel(bridge)
-    comm=parallel ? MPI.Comm_dup(DistributedBridge.communicator(bridge)) : nothing      # collective, on every rank
-    ParallelContext(parallel,DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),root,comm,bridge.owns_mpi,
-        bridge.thread,options,bridge,PlanCache())
+    ParallelContext(DistributedBridge.isparallel(bridge),DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),
+        root,bridge.owns_mpi,bridge.thread,options,bridge,PlanCache())
 end
 
 """The rank that runs the GPU launcher (`parallel.gpu_launcher_rank`)."""
@@ -108,13 +103,12 @@ function initialize_parallel(;options=ParallelOptions())
     ParallelContext(bridge,options.gpu_launcher_rank,options)
 end
 
-"""Free the context's communicators (its plans first), and finalize MPI if this context initialized it (serial contexts
-too). Close equilibrium backends first: they own communicators. Safe to call more than once."""
+"""Free the context's plans and its communicator, and finalize MPI if this context initialized it (serial contexts too).
+Close equilibrium backends first: they own communicators. Safe to call more than once."""
 function finalize_parallel!(context::ParallelContext)
     if context.bridge.open
         _assert_mpi_thread(context)
         empty!(context.plans)
-        context.comm!==nothing && MPI.Initialized() && !MPI.Finalized() && MPI.free(context.comm)
     end
     DistributedBridge.finalize_parallel!(context.bridge)
 end
@@ -214,14 +208,6 @@ function _tile_array(values::AbstractArray,tile::Tile2D)
     copy(@view values[inds...])
 end
 
-"""The tag of message `index` (0 ≤ index < `width`) of a channel that owns the tags `base:base+width-1`. Channels that
-send one message per field or level take their tags from disjoint blocks, so they cannot share a tag however many fields
-or levels there are; an index past the block throws instead of running into the next channel's tags."""
-function block_tag(base::Int,width::Int,index::Int)
-    0<=index<width || throw(ArgumentError("message index $index does not fit the $width tags from $base"))
-    base+index
-end
-
 """The most plans a context keeps. A fixed-mesh inversion uses a few tens; a workload that keeps changing shapes (an
 adaptive population mesh) drops its least recently used plans beyond this, so their packing buffers can be freed."""
 const PLAN_CACHE_CAPACITY=64
@@ -251,7 +237,7 @@ sequence of keys, the same on every rank. When the cache holds `PLAN_CACHE_CAPAC
 recently used, whose packing buffer can then be freed. `buffer` (a `Vector{T}`, used on the root only) is lent to the plan
 when it is made and kept by it while the plan is cached: a later call with another buffer reuses the plan and its first
 buffer, which only ever holds packing scratch. Each plan takes one MPI tag of the bridge's communicator for good (32767
-in all); FFNOML's literal tags are on a communicator of their own. A lookup allocates nothing."""
+in all), and FFNOML sends no message of its own. A lookup allocates nothing."""
 function transfer_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int};
                        axes::NTuple{2,Int}=(N-1,N),schedule::Symbol=:sequential,threads::Bool=false,
                        buffer::Union{Nothing,Vector{T}}=nothing) where {T,N}
@@ -365,6 +351,16 @@ function _lendable(scratch,::Type{T},local_array::AbstractArray,tile::Tile2D,con
     length(scratch)>=prod(size(local_array)[1:end-2];init=1)*largest ? scratch : nothing
 end
 
+# the buffer a levels plan gets: the batched plan's, always (the caller sizes it for the whole array); a sequential plan's
+# when it holds the largest rank's tile of every level, else nothing (the plan keeps one of its own)
+function _lendable_levels(buffer::Vector,schedule::Symbol,local_array::AbstractArray{<:Any,4},tile::Tile2D,
+                          context::ParallelContext)
+    schedule===:batched && return buffer
+    layout=DistributedBridge.CartesianLayout(context.size,(tile.global_nx,tile.global_ny);grid=tile.process_grid)
+    largest=maximum(r->prod(DistributedBridge.local_size(layout,r)),0:context.size-1)
+    length(buffer)>=size(local_array,1)*size(local_array,4)*largest ? buffer : nothing
+end
+
 # the global size of a field whose tile is `local_array` (its leading dimensions whole, the last two the tile's)
 _global_dims(local_array::AbstractArray,tile::Tile2D) = (size(local_array)[1:end-2]...,tile.global_nx,tile.global_ny)
 # the global size of levels (n, lx, ly, levels) of `tile`
@@ -375,104 +371,68 @@ _global_level_dims(local_array::AbstractArray{<:Any,4},tile::Tile2D) =
 the context's batched `TransferPlan` for the shape: the root packs all tiles (with Julia threads) into `buffer` (at least
 n·nx·ny·levels values on the root, unused elsewhere; lent to the plan when the plan is made) and posts every rank's
 part at once. Serial runs copy. Equal to `distribute_field!` level by level, without a message and a tile copy per level
-and rank."""
+and rank.
+
+`schedule=:sequential` sends one rank's tile at a time instead (the root packs, with threads, and sends each in turn, as
+`distribute_field!` does a field): the root needs a buffer of the largest tile's levels only, and `buffer` is lent to the
+plan when it holds that many (else the plan keeps one of its own)."""
 function distribute_levels!(destination::DenseArray{T,4},root_values,tile::Tile2D,context::ParallelContext,
-                            buffer::Vector{T}) where T
+                            buffer::Vector{T};schedule::Symbol=:batched) where T
     _assert_mpi_thread(context)
     if !context.enabled
         copyto!(destination,root_values); return destination
     end
-    plan=transfer_plan(context,T,_global_level_dims(destination,tile),tile.process_grid;axes=(2,3),schedule=:batched,
-        threads=true,buffer=buffer)
+    plan=transfer_plan(context,T,_global_level_dims(destination,tile),tile.process_grid;axes=(2,3),schedule=schedule,
+        threads=true,buffer=_lendable_levels(buffer,schedule,destination,tile,context))
     DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
 end
 
 """The reverse of `distribute_levels!` (the adjoint): the root's `destination` (n, nx, ny, levels) receives every rank's
-tile `values` (n, lx, ly, levels) in one message per rank, through `buffer` and the same plan. Serial runs copy."""
+tile `values` (n, lx, ly, levels) in one message per rank, through `buffer` and the same plan (or the sequential one,
+with `schedule=:sequential`). Serial runs copy."""
 function gather_levels!(destination,values::DenseArray{T,4},tile::Tile2D,context::ParallelContext,
-                        buffer::Vector{T}) where T
+                        buffer::Vector{T};schedule::Symbol=:batched) where T
     _assert_mpi_thread(context)
     if !context.enabled
         copyto!(destination,values); return destination
     end
-    plan=transfer_plan(context,T,_global_level_dims(values,tile),tile.process_grid;axes=(2,3),schedule=:batched,
-        threads=true,buffer=buffer)
+    plan=transfer_plan(context,T,_global_level_dims(values,tile),tile.process_grid;axes=(2,3),schedule=schedule,
+        threads=true,buffer=_lendable_levels(buffer,schedule,values,tile,context))
     DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
     destination
 end
 
 """In-place `gather_field`: the root fills `destination` (the global shape) with every rank's tile `values`. Serial runs
-copy.
-
-Without `tag`, through the context's sequential `TransferPlan` for the shape (threaded copies on the root): the arrays
-must be dense, of one element type (a wrong one aborts the job), and `scratch` is lent to the plan as the root's packing
-buffer when it is a `Vector` of that type (else the plan keeps its own of one tile). With `tag` (the camera and spherical
-views, until they move to DistributedBridge), the older path: one message per rank with that tag, received through
-`scratch` (at least one tile's length), any arrays, converted on copy. Choose per call site: every rank of a call must
-take the same path. No array is allocated."""
+copy. Through the context's sequential `TransferPlan` for the shape (threaded copies on the root): the arrays must be
+dense, of one element type (a wrong one aborts the job), and `scratch` is lent to the plan as the root's packing buffer
+when it is a `Vector` of that type and holds the largest tile (else the plan keeps its own of one tile). No array is
+allocated."""
 function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Tile2D,context::ParallelContext,
-                       scratch::AbstractVector;tag::Union{Nothing,Int}=nothing)
+                       scratch::AbstractVector)
     _assert_mpi_thread(context)
-    n=ndims(values)
     if !context.enabled
         copyto!(destination,values); return destination
     end
-    if tag===nothing
-        T=eltype(values)
-        plan=transfer_plan(context,T,_global_dims(values,tile),tile.process_grid;threads=true,
-            buffer=_lendable(scratch,T,values,tile,context))
-        DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
-        return destination
-    end
-    if !isroot(context)
-        MPI.Send(values,context.comm;dest=context.root,tag=tag); return destination
-    end
-    for rank in 0:context.size-1
-        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
-        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
-        if rank==context.root
-            _threaded_copy!(view(destination,inds...),values)
-        else
-            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
-            buffer=view(scratch,1:prod(shape)); MPI.Recv!(buffer,context.comm;source=rank,tag=tag)
-            _threaded_copy!(view(destination,inds...),reshape(buffer,shape))
-        end
-    end
+    T=eltype(values)
+    plan=transfer_plan(context,T,_global_dims(values,tile),tile.process_grid;threads=true,
+        buffer=_lendable(scratch,T,values,tile,context))
+    DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
     destination
 end
 
 """In-place `distribute_field`: every rank's `destination` (its local tile) receives its part of the root's
-`root_values`. Serial runs copy. Without `tag`, through the context's sequential `TransferPlan` (dense arrays of one
-element type; `scratch` lent as in `gather_field!`); with `tag`, the older path of the views, sent through `scratch` (at
-least one tile's length). No array is allocated."""
+`root_values`. Serial runs copy. Through the context's sequential `TransferPlan` (dense arrays of one element type;
+`scratch` lent as in `gather_field!`). No array is allocated."""
 function distribute_field!(destination::AbstractArray,root_values,tile::Tile2D,context::ParallelContext,
-                           scratch::AbstractVector;tag::Union{Nothing,Int}=nothing)
+                           scratch::AbstractVector)
     _assert_mpi_thread(context)
-    n=ndims(destination)
     if !context.enabled
         copyto!(destination,root_values); return destination
     end
-    if tag===nothing
-        T=eltype(destination)
-        plan=transfer_plan(context,T,_global_dims(destination,tile),tile.process_grid;threads=true,
-            buffer=_lendable(scratch,T,destination,tile,context))
-        DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
-        return destination
-    end
-    if !isroot(context)
-        MPI.Recv!(destination,context.comm;source=context.root,tag=tag); return destination
-    end
-    for rank in 0:context.size-1
-        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
-        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
-        if rank==context.root
-            _threaded_copy!(destination,view(root_values,inds...))
-        else
-            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
-            buffer=view(scratch,1:prod(shape)); _threaded_copy!(reshape(buffer,shape),view(root_values,inds...))
-            MPI.Send(buffer,context.comm;dest=rank,tag=tag)
-        end
-    end
+    T=eltype(destination)
+    plan=transfer_plan(context,T,_global_dims(destination,tile),tile.process_grid;threads=true,
+        buffer=_lendable(scratch,T,destination,tile,context))
+    DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
     destination
 end
 

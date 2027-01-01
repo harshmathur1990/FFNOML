@@ -327,7 +327,7 @@ function _spherical_state_mesh!(s, a, p)
     # an infeasible trial, decided identically on every rank; no mesh atmosphere is left for the state
     n = allreduce_sum(outside[], ctx)
     n > 0 && (s.fingerprint = NaN; throw(NonFiniteFeaturesError("spherical mesh: $n mesh points outside the EOS table")))
-    gather_field!(s.global_fields, local_fields, tile, ctx, s.scratch; tag=2201)
+    gather_field!(s.global_fields, local_fields, tile, ctx, s.scratch)
     root || return nothing
     g = s.global_fields; nx = size(g, 3); ny = size(g, 4)
     pops = Dict{Symbol,Array{Float64,4}}()
@@ -401,7 +401,7 @@ function synthesize!(cube::SpectralCube, m::SphericalViewsSynthesizer, redistrib
         m.mesh = _spherical_state_mesh!(m, a, p); m.fingerprint = _ray_fingerprint(m, a, p); m.mesh
     end)
     for (k, e) in enumerate(m.engines); spherical_forward!(m.measured[k], e, source, p); end
-    t_write = @elapsed _write_packed!(view(cube.data, m.planes+1:size(cube.data, 1), :, :, :), m, m.measured; tag=2202)
+    t_write = @elapsed _write_packed!(view(cube.data, m.planes+1:size(cube.data, 1), :, :, :), m, m.measured)
     # the stages' seconds: on the root, and the rays' slowest and mean rank (their spread is the load balance)
     rays = [e.timing[:rays] for e in m.engines]; ctx = m.context
     slowest = [allreduce_max(r, ctx) for r in rays]; mean = [allreduce_sum(r, ctx) / ctx.size for r in rays]
@@ -414,7 +414,7 @@ end
 
 """Every engine's spectra (root: per engine, per detector) packed into the planes, and this rank's tile of them into
 `out` (collective)."""
-function _write_packed!(out, m::SphericalViewsSynthesizer, spectra; tag::Int)
+function _write_packed!(out, m::SphericalViewsSynthesizer, spectra)
     root = isroot(m.context)
     if root
         P, S, nx = size(m.packed, 1), size(m.packed, 2), size(m.packed, 3); fill!(m.packed, 0.0)
@@ -425,15 +425,15 @@ function _write_packed!(out, m::SphericalViewsSynthesizer, spectra; tag::Int)
             end
         end
     end
-    distribute_field!(m.local_packed, root ? m.packed : nothing, m.distributed.tile, m.context, m.scratch; tag)
+    distribute_field!(m.local_packed, root ? m.packed : nothing, m.distributed.tile, m.context, m.scratch)
     out .= m.local_packed
 end
 
 """The transpose of `_write_packed!`: this rank's tile `seed` of the planes gathered, and unpacked on the root into
 `spectra` (per engine, per detector) (collective)."""
-function _read_packed!(spectra, m::SphericalViewsSynthesizer, seed; tag::Int)
+function _read_packed!(spectra, m::SphericalViewsSynthesizer, seed)
     root = isroot(m.context); m.local_packed .= seed
-    gather_field!(root ? m.packed : m.local_packed, m.local_packed, m.distributed.tile, m.context, m.scratch; tag)
+    gather_field!(root ? m.packed : m.local_packed, m.local_packed, m.distributed.tile, m.context, m.scratch)
     root || return spectra
     P, S, nx = size(m.packed, 1), size(m.packed, 2), size(m.packed, 3)
     for (k, s) in enumerate(spectra), (d, x) in enumerate(s)
@@ -500,7 +500,7 @@ function _spherical_mesh_tangent!(m::SphericalViewsSynthesizer, a, d)
             for i in 2:size(held, 1); out[7+i, k, x, y] = held[i, k]; end         # rows 9-11: B
         end
     end
-    gather_field!(m.global_fields, out, m.distributed.tile, ctx, m.scratch; tag=2203)
+    gather_field!(m.global_fields, out, m.distributed.tile, ctx, m.scratch)
     root || return nothing
     t = first(_derivative_buffers!(m)); g = m.global_fields
     for (c, name) in enumerate(_DUAL_ROWS); getfield(t, name) .= reverse(view(g, c, :, :, :); dims=1); end
@@ -535,7 +535,7 @@ function _spherical_mesh_pullback!(cb::AtmosphereCotangent, m::SphericalViewsSyn
         for (c, name) in enumerate(_DUAL_ROWS); g[c, :, :, :] .= reverse(getfield(bar, name); dims=1); end
         bar.magnetic === nothing || for i in 1:3; g[8+i, :, :, :] .= reverse(bar.magnetic[i]; dims=1); end
     end
-    distribute_field!(m.local_fields, root ? m.global_fields : nothing, m.distributed.tile, ctx, m.scratch; tag=2205)
+    distribute_field!(m.local_fields, root ? m.global_fields : nothing, m.distributed.tile, ctx, m.scratch)
     r = m.local_fields; f = m.features; nm = length(model.mesh)                                   # (`_state_mesh!` first)
     feature_bar = zeros(6, size(a.temperature)...); z_bar = zeros(size(a.temperature)); vturb_bar = zero(z_bar)
     nz, lx, ly = size(a.temperature); C = a.magnetic_field === nothing ? 1 : 4     # held: vturb (and B)
@@ -571,7 +571,7 @@ function synthesis_jvp!(output, m::SphericalViewsSynthesizer, a, p, d, pd, wavel
     mesh = _state_mesh!(m, a, p); t = _spherical_mesh_tangent!(m, a, d)
     spectra = isroot(m.context) ? m.spectra_dot : [Matrix{Float64}[] for _ in m.engines]
     for (k, e) in enumerate(m.engines); spherical_jvp!(spectra[k], e, mesh, t, p); end
-    _write_packed!(view(output, P+1:size(output, 1), :, :, :), m, spectra; tag=2206)
+    _write_packed!(view(output, P+1:size(output, 1), :, :, :), m, spectra)
     output
 end
 
@@ -584,7 +584,7 @@ function synthesis_vjp!(bar::AtmosphereCotangent, m::SphericalViewsSynthesizer, 
     mesh = _state_mesh!(m, a, p)
     total, scratch = root ? _derivative_buffers!(m) : (nothing, nothing)
     spectra = root ? m.spectra_dot : [Matrix{Float64}[] for _ in m.engines]
-    _read_packed!(spectra, m, view(seed, P+1:size(seed, 1), :, :, :); tag=2207)
+    _read_packed!(spectra, m, view(seed, P+1:size(seed, 1), :, :, :))
     root && fill!(total, 0.0)
     for (k, e) in enumerate(m.engines)
         spherical_vjp!(scratch, e, mesh, spectra[k], p)

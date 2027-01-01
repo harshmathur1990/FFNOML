@@ -492,7 +492,7 @@ function distributed_memory_report(distributed::DistributedAtmosphere,workspace:
         "atmosphere_bytes"=>atmosphere_bytes,
         "workspace_bytes"=>workspace_bytes,
         "owned_bytes"=>atmosphere_bytes+workspace_bytes)
-    ranks=context.enabled ? (_assert_mpi_thread(context); MPI.gather(local_entry,context.comm;root=context.root)) : [local_entry]
+    ranks=DistributedBridge.gather_object(local_entry,context.bridge;root=context.root)
     isroot(context) || return nothing
     Dict{String,Any}(
         "scope"=>"scientific hot path; excludes root final gathers and transient GPU staging",

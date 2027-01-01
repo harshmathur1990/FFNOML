@@ -37,34 +37,41 @@ try
     gathered=gather_field(field,context)
     isroot(context) && gathered != global_values && error("typed scatter/gather parity failed")
 
-    # Fields (n, x, y, levels) in one message per rank equal the level-by-level exchange.
+    # Fields (n, x, y, levels) in one message per rank, batched and sequential, equal each rank's tile, and gather back.
+    # The sequential plan is made at the first call with the scratch it is lent, and keeps it: the second call, with a
+    # scratch too short to lend, uses the same plan.
     let F=FFNOInversion, n=5, levels=3, t=field.tile, lx=length(t.xrange), ly=length(t.yrange)
         root=isroot(context)
-        pops=root ? reshape(collect(Float64,1:n*shape[2]*shape[3]*levels),n,shape[2],shape[3],levels) : nothing
-        scratch=zeros(root ? n*shape[2]*shape[3] : 0); packed=zeros(root ? n*shape[2]*shape[3]*levels : 0)
-        by_level=zeros(n,lx,ly,levels); at_once=zeros(n,lx,ly,levels)
-        for l in 1:levels
-            F.distribute_field!(@view(by_level[:,:,:,l]),root ? @view(pops[:,:,:,l]) : nothing,t,context,scratch;tag=40)
-        end
+        full=reshape(collect(Float64,1:n*shape[2]*shape[3]*levels),n,shape[2],shape[3],levels)
+        pops=root ? full : nothing
+        packed=zeros(root ? n*shape[2]*shape[3]*levels : 0)
+        at_once=zeros(n,lx,ly,levels)
         F.distribute_levels!(at_once,pops,t,context,packed)
-        at_once==by_level || error("distribute_levels! differs from distribute_field! by level on rank $(context.rank)")
+        at_once==full[:,t.xrange,t.yrange,:] || error("distribute_levels! differs from the tile on rank $(context.rank)")
         back=root ? zeros(n,shape[2],shape[3],levels) : nothing
         F.gather_levels!(back,at_once.+0.5,t,context,packed)
         root && back != pops.+0.5 && error("gather_levels! differs from the scattered field")
+        for scratch in (zeros(n*shape[2]*shape[3]*levels),zeros(1))
+            sequential=zeros(n,lx,ly,levels)
+            F.distribute_levels!(sequential,pops,t,context,scratch;schedule=:sequential)
+            sequential==at_once || error("the sequential distribute_levels! differs on rank $(context.rank)")
+            F.gather_levels!(back,sequential.-0.5,t,context,scratch;schedule=:sequential)
+            root && back != pops.-0.5 && error("the sequential gather_levels! differs from the scattered field")
+        end
         big=reshape(collect(Float64,1:3*2^19),3,2^19); copied=similar(big)
         F._threaded_copy!(copied,big)==big || error("_threaded_copy! over several tasks differs")
     end
 
-    # Without a tag the in-place transfers go through the context's cached DistributedBridge TransferPlans: the same
-    # tiles as the tagged path of the views, one plan per shape (a second call makes none), and the gather back.
+    # The in-place transfers go through the context's cached DistributedBridge TransferPlans: each rank's tile, one plan
+    # per shape (a second call makes none), and the gather back.
     let F=FFNOInversion, n=4, t=field.tile, lx=length(t.xrange), ly=length(t.yrange)
         root=isroot(context)
-        g=root ? reshape(collect(Float64,1:n*shape[2]*shape[3]),n,shape[2],shape[3]) : nothing
+        full=reshape(collect(Float64,1:n*shape[2]*shape[3]),n,shape[2],shape[3])
+        g=root ? full : nothing
         scratch=zeros(root ? n*shape[2]*shape[3] : 0)
-        planned=zeros(n,lx,ly); tagged=zeros(n,lx,ly)
+        planned=zeros(n,lx,ly)
         F.distribute_field!(planned,g,t,context,scratch)
-        F.distribute_field!(tagged,g,t,context,scratch;tag=43)
-        planned==tagged || error("the planned distribute_field! differs from the tagged one on rank $(context.rank)")
+        planned==full[:,t.xrange,t.yrange] || error("the planned distribute_field! differs from the tile on rank $(context.rank)")
         plans=length(context.plans)
         F.distribute_field!(planned,g,t,context,scratch)
         length(context.plans)==plans || error("a second distribute_field! of the same shape made a new plan")
@@ -122,8 +129,8 @@ try
         end
         length(context.plans)==F.PLAN_CACHE_CAPACITY || error("the plan cache did not fill: $(length(context.plans))")
         g=reshape(collect(Float64,1:2*shape[2]*shape[3]),2,shape[2],shape[3]); x=zeros(2,lx,ly)
-        F.distribute_field!(x,root ? g : nothing,t,context,zeros(root ? 2*shape[2]*shape[3] : 0);tag=201)
-        x==g[:,t.xrange,t.yrange] || error("the tagged distribute_field! after 130 plans differs on rank $(context.rank)")
+        F.distribute_field!(x,root ? g : nothing,t,context,zeros(root ? 2*shape[2]*shape[3] : 0))
+        x==g[:,t.xrange,t.yrange] || error("a distribute_field! after 130 plans differs on rank $(context.rank)")
     end
     # A magnetic atmosphere with optional fields: gather_atmosphere (allocating) and a first gather_atmosphere! (no earlier
     # destination on rank 0, where it allocates one) must return the original on rank 0, every rank running the same

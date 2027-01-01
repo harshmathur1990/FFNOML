@@ -42,7 +42,7 @@ function _lm_dump_sums!(f::F,dump,group,map,profile,problem,context;valid=true) 
         i+=1;v=f(i,l,s,x,y);columns[x,y]+=v;spectrum[l,s]+=v
     end
     gather_field!(dump.map,columns,problem.distributed.tile,context,dump.scratch)
-    context.enabled && (_assert_mpi_thread(context);MPI.Allreduce!(spectrum,MPI.SUM,context.comm))
+    context.enabled && DistributedBridge.global_sum!(spectrum,context.bridge)
     group===nothing && return
     valid || (fill!(dump.map,NaN);fill!(spectrum,NaN))
     group[map]=dump.map;group[profile]=spectrum;nothing
@@ -98,7 +98,7 @@ function _lm_dump_model!(dump,problem,linear,jdelta,trial,context)
         rj+=r[i]*jdelta[i];jj+=jdelta[i]*jdelta[i]
     end
     dump.pair[1]=rj;dump.pair[2]=jj
-    context.enabled && (_assert_mpi_thread(context);MPI.Allreduce!(dump.pair,MPI.SUM,context.comm))
+    context.enabled && DistributedBridge.global_sum!(dump.pair,context.bridge)
     if root
         a=attributes(group);a["solve"]=dump.solves
         a["linear_regularization"]=-2*dump.pair[1];a["curvature_regularization"]=dump.pair[2]

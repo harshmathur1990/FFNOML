@@ -514,10 +514,10 @@ mutable struct SphericalViewEngine
     tangent::Vector{Vector{Float64}}            # per local piece: their tangent (JVP) or cotangent seed (VJP)
     ray_start::Vector{Vector{Int}}              # per local piece: where its ray j's spectrum starts
     tasks::Vector{_RayTask}
-    buffer::Vector{Float64}                     # one MPI unit buffer
-    fold::Vector{Float64}                       # a unit's cotangent summed over its pieces (VJP), allocated with it
+    buffer::Vector{Float64}                     # one unit's (or piece's spectra) message, lent to every plan below
     send::Vector{Vector{Float64}}               # root: every unit's columns packed for sending, allocated on first use
-    exchange::Any                               # a native grid's column exchange between ranks (`_column_exchange`)
+    plans::Dict{Symbol,Any}                     # the DistributedBridge plans of the call sites, made at their first use
+    cell_lengths::NTuple{2,Int}                 # values per cell: of the mesh columns, and of their cotangent
     timing::Dict{Symbol,Float64}                # seconds of the last call's stages on this rank (send, rays, gather)
     levels::Any
     hydrogen::Bool
@@ -564,8 +564,8 @@ function SphericalViewEngine(v::SphericalView, datasets::AbstractVector{Spherica
         for (u, j) in decomposition.pieces); init=0)
     buffer = zeros(ctx.enabled ? max(cells * nz * max(nf, nb), spectra) : 0)
     SphericalViewEngine(v, table, decomposition, collect(datasets), ctx, units, pieces, meshes, SphericalMeshDual[],
-        SphericalMeshDual[], measuredbuf, Vector{Float64}[], starts, tasks, buffer, Float64[], Vector{Float64}[],
-        nothing, Dict{Symbol,Float64}(), levels, hydrogen)
+        SphericalMeshDual[], measuredbuf, Vector{Float64}[], starts, tasks, buffer, Vector{Float64}[], Dict{Symbol,Any}(),
+        (nz * nf, nz * nb), Dict{Symbol,Float64}(), levels, hydrogen)
 end
 
 """Bytes this rank holds for the view (the buffers the memory model counts)."""
@@ -587,37 +587,65 @@ function _task_bytes(t::_RayTask)
         held(t.lookup) + held(t.intensity) + held(t.measured)
 end
 
-# Each unit's columns, from the root to every rank holding pieces of it (the root keeps its own). The root packs every
-# unit on all threads, then sends them all at once; each rank receives its units in unit order.
-function _send_units!(e::SphericalViewEngine, global_arrays, local_arrays::Function; tag::Int)
+# Each unit's columns, from the root to every rank holding pieces of it (the root keeps its own), on the engine's plan of
+# the call site `site` (`cell` values per cell). The root packs every unit on all threads, then sends them all at once;
+# each rank receives its units in unit order, into the engine's buffer.
+function _send_units!(e::SphericalViewEngine, global_arrays, local_arrays::Function, site::Symbol, cell::Int)
     ctx = e.context; d = e.decomposition; nx = e.view.box.nx; root = isroot(ctx); first_local = first(e.units)
+    plan = _unit_plan!(e, site, cell, () -> root ? global_arrays : isempty(e.units) ? () : local_arrays(1))
     if root
         sent = [u for u in eachindex(d.units) if any(!=(ctx.rank), unit_ranks(d, u))]
         length(e.send) < length(d.units) && resize!(e.send, length(d.units))
         for u in sent
-            n = length(d.units[u].cells) * _cell_length(global_arrays)
+            n = length(d.units[u].cells) * cell
             isassigned(e.send, u) && length(e.send[u]) >= n || (e.send[u] = Vector{Float64}(undef, n))
         end
         _each_index(length(d.units), () -> nothing; chunk=1) do _, u
             cells = d.units[u].cells
             ctx.rank in unit_ranks(d, u) && _copy_cells!(local_arrays(u - first_local + 1), global_arrays, cells, nx)
-            u in sent && _pack_cells!(view(e.send[u], 1:length(cells)*_cell_length(global_arrays)), global_arrays, cells, nx)
+            u in sent && _pack_cells!(view(e.send[u], 1:length(cells)*cell), global_arrays, cells, nx)
         end
-        requests = MPI.Request[]
-        for u in sent, owner in unit_ranks(d, u)
-            owner == ctx.rank && continue
-            push!(requests, MPI.Isend(view(e.send[u], 1:length(d.units[u].cells)*_cell_length(global_arrays)), ctx.comm;
-                dest=owner, tag))
-        end
-        isempty(requests) || MPI.Waitall(requests)
+        DistributedBridge.send_pieces!(plan, e.send)
     else
         for u in e.units
-            dst = local_arrays(u - first_local + 1); n = length(d.units[u].cells) * _cell_length(dst)
-            buffer = view(e.buffer, 1:n); MPI.Recv!(buffer, ctx.comm; source=ctx.root, tag); _unpack_cells!(dst, buffer)
+            _unpack_cells!(local_arrays(u - first_local + 1), DistributedBridge.receive_piece!(plan, u))
         end
     end
     nothing
 end
+
+# The plan of a call site that sends the units' columns (`cell` values per cell) from the root to their ranks, made at
+# its first use: collective, as every rank reaches the call sites in the same order. The arrays `here()` (the root's
+# global ones, or a rank's first unit's) must have `cell` values per cell on every rank.
+function _unit_plan!(e::SphericalViewEngine, site::Symbol, cell::Int, here)
+    plan = get(e.plans, site, nothing)
+    plan === nothing || return plan::DistributedBridge.PieceTransferPlan{Float64}
+    _check_cell_length(e, cell, here())
+    d = e.decomposition
+    e.plans[site] = DistributedBridge.PieceTransferPlan(e.context.bridge, Float64,
+        [length(u.cells) * cell for u in d.units], [unit_ranks(d, u) for u in eachindex(d.units)]; buffer=e.buffer)
+end
+
+# every rank's arrays have `cell` values per cell, or every rank throws (collective)
+function _check_cell_length(e::SphericalViewEngine, cell::Int, arrays)
+    DistributedBridge.all_ranks(isempty(arrays) || _cell_length(arrays) == cell, e.context.bridge) ||
+        throw(DimensionMismatch("the spherical view's arrays do not hold $cell values per cell on every rank"))
+    nothing
+end
+
+# The plan of a call site that moves every piece's spectra between its rank and the root (`direction` :gather or
+# :scatter), made at its first use (collective)
+function _spectra_plan!(e::SphericalViewEngine, site::Symbol, direction::Symbol)
+    plan = get(e.plans, site, nothing)
+    plan === nothing || return plan::DistributedBridge.PieceTransferPlan{Float64}
+    d = e.decomposition; v = e.view
+    lengths = [sum(measured_length(e.datasets[ray_detector(v, g)]) for g in view(d.units[u].rays, j); init=0)
+               for (u, j) in d.pieces]
+    owners = [(searchsortedlast(d.first_piece, p) - 1) .+ (0:0) for p in eachindex(d.pieces)]
+    e.plans[site] = DistributedBridge.PieceTransferPlan(e.context.bridge, Float64, lengths, owners; direction,
+        buffer=e.buffer)
+end
+
 """
 This rank's columns of an atmosphere on a native height grid shared by every column, as rays read them: per array of
 `_mesh_arrays` (the positive fields and the populations as logs, `log`), the local field (nz, lx, ly[, levels]) on
@@ -645,7 +673,7 @@ end
 _column_length(cols::LocalColumns) = sum(cols.nz * size(f, 4) for (f, _) in cols.fields)
 
 """
-The exchange plan of a native grid's columns (§7): from each rank r, the (local unit, unit column) pairs this rank
+The exchange lists of a native grid's columns (§7): from each rank r, the (local unit, unit column) pairs this rank
 receives (`recv[r+1]`), and the tile columns (i, j) it sends (`send[r+1]`), both in unit and column order, so that each
 message is read in the order it was written.
 """
@@ -665,33 +693,34 @@ function _column_exchange(e, tile::Tile2D)
     for r in 0:ctx.size-1, u in rank_units(d, r), q in d.units[u].cells
         i = mod1(q, nx); j = cld(q, nx); owner[i, j] == me && push!(send[r+1], (i - x0, j - y0))
     end
-    (; recv, send, sendbuf=[Float64[] for _ in 1:ctx.size], recvbuf=[Float64[] for _ in 1:ctx.size])
+    (; recv, send)
 end
 
-"""Every unit's columns from the ranks that hold them (collective): each rank packs its columns for each rank whose
-units read them, on all threads; the messages go at once; each rank unpacks what it received on all threads."""
+"""Every unit's columns from the ranks that hold them (collective), on the engine's `IrregularExchangePlan` of the
+columns (made at the first call, for `_column_length(cols)` values per column): each rank packs its columns for each rank
+whose units read them, on all threads; the messages go at once; each rank unpacks what it received on all threads."""
 function _exchange_columns!(e::SphericalViewEngine, cols::LocalColumns)
-    ctx = e.context; me = ctx.rank; e.exchange === nothing && (e.exchange = _column_exchange(e, cols.tile)); x = e.exchange
-    L = _column_length(cols); nz = cols.nz
+    ctx = e.context; L = _column_length(cols); nz = cols.nz
+    x = get(e.plans, :columns, nothing)
+    if x === nothing
+        lists = _column_exchange(e, cols.tile)
+        plan = DistributedBridge.IrregularExchangePlan(ctx.bridge, Float64, length.(lists.send) .* L, length.(lists.recv) .* L)
+        x = e.plans[:columns] = (; lists.recv, lists.send, plan, L)
+    end
+    # the same fields on every rank, so every rank throws or none
+    x.L == L || throw(DimensionMismatch("the columns hold $L values, their exchange was planned for $(x.L)"))
+    plan = x.plan
     for r in eachindex(x.send)
-        buf = resize!(x.sendbuf[r], length(x.send[r]) * L); list = x.send[r]
+        buf = DistributedBridge.send_buffer(plan, r - 1); list = x.send[r]
         Threads.@threads for n in eachindex(list)
             i, j = list[n]; o = (n - 1) * L
             for (f, lg) in cols.fields; o = _pack_column!(buf, o, f, lg, i, j, nz, cols.up); end
         end
     end
-    for r in eachindex(x.recv); r - 1 == me || resize!(x.recvbuf[r], length(x.recv[r]) * L); end
-    requests = MPI.Request[]
-    for r in eachindex(x.recv)
-        r - 1 == me || isempty(x.recv[r]) || push!(requests, MPI.Irecv!(x.recvbuf[r], ctx.comm; source=r - 1, tag=2131))
-    end
-    for r in eachindex(x.send)
-        r - 1 == me || isempty(x.send[r]) || push!(requests, MPI.Isend(x.sendbuf[r], ctx.comm; dest=r - 1, tag=2131))
-    end
-    isempty(requests) || MPI.Waitall(requests)
+    DistributedBridge.exchange!(plan)
     for r in eachindex(x.recv)
         # this rank's own columns are read from what it packed for itself, in the same order
-        list = x.recv[r]; buf = r - 1 == me ? x.sendbuf[r] : x.recvbuf[r]
+        list = x.recv[r]; buf = DistributedBridge.receive_buffer(plan, r - 1)
         Threads.@threads for n in eachindex(list)
             k, c = list[n]; o = (n - 1) * L
             for a in _mesh_arrays(e.meshes[k]); o = _unpack_column!(a, c, buf, o); end
@@ -724,45 +753,43 @@ function _copy_cells!(dst, src, cells, nx)
     dst
 end
 
-"""Gathers every piece's measured spectra (or tangents) on the root, into per-detector arrays (measured, rays)."""
-function _gather_spectra!(out, e::SphericalViewEngine, local_spectra; tag::Int)
+"""Gathers every piece's measured spectra (or tangents) on the root, into per-detector arrays (measured, rays), on the
+engine's plan of the call site `site`."""
+function _gather_spectra!(out, e::SphericalViewEngine, local_spectra, site::Symbol)
     ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.pieces)
+    plan = _spectra_plan!(e, site, :gather)
     for p in eachindex(d.pieces)
         owner = searchsortedlast(d.first_piece, p) - 1; u, j = d.pieces[p]; rays = view(d.units[u].rays, j)
-        n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in rays; init=0)
         if root
-            src = if owner == ctx.rank
-                local_spectra[p-first_local+1]
-            else
-                b = view(e.buffer, 1:n); MPI.Recv!(b, ctx.comm; source=owner, tag); b
-            end
+            src = owner == ctx.rank ? local_spectra[p-first_local+1] : DistributedBridge.receive_piece!(plan, p)
             o = 0
             for g in rays
                 dd = ray_detector(v, g); m = measured_length(e.datasets[dd]); i = g - v.offsets[dd]
                 for q in 1:m; out[dd][q, i] = src[o+q]; end; o += m
             end
         elseif owner == ctx.rank
-            MPI.Send(local_spectra[p-first_local+1], ctx.comm; dest=ctx.root, tag)
+            DistributedBridge.send_piece!(plan, p, local_spectra[p-first_local+1])
         end
     end
     out
 end
 
-"""Sends each piece's rays' cotangent seeds from the root's per-detector arrays (measured, rays) to the piece's rank."""
-function _scatter_spectra!(local_spectra, e::SphericalViewEngine, seeds; tag::Int)
+"""Sends each piece's rays' cotangent seeds from the root's per-detector arrays (measured, rays) to the piece's rank, on
+the engine's plan of the call site `site` (the root packs a piece in the engine's buffer)."""
+function _scatter_spectra!(local_spectra, e::SphericalViewEngine, seeds, site::Symbol)
     ctx = e.context; d = e.decomposition; v = e.view; root = isroot(ctx); first_local = first(e.pieces)
+    plan = _spectra_plan!(e, site, :scatter)
     for p in eachindex(d.pieces)
         owner = searchsortedlast(d.first_piece, p) - 1; u, j = d.pieces[p]; rays = view(d.units[u].rays, j)
         if root
-            n = sum(measured_length(e.datasets[ray_detector(v, g)]) for g in rays; init=0)
-            dst = owner == ctx.rank ? local_spectra[p-first_local+1] : view(e.buffer, 1:n); o = 0
+            dst = owner == ctx.rank ? local_spectra[p-first_local+1] : e.buffer; o = 0
             for g in rays
                 dd = ray_detector(v, g); m = measured_length(e.datasets[dd]); i = g - v.offsets[dd]
                 for q in 1:m; dst[o+q] = seeds[dd][q, i]; end; o += m
             end
-            owner == ctx.rank || MPI.Send(dst, ctx.comm; dest=owner, tag)
+            owner == ctx.rank || DistributedBridge.send_piece!(plan, p, e.buffer)
         elseif owner == ctx.rank
-            MPI.Recv!(local_spectra[p-first_local+1], ctx.comm; source=ctx.root, tag)
+            DistributedBridge.receive_piece!(local_spectra[p-first_local+1], plan, p)
         end
     end
     local_spectra
@@ -895,7 +922,7 @@ function spherical_forward!(out, e::SphericalViewEngine, mesh, populations)
     e.timing[:send] = @elapsed if mesh isa LocalColumns
         _exchange_columns!(e, mesh)
     else
-        _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2101)
+        _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]), :forward_units, e.cell_lengths[1])
     end
     e.timing[:rays] = @elapsed _each_item(e, _ray_items(e)) do task, k, unit, rays, l
         m = e.meshes[k]; spectra = e.measured[l]
@@ -905,15 +932,14 @@ function spherical_forward!(out, e::SphericalViewEngine, mesh, populations)
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
-    e.timing[:gather] = @elapsed _gather_spectra!(out, e, e.measured; tag=2102)
+    e.timing[:gather] = @elapsed _gather_spectra!(out, e, e.measured, :forward_spectra)
     out
 end
 
-"""Each local piece's cotangent (VJP), shaped as its unit's columns, made on first use; and the fold buffer."""
+"""Each local piece's cotangent (VJP), shaped as its unit's columns, made on first use."""
 function _unit_lanes!(e::SphericalViewEngine)
     if isempty(e.lanes) && !isempty(e.pieces)
         append!(e.lanes, [SphericalMeshDual(e.meshes[u-first(e.units)+1]) for (u, _) in e.decomposition.pieces[e.pieces]])
-        resize!(e.fold, maximum(length(e.decomposition.units[u].cells) for u in e.units) * _cell_length(_dual_arrays(e.lanes[1])))
     end
     e.lanes
 end
@@ -949,8 +975,8 @@ The tangent of every ray's measured spectra for the mesh tangent `tangent` (a `S
 """
 function spherical_jvp!(out, e::SphericalViewEngine, mesh, tangent, populations)
     v = e.view; root = isroot(e.context); duals = _unit_duals!(e)
-    _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2111)
-    _send_units!(e, root ? _dual_arrays(tangent) : (), k -> _dual_arrays(duals[k]); tag=2112)
+    _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]), :jvp_units, e.cell_lengths[1])
+    _send_units!(e, root ? _dual_arrays(tangent) : (), k -> _dual_arrays(duals[k]), :jvp_tangent_units, e.cell_lengths[2])
     _each_item(e, _ray_items(e)) do task, k, unit, rays, l
         m = e.meshes[k]; t = duals[k]; spectra = e.tangent[l]
         for j in rays
@@ -959,7 +985,7 @@ function spherical_jvp!(out, e::SphericalViewEngine, mesh, tangent, populations)
         end
     end
     root && foreach(x -> fill!(x, 0.0), out)
-    _gather_spectra!(out, e, e.tangent; tag=2113)
+    _gather_spectra!(out, e, e.tangent, :jvp_spectra)
 end
 
 """
@@ -972,8 +998,8 @@ zeroed `SphericalMeshDual` of the global mesh on the root, of (ln f)‾ and f̄)
 """
 function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
     v = e.view; ctx = e.context; root = isroot(ctx); _unit_duals!(e); d = e.decomposition; me = ctx.rank
-    _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]); tag=2121)
-    _scatter_spectra!(e.tangent, e, seeds; tag=2122)
+    _send_units!(e, root ? _mesh_arrays(mesh) : (), k -> _mesh_arrays(e.meshes[k]), :vjp_units, e.cell_lengths[1])
+    _scatter_spectra!(e.tangent, e, seeds, :vjp_seeds)
     lanes = _unit_lanes!(e)
     # a piece whose rays have no cotangent is neither zeroed nor summed: it adds only zeros (a dense LM row seeds one pixel)
     live = fill(true, length(lanes))
@@ -990,29 +1016,29 @@ function spherical_vjp!(bar, e::SphericalViewEngine, mesh, seeds, populations)
     # each unit's cotangent, its pieces summed in piece order along the ranks holding them, then folded into the global
     # one in unit order (packed as the root reads a received buffer, so its own units fold alike)
     nx = v.box.nx; root && fill!(bar, 0.0)
-    for u in eachindex(d.units)
-        owners = unit_ranks(d, u); cells = d.units[u].cells
-        if me in owners
-            acc = view(e.fold, 1:length(cells)*_cell_length(_dual_arrays(lanes[1])))
-            me == first(owners) ? fill!(acc, 0.0) : MPI.Recv!(acc, ctx.comm; source=me - 1, tag=2123)
+    plan = _fold_plan!(e, root ? _dual_arrays(bar) : isempty(lanes) ? () : _dual_arrays(lanes[1]))
+    for u in DistributedBridge.reduce_segments(plan)
+        if me in unit_ranks(d, u)
+            acc = DistributedBridge.segment_accumulator!(plan, u)
             for p in intersect(d.unit_piece[u]:d.unit_piece[u+1]-1, e.pieces)
                 live[p-first(e.pieces)+1] && _add_packed!(acc, _dual_arrays(lanes[p-first(e.pieces)+1]))
             end
-            if me != last(owners)
-                MPI.Send(acc, ctx.comm; dest=me + 1, tag=2123)
-            elseif root
-                _fold_cells!(_dual_arrays(bar), acc, cells, nx)
-            else
-                MPI.Send(acc, ctx.comm; dest=ctx.root, tag=2124)
-            end
         end
-        if root && last(owners) != me
-            buffer = view(e.buffer, 1:length(cells)*_cell_length(_dual_arrays(bar)))
-            MPI.Recv!(buffer, ctx.comm; source=last(owners), tag=2124)
-            _fold_cells!(_dual_arrays(bar), buffer, cells, nx)
-        end
+        total = DistributedBridge.ordered_segment_reduce!(plan, u)
+        root && _fold_cells!(_dual_arrays(bar), total, d.units[u].cells, nx)
     end
     bar
+end
+
+# The plan of the units' cotangents summed along their ranks and delivered to the root, made at its first use
+# (collective); `arrays` (the root's cotangent, or a rank's first piece's) hold the cotangent's values per cell
+function _fold_plan!(e::SphericalViewEngine, arrays)
+    plan = get(e.plans, :vjp_fold, nothing)
+    plan === nothing || return plan::DistributedBridge.SegmentReducePlan{Float64}
+    cell = e.cell_lengths[2]; _check_cell_length(e, cell, arrays)
+    d = e.decomposition
+    e.plans[:vjp_fold] = DistributedBridge.SegmentReducePlan(e.context.bridge, Float64,
+        [length(u.cells) * cell for u in d.units], [unit_ranks(d, u) for u in eachindex(d.units)]; buffer=e.buffer)
 end
 
 # ---------------------------------------------------------------------------------------------------------------------

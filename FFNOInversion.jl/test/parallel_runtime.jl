@@ -7,7 +7,7 @@
 
     # the serial context wraps a DistributedBridge one; the launcher rank is an option of its own
     @test serial.bridge isa FFNOInversion.DistributedBridge.Context && !FFNOInversion.DistributedBridge.isparallel(serial.bridge)
-    @test FFNOInversion.gpu_launcher_rank(serial) == 0 && serial.comm === nothing
+    @test FFNOInversion.gpu_launcher_rank(serial) == 0 && !hasproperty(serial, :comm)
 
     # the decompositions are DistributedBridge's CartesianLayout: the same tiles as FFNOML's own code before the move
     # (kept here as the reference), for both decompositions, many shapes and rank counts
