@@ -346,6 +346,25 @@ end
     @test !restore_equilibrium_run_state!(nothing,nothing,d2,ctx)
 end
 
+@testset "Density backend: reference-height source kept through a restart ($anchor)" for anchor in (:native_level,:top)
+    a=_db_atmosphere(tab,:log10tau500); nx,ny=size(a.temperature,2),size(a.temperature,3)
+    zref=[100.0*x-50.0*y for x in 1:nx, y in 1:ny]
+    b,d,ctx=_db_prepare(tab,eos,a;anchor,reference_heights=zref)
+    state=equilibrium_run_state(b); @test b.anchor.source===:dataset && state.z_reference_source=="dataset"
+    # the resumed run is configured with zero reference heights: the map and its source come from the checkpoint
+    b2,d2,_=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);anchor,reference_heights=:zero)
+    @test b2.anchor.source===:zero
+    @test restore_equilibrium_run_state!(b2,state,d2,ctx)
+    @test b2.anchor.source===:dataset && b2.anchor.z_reference==b.anchor.z_reference
+    @test describe_anchor(b2.anchor)==describe_anchor(b.anchor) && !occursin("zero in every column",describe_anchor(b2.anchor))
+    @test occursin("z_reference_m dataset",b2.provenance["reference_heights_source"])
+    # a checkpoint that did not record the source
+    old=NamedTuple(k=>getfield(state,k) for k in keys(state) if k!==:z_reference_source)
+    b3,d3,_=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);anchor,reference_heights=:zero)
+    @test restore_equilibrium_run_state!(b3,old,d3,ctx) && b3.anchor.source===:checkpoint
+    @test occursin("solver checkpoint",describe_anchor(b3.anchor))
+end
+
 @testset "Density backend: experimental EOS-table χ₅₀₀" begin
     b,d,ctx=(@test_logs (:warn,r"EXPERIMENTAL") match_mode=:any _db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);chi500=:eos_table,
         experimental_eos_table_chi500=true))

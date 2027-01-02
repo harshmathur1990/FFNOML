@@ -292,8 +292,9 @@ end
     nothing
 end
 
-const _REFERENCE_SOURCES=(:dataset,:initial,:alignment,:zero)
-_reference_source_text(s::Symbol)=s===:dataset ? "the z_reference_m dataset" : s===:initial ?
+const _REFERENCE_SOURCES=(:dataset,:initial,:alignment,:zero,:checkpoint)
+_reference_source_text(s::Symbol)=s===:dataset ? "the z_reference_m dataset" : s===:checkpoint ?
+    "a solver checkpoint that did not record where they came from" : s===:initial ?
     "the initial atmosphere's heights" : s===:alignment ? "the initial atmosphere's heights under the total-pressure alignment "*
     "(P_tot = P_ref at z = 0, mean z(tau500 = 1) = 0), once at preparation" :
     "zero in every column (no reference heights given: any input corrugation of this level is NOT kept)"

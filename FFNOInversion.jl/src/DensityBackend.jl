@@ -570,7 +570,8 @@ function _density_run_state(b::DensityCorrectionBackend,distributed,context)
         anchor_value=b.anchor isa NativeLevelAnchor ? b.anchor.value : NaN,
         ln_ptot_reference=b.anchor isa TotalPressureAnchor ? b.anchor.ln_reference : NaN,
         ptot_gauge_m=b.anchor isa TotalPressureAnchor ? b.anchor.gauge : NaN,
-        z_reference=zref,top_column_mass=m1)
+        z_reference=zref,z_reference_source=b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? String(b.anchor.source) : "",
+        top_column_mass=m1)
 end
 
 """
@@ -596,11 +597,12 @@ function restore_equilibrium_run_state!(b::DensityCorrectionBackend,state,distri
         m1=copy(b.vertical.m_top))
     if b.anchor isa TotalPressureAnchor
         b.anchor.ln_reference=state.ln_ptot_reference; b.anchor.gauge=state.ptot_gauge_m
-    elseif b.anchor isa NativeLevelAnchor
-        b.anchor=NativeLevelAnchor(b.mode,b.axis,state.anchor_value,_tile_matrix(state.z_reference,distributed,"the checkpoint's reference heights");
-            source=b.anchor.source)
-    elseif b.anchor isa TopAnchor
-        copyto!(b.anchor.z_reference,_tile_matrix(state.z_reference,distributed,"the checkpoint's reference heights"))
+    else
+        # the reference heights keep the source they had in the checkpointed run (:checkpoint when it was not recorded)
+        source=hasproperty(state,:z_reference_source) && !isempty(state.z_reference_source) ? Symbol(state.z_reference_source) : :checkpoint
+        zref=b.anchor isa Union{NativeLevelAnchor,TopAnchor} ? _tile_matrix(state.z_reference,distributed,"the checkpoint's reference heights") : nothing
+        b.anchor isa NativeLevelAnchor && (b.anchor=NativeLevelAnchor(b.mode,b.axis,state.anchor_value,zref;source))
+        b.anchor isa TopAnchor && (b.anchor=TopAnchor(zref;source))
     end
     b.mode===:log10m || copyto!(b.vertical.m_top,_tile_matrix(state.top_column_mass,distributed,"the checkpoint's top column mass"))
     b.stamped=false
@@ -627,7 +629,8 @@ function _restored_provenance!(b::DensityCorrectionBackend)
         delete!(p,"ptot_columns_below"); delete!(p,"ptot_columns_above")
     end
     a isa NativeLevelAnchor && (p["anchor_value_source"]="the checkpoint")
-    a isa Union{NativeLevelAnchor,TopAnchor} && (p["reference_heights_source"]="the checkpoint's frozen map")
+    a isa Union{NativeLevelAnchor,TopAnchor} && (p["reference_heights_source"]="the checkpoint's frozen map (in the checkpointed run: "*
+        "$(_reference_source_text(a.source)))")
     b.mode===:log10m || (p["top_column_mass"]="the checkpoint's frozen m1")
     p
 end
