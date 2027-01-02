@@ -72,7 +72,10 @@ needs to be known in advance. The atmosphere file then holds `column_mass` (kg m
 reconstructed them, and root attributes `equilibrium_backend = "density"` and `density_*`: the mode, the anchor (type,
 value and where it came from), the reference heights and their source, P_ref, the gauge and how many columns the
 reference missed (`density_ptot_*`), the χ₅₀₀ source, the quadrature, the μ convention and where m₁ came from.
-Solver checkpoints keep P_ref, the gauge, m₁ and the reference heights, and a restart takes them from there. Which quantities still use the EOS's own nₑ is in
+Solver checkpoints keep P_ref, the gauge, m₁ and the reference heights, and a restart takes them from there; the output
+metadata then reports the restored values, with `density_boundary_values_source` saying they came from the checkpoint.
+A checkpoint belongs to one atmosphere: its reference ID covers the prescribed ρ, nₑ and per-column heights, so a run
+with other densities does not restart from it. Which quantities still use the EOS's own nₑ is in
 [Physics](physics.md#prescribed-density-and-electron-density-in-development).
 
 ### Simulation snapshots

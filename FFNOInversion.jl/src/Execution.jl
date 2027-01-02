@@ -588,7 +588,7 @@ function run_inversion!(config::RunConfig,root_inputs,
         root_inputs isa InversionInputBundle || throw(ArgumentError("rank 0 must provide InversionInputBundle"))
         (atmosphere_shape=size(root_inputs.atmosphere.temperature),
             observation_shape=config.mode===:forward || (config.multi_camera!==nothing && !isempty(config.multi_camera.datasets)) ? nothing : size(root_inputs.observation.spectrum.data),
-            reference_id=_atmosphere_reference_id(root_inputs.atmosphere))
+            reference_id=_atmosphere_reference_id(root_inputs.atmosphere;prescribed_density=_prescribed_density(config)))
     else nothing end,context)
     distributed=_run_phase(context,"distribute") do
         distribute_atmosphere(Float64,isroot(context) ? root_inputs.atmosphere : nothing,context)
@@ -785,7 +785,8 @@ function run_inversion_files!(config_path::AbstractString,factory::InversionMode
         started=time(); compiled=Base.cumulative_compile_time_ns()[1]
         if isroot(context)
             result.provenance["configuration_hash"]=bytes2hex(open(SHA.sha256,config_path))
-            result.provenance["reference_atmosphere_sha256"]=_atmosphere_reference_id(inputs.atmosphere)
+            result.provenance["reference_atmosphere_sha256"]=_atmosphere_reference_id(inputs.atmosphere;
+                prescribed_density=_prescribed_density(config))
             result.provenance["execution_mode"]=string(config.mode)
             result.provenance["control_mapping"]=config.mode===:forward ? "none" : "starting_atmosphere_plus_node_corrections"
             write_inversion_outputs(config,result)
@@ -803,7 +804,10 @@ end
 """The controls' node model: `:value` (no reference atmosphere, `apply_control_maps!` writes the expanded nodes) or `:correction`."""
 _node_model(controls)=only(unique(getfield.(controls,:model)))
 
-function _atmosphere_reference_id(atmosphere)
+"""Whether the run uses the prescribed-density backend ([density])."""
+_prescribed_density(config)=config.equilibrium.backend=="density"
+
+function _atmosphere_reference_id(atmosphere;prescribed_density::Bool=false)
     hash=SHA.SHA2_256_CTX()
     SHA.update!(hash,codeunits(string(vertical_coordinate(atmosphere.grid))))
     for value in (native_depth(atmosphere.grid),atmosphere.grid.x,atmosphere.grid.y,
@@ -818,5 +822,13 @@ function _atmosphere_reference_id(atmosphere)
     end
     frame=atmosphere.grid.frame                        # nodes and observer-frame controls depend on it
     frame isa ColumnFrame && for u in observer_axes(frame),v in u; SHA.update!(hash,reinterpret(UInt8,vec(v))); end
+    # [density]: the prescribed ρ, nₑ and per-column heights are inputs of the physics too (HSEMHS runs keep their IDs)
+    if prescribed_density
+        for (name,value) in (("rho",atmosphere.rho),("ne",atmosphere.ne),("z_columns",atmosphere.column_heights ? atmosphere.z : nothing))
+            value===nothing && continue
+            SHA.update!(hash,codeunits(name*string(size(value))))
+            SHA.update!(hash,reinterpret(UInt8,vec(value)))
+        end
+    end
     bytes2hex(SHA.digest!(hash))
 end

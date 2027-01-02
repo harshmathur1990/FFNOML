@@ -605,12 +605,31 @@ function restore_equilibrium_run_state!(b::DensityCorrectionBackend,state,distri
     b.mode===:log10m || copyto!(b.vertical.m_top,_tile_matrix(state.top_column_mass,distributed,"the checkpoint's top column mass"))
     b.stamped=false
     b.run_state=isroot(context) ? state : nothing
+    _restored_provenance!(b)
     dm1=b.mode===:log10m ? 0.0 : maximum(abs.(b.vertical.m_top./before.m1.-1))
     _log_line(context,"EQUILIBRIUM density backend: frozen boundary values restored from the checkpoint, not recomputed"*
         (b.anchor isa TotalPressureAnchor ? ": P_ref $(exp(state.ln_ptot_reference)) Pa (the initial atmosphere's: $(exp(before.ln)) Pa), "*
             "gauge $(state.ptot_gauge_m) m (initial: $(before.gauge) m)" : ": anchor $(state.anchor)")*
         (b.mode===:log10m ? "" : "; m1 (largest relative change from the initial atmosphere's on rank 0: $(dm1))"))
     true
+end
+
+"""The provenance of the frozen boundary values after a restore: the checkpoint's values (anchor, P_ref, gauge, level,
+reference heights, m₁), marked as restored; the preparation's counts of columns beyond the alignment are dropped."""
+function _restored_provenance!(b::DensityCorrectionBackend)
+    p=b.provenance; a=b.anchor
+    merge!(p,_density_anchor_provenance(a,b.options))
+    p["anchor"]=describe_anchor(a)
+    p["boundary_values_source"]="restored from the checkpoint (not recomputed from this run's initial atmosphere)"
+    if a isa TotalPressureAnchor
+        p["ptot_reference_pa"]=exp(a.ln_reference); p["ptot_reference_ln_pa"]=a.ln_reference; p["ptot_gauge_m"]=a.gauge
+        p["ptot_reference_source"]="the checkpoint's frozen value ($(exp(a.ln_reference)) Pa)"
+        delete!(p,"ptot_columns_below"); delete!(p,"ptot_columns_above")
+    end
+    a isa NativeLevelAnchor && (p["anchor_value_source"]="the checkpoint")
+    a isa Union{NativeLevelAnchor,TopAnchor} && (p["reference_heights_source"]="the checkpoint's frozen map")
+    b.mode===:log10m || (p["top_column_mass"]="the checkpoint's frozen m1")
+    p
 end
 
 """Persistent bytes of the backend's per-point arrays on this rank (workspaces, references, stamp, scratch)."""
@@ -730,7 +749,8 @@ function density_output_attributes(p::AbstractDict)
     out=Dict{String,Any}("equilibrium_backend"=>"density")
     for key in ("mode","anchor_type","anchor_value","anchor_value_source","reference_heights","reference_heights_source",
             "chi500_source","quadrature","mu","mu_convention","top_column_mass","density_reference","electron_density","eos_model","gravity_m_s2",
-            "ptot_reference_pa","ptot_gauge_m","ptot_reference_source","ptot_columns_below","ptot_columns_above")
+            "ptot_reference_pa","ptot_gauge_m","ptot_reference_source","ptot_columns_below","ptot_columns_above",
+            "boundary_values_source")
         haskey(p,key) && (out["density_"*key]=p[key])
     end
     out

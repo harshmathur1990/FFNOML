@@ -138,6 +138,10 @@ end
     hb.anchor isa NativeLevelAnchor && (hb.anchor.z_reference.+=700.0)
     resumed=_din_quiet(()->lm_invert!(h.problem,h.layout,h.context;restart=true,options=DIN._with_options(options;max_iterations=3,checkpoint_path=straight_path*".2")))
     @test isequal(density_frozen_values(hb),density_frozen_values(g.backend))                # restored, not recomputed
+    attributes=DIN.density_output_attributes(hb.provenance)                                     # the output metadata says so
+    @test occursin("checkpoint",attributes["density_boundary_values_source"])
+    hb.anchor isa TotalPressureAnchor && @test attributes["density_ptot_reference_pa"]==exp(g.backend.anchor.ln_reference) &&
+        attributes["density_ptot_gauge_m"]==g.backend.anchor.gauge
     @test resumed.state.parameters≈straight.state.parameters rtol=1e-10
     @test resumed.state.objective≈straight.state.objective rtol=1e-10
     @test resumed.state.history[end].accepted==straight.state.history[end].accepted

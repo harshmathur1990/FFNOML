@@ -326,6 +326,18 @@ end
     @test_throws ArgumentError equilibrium_jvp!(AtmosphereCotangent(d2.local_atmosphere),b2,d2,ctx)      # reconstruct first
     f2=_db_at!(b2,d2,ctx,copy(d.local_atmosphere.temperature))
     @test f2==f0                                                                   # the same frozen values: the same state
+    # the provenance (TOML and HDF5 attributes) reports the restored values, not those b2 prepared
+    pr=b2.provenance; @test !haskey(b.provenance,"boundary_values_source")
+    @test occursin("checkpoint",pr["boundary_values_source"]) && pr["anchor"]==describe_anchor(b2.anchor)
+    if b2.anchor isa TotalPressureAnchor
+        @test pr["ptot_reference_pa"]==exp(state.ln_ptot_reference) && pr["ptot_gauge_m"]==state.ptot_gauge_m
+        @test pr["ptot_reference_pa"]==b.provenance["ptot_reference_pa"] && !haskey(pr,"ptot_columns_below")
+    end
+    b2.anchor isa NativeLevelAnchor && @test pr["anchor_value"]==state.anchor_value && pr["anchor_value_source"]=="the checkpoint"
+    kind===:log10m || @test pr["top_column_mass"]=="the checkpoint's frozen m1"
+    attributes=DB.density_output_attributes(pr)
+    @test attributes["density_boundary_values_source"]==pr["boundary_values_source"]
+    b2.anchor isa TotalPressureAnchor && @test attributes["density_ptot_reference_pa"]==exp(state.ln_ptot_reference)
     # refusals: no state, another mode or anchor; other backends refuse a density state
     @test_throws ArgumentError restore_equilibrium_run_state!(b2,nothing,d2,ctx)
     @test_throws ArgumentError restore_equilibrium_run_state!(b2,merge(state,(anchor="tau_unity",)),d2,ctx)
@@ -341,6 +353,16 @@ end
     err,dot_err=_db_check_derivatives(b,d,ctx)
     @info "density backend derivatives (EOS-table χ₅₀₀)" fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] dot_rel=dot_err
     @test err[:chi500]<1e-7 && err[:z]<1e-7 && dot_err<1e-10
+end
+
+@testset "Density backend: checkpoint reference ID covers the prescribed fields" begin
+    a=_db_atmosphere(tab,:log10tau500); id0=DB._atmosphere_reference_id(a); idd=DB._atmosphere_reference_id(a;prescribed_density=true)
+    @test idd!=id0
+    for f in (:rho,:ne)
+        c=deepcopy(a); getfield(c,f)[2,1,1]*=1.01
+        @test DB._atmosphere_reference_id(c)==id0                                  # HSEMHS runs: ρ and nₑ are not inputs
+        @test DB._atmosphere_reference_id(c;prescribed_density=true)!=idd          # [density]: they are
+    end
 end
 
 @testset "Density backend: given hydrogen populations refused (LTE)" begin

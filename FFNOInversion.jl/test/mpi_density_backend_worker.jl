@@ -7,17 +7,24 @@ import WittBifrostEOS
 # The prescribed-density backend across ranks: `mpiexec -n R julia --project test/mpi_density_backend_worker.jl` (R = 1,
 # 2, 3; x slabs, nx = 7 gives uneven splits). Rank 0 also runs the backend serially on the whole map and broadcasts the
 # result; every rank compares its tile's reconstruction, tangent and adjoint with it, and the collective rejection of a
-# trial that leaves the table on one rank only. Preparation inputs invalid on one rank only must stop every rank. Uses the
-# NLTE table's hydrogen (no Wittmann library to build).
+# trial that leaves the table on one rank only. Preparation inputs invalid on one rank only must stop every rank. The
+# hydrogen: the NLTE table's when HSEMHS_NLTE_EOS_TABLE is set (optional), else the LTE table (HSEMHS_EOS_TABLE) with the
+# Wittmann library, built once by rank 0.
 
-const TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","")
-isfile(TABLE) || error("set HSEMHS_NLTE_EOS_TABLE")
+const NLTE_TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","")
+const LTE_TABLE=get(ENV,"HSEMHS_EOS_TABLE","")
+isfile(NLTE_TABLE) || isfile(LTE_TABLE) || error("set HSEMHS_EOS_TABLE (or the optional HSEMHS_NLTE_EOS_TABLE)")
 include(joinpath(@__DIR__,"density_backend_atmospheres.jl"))
 
 context=initialize_parallel(options=ParallelOptions(enabled=true,decomposition=:x_slabs,min_columns_per_rank=1,
     threads_per_rank=Threads.nthreads()))
 R=context.size
-tab=WittBifrostEOS.load_table(TABLE;model="nlte")
+const MODEL=isfile(NLTE_TABLE) ? "nlte" : "lte"
+tab=MODEL=="nlte" ? WittBifrostEOS.load_table(NLTE_TABLE;model="nlte") : WittBifrostEOS.load_table(LTE_TABLE)
+# one library for the LTE hydrogen, in a temporary directory the ranks share (one node)
+eos=MODEL=="nlte" ? nothing : WittmannEOS(mpi_broadcast(isroot(context) ? WittBifrostEOS.build_libwitt(mktempdir()) : nothing,context),
+    joinpath(@__DIR__,"..","..","scripts","pf_Kurucz.input"))
+isroot(context) && println("density backend worker: $(MODEL) EOS hydrogen")
 nx,ny=7,3
 
 """Fields, tangent and adjoint of a backend on its distributed atmosphere, the direction and cotangents from global indices."""
@@ -38,12 +45,12 @@ end
 ts=@testset "density backend n=$R" begin
     for (kind,opts,field) in ((:log10tau500,(;),false),(:log10tau500,(;),true),(:log10m,(;),true),(:log10m,(;anchor=:native_level),false),
             (:log10tau500,(;anchor=:native_level),true),(:log10m,(;anchor=:tau_unity),false),(:z_m,(;),false))
-        options=DensityBackendOptions(;eos_table=tab,eos_model="nlte",opts...)
+        options=DensityBackendOptions(;eos_table=tab,eos_model=MODEL,opts...)
         root=isroot(context) ? density_test_atmosphere(tab,kind;nx,ny,field) : nothing
         serial=if isroot(context)
             sc=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads()))
             sd=distribute_atmosphere(Float64,deepcopy(root),sc)
-            sb=prepare_density_equilibrium(options,sd,sc)
+            sb=prepare_density_equilibrium(options,sd,sc;synthesis_eos=eos)
             (fields=evaluate(sb,sd,sc),anchor=sb.anchor===nothing ? NaN : hasproperty(sb.anchor,:value) ? sb.anchor.value : NaN,
                 state=equilibrium_run_state(sb))
         else
@@ -51,7 +58,7 @@ ts=@testset "density backend n=$R" begin
         end
         serial=mpi_broadcast(serial,context)
         d=distribute_atmosphere(Float64,root,context)
-        b=prepare_density_equilibrium(options,d,context)
+        b=prepare_density_equilibrium(options,d,context;synthesis_eos=eos)
         @test isnan(serial.anchor) || isapprox(b.anchor.value,serial.anchor;rtol=1e-14)
         # the collective frozen values: P_ref (a median over all columns), the gauge (a mean), the gathered maps
         mystate=mpi_broadcast(equilibrium_run_state(b),context)
@@ -85,14 +92,14 @@ ts=@testset "density backend n=$R" begin
                         ((;top_column_mass=bad_m1),"top column mass must be finite and positive"))
         root=isroot(context) ? density_test_atmosphere(tab,:log10tau500;nx,ny) : nothing
         d=distribute_atmosphere(Float64,root,context)
-        err=try prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model="nlte",opts...),d,context); nothing catch e; e end
+        err=try prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model=MODEL,opts...),d,context;synthesis_eos=eos); nothing catch e; e end
         @test err isa ArgumentError && occursin(what,err.msg)
         @test context.rank==context.size-1 ? !occursin("failed on rank",err.msg) : occursin("failed on rank $(context.size-1)",err.msg)
     end
     root=isroot(context) ? density_test_atmosphere(tab,:log10tau500;nx,ny) : nothing
     d=distribute_atmosphere(Float64,root,context)
-    b=prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model="nlte"),d,context)
+    b=prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model=MODEL),d,context;synthesis_eos=eos)
     @test reconstruct_equilibrium!(b,d,context).valid
 end
-isroot(context) && println("MPI_DENSITY_BACKEND_DONE ranks=$R")
+isroot(context) && println("MPI_DENSITY_BACKEND_DONE ranks=$R eos=$MODEL")
 finalize_parallel!(context)
