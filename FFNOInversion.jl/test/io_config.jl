@@ -314,3 +314,27 @@ using HDF5
         end
     end
 end
+
+@testset "Density correction: regularization defaults, held (fixed) nodes" begin
+    F=FFNOInversion
+    # RegularizationSpec without the density keywords (every existing caller): both weights 0
+    r=RegularizationSpec(vertical=VerticalRegularizationSpec((1,0,0,0,0,0,0),0.1,ntuple(_->1.0,7)))
+    @test r.density_zero==0.0 && r.density_vertical==0.0
+    @test all(t->t[1]!==:delta_logrho || t[3]==0,F._vertical_terms(r))
+    # fixed nodes: held in the layout, pinned by the projection and by equal scaled bounds, part of the signature
+    nodes=[-4.0,-2.0,0.0]
+    T0=NodeField(fill(5000.0,3,2,1),nodes,:log10tau500); Q0=NodeField(zeros(3,2,1),nodes,:log10tau500)
+    layout=ControlMapLayout([ControlMapSpec(:temperature,T0;lower=10.0,upper=3e4,scale=1000.0),
+        ControlMapSpec(:delta_logrho,Q0;lower=-2.0,upper=2.0,scale=0.3)])
+    held=fill(false,layout.parameter_count); r2=layout.ranges[2]; held[r2[3]]=true; held[r2[6]]=true   # the deepest q node, both columns
+    hl=F.hold_controls(layout,held)
+    p=F.initial_parameters(hl).+0.5; F.project_parameters!(p,hl)
+    @test p[r2[3]]==0.0 && p[r2[6]]==0.0 && p[r2[1]]==0.5 && p[1]==5000.5
+    lo,hi=F._scaled_bounds(hl); @test lo[r2[3]]==hi[r2[3]]==0.0 && lo[r2[1]]==-2.0/0.3 && hi[r2[1]]==2.0/0.3
+    @test F._layout_signature(hl)!=F._layout_signature(layout) && F._layout_signature(layout)==F._layout_signature(F.hold_controls(layout,fill(false,length(held))))
+    # from the configuration: fixed_nodes holds that node in every control column
+    a=F.Atmosphere3D(F.Grid3D(F.VerticalAxis(:log10tau500,collect(range(-5.0,1.0;length=7))),[0.0,1.0],[0.0]),fill(5000.0,7,2,1),
+        zeros(7,2,1),zeros(7,2,1),zeros(7,2,1),zeros(7,2,1);delta_logrho=zeros(7,2,1))
+    cfg=F.ControlMapConfig(:delta_logrho,nodes,:log10tau500,2,1,-2.0,2.0,0.3,:correction,:linear,[0.0])
+    built=F.build_control_layout(a,[cfg]); @test findall(built.held)==[3,6]
+end

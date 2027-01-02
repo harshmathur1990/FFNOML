@@ -298,6 +298,8 @@ end
     a0=_db_corrected_atmosphere(tab,kind); rho0=copy(a0.rho); q0=copy(a0.delta_logrho)
     b,d,ctx=_db_prepare(tab,eos,a0;correction=:delta_logrho); a=d.local_atmosphere
     @test b.rho_reference==rho0 && a.rho==rho0 .* exp10.(q0) && DB.has_density_partial(b.pressure)
+    # the rank-local extraction carries q as distribute_atmosphere does
+    @test DB.local_atmosphere(a0,d.tile).delta_logrho==a0.delta_logrho[:,d.tile.xrange,d.tile.yrange]
     @test startswith(b.provenance["density_correction"],"delta_logrho")
     # q = 0: exactly the uncorrected backend's state (10^0 = 1)
     z0=_db_atmosphere(tab,kind); z0.delta_logrho=zeros(size(z0.temperature))
@@ -305,7 +307,8 @@ end
     @test _db_fields(dz.local_atmosphere)==_db_fields(dn.local_atmosphere)
     # q1, q2, q1: bit-identical; ρ_ref never changes; the native coordinate stays the axis
     T1=copy(a.temperature); f1=_db_at_q!(b,d,ctx,T1,q0); f2=_db_at_q!(b,d,ctx,T1,q0.+0.3)
-    @test f2.rho≈rho0 .* exp10.(q0.+0.3) rtol=1e-14 && f2.pgas!=f1.pgas && b.rho_reference==rho0
+    @test isapprox(f2.rho,rho0 .* exp10.(q0.+0.3);rtol=1e-14)
+    @test f2.pgas!=f1.pgas && b.rho_reference==rho0
     @test _db_at_q!(b,d,ctx,T1,q0)==f1
     kind===:log10tau500 && @test f2.logtau500==f1.logtau500
     kind===:z_m && @test f2.z==f1.z

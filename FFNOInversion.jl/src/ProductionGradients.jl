@@ -767,6 +767,7 @@ function _direct_bar(bar::AtmosphereCotangent,variable::Symbol,frame::ObserverFr
         return _field_control_bar!(out,observer_axes(frame),variable,h,az,mb.Bx,mb.By,mb.Bz)
     end
     variable in (:temperature,:vx,:vy,:vz,:vturb) && return getfield(bar,variable)
+    variable===:delta_logrho && return _density_correction_field(bar)
     if variable in (:Bx,:By,:Bz)
         bar.magnetic_field===nothing && throw(ArgumentError("$variable gradient requested without B"))
         return getfield(bar.magnetic_field,variable)

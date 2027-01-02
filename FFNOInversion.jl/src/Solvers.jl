@@ -88,6 +88,8 @@ function project_parameters!(parameters::AbstractVector,layout::ControlMapLayout
     _check_parameter_length(layout,parameters)
     for (spec,range) in zip(layout.specs,layout.ranges)
         @views clamp!(parameters[range],spec.lower,spec.upper)
+        # held controls (fixed nodes, spherical coverage) back at their start, whatever a solver proposed
+        isempty(layout.held) || for (k,i) in enumerate(range); layout.held[i] && (parameters[i]=spec.initial[k]); end
     end
     parameters
 end
@@ -646,8 +648,10 @@ function write_prototype_diagnostics(directory::AbstractString,result::Prototype
 end
 
 function _layout_signature(layout::ControlMapLayout)
-    join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
+    signature=join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
         "|",repr(spec.lower),"|",repr(spec.upper),"|",repr(spec.scale),"|",join(repr.(vec(spec.initial)),",")) for spec in layout.specs),";")
+    # the held controls belong to the mapping (a checkpoint with other fixed nodes is another problem); none: as before
+    isempty(layout.held) ? signature : signature*";held:"*join(findall(layout.held),",")
 end
 """A checkpoint's layout (or correction-mapping) signature in the present control names. Checkpoints written before the
 observer-frame controls name the velocity controls vz, vx, vy; on an observer frame of the box's own axes (ẑ, x̂, ŷ: μ = 1)

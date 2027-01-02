@@ -652,7 +652,7 @@ function local_atmosphere(atmosphere::Atmosphere3D,tile::Tile2D)
         cut(atmosphere.vz),cut(atmosphere.vturb);magnetic_field=local_B,pgas=cut(atmosphere.pgas),
         rho=cut(atmosphere.rho),ne=cut(atmosphere.ne),z=cut(atmosphere.z),logtau500=cut(atmosphere.logtau500),
         chi500=cut(atmosphere.chi500),h_neutral=cut(atmosphere.h_neutral),h_proton=cut(atmosphere.h_proton),
-        column_heights=atmosphere.column_heights)
+        column_heights=atmosphere.column_heights,delta_logrho=cut(atmosphere.delta_logrho))
 end
 
 abstract type AbstractGPUCoordinator end

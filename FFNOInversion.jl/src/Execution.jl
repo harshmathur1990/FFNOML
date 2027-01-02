@@ -160,6 +160,14 @@ function read_inversion_inputs(config::RunConfig{T}) where T
             _read_dataset(file,config.atmosphere.rho_dataset),storage_order),config.time_index,3,"mass density")))
         rho===nothing || (size(rho)==(nz,nx,ny) && all(>(0),rho)) || throw(ArgumentError(
             "mass density $(config.atmosphere.rho_dataset) must have the atmosphere's shape and be positive"))
+        # the start's density correction q ([density] correction = "delta_logrho"): read with the other fields so that a
+        # rotation resamples it too (linearly: q is already in dex); zero when absent
+        corrected=config.equilibrium.backend=="density" && config.equilibrium.density.correction===:delta_logrho
+        q=!corrected ? nothing : config.atmosphere.delta_logrho_dataset===nothing ? zeros(T,size(temperature)) :
+            T.(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(_read_dataset(file,config.atmosphere.delta_logrho_dataset),
+                storage_order),config.time_index,3,"delta_logrho")))
+        q===nothing || (size(q)==size(temperature) && all(isfinite,q)) || throw(ArgumentError(
+            "delta_logrho $(config.atmosphere.delta_logrho_dataset) must have the atmosphere's shape and be finite"))
         pgas=config.atmosphere.pgas_dataset===nothing ? nothing : T.(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(
             _read_dataset(file,config.atmosphere.pgas_dataset),storage_order),config.time_index,3,"gas pressure")))
         pgas===nothing || (size(pgas)==(nz,nx,ny) && all(>(0),pgas)) || throw(ArgumentError(
@@ -189,7 +197,7 @@ function read_inversion_inputs(config::RunConfig{T}) where T
                 bx,by,bz=rot(magnetic.Bx),rot(magnetic.By),rot(magnetic.Bz); observer_b && rotate_horizontal!(bx,by,β)
                 magnetic=MagneticField3D(bx,by,bz)
             end
-            ne=rot(ne;log=true); rho=rot(rho;log=true); pgas=rot(pgas;log=true)
+            ne=rot(ne;log=true); rho=rot(rho;log=true); pgas=rot(pgas;log=true); q=rot(q)
             hydrogen===nothing || (hydrogen=permutedims(rot(permutedims(hydrogen,(1,4,2,3));log=true),(1,3,4,2)))
             nx,ny=rotation.target; x,y=T.(0:nx-1).*config.synthesis.dx_m,T.(0:ny-1).*config.synthesis.dy_m
         end
@@ -219,19 +227,9 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         check_coordinate_consistency(atmosphere)
         config.equilibrium.backend=="given" && set_given_inputs!(atmosphere;rho=rho===nothing ? nothing : flip(rho),
             pgas=pgas===nothing ? nothing : flip(pgas),hydrogen=hydrogen===nothing ? nothing : flip(hydrogen))
-        # a prescribed density ([density]): ρ and nₑ as they are, the backend's references; with a correction, q (the
-        # control) from the delta_logrho dataset, else zero
-        if config.equilibrium.backend=="density"
-            atmosphere.rho=flip(rho)
-            if config.equilibrium.density.correction===:delta_logrho
-                q=config.atmosphere.delta_logrho_dataset===nothing ? zeros(T,size(atmosphere.temperature)) :
-                    flip(T.(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(_read_dataset(file,config.atmosphere.delta_logrho_dataset),
-                        storage_order),config.time_index,3,"delta_logrho"))))
-                size(q)==size(atmosphere.temperature) && all(isfinite,q) || throw(ArgumentError(
-                    "delta_logrho $(config.atmosphere.delta_logrho_dataset) must have the atmosphere's shape and be finite"))
-                atmosphere.delta_logrho=q
-            end
-        end
+        # a prescribed density ([density]): ρ and nₑ as they are, the backend's references; with a correction, q (the control)
+        config.equilibrium.backend=="density" && (atmosphere.rho=flip(rho))
+        q===nothing || (atmosphere.delta_logrho=flip(q))
         (atmosphere=atmosphere,)
     end
     config.mode===:forward && return InversionInputBundle(atmosphere_data.atmosphere,nothing)

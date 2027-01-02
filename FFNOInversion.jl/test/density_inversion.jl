@@ -190,7 +190,8 @@ end
     # a uniform q: ρ = ρ_ref 10^q everywhere; ρ_ref untouched; back at the start, the start's fields bitwise
     p1=copy(p0); p1[9:16].=0.2
     _din_quiet(()->evaluate_objective!(f.problem,f.layout,p1,f.context))
-    @test a.rho≈rho_ref .* exp10(0.2) rtol=1e-13 && b.rho_reference==rho_ref && isempty(density_invariant_failures(b,a,frozen))
+    @test isapprox(a.rho,rho_ref .* exp10(0.2);rtol=1e-13)
+    @test b.rho_reference==rho_ref && isempty(density_invariant_failures(b,a,frozen))
     kind===:log10tau500 && @test all(a.logtau500[k,x,y]===b.axis[k] for k in axes(a.logtau500,1),x in axes(a.logtau500,2),y in axes(a.logtau500,3))
     again=_din_quiet(()->evaluate_objective!(f.problem,f.layout,p0,f.context))
     @test again.components.total==base.components.total && a.rho==start.rho && a.z==start.z && a.pgas==start.pgas

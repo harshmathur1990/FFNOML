@@ -45,8 +45,8 @@ Base.@kwdef struct RegularizationSpec{T<:AbstractFloat}
     horizontal::Dict{Symbol,T} = Dict{Symbol,T}()
     scales::Dict{Symbol,T} = Dict{Symbol,T}()
     horizontal_order::Int = 1
-    density_zero::T = zero(T)
-    density_vertical::T = zero(T)
+    density_zero::T = 0.0                 # plain defaults: the keyword constructor has no T; the inner one converts
+    density_vertical::T = 0.0
     function RegularizationSpec(vertical::VerticalRegularizationSpec{T},horizontal::Dict{Symbol,T},
                                 scales::Dict{Symbol,T},horizontal_order::Int,density_zero::Real=zero(T),
                                 density_vertical::Real=zero(T)) where T<:AbstractFloat
