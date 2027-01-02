@@ -432,7 +432,10 @@ end
 into `out` (by default the problem's work field of this control's values)."""
 function _unclamped_control_values(problem::DistributedInversionProblem,spec,indices,parameters;
         out=_control_work(problem,:values,spec.variable))
-    delta=reshape(parameters[indices],size(spec.initial)).-spec.initial
+    # the corrections in the problem's node-sized buffer of this control (no copy of the parameters per call)
+    delta=get!(()->similar(spec.initial),problem.control_work,(:nodes,spec.variable))
+    size(delta)==size(spec.initial) || (delta=problem.control_work[(:nodes,spec.variable)]=similar(spec.initial))
+    @views delta.=reshape(parameters[indices],size(spec.initial)).-spec.initial
     expand_nodes!(out,NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
     out.+=problem.control_reference[spec.variable]
 end

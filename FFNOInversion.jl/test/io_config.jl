@@ -337,4 +337,12 @@ end
         zeros(7,2,1),zeros(7,2,1),zeros(7,2,1),zeros(7,2,1);delta_logrho=zeros(7,2,1))
     cfg=F.ControlMapConfig(:delta_logrho,nodes,:log10tau500,2,1,-2.0,2.0,0.3,:correction,:linear,[0.0])
     built=F.build_control_layout(a,[cfg]); @test findall(built.held)==[3,6]
+    # linear node expansion onto a tile: no allocation that grows with the control map or the grid, and the same values as
+    # with the collected coordinate vectors
+    grid=F.Grid3D(F.VerticalAxis(:log10tau500,collect(range(-5.0,1.0;length=20))),collect(0.0:1.0:59.0),collect(0.0:1.0:39.0))
+    tile=F.local_tile(F.serial_context(),60,40); out=zeros(20,60,40)
+    expanded_bytes(nc)=(f=NodeField(rand(3,nc,nc+1),nodes,:log10tau500); F.expand_nodes!(out,f,grid,tile); @allocated F.expand_nodes!(out,f,grid,tile))
+    @test expanded_bytes(2)==expanded_bytes(30)<=256
+    f=NodeField(rand(3,7,5),nodes,:log10tau500); F.expand_nodes!(out,f,grid,tile)
+    @test out==F.expand_nodes(f,grid)                  # the whole-grid expansion, which still collects the coordinates
 end

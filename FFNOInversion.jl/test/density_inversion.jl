@@ -190,8 +190,13 @@ end
     # the layout check serializes the layout once: the problem's own layout is not serialized per evaluation, an equal copy
     # is checked once and cached, another layout is refused
     @test first(f.problem.checked_layout[])===f.layout
+    DIN._layout_signature(f.problem,f.layout); lookup=@allocated DIN._layout_signature(f.problem,f.layout)
+    @test lookup<length(DIN._layout_signature(f.layout))                             # the cached signature, not a copy
+    # applying the controls: no control-sized allocation (node buffers reused, coordinates not materialized); what
+    # remains is the node fields' small bookkeeping (their node vectors), the same for any number of controls
     DIN.apply_control_maps!(f.problem,f.layout,p0); bytes=@allocated DIN.apply_control_maps!(f.problem,f.layout,p0)
-    @test bytes<length(DIN._layout_signature(f.layout))                              # no copy of the signature
+    @info "apply_control_maps! bytes per call after warm-up ($kind, $name)" bytes lookup
+    @test bytes<=2048
     copy_layout=ControlMapLayout(copy(f.layout.specs)); DIN.apply_control_maps!(f.problem,copy_layout,p0)
     @test first(f.problem.checked_layout[])===copy_layout
     other=ControlMapLayout([f.layout.specs[1],ControlMapSpec(:delta_logrho,NodeField(zeros(2,2,2),DIF_NODES[kind],kind);
