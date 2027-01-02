@@ -812,8 +812,7 @@ function _spherical_synthesizer(inner, planes, spherical, populations, distribut
     S = get(spherical, :stokes, 1)          # the packed planes' Stokes axis (Stokes I unless the setup gives it)
     F = distributed.local_atmosphere.magnetic_field === nothing ? 8 : 11                         # mesh-field rows
     nm = spherical.mesh_model === nothing ? 0 : length(spherical.mesh_model.mesh)
-    tilemax = maximum(length(t.xrange) * length(t.yrange) for t in (tile_for_rank(nx, ny, r, context.size;
-        grid=tile.process_grid) for r in 0:context.size-1))
+    tilemax = _largest_tile(tile)
     measured = root ? [[zeros(measured_length(ds), prod(fine_shape(d))) for (ds, d) in zip(e.datasets, e.view.detectors)]
         for e in spherical.engines] : [Matrix{Float64}[] for _ in spherical.engines]
     m = SphericalViewsSynthesizer(inner, planes, spherical.engines, spherical.offsets, spherical.total, populations,
