@@ -19,9 +19,9 @@ mutable struct RankMeshDerivatives{T,W}
     fm_bar::Array{W,4}                  # 6×nm×lx×ly: local mesh-feature cotangent
     pm_d::Array{T,4}                    # nm×lx×ly×levels: local mesh-population cotangent (VJP, accumulated)
     pm_w::Array{W,4}                    # nm×lx×ly×levels: local mesh-population tangent, or the cotangent as sent
-    scratch32::Vector{Float32}          # one tile of the mesh features (gather_field!, distribute_field!)
-    scratch64::Vector{Float64}
-    scratch::Vector{W}
+    scratch32::Vector{Float32}          # one tile of the mesh features (gather_field!, distribute_field!); the three are the
+    scratch64::Vector{Float64}          # model's grow-only scratch of their type, shared by every mesh length's state (the
+    scratch::Vector{W}                  # plans keep the first buffer they are lent: see `_derivative_scratch`)
     global_f::Any                       # rank 0: 6×nm×nx×ny global mesh features (the forward's gather array)
     version::Int                        # rank 0: their FFNO request key
     request::Any                        # rank 0: (version, the FFNO request atmosphere of global_f)
@@ -63,8 +63,8 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
         W=mpi_broadcast(root ? _population_wire_type(backend.root_model.inner,T) : nothing,context)
         pm_d=zeros(T,nm,lx,ly,levels)
         s=RankMeshDerivatives{T,W}(nothing,Float64[],zeros(6,nm,lx,ly),zeros(T,nm,lx,ly,levels),zeros(Float32,6,nm,lx,ly),
-            zeros(W,6,nm,lx,ly),pm_d,W===T ? pm_d : zeros(W,nm,lx,ly,levels),zeros(Float32,6nm*tilemax),zeros(6nm*tilemax),
-            zeros(W,6nm*tilemax),nothing,0,nothing,
+            zeros(W,6,nm,lx,ly),pm_d,W===T ? pm_d : zeros(W,nm,lx,ly,levels),_derivative_scratch(model,Float32,6nm*tilemax),
+            _derivative_scratch(model,Float64,6nm*tilemax),_derivative_scratch(model,W,6nm*tilemax),nothing,0,nothing,
             zeros(Float32,g(6,nm,nx,ny)...),zeros(W,g(6,nm,nx,ny)...),zeros(W,g(nm,nx,ny)...),zeros(W,g(nm,nx,ny,levels)...))
         model.buffers[:rank_mesh]=s
         _log_line(context,"DERIVATIVE buffers (allocated once): rank-mesh products, $nm mesh heights, $levels levels")
@@ -85,6 +85,13 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
     key=_copy_fields!(s.key===nothing ? nothing : (s.mesh,s.key),model.mesh,inputs); s.mesh=key[1]; s.key=key[2]
     s
 end
+
+"""The model's grow-only scratch of element type `S`, of at least `n` values: one per type for every mesh length (the
+Float64 one is the forward's feature-gather scratch, `_gather_scratch`). A cached transfer plan keeps the buffer it was
+first lent, so a fresh scratch per mesh length would stay alive in the plans of every length seen; this one grows in place
+instead, and the plans of every length share it."""
+_derivative_scratch(model,::Type{S},n::Int) where S=
+    _grow_buffer!(model,S===Float64 ? :gather_scratch : (:derivative_scratch,S),S,n)
 
 """Rank 0's FFNO request atmosphere of the state's global mesh features: built with the state (in place after the first
 state), kept for its products."""

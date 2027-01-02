@@ -345,20 +345,21 @@ end
 # `scratch` when it can be a sequential plan's packing buffer for `local_array`'s field: a Vector{T} of at least the
 # largest rank's tile (the plan would refuse a shorter one); else nothing, and the plan keeps a buffer of its own
 function _lendable(scratch,::Type{T},local_array::AbstractArray,tile::Tile2D,context::ParallelContext) where T
-    scratch isa Vector{T} || return nothing
-    layout=DistributedBridge.CartesianLayout(context.size,(tile.global_nx,tile.global_ny);grid=tile.process_grid)
-    largest=maximum(r->prod(DistributedBridge.local_size(layout,r)),0:context.size-1)
-    length(scratch)>=prod(size(local_array)[1:end-2];init=1)*largest ? scratch : nothing
+    isroot(context) && scratch isa Vector{T} || return nothing          # only the root's buffer is lent
+    length(scratch)>=prod(size(local_array)[1:end-2];init=1)*_largest_tile(tile) ? scratch : nothing
 end
+
+# the columns of the largest rank's tile: the layout splits each axis into blocks of ⌊n/p⌋ or ⌈n/p⌉ (divrem), so without a
+# scan of the ranks
+_largest_tile(tile::Tile2D)=cld(tile.global_nx,tile.process_grid[1])*cld(tile.global_ny,tile.process_grid[2])
 
 # the buffer a levels plan gets: the batched plan's, always (the caller sizes it for the whole array); a sequential plan's
 # when it holds the largest rank's tile of every level, else nothing (the plan keeps one of its own)
 function _lendable_levels(buffer::Vector,schedule::Symbol,local_array::AbstractArray{<:Any,4},tile::Tile2D,
                           context::ParallelContext)
     schedule===:batched && return buffer
-    layout=DistributedBridge.CartesianLayout(context.size,(tile.global_nx,tile.global_ny);grid=tile.process_grid)
-    largest=maximum(r->prod(DistributedBridge.local_size(layout,r)),0:context.size-1)
-    length(buffer)>=size(local_array,1)*size(local_array,4)*largest ? buffer : nothing
+    isroot(context) || return nothing                                  # only the root's buffer is lent
+    length(buffer)>=size(local_array,1)*size(local_array,4)*_largest_tile(tile) ? buffer : nothing
 end
 
 # the global size of a field whose tile is `local_array` (its leading dimensions whole, the last two the tile's)

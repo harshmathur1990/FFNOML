@@ -211,6 +211,37 @@ try
         end
     end
 
+    # The rank-mesh derivative products of several mesh lengths (up and down): the JVP's Float32 feature-tangent gathers
+    # and the VJP's cotangent scatters (Float32, as the FSDP service sends them, and Float64) through
+    # `_derivative_scratch`, one grow-only Vector per type, the Float64 one the forward's gather scratch: every length's
+    # plan keeps that Vector, not a buffer per length.
+    # (lengths of their own: the plans of the forward block above, cached by shape, keep that block's scratch)
+    let F=FFNOInversion, t=field.tile, model=(;buffers=Dict{Any,Any}()), lengths=(31,51,21,41), root=isroot(context)
+        lx,ly=length(t.xrange),length(t.yrange); tilemax=F._largest_tile(t)
+        tilemax==maximum(length(q.xrange)*length(q.yrange) for q in (tile_for_rank(shape[2],shape[3],r,context.size;
+            grid=t.process_grid) for r in 0:context.size-1)) || error("_largest_tile differs from the ranks' largest tile")
+        seen=Dict{DataType,Vector{Any}}(Float32=>Any[],Float64=>Any[])
+        for nm in lengths, S in (Float32,Float64)
+            scratch=F._derivative_scratch(model,S,6nm*tilemax); push!(seen[S],scratch)
+            tangent=fill(S(nm),6,nm,lx,ly); global_tangent=root ? zeros(S,6,nm,shape[2],shape[3]) : tangent
+            F.gather_field!(global_tangent,tangent,t,context,scratch)                         # the JVP's gather
+            root && !all(==(nm),global_tangent) && error("$S tangent gather of mesh length $nm")
+            cotangent=zeros(S,6,nm,lx,ly); root && fill!(global_tangent,-nm)
+            F.distribute_field!(cotangent,root ? global_tangent : nothing,t,context,scratch)  # the VJP's scatter
+            all(==(-nm),cotangent) || error("$S cotangent scatter of mesh length $nm on rank $(context.rank)")
+        end
+        for S in (Float32,Float64)
+            all(x->x===seen[S][1],seen[S]) || error("the $S derivative scratch was replaced when the mesh length changed")
+            length(seen[S][1])==6*maximum(lengths)*tilemax || error("the $S derivative scratch is not the largest length's")
+            if root && context.size>1
+                plans=[F.transfer_plan(context,S,(6,nm,shape[2],shape[3]),t.process_grid;threads=true) for nm in lengths]
+                all(p->p.buffer===seen[S][1],plans) || error("a mesh length's $S plan keeps a buffer of its own")
+            end
+        end
+        seen[Float64][1]===F._gather_scratch(model,(;global_grid=(;x=1:shape[2],y=1:shape[3]),tile=t),context,6) ||
+            error("the Float64 derivative scratch is not the forward's gather scratch")
+    end
+
     isroot(context) && println("MPI_HYBRID_OK ranks=$(context.size) threads=$(Threads.nthreads())")
 finally
     finalize_parallel!(context)
