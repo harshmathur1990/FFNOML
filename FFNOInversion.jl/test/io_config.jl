@@ -164,15 +164,21 @@ using HDF5
             push!(c["regions"],Dict{String,Any}("start_angstrom"=>6301.0,"step_angstrom"=>0.1,"count"=>3,"normalization"=>1.0,
                 "psf_type"=>"none","sources"=>[Dict{String,Any}("mode"=>"kurucz_lte","linelist_file"=>"k.list")]))
             e=load(c).equilibrium; @test e.eos_model=="nlte" && e.gravity_m_s2==270.0
-            # Kurucz LTE lines with the LTE EOS mix two electron densities
+            # Kurucz LTE lines with the LTE EOS mix two electron densities, unless nₑ is the EOS's
             c["equilibrium"]["eos_model"]="lte"; @test occursin("Wittmann's own electron pressure",refusal(c))
+            c["electron_density"]["source"]="eos"; delete!(c["atmosphere"]["datasets"],"ne"); @test load(c).equilibrium.eos_model=="lte"
+            # nₑ from the EOS: no ne dataset (it would be replaced)
+            c=base(kind); c["electron_density"]["source"]="eos"; delete!(c["atmosphere"]["datasets"],"ne")
+            cfg=load(c); @test cfg.equilibrium.density.electron_density===:eos && cfg.atmosphere.ne_dataset===nothing
+            @test occursin("electron_density=eos",dry_run_summary(cfg))
+            c=base(kind); c["electron_density"]["source"]="eos"; @test occursin("remove datasets.ne",refusal(c))
             # refused everywhere
             for (mutate,message) in (
                     (c->c["density"]["reference"]="hse","not implemented before PR 4"),
                     (c->c["density"]["reference"]="mhs","not implemented before PR 4"),
                     (c->c["density"]["reference"]="other","must be \"prescribed\""),
                     (c->c["density"]["correction"]="delta_logrho","not implemented before PR 3"),
-                    (c->c["electron_density"]["source"]="eos","not implemented before PR 2"),
+                    (c->c["electron_density"]["source"]="other","must be \"prescribed\" or \"eos\""),
                     (c->delete!(c,"electron_density"),"needs [electron_density]"),
                     (c->c["density"]["unknown"]=1,"unknown key(s) in [density]"),
                     (c->c["electron_density"]["unknown"]=1,"unknown key(s) in [electron_density]"),

@@ -269,3 +269,61 @@ end
     end
     @test table_lnchi500(lte,lte.X[1]-1,0.0)[4]===:out_of_table
 end
+
+@testset "nₑ of the EOS at (T, P): partials at fixed P, the chain at fixed ρ, χ₅₀₀ with it" begin
+    F=FFNOInversion
+    tables=Any[("LTE",WittBifrostEOS.load_table(THERMO_LTE_TABLE))]
+    isfile(THERMO_NLTE_TABLE) && push!(tables,("NLTE",WittBifrostEOS.load_table(THERMO_NLTE_TABLE;model="nlte")))
+    mktempdir() do dir
+        eos=WittmannEOS(WittBifrostEOS.build_libwitt(dir),joinpath(@__DIR__,"..","..","scripts","pf_Kurucz.input"))
+        for (name,tab) in tables
+            state=name=="NLTE" ? NLTEHydrogenState(tab) : WittmannKuruczState(eos)
+            model=build_muspel_continuum_model(500.0;eos=state)
+            mids=[_midcell(tab,t) for t in (4600.0,5800.0,7200.0,9500.0,1.4e4)]; steps=[min(1e-5,w/8) for (_,w) in mids]
+            T=reshape(first.(mids),5,1,1); Pin=reshape([3e4,8e3,1e3,50.0,2.0],5,1,1)
+            rho=reshape([exp(WittBifrostEOS.lnrho(tab,log(T[k]),log(Pin[k]))[1]) for k in 1:5],5,1,1)
+            ws=PressureWorkspace(5,1,1); pressure_from_density!(ws,T,rho;tab)
+            ew=ElectronDensityWorkspace(5,1,1)
+            @test electron_density_from_table!(ew,tab,T,ws.P)==(ok=5,out_of_table=0,not_converged=0)
+            # nₑ is the table's field 2 (HSEMHS's nₑ at the same (T, P))
+            @test vec(ew.ne)≈[exp(WittBifrostEOS.state(tab,log(T[k]),log(ws.P[k]))[2]) for k in 1:5] rtol=1e-13
+            ne_at(t,p)=exp(table_lnne(tab,log(t),log(p))[1])
+            Pof(t,r)=exp(lnP_from_lnrho(tab,log(t),log(r))[1])
+            chi_at(t,p,n)=(c=zeros(1,1,1); w=Chi500Workspace(1,1,1); chi500_continuum!(c,w,model,fill(t,1,1,1),fill(p,1,1,1),fill(n,1,1,1)); c[1])
+            cw=Chi500Workspace(5,1,1;ne_partial=true); chi=zeros(5,1,1)
+            @test chi500_continuum!(chi,cw,model,T,ws.P,ew.ne).ok==5
+            worst=Dict(:T=>0.0,:P=>0.0,:ne_chain=>0.0,:chi_chain=>0.0); guard=Inf
+            for k in 1:5
+                t,p,r=T[k],ws.P[k],rho[k]
+                worst[:T]=max(worst[:T],abs(ew.ne_T[k]-_richardson(s->ne_at(s,p),t,steps[k]*t))/ew.ne[k]*t)
+                worst[:P]=max(worst[:P],abs(ew.ne_P[k]-_richardson(s->ne_at(t,s),p,1e-4p))/ew.ne[k]*p)
+                # dnₑ/dT at fixed ρ: nₑ(T, P(T, ρ)) against ne_T + ne_P P_T
+                fd=_richardson(s->ne_at(s,Pof(s,r)),t,steps[k]*t); chain=ew.ne_T[k]+ew.ne_P[k]*ws.P_T[k]
+                worst[:ne_chain]=max(worst[:ne_chain],abs(chain-fd)/abs(fd))
+                # dχ/dT at fixed ρ with the EOS's nₑ: χ(T, P(T, ρ), nₑ(T, P(T, ρ))) against the backend's chain
+                fdc=_richardson(s->(q=Pof(s,r); chi_at(s,q,ne_at(s,q))),t,steps[k]*t)
+                dne=ew.ne_T[k]+ew.ne_P[k]*ws.P_T[k]
+                chic=cw.chi_T[k]+cw.chi_P[k]*ws.P_T[k]+cw.chi_ne[k]*dne
+                worst[:chi_chain]=max(worst[:chi_chain],abs(chic-fdc)/abs(fdc))
+                guard=min(guard,abs(cw.chi_T[k]+cw.chi_P[k]*ws.P_T[k]-fdc)/abs(fdc))       # nₑ's dependence left out
+            end
+            @info "EOS nₑ partials and chains against central differences ($name)" max_rel_ne_T=worst[:T] max_rel_ne_P=worst[:P] max_rel_ne_chain=worst[:ne_chain] max_rel_chi_chain=worst[:chi_chain] min_rel_error_without_ne=guard
+            @test worst[:T]<1e-7 && worst[:P]<1e-7 && worst[:ne_chain]<1e-7 && worst[:chi_chain]<1e-7
+            @test guard>1e-4
+            # out of the table: status and NaN, never clamped; a point without P is out of the table
+            Tbad=copy(T); Tbad[1]=exp(tab.X[1]-1); Pbad=copy(ws.P); Pbad[2]=NaN
+            @test electron_density_from_table!(ew,tab,Tbad,Pbad)==(ok=3,out_of_table=2,not_converged=0)
+            @test isnan(ew.ne[1]) && isnan(ew.ne_P[2]) && ew.status[1]==F.THERMO_OUT_OF_TABLE
+            @test table_lnne(tab,tab.X[end]+1,0.0)[4]===:out_of_table
+            # no allocation per point
+            function ne_bytes(nx,ny)
+                Tc=repeat(T,1,nx,ny); Pc=repeat(ws.P,1,nx,ny); w=ElectronDensityWorkspace(size(Tc)...)
+                _thermo_bytes(()->electron_density_from_table!(w,tab,Tc,Pc))
+            end
+            small=ne_bytes(4,4); large=ne_bytes(16,16)
+            @info "electron_density_from_table! bytes per call after warm-up ($name)" small_16_columns=small large_256_columns=large
+            @test large-small<=0 && large<=16_384
+        end
+    end
+    @test isempty(ElectronDensityWorkspace()) && !isempty(ElectronDensityWorkspace(1,1,1))
+end

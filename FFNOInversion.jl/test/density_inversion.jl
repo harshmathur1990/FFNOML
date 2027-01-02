@@ -57,7 +57,10 @@ mktempdir() do dir
 tab=WittBifrostEOS.load_table(DIN_TABLE)
 eos=WittmannEOS(WittBifrostEOS.build_libwitt(dir),joinpath(@__DIR__,"..","..","scripts","pf_Kurucz.input"))
 CASES=[(:log10tau500,"total pressure",(;)),(:log10tau500,"total pressure, inclined main view, field",(view=ViewGeometry(0.7,30.0,:inclined),field=true)),
-       (:log10m,"total pressure, field",(field=true,)),(:log10m,"native level",(anchor=:native_level,)),(:z_m,"grid",(;))]
+       (:log10m,"total pressure, field",(field=true,)),(:log10m,"native level",(anchor=:native_level,)),(:z_m,"grid",(;)),
+       # nₑ from the EOS ([electron_density] source = "eos"): δnₑ reaches the network inputs and the opacities
+       (:log10tau500,"total pressure, EOS ne",(options=(electron_density=:eos,),)),
+       (:log10m,"total pressure, field, EOS ne",(field=true,options=(electron_density=:eos,))),(:z_m,"grid, EOS ne",(options=(electron_density=:eos,),))]
 
 # Ca II 8542 alone for the comparisons with finite differences: its forward model is smooth, so they converge as h²
 # to the adjoint. Hα's Muspel opacity takes the Voigt profile from a Float32 table (kinks at the table's nodes) and its

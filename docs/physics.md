@@ -35,13 +35,17 @@ height; the reference is fixed at the start (`align_reference = "initial"`) so t
 
 `DensityCorrectionBackend` (`src/DensityBackend.jl`; selected by `[density]`,
 [Configuration](configuration.md#density-electron_density-densitygeometry)) keeps the input's ρ
-and nₑ fixed while T changes. On every evaluation it computes:
+fixed while T changes, and nₑ either fixed too (`[electron_density] source = "prescribed"`) or the EOS's (`"eos"`). On
+every evaluation it computes:
 
 - P(T, ρ), by inverting the EOS table;
-- χ₅₀₀, from Muspel's continuum at 500 nm with the prescribed nₑ;
+- with `source = "eos"`, nₑ = nₑ(T, P) from the same table (its ln nₑ, the interpolant HSEMHS's equilibrium uses);
+- χ₅₀₀, from Muspel's continuum at 500 nm with that nₑ;
 - the coordinates z, τ₅₀₀ and m along the native axis, with an anchor fixed at the start.
 
-Its tangent and adjoint are exact.
+Its tangent and adjoint are exact. With the EOS's nₑ they carry δnₑ = (∂nₑ/∂T)_P δT + (∂nₑ/∂P)_T δP, δP = (∂P/∂T)_ρ δT,
+into χ₅₀₀ (through the continuum's nₑ dependence), the network input log₁₀ nₑ and the spectral opacities; the pressure
+dependence is counted once.
 
 #### Coordinates on the native axis and the anchors
 
@@ -88,7 +92,9 @@ trial's pressure, so it introduces no hydrostatic constraint into the inversion,
 this version (the log m formal solution integrates in m with weight m/ρ).
 
 A prescribed nₑ does not reach every quantity. The rest of the forward model still uses the EOS's own electron
-density at (T, P), here with P = P(T, ρ):
+density at (T, P), here with P = P(T, ρ). With `source = "eos"` the "prescribed nₑ" of every row is that EOS nₑ, so all
+rows agree (the LTE hydrogen ionisation and Kurucz populations come from the Wittmann library itself, the nₑ from the
+table's interpolant of it: they differ at the table's accuracy, as in an HSEMHS run):
 
 | Quantity | Electron density used | Code |
 |---|---|---|
@@ -104,8 +110,9 @@ density at (T, P), here with P = P(T, ρ):
 | FFNO input feature 5, log₁₀ nₑ | prescribed nₑ (`atmosphere.ne`) | `src/PopulationModels.jl`, `src/PopulationMesh.jl` |
 | Population mesh, deep and corona extensions | EOS table nₑ at (T, P(T, ρ)) beyond the column's ends | `src/PopulationMesh.jl` `_mesh_deep!`, `_mesh_corona!` |
 
-Kurucz LTE lines with the LTE EOS would therefore mix two electron densities: a `[density]` configuration refuses
-them, and allows them with `eos_model = "nlte"`, whose entry takes the given nₑ. The Wittmann LTE continuum is never
+Kurucz LTE lines with the LTE EOS and a prescribed nₑ would therefore mix two electron densities: a `[density]`
+configuration refuses them, and allows them with `eos_model = "nlte"`, whose entry takes the given nₑ, or with
+`source = "eos"`. The Wittmann LTE continuum is never
 enabled by a configuration. The hydrogen ionisation stays the EOS's at (T, P), so
 the prescribed nₑ enters χ₅₀₀ and the continuum only through the continuum's own nₑ dependence, not through n_HI or
 n_p.

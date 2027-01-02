@@ -637,7 +637,8 @@ function _load_run_config(path,cfg,observed_files)
         model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing,
         observer_velocity,observer_field)
 
-    density && equilibrium.eos_model=="lte" && any(source.mode===:kurucz_lte for region in regions for source in region.sources) &&
+    density && equilibrium.eos_model=="lte" && equilibrium.density.electron_density===:prescribed &&
+        any(source.mode===:kurucz_lte for region in regions for source in region.sources) &&
         throw(ArgumentError(_DENSITY_KURUCZ_LTE_REFUSAL))
     # with [density] the datasets were checked by _density_equilibrium_config
     density || forward_only || !has_populations || throw(ArgumentError(

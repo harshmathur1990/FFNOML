@@ -107,6 +107,7 @@ export GPUControlDiagnostics, initialize_gpu_control_diagnostics, stop_diagnosti
 export diagnostic_event!, diagnostic_checkpoint!, set_diagnostic_context!, record_diagnostic_failure!
 export AbstractEOS, WittmannEOS, IdealGasEOS, thermodynamics!
 export lnP_from_lnrho, PressureWorkspace, pressure_from_density!, pressure_jvp!, pressure_vjp!
+export ElectronDensityWorkspace, electron_density_from_table!, table_lnne
 export Chi500Workspace, chi500_continuum!, table_lnchi500, chi500_table!
 export AbstractVerticalReconstruction, TrapezoidReconstruction, VerticalReconstructionWorkspace, reconstruct_vertical!
 export reconstruct_vertical_jvp!, reconstruct_vertical_vjp!, VerticalAnchor, NativeLevelAnchor, TauUnityAnchor, TopAnchor

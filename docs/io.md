@@ -61,9 +61,10 @@ given state. These runs also write `column_mass`.
 
 ### A prescribed density (`[density]`)
 
-With [`[density]`](configuration.md#density-electron_density-densitygeometry) the input's `rho` and `ne` are kept as
-they are while T changes, in an inversion too; P comes from the EOS table at (T, ρ), χ₅₀₀ from the continuum with the
-prescribed nₑ, and the coordinates the axis does not give from trapezoids in z along the columns. On log τ and log m
+With [`[density]`](configuration.md#density-electron_density-densitygeometry) the input's `rho` (and, with
+`[electron_density] source = "prescribed"`, its `ne`) are kept as they are while T changes, in an inversion too; P comes
+from the EOS table at (T, ρ), with `source = "eos"` nₑ too (the input then has no `ne`), χ₅₀₀ from the continuum with
+that nₑ, and the coordinates the axis does not give from trapezoids in z along the columns. On log τ and log m
 the absolute height of each column comes from an anchor: by default the total-pressure alignment (P + B²/(2μ₀) at a
 reference P_ref at z = 0, as HSEMHS aligns its columns), or, when `z_reference_m` is given, the native level
 (log τ₅₀₀ = 0, or the mean log m of the initial τ₅₀₀ = 1 surface) held at `z_reference_m` in each column. Every other

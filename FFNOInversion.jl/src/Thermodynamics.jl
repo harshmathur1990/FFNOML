@@ -204,6 +204,79 @@ function pressure_vjp!(T_bar::AbstractArray{<:Real,3},rho_bar,ws::PressureWorksp
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
+# nₑ from the EOS: the table's ln nₑ(ln T, ln P) (field 2, the same interpolant HSEMHS's equilibrium writes) at the P of
+# `pressure_from_density!`. Partials at FIXED P, as χ₅₀₀'s below:
+#   ne_T = ∂nₑ/∂T|P = nₑ e_X/T,     ne_P = ∂nₑ/∂P|T = nₑ e_Y/P,
+# so the tangent is δnₑ = ne_T δT + ne_P δP with δP = P_T δT + P_ρ δρ, and the adjoint P̄ += ne_P n̄ₑ, T̄ += ne_T n̄ₑ: the
+# pressure dependence enters once, through P_T (and P_ρ).
+# ---------------------------------------------------------------------------------------------------------------------
+
+"""
+    ElectronDensityWorkspace(nz, nx, ny)
+
+nₑ [m⁻³] of the EOS at (T, P) on one rank's tile and its partials at fixed P, allocated once and overwritten by every
+`electron_density_from_table!`: `ne`, `ne_T` [m⁻³ K⁻¹], `ne_P` [m⁻³ Pa⁻¹] and a status code per point (`THERMO_OK` or
+`THERMO_OUT_OF_TABLE`; NaN there). Persistent memory: 25 bytes per point. `ElectronDensityWorkspace()` is the empty one of
+a run whose nₑ is prescribed.
+"""
+struct ElectronDensityWorkspace
+    ne::Array{Float64,3}
+    ne_T::Array{Float64,3}
+    ne_P::Array{Float64,3}
+    status::Array{UInt8,3}
+end
+ElectronDensityWorkspace(nz::Integer,nx::Integer,ny::Integer)=ElectronDensityWorkspace(fill(NaN,nz,nx,ny),fill(NaN,nz,nx,ny),
+    fill(NaN,nz,nx,ny),fill(THERMO_OUT_OF_TABLE,nz,nx,ny))
+ElectronDensityWorkspace()=ElectronDensityWorkspace(zeros(0,0,0),zeros(0,0,0),zeros(0,0,0),zeros(UInt8,0,0,0))
+Base.isempty(ws::ElectronDensityWorkspace)=isempty(ws.ne)
+
+"""
+    table_lnne(tab, lnT, lnP) -> (ln nₑ, ∂ln nₑ/∂ln T|P, ∂ln nₑ/∂ln P|T, status)
+
+The EOS table's nₑ [m⁻³] at (ln T, ln P) and the derivatives of its interpolant (status `:ok` or `:out_of_table`).
+"""
+@inline function table_lnne(tab::WittBifrostEOS.EOSTable,lnT::Real,lnP::Real)
+    X=Float64(lnT); Y=Float64(lnP)
+    WittBifrostEOS.in_table(tab,X,Y) || return NaN,NaN,NaN,:out_of_table
+    p,q,t,s,hX,hY=WittBifrostEOS.locate(tab,X,Y)
+    n,nX,nY=WittBifrostEOS.hermite_d(tab,2,p,q,t,s,hX,hY)
+    n,nX,nY,:ok
+end
+
+function _electron_column!(ws,tab,T,P,x,y)
+    @inbounds for k in axes(ws.ne,1)
+        t=Float64(T[k,x,y]); p=Float64(P[k,x,y])
+        n,nX,nY,status=(t>0 && p>0) ? table_lnne(tab,log(t),log(p)) : (NaN,NaN,NaN,:out_of_table)
+        if status===:ok
+            e=exp(n); ws.ne[k,x,y]=e; ws.ne_T[k,x,y]=e*nX/t; ws.ne_P[k,x,y]=e*nY/p; ws.status[k,x,y]=THERMO_OK
+        else
+            ws.ne[k,x,y]=NaN; ws.ne_T[k,x,y]=NaN; ws.ne_P[k,x,y]=NaN; ws.status[k,x,y]=THERMO_OUT_OF_TABLE
+        end
+    end
+    nothing
+end
+
+"""
+    electron_density_from_table!(ws, tab, T, P) -> (ok, out_of_table, not_converged)
+
+nₑ of the EOS table `tab` (LTE: Wittmann's; NLTE: the non-equilibrium hydrogen's) at every point of T [K] and P [Pa] into
+`ws`, with its partials at fixed P; threaded over columns, no allocation. A point with no P (NaN) is out of the table.
+"""
+function electron_density_from_table!(ws::ElectronDensityWorkspace,tab::WittBifrostEOS.EOSTable,T::AbstractArray{<:Real,3},
+        P::AbstractArray{<:Real,3})
+    size(T)==size(P)==size(ws.ne) || throw(DimensionMismatch("T $(size(T)), P $(size(P)), nₑ workspace $(size(ws.ne))"))
+    _,nx,ny=size(ws.ne); n=nx*ny
+    if Threads.nthreads()==1 || n==1
+        for c in 1:n; _electron_column!(ws,tab,T,P,(c-1)%nx+1,(c-1)÷nx+1); end
+    else
+        Threads.@threads :static for c in 1:n
+            _electron_column!(ws,tab,T,P,(c-1)%nx+1,(c-1)÷nx+1)
+        end
+    end
+    _thermo_counts(ws.status)
+end
+
+# ---------------------------------------------------------------------------------------------------------------------
 # χ₅₀₀ and its partials. Representation: partials at FIXED P,
 #   chi_T  = ∂χ/∂T|P,nₑ     chi_P = ∂χ/∂P|T,nₑ     chi_ne = ∂χ/∂nₑ|T,P,
 # so that a backend with P = P(T, ρ) applies, in the adjoint, P̄ += chi_P χ̄ and then T̄ += chi_T χ̄ + P_T P̄ (and in the
@@ -211,10 +284,11 @@ end
 # chi_T must NOT include chi_P P_T as well (that would count it twice).
 #
 # Two sources fill the same representation:
-# - `chi500_continuum!` (Muspel extension): Muspel's continuum at 500 nm from (T, the PRESCRIBED nₑ, n_HI, n_p), with
-#   n_HI and n_p from the hydrogen state at (T, P): chi_P through n_HI and n_p only.
-# - `chi500_table!`: the EOS table's ln χ₅₀₀(ln T, ln P). EXPERIMENTAL, only when selected explicitly: it carries the
-#   EOS's own nₑ, not a prescribed one, so chi_ne = 0.
+# - `chi500_continuum!` (Muspel extension): Muspel's continuum at 500 nm from (T, nₑ, n_HI, n_p), with n_HI and n_p
+#   from the hydrogen state at (T, P) and nₑ the prescribed one or the EOS's (`ElectronDensityWorkspace`, whose own P
+#   dependence the backend adds through chi_ne): chi_P through n_HI and n_p only.
+# - `chi500_table!`: the EOS table's ln χ₅₀₀(ln T, ln P), chi_ne = 0. It carries the EOS's own nₑ: consistent with an
+#   EOS nₑ, EXPERIMENTAL (selected explicitly) with a prescribed one.
 # ---------------------------------------------------------------------------------------------------------------------
 
 const CHI500_OK=0x00

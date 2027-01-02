@@ -5,7 +5,7 @@ isdefined(Main,:SmoothMeshTestPopulations) || include("population_mesh_fixtures.
 
 # The prescribed-density equilibrium backend (src/DensityBackend.jl): preparation and reconstruction in each native
 # coordinate, immutable ρ and nₑ references, no cumulative state across trials, rejected trials, exact tangent and adjoint,
-# the stamp check, allocations, agreement with GivenAtmosphereBackend, and the anchors' invariants.
+# the stamp check, allocations, agreement with GivenAtmosphereBackend, the anchors' invariants, and nₑ from the EOS.
 
 const DB=FFNOInversion
 const DB_LTE_TABLE=get(ENV,"HSEMHS_EOS_TABLE","")
@@ -44,12 +44,12 @@ function _db_check_derivatives(b,d,ctx;rng=MersenneTwister(7),h=1e-3)
     t=AtmosphereCotangent(a); t.temperature.=dT; t.rho.=NaN; t.ne.=NaN
     field && (t.magnetic_field.Bx.=dB[1]; t.magnetic_field.By.=dB[2]; t.magnetic_field.Bz.=dB[3])
     equilibrium_jvp!(t,b,d,ctx)
-    err=Dict{Symbol,Float64}()
-    for name in (:pgas,:chi500,:z)
+    err=Dict{Symbol,Float64}(); eos_ne=!isempty(b.electron)
+    for name in (eos_ne ? (:pgas,:chi500,:z,:ne) : (:pgas,:chi500,:z))
         fd=(getfield(plus,name).-getfield(minus,name))./(2h)
         err[name]=all(iszero,fd) ? (all(iszero,getfield(t,name)) ? 0.0 : Inf) : _db_rel(getfield(t,name),fd)
     end
-    @test all(iszero,t.rho) && all(iszero,t.ne)
+    @test all(iszero,t.rho) && (eos_ne || all(iszero,t.ne))
     # log τ₅₀₀ (not a tangent output: τ is not consumed by the spectrum): the reconstruction's δτ of the backend's δχ
     fdlt=(plus.logtau500.-minus.logtau500)./(2h)
     if b.mode===:log10tau500
@@ -62,10 +62,10 @@ function _db_check_derivatives(b,d,ctx;rng=MersenneTwister(7),h=1e-3)
     # dot test with random cotangents on pgas, chi500, z (and rho, ne, which are dropped)
     bar=AtmosphereCotangent(a)
     bar.pgas.=randn(rng,size(T0))./a.pgas; bar.chi500.=randn(rng,size(T0))./a.chi500; bar.z.=randn(rng,size(T0))./1e5
-    bar.rho.=randn(rng,size(T0)); bar.ne.=randn(rng,size(T0))
-    saved=(copy(bar.pgas),copy(bar.chi500),copy(bar.z))
+    bar.rho.=randn(rng,size(T0)); bar.ne.=randn(rng,size(T0))./a.ne
+    saved=(copy(bar.pgas),copy(bar.chi500),copy(bar.z),copy(bar.ne))
     @test equilibrium_vjp!(bar,b,d,ctx)===:exact
-    @test (bar.pgas,bar.chi500,bar.z)==saved                          # the cotangent's inputs are not changed
+    @test (bar.pgas,bar.chi500,bar.z,bar.ne)==saved                   # the cotangent's inputs are not changed
     lhs=dot(t.pgas,bar.pgas)+dot(t.chi500,bar.chi500)+dot(t.z,bar.z)+dot(t.rho,bar.rho)+dot(t.ne,bar.ne)
     rhs=dot(dT,bar.temperature)+(field ? dot(dB[1],bar.magnetic_field.Bx)+dot(dB[2],bar.magnetic_field.By)+dot(dB[3],bar.magnetic_field.Bz) : 0.0)
     err,abs(lhs-rhs)/max(abs(lhs),abs(rhs))
@@ -191,6 +191,74 @@ end
     @info "density backend persistent memory ($kind)" bytes_per_point=DB.density_backend_bytes(b)/(nz*nx*ny)
 end
 
+# ---- nₑ from the EOS ([electron_density] source = "eos"): the input carries no nₑ
+_db_eos_atmosphere(args...;kwargs...)=(a=_db_atmosphere(args...;kwargs...); a.ne=nothing; a)
+
+@testset "Density backend, EOS nₑ: reconstruction, consistency, trials ($kind)" for kind in (:log10tau500,:log10m,:z_m)
+    b,d,ctx=_db_prepare(tab,eos,_db_eos_atmosphere(tab,kind);electron_density=:eos)
+    a=d.local_atmosphere
+    @test isempty(b.ne_reference) && !isempty(b.electron) && DB.has_ne_partial(b.chi500)
+    @test startswith(b.provenance["electron_density"],"eos") && b.provenance["chi500_source"]=="muspel_continuum_eos_ne"
+    # nₑ is the table's at the reconstructed (T, P): HSEMHS's nₑ of that state
+    @test a.ne≈reshape([exp(WittBifrostEOS.state(tab,log(a.temperature[i]),log(a.pgas[i]))[2]) for i in eachindex(a.ne)],size(a.ne)) rtol=1e-13
+    # a prescribed-nₑ backend given exactly this nₑ has the same state
+    p=_db_atmosphere(tab,kind); p.ne=copy(a.ne); bp,dp,_=_db_prepare(tab,eos,p); ap=dp.local_atmosphere
+    @test ap.pgas==a.pgas && ap.chi500==a.chi500 && ap.z==a.z
+    # nₑ follows T at fixed ρ; T1, T2, T1 bit-identical; an external change of a.ne is overwritten
+    T1=copy(a.temperature); f1=_db_at!(b,d,ctx,T1)
+    T2=T1.*(1 .+ 0.03 .* sin.(0.2 .* reshape(1:length(T1),size(T1)))); f2=_db_at!(b,d,ctx,T2)
+    @test f2.ne!=f1.ne && f2.rho==f1.rho && _db_at!(b,d,ctx,T1)==f1
+    a.ne.=1.0; @test _db_at!(b,d,ctx,T1)==f1
+    kind===:log10tau500 && @test f2.logtau500==f1.logtau500
+    kind===:z_m && @test f2.z==f1.z
+    # an invalid trial is rejected as with a prescribed nₑ, the next valid one is correct
+    Tbad=copy(T1); Tbad[3,2,1]=50.0; copyto!(a.temperature,Tbad); bad=reconstruct_equilibrium!(b,d,ctx)
+    @test !bad.valid && bad.reason===:eos_out_of_envelope && equilibrium_rejects_trial(b,bad)
+    @test _db_at!(b,d,ctx,T1)==f1
+    # refused: an input that carries nₑ (it would be replaced)
+    msg=try _db_prepare(tab,eos,_db_atmosphere(tab,kind);electron_density=:eos); "" catch e; sprint(showerror,e) end
+    @test occursin("carries nₑ",msg)
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_eos_atmosphere(tab,kind);electron_density=:other)
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_eos_atmosphere(tab,kind))        # a prescribed nₑ needs the input's
+    # the EOS table's χ₅₀₀ with the EOS's nₑ: consistent, no experimental flag, no warning
+    bt,_,_=(@test_logs _db_prepare(tab,eos,_db_eos_atmosphere(tab,kind);electron_density=:eos,chi500=:eos_table))
+    @test bt.provenance["chi500_source"]=="eos_table"
+end
+
+@testset "Density backend, EOS nₑ: exact tangent and adjoint ($kind, $(name))" for (kind,name,opts,view,field) in (
+        (:log10tau500,"total pressure (default)",(;),ViewGeometry(),false),
+        (:log10tau500,"total pressure, field, inclined mu 0.7",(;),ViewGeometry(0.7,30.0,:inclined),true),
+        (:log10tau500,"native level 0",(;anchor=:native_level),ViewGeometry(),false),
+        (:log10tau500,"EOS-table chi500",(;chi500=:eos_table),ViewGeometry(),false),
+        (:log10m,"total pressure, field",(;),ViewGeometry(),true),
+        (:log10m,"tau unity",(;anchor=:tau_unity),ViewGeometry(),false),
+        (:z_m,"grid, mu 0.6",(;),ViewGeometry(mu=0.6),false))
+    b,d,ctx=_db_prepare(tab,eos,_db_eos_atmosphere(tab,kind;view,field);electron_density=:eos,opts...)
+    err,dot_err=_db_check_derivatives(b,d,ctx)
+    @info "density backend derivatives, EOS nₑ ($kind, $name)" fd_rel_pgas=err[:pgas] fd_rel_ne=err[:ne] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] fd_rel_logtau500=err[:logtau500] dot_rel=dot_err
+    @test err[:pgas]<1e-7 && err[:ne]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && err[:logtau500]<1e-7
+    @test dot_err<1e-10
+    # nₑ's own share of δχ₅₀₀ is there (the continuum's χ_ne; the table's χ₅₀₀ carries it in χ_T and χ_P)
+    b.continuum===nothing ? (@test all(iszero,b.chi500.chi_ne)) : (@test all(!iszero,b.chi500.chi_ne))
+end
+
+@testset "Density backend, EOS nₑ: no allocation after warm-up ($kind)" for kind in (:log10tau500,:log10m,:z_m)
+    b,d,ctx=_db_prepare(tab,eos,_db_eos_atmosphere(tab,kind;nx=8,ny=6,field=true);electron_density=:eos)
+    a=d.local_atmosphere; t=AtmosphereCotangent(a); t.temperature.=_db_dT(a.temperature); bar=AtmosphereCotangent(a)
+    bar.pgas.=1 ./a.pgas; bar.chi500.=1 ./a.chi500; bar.z.=1e-5; bar.ne.=1 ./a.ne
+    kernel=_db_bytes(()->_db_kernel!(b,d,ctx))
+    jvp=_db_bytes(()->equilibrium_jvp!(t,b,d,ctx))
+    vjp=_db_bytes(()->equilibrium_vjp!(bar,b,d,ctx))
+    @info "density backend bytes per call after warm-up, EOS nₑ ($kind)" threads=Threads.nthreads() kernel jvp vjp
+    if Threads.nthreads()==1
+        @test kernel==0 && jvp==0 && vjp==0
+    else
+        @test kernel<=4*16_384 && jvp<=2*16_384 && vjp<=16_384       # the threaded loops' fixed task setup only
+    end
+    nz,nx,ny=size(a.temperature)
+    @info "density backend persistent memory, EOS nₑ ($kind)" bytes_per_point=DB.density_backend_bytes(b)/(nz*nx*ny)
+end
+
 @testset "Density backend: agreement with GivenAtmosphereBackend ($kind)" for kind in (:log10tau500,:log10m,:z_m)
     b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind);anchor=kind===:z_m ? :default : :tau_unity)
     a=d.local_atmosphere
@@ -230,7 +298,9 @@ end
         end
     end
     # the global map is sliced to the tile; a wrong shape is an error
-    @test_throws DimensionMismatch _db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);reference_heights=zeros(5,5))
+    # a wrong map size: the same error on every rank (_density_agree rethrows it as an ArgumentError with its message)
+    msg=try _db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);reference_heights=zeros(5,5)); "" catch e; e isa ArgumentError ? e.msg : "" end
+    @test occursin("DimensionMismatch",msg) && occursin("reference_heights has size (5, 5)",msg)
     # zero (logged); :auto without input heights: those of the initial total-pressure alignment; with them, the input's
     # (the population-mesh fixture's τ grid)
     b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,:log10tau500);anchor=:native_level,reference_heights=:zero)
@@ -401,6 +471,15 @@ if isfile(DB_NLTE_TABLE)
         err,dot_err=_db_check_derivatives(b,d,ctx)
         @info "density backend derivatives (NLTE hydrogen, $kind)" fd_rel_pgas=err[:pgas] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] dot_rel=dot_err
         @test err[:pgas]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && dot_err<1e-10
+    end
+    @testset "Density backend: NLTE EOS hydrogen, EOS nₑ ($kind)" for kind in (:log10tau500,:z_m)
+        a=_db_atmosphere(nlte,kind); a.ne=nothing
+        b,d,ctx=_db_prepare(nlte,nothing,a;eos_model="nlte",electron_density=:eos)
+        al=d.local_atmosphere
+        @test al.ne≈reshape([exp(WittBifrostEOS.state(nlte,log(al.temperature[i]),log(al.pgas[i]))[2]) for i in eachindex(al.ne)],size(al.ne)) rtol=1e-13
+        err,dot_err=_db_check_derivatives(b,d,ctx)
+        @info "density backend derivatives (NLTE hydrogen, EOS nₑ, $kind)" fd_rel_pgas=err[:pgas] fd_rel_ne=err[:ne] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] dot_rel=dot_err
+        @test err[:pgas]<1e-7 && err[:ne]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && dot_err<1e-10
     end
     @testset "Density backend: given hydrogen populations refused (NLTE)" begin
         _db_hydrogen_refused(nlte,nothing,"nlte")

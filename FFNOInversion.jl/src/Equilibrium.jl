@@ -515,7 +515,7 @@ backend is prepared (`read_density_column_map`).
 struct DensityConfig
     reference::Symbol                         # :prescribed
     correction::Symbol                        # :none
-    electron_density::Symbol                  # :prescribed
+    electron_density::Symbol                  # :prescribed (datasets.ne) or :eos (the EOS table's nₑ(T, P))
     anchor::Symbol                            # :total_pressure, :native_level, :tau_unity, :top; :none on z
     anchor_value::Union{Nothing,Float64}      # native-coordinate value; nothing: the default
     anchor_value_source::String
@@ -531,9 +531,10 @@ struct DensityConfig
 end
 
 const _DENSITY_KEYS=("reference","correction","geometry")
-const _DENSITY_KURUCZ_LTE_REFUSAL="Kurucz LTE lines (mode = \"kurucz_lte\") with [density] and the LTE EOS: their lower levels "*
-    "take Wittmann's own electron pressure at (T, P), not the prescribed ne (docs/physics.md); use [equilibrium] eos_model = "*
-    "\"nlte\", whose Kurucz populations take the prescribed ne, or leave the Kurucz lines out"
+const _DENSITY_KURUCZ_LTE_REFUSAL="Kurucz LTE lines (mode = \"kurucz_lte\") with [density], a prescribed ne and the LTE EOS: "*
+    "their lower levels take Wittmann's own electron pressure at (T, P), not the prescribed ne (docs/physics.md); use "*
+    "[electron_density] source = \"eos\", or [equilibrium] eos_model = \"nlte\", whose Kurucz populations take the prescribed ne, "*
+    "or leave the Kurucz lines out"
 const _DENSITY_GEOMETRY_KEYS=("anchor","anchor_value","reference_heights","chi500","top_column_mass")
 const _ELECTRON_DENSITY_KEYS=("source",)
 const _DENSITY_EQUILIBRIUM_KEYS=("gravity_m_s2","eos_table_file","eos_model")
@@ -562,15 +563,17 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     density_reference=_density_choice(raw,"reference","density","prescribed",("prescribed",),Dict("hse"=>"PR 4","mhs"=>"PR 4"))
     correction=_density_choice(raw,"correction","density","none",("none",),Dict("delta_logrho"=>"PR 3"))
     haskey(cfg,"electron_density") || throw(ArgumentError("[density] needs [electron_density] source = \"prescribed\" (the "*
-        "input's ne; \"eos\" is not implemented before PR 2)"))
+        "input's ne, datasets.ne) or \"eos\" (the EOS table's ne at (T, P))"))
     er=cfg["electron_density"]; er isa AbstractDict || throw(ArgumentError("[electron_density] must be a table"))
     unknown=setdiff(collect(keys(er)),collect(_ELECTRON_DENSITY_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [electron_density]: $(join(sort(unknown),", "))"))
-    electron=_density_choice(er,"source","electron_density","prescribed",("prescribed",),Dict("eos"=>"PR 2"))
+    electron=_density_choice(er,"source","electron_density","prescribed",("prescribed","eos"),Dict{String,String}())
     # the datasets the backend takes as they are
     haskey(datasets,"rho") || throw(ArgumentError("[density] reference = \"prescribed\" needs the density: map datasets.rho [kg m^-3]"))
     electron===:prescribed && !haskey(datasets,"ne") && throw(ArgumentError(
         "[electron_density] source = \"prescribed\" needs the electron density: map datasets.ne [m^-3]"))
+    electron===:eos && haskey(datasets,"ne") && throw(ArgumentError("[electron_density] source = \"eos\" computes nₑ from the "*
+        "EOS: remove datasets.ne (or use source = \"prescribed\")"))
     for (key,why) in (("pgas","the density backend takes P from (T, rho) through the EOS table"),
                       ("hydrogen_populations","the density backend takes hydrogen from the EOS"))
         haskey(datasets,key) && throw(ArgumentError("atmosphere.datasets.$key is not allowed with [density]: $why"))

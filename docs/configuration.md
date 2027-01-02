@@ -69,7 +69,8 @@ zero when absent). The field is `Bx`, `By`, `Bz` or, in the observer's frame, `B
 strength and its azimuth on the sky from the image's +x axis, radians), all three or none. Forward runs may also map `ne`, `rho`, `pgas` and `hydrogen_populations`: then the
 equilibrium is not solved and what is given is used as is ([A given atmosphere](io.md#a-given-atmosphere)).
 `z_columns_m` gives every column its own heights (forward, given atmosphere, on z; or any run with `[density]` on z).
-With [`[density]`](#density-electron_density-densitygeometry) an inversion too maps `rho` and `ne` (required), and on
+With [`[density]`](#density-electron_density-densitygeometry) an inversion too maps `rho` (required) and `ne`
+(required with `[electron_density] source = "prescribed"`, refused with `"eos"`), and on
 log τ or log m optionally `z_reference_m`; `top_column_mass` on log τ or z ([Inputs and
 outputs](io.md#a-prescribed-density-density)). `pgas` and `hydrogen_populations` are refused with `[density]`.
 
@@ -124,20 +125,20 @@ only if HSEMHS reports unresolved cells.
 ## `[density]`, `[electron_density]`, `[density.geometry]`
 
 In development ([Physics](physics.md#prescribed-density-and-electron-density-in-development)). A `[density]` section
-selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ and nₑ are the input's and
-stay fixed while T changes; P = P(T, ρ) from the EOS table; χ₅₀₀ from the 500 nm continuum with the prescribed nₑ; z,
-τ₅₀₀ and m are integrated along the native axis (trapezoids in z). Without `[density]` nothing changes. The table says
-which quantities still use the EOS's own nₑ.
+selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ is the input's and stays
+fixed while T changes; P = P(T, ρ) from the EOS table; nₑ the input's (fixed) or the EOS table's nₑ(T, P) at that P
+(recomputed with T); χ₅₀₀ from the 500 nm continuum with that nₑ; z, τ₅₀₀ and m are integrated along the native axis
+(trapezoids in z). Without `[density]` nothing changes. The table in Physics says which quantities use which nₑ.
 
 | Key | Values (default first) | |
 |---|---|---|
 | `[density] reference` | `"prescribed"` | the input's `rho`; `"hse"` and `"mhs"` are not implemented yet |
 | `[density] correction` | `"none"` | `"delta_logrho"` is not implemented yet |
-| `[electron_density] source` | `"prescribed"` | required section; the input's `ne`; `"eos"` is not implemented yet |
+| `[electron_density] source` | `"prescribed"`, `"eos"` | required section; `"prescribed"`: the input's `ne`, fixed; `"eos"`: the EOS table's nₑ(T, P) at P(T, ρ), with its derivatives (no `ne` dataset) |
 | `[density.geometry] anchor` | `"total_pressure"`; `"native_level"` when `z_reference_m` is given; also `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights); a configured anchor overrides the default |
 | `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | `"native_level"` only: its level, in the axis's unit; must lie inside the axis |
 | `[density.geometry] reference_heights` | `"dataset"` with `z_reference_m`, else `"initial"` | `"native_level"` and `"top"` only: the height of the anchored level in each column; `"initial"`: the initial atmosphere's heights under the total-pressure alignment (an input on log τ or log m has none of its own), `"zero"`: flat (logged) |
-| `[density.geometry] chi500` | `"continuum"`, `"eos_table"` | `"eos_table"` is experimental (warned): it carries the EOS's nₑ |
+| `[density.geometry] chi500` | `"continuum"`, `"eos_table"` | `"eos_table"`: the EOS table's χ₅₀₀(T, P); consistent with `source = "eos"`, experimental (warned) with a prescribed nₑ, whose value it does not carry |
 | `[density.geometry] top_column_mass` | `"initial"` | log τ and z: m₁ is fixed once at the start (the `top_column_mass` dataset, else P₁/(μ g) of the initial state) and frozen; `"hydrostatic"` was removed |
 
 **Anchors** (log τ and log m). The native axis fixes every column's spacing; the anchor fixes its absolute height (the
@@ -233,8 +234,9 @@ source = "prescribed"
 `on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors. The geometry keys are in
 `[density.geometry]` because the top-level `geometry` key ([[observations]] geometry) is a string.
 
-Refused combinations: Kurucz LTE lines with `eos_model = "lte"` (their lower levels take Wittmann's own nₑ; with
-`"nlte"` they take the prescribed one); any anchor key, or `z_reference_m`, on z; `anchor_value` with any anchor but
+Refused combinations: Kurucz LTE lines with `eos_model = "lte"` and a prescribed nₑ (their lower levels take Wittmann's
+own nₑ; with `"nlte"` they take the prescribed one, and with `source = "eos"` the two agree); an `ne` dataset with
+`source = "eos"`; any anchor key, or `z_reference_m`, on z; `anchor_value` with any anchor but
 `"native_level"`; `z_reference_m` or `reference_heights` with `"total_pressure"` or `"tau_unity"`; `top_column_mass` on
 log m; `top_column_mass = "hydrostatic"`; `z_reference_m` with `reference_heights` other than `"dataset"`; a snapshot
 (`atmos_model_format`) input. Spherical views with columns along an inclined main view stay refused, as without `[density]`. The submission

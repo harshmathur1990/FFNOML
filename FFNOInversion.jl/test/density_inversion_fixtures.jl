@@ -44,6 +44,7 @@ function density_inversion_problem(tab,eos,kind;context=serial_context(options=P
     root=isroot(context)
     atmosphere=root ? density_test_atmosphere(tab,kind;nx,ny,view,field) : nothing
     root && (atmosphere.vturb.=1.5e3; atmosphere.vz.=[300sin(0.2k+x-y) for k in axes(atmosphere.vz,1),x in 1:nx,y in 1:ny])
+    root && get(options,:electron_density,:prescribed)===:eos && (atmosphere.ne=nothing)      # nₑ from the EOS
     d=distribute_atmosphere(Float64,atmosphere,context)
     backend=prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,anchor,options...),d,context;synthesis_eos=eos)
     a=d.local_atmosphere
@@ -92,12 +93,12 @@ function density_inversion_problem(tab,eos,kind;context=serial_context(options=P
 end
 
 """The coordinate invariants of the backend's last valid reconstruction against its references (returns a list of the
-broken ones, empty when all hold): ρ and nₑ bitwise the prescribed ones; log τ bitwise the axis (τ mode); z bitwise the grid
+broken ones, empty when all hold): ρ bitwise the prescribed one, nₑ the prescribed one or the EOS's of that state; log τ bitwise the axis (τ mode); z bitwise the grid
 (z mode); m₁ (τ, z) and the anchor's frozen values bitwise `frozen`."""
 function density_invariant_failures(b,a,frozen)
     broken=String[]
     a.rho==b.rho_reference || push!(broken,"rho")
-    a.ne==b.ne_reference || push!(broken,"ne")
+    a.ne==(isempty(b.electron) ? b.ne_reference : b.electron.ne) || push!(broken,"ne")
     b.mode===:log10tau500 && (all(a.logtau500[k,x,y]===b.axis[k] for k in axes(a.logtau500,1),x in axes(a.logtau500,2),y in axes(a.logtau500,3)) ||
         push!(broken,"logtau500 axis"))
     b.mode===:z_m && (all(a.z[k,x,y]===b.axis[k] for k in axes(a.z,1),x in axes(a.z,2),y in axes(a.z,3)) || push!(broken,"z grid"))
