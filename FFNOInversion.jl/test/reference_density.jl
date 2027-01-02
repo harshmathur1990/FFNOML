@@ -107,6 +107,11 @@ end
     attributes=RDF.density_output_attributes(b.provenance)                  # the HDF5 output says so too
     @test occursin("slanted rays",attributes["density_logtau500_correction"]) && occursin("slanted rays",attributes["density_mu_convention"])
     @test occursin("vertical columns",attributes["density_mu_convention"])
+    # a restart keeps the composite's conventions and takes the checkpoint's boundary values
+    convention=b.provenance["mu_convention"]; correction=b.provenance["logtau500_correction"]
+    @test restore_equilibrium_run_state!(b,equilibrium_run_state(b),d,rd_context)
+    @test b.provenance["mu_convention"]==convention && b.provenance["logtau500_correction"]==correction
+    @test occursin("checkpoint",b.provenance["boundary_values_source"]) && startswith(b.provenance["density_reference"],"hse")
     @test reconstruct_equilibrium!(b,d,rd_context).valid
     la=d.local_atmosphere; ws=b.reference.workspace
     ray(chi)=(c=permutedims(chi,(1,3,2)); t=similar(c); zt=zeros(size(c,2),size(c,3)); tt=zeros(UInt8,size(zt));

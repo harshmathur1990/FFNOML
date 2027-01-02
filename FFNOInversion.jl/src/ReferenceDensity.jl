@@ -207,7 +207,12 @@ function restore_equilibrium_run_state!(b::ReferenceDensityBackend,state,distrib
     restored=restore_equilibrium_run_state!(b.base,state,b.base_distributed,context)
     _copy_frozen_values!(b.corrected,b.base)
     _restored_provenance!(b.corrected)
-    merge!(b.provenance,filter(((k,_),)->!startswith(k,"density_"),b.base.provenance))
+    # only the restored boundary values' entries (the composite's own reference, correction and conventions stay)
+    for (k,v) in b.base.provenance
+        (startswith(k,"ptot_") || startswith(k,"anchor") || startswith(k,"reference_heights") || k in ("top_column_mass",
+            "boundary_values_source")) && (b.provenance[k]=v)
+    end
+    haskey(b.base.provenance,"ptot_columns_below") || (delete!(b.provenance,"ptot_columns_below"); delete!(b.provenance,"ptot_columns_above"))
     restored
 end
 """The corrected pipeline's column mass [kg m⁻²] (from the corrected ρ), with the reference backend's attributes."""
