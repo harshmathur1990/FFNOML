@@ -29,7 +29,9 @@
   balance of P + B²/(2μ₀) at one height for the column offsets (not for ρ); its derivative kinks where the reference's
   crossing moves to another level, and columns whose bottom lies below the reference are placed by a hydrostatic
   extrapolation. P_ref and m₁ are those of the initial atmosphere for the whole run. Only temperature and magnetic
-  controls enter it (ρ is prescribed, nₑ prescribed or the EOS's); column mass and τ off the τ axis reach no spectrum yet.
+  controls enter it, and the density correction q (ρ = ρ_ref 10^q, nₑ prescribed or the EOS's); column mass and τ off the
+  τ axis reach no spectrum yet. The density regularization acts on the native coordinate surfaces only; regularization at
+  common geometrical heights is not implemented. The reference density is the input's (HSE or MHS references: later).
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

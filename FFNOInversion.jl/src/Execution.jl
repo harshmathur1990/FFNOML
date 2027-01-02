@@ -219,8 +219,19 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         check_coordinate_consistency(atmosphere)
         config.equilibrium.backend=="given" && set_given_inputs!(atmosphere;rho=rho===nothing ? nothing : flip(rho),
             pgas=pgas===nothing ? nothing : flip(pgas),hydrogen=hydrogen===nothing ? nothing : flip(hydrogen))
-        # a prescribed density ([density]): ρ and nₑ as they are, the backend's references
-        config.equilibrium.backend=="density" && (atmosphere.rho=flip(rho))
+        # a prescribed density ([density]): ρ and nₑ as they are, the backend's references; with a correction, q (the
+        # control) from the delta_logrho dataset, else zero
+        if config.equilibrium.backend=="density"
+            atmosphere.rho=flip(rho)
+            if config.equilibrium.density.correction===:delta_logrho
+                q=config.atmosphere.delta_logrho_dataset===nothing ? zeros(T,size(atmosphere.temperature)) :
+                    flip(T.(_zyx_to_zxy(_time_slice(_from_atmosphere_storage(_read_dataset(file,config.atmosphere.delta_logrho_dataset),
+                        storage_order),config.time_index,3,"delta_logrho"))))
+                size(q)==size(atmosphere.temperature) && all(isfinite,q) || throw(ArgumentError(
+                    "delta_logrho $(config.atmosphere.delta_logrho_dataset) must have the atmosphere's shape and be finite"))
+                atmosphere.delta_logrho=q
+            end
+        end
         (atmosphere=atmosphere,)
     end
     config.mode===:forward && return InversionInputBundle(atmosphere_data.atmosphere,nothing)
@@ -484,7 +495,7 @@ function _write_normal_atmosphere(file,config,result)
     atmosphere=result.atmosphere;kind=vertical_coordinate(atmosphere.grid)
     attributes(file)["column_heights"]=Int(atmosphere.column_heights)
     file[_native_axis_dataset(kind)]=native_depth(atmosphere.grid)
-    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton)
+    for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:logtau500,:chi500,:h_neutral,:h_proton,:delta_logrho)
         value=getfield(atmosphere,name)
         value===nothing || (file[string(name)]=_with_time_zyx(name===:vz && config.vz_positive===:down ? -value : value))
     end
@@ -822,9 +833,11 @@ function _atmosphere_reference_id(atmosphere;prescribed_density::Bool=false)
     end
     frame=atmosphere.grid.frame                        # nodes and observer-frame controls depend on it
     frame isa ColumnFrame && for u in observer_axes(frame),v in u; SHA.update!(hash,reinterpret(UInt8,vec(v))); end
-    # [density]: the prescribed ρ, nₑ and per-column heights are inputs of the physics too (HSEMHS runs keep their IDs)
+    # [density]: the prescribed ρ, nₑ, per-column heights and the start's density correction are inputs of the physics too
+    # (HSEMHS runs keep their IDs)
     if prescribed_density
-        for (name,value) in (("rho",atmosphere.rho),("ne",atmosphere.ne),("z_columns",atmosphere.column_heights ? atmosphere.z : nothing))
+        for (name,value) in (("rho",atmosphere.rho),("ne",atmosphere.ne),("z_columns",atmosphere.column_heights ? atmosphere.z : nothing),
+                ("delta_logrho",atmosphere.delta_logrho))
             value===nothing && continue
             SHA.update!(hash,codeunits(name*string(size(value))))
             SHA.update!(hash,reinterpret(UInt8,vec(value)))

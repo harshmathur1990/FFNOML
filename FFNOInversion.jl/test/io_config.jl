@@ -177,7 +177,8 @@ using HDF5
                     (c->c["density"]["reference"]="hse","not implemented before PR 4"),
                     (c->c["density"]["reference"]="mhs","not implemented before PR 4"),
                     (c->c["density"]["reference"]="other","must be \"prescribed\""),
-                    (c->c["density"]["correction"]="delta_logrho","not implemented before PR 3"),
+                    (c->c["density"]["correction"]="delta_logrho","needs a [[inversion.controls]] entry with variable = \"delta_logrho\""),
+                    (c->c["density"]["correction"]="other","must be \"none\" or \"delta_logrho\""),
                     (c->c["electron_density"]["source"]="other","must be \"prescribed\" or \"eos\""),
                     (c->delete!(c,"electron_density"),"needs [electron_density]"),
                     (c->c["density"]["unknown"]=1,"unknown key(s) in [density]"),
@@ -215,6 +216,33 @@ using HDF5
                 c=base(kind); geometry!(c,"top_column_mass"=>"other"); @test occursin("top_column_mass must be",refusal(c))
             end
             c=base(kind); geometry!(c,"chi500"=>"eos_table"); @test load(c).equilibrium.density.chi500===:eos_table
+            # the density correction: its control (with a fixed deepest node), its regularization block, its start dataset
+            key,_,nodekey,values=axes[kind]
+            qcontrol()=Dict{String,Any}("variable"=>"delta_logrho",nodekey=>values,"control_nx"=>1,"control_ny"=>1,"lower"=>-2.0,
+                "upper"=>2.0,"scale"=>0.3,"fixed_nodes"=>[values[end]])
+            c=base(kind); c["density"]["correction"]="delta_logrho"; push!(c["inversion"]["controls"],qcontrol())
+            c["regularization"]=Dict{String,Any}("delta_logrho"=>Dict{String,Any}("zero"=>0.01,"vertical"=>1e-3,"horizontal"=>1e-4))
+            cfg=load(c); r=cfg.regularization
+            @test cfg.equilibrium.density.correction===:delta_logrho && [x.variable for x in cfg.controls]==[:temperature,:delta_logrho]
+            @test cfg.controls[2].fixed_nodes==[values[end]] && cfg.controls[1].fixed_nodes==Float64[]
+            @test r.density_zero==0.01 && r.density_vertical==1e-3 && r.horizontal[:delta_logrho]==1e-4
+            @test occursin("delta_logrho",dry_run_summary(cfg))
+            datasets!(c,"delta_logrho"=>"q0"); @test load(c).atmosphere.delta_logrho_dataset=="q0"
+            # refused: the control, the block or the dataset without the correction; a fixed node that is not a node; every
+            # node fixed; an unknown key; the horizontal weight twice; a forward run is fine without the control
+            c=base(kind); push!(c["inversion"]["controls"],qcontrol()); @test occursin("needs [density] correction",refusal(c))
+            c=base(kind); c["regularization"]=Dict{String,Any}("delta_logrho"=>Dict{String,Any}("zero"=>0.1))
+            @test occursin("[regularization.delta_logrho] needs [density] correction",refusal(c))
+            c=base(kind); datasets!(c,"delta_logrho"=>"q0"); @test occursin("datasets.delta_logrho needs [density] correction",refusal(c))
+            c=base(kind); c["density"]["correction"]="delta_logrho"; q=qcontrol(); q["fixed_nodes"]=[123.0]
+            push!(c["inversion"]["controls"],q); @test occursin("fixed_nodes must be among",refusal(c))
+            c=base(kind); c["density"]["correction"]="delta_logrho"; q=qcontrol(); q["fixed_nodes"]=values
+            push!(c["inversion"]["controls"],q); @test occursin("holds every node",refusal(c))
+            c=base(kind); c["density"]["correction"]="delta_logrho"; push!(c["inversion"]["controls"],qcontrol())
+            c["regularization"]=Dict{String,Any}("delta_logrho"=>Dict{String,Any}("smooth"=>1.0)); @test occursin("unknown key(s) in [regularization.delta_logrho]",refusal(c))
+            c["regularization"]=Dict{String,Any}("delta_logrho"=>Dict{String,Any}("horizontal"=>1.0),"horizontal"=>Dict{String,Any}("delta_logrho"=>1.0))
+            @test occursin("given twice",refusal(c))
+            c=base(kind); c["density"]["correction"]="delta_logrho"; c["solver"]["max_iterations"]=0; @test load(c).mode===:forward
         end
         # the anchor: τ and m axes
         for kind in ("log10tau500","log10m")

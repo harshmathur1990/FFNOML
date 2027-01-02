@@ -73,7 +73,7 @@ end
 
 _db_bytes(f)=(f(); f(); minimum(@allocated(f()) for _ in 1:3))
 function _db_kernel!(b,d,ctx)
-    DB._density_state!(b,d.local_atmosphere.temperature); DB._density_reduce!(b.counts,ctx); DB._density_finish!(b,d.local_atmosphere)
+    DB._density_state!(b,d.local_atmosphere.temperature,d.local_atmosphere.delta_logrho); DB._density_reduce!(b.counts,ctx); DB._density_finish!(b,d.local_atmosphere)
     nothing
 end
 
@@ -257,6 +257,109 @@ end
     end
     nz,nx,ny=size(a.temperature)
     @info "density backend persistent memory, EOS nₑ ($kind)" bytes_per_point=DB.density_backend_bytes(b)/(nz*nx*ny)
+end
+
+# ---- a density correction ([density] correction = "delta_logrho"): ρ = ρ_ref 10^q, q the control
+_db_q(T)=[0.08*sin(0.37k+0.9x-0.6y) for k in axes(T,1),x in axes(T,2),y in axes(T,3)]
+function _db_corrected_atmosphere(args...;eos_ne=false,kwargs...)
+    a=_db_atmosphere(args...;kwargs...); eos_ne && (a.ne=nothing); a.delta_logrho=_db_q(a.temperature); a
+end
+"""Reconstruct at T and q, return copies of the fields (the outcome must be valid)."""
+function _db_at_q!(b,d,ctx,T,q)
+    a=d.local_atmosphere; copyto!(a.temperature,T); copyto!(a.delta_logrho,q)
+    o=reconstruct_equilibrium!(b,d,ctx); @test o.valid
+    _db_fields(a)
+end
+"""The joint tangent in (δT, δq) against central differences, and the dot test with q̄; returns (fd errors, dot error)."""
+function _db_check_correction_derivatives(b,d,ctx;rng=MersenneTwister(11),h=1e-3)
+    a=d.local_atmosphere; T0=copy(a.temperature); q0=copy(a.delta_logrho); eos_ne=!isempty(b.electron)
+    dT=_db_dT(T0); dq=[0.05*cos(0.3k+x-0.5y) for k in axes(T0,1),x in axes(T0,2),y in axes(T0,3)]
+    plus=_db_at_q!(b,d,ctx,T0.+h.*dT,q0.+h.*dq); minus=_db_at_q!(b,d,ctx,T0.-h.*dT,q0.-h.*dq); _db_at_q!(b,d,ctx,T0,q0)
+    t=AtmosphereCotangent(a); t.temperature.=dT; t.delta_logrho.=dq
+    equilibrium_jvp!(t,b,d,ctx)
+    err=Dict{Symbol,Float64}()
+    for name in (eos_ne ? (:rho,:pgas,:chi500,:z,:ne) : (:rho,:pgas,:chi500,:z))
+        fd=(getfield(plus,name).-getfield(minus,name))./(2h)
+        err[name]=all(iszero,fd) ? (all(iszero,getfield(t,name)) ? 0.0 : Inf) : _db_rel(getfield(t,name),fd)
+    end
+    eos_ne || @test all(iszero,t.ne)
+    bar=AtmosphereCotangent(a)
+    bar.pgas.=randn(rng,size(T0))./a.pgas; bar.chi500.=randn(rng,size(T0))./a.chi500; bar.z.=randn(rng,size(T0))./1e5
+    bar.rho.=randn(rng,size(T0))./a.rho; bar.ne.=randn(rng,size(T0))./a.ne
+    saved=(copy(bar.pgas),copy(bar.chi500),copy(bar.z),copy(bar.rho),copy(bar.ne))
+    @test equilibrium_vjp!(bar,b,d,ctx)===:exact
+    @test (bar.pgas,bar.chi500,bar.z,bar.rho,bar.ne)==saved
+    lhs=dot(t.pgas,bar.pgas)+dot(t.chi500,bar.chi500)+dot(t.z,bar.z)+dot(t.rho,bar.rho)+dot(t.ne,bar.ne)
+    rhs=dot(dT,bar.temperature)+dot(dq,bar.delta_logrho)
+    err,abs(lhs-rhs)/max(abs(lhs),abs(rhs))
+end
+
+@testset "Density backend, correction: ρ = ρ_ref 10^q, references, no accumulation, stamps ($kind)" for kind in (:log10tau500,:log10m,:z_m)
+    a0=_db_corrected_atmosphere(tab,kind); rho0=copy(a0.rho); q0=copy(a0.delta_logrho)
+    b,d,ctx=_db_prepare(tab,eos,a0;correction=:delta_logrho); a=d.local_atmosphere
+    @test b.rho_reference==rho0 && a.rho==rho0 .* exp10.(q0) && DB.has_density_partial(b.pressure)
+    @test startswith(b.provenance["density_correction"],"delta_logrho")
+    # q = 0: exactly the uncorrected backend's state (10^0 = 1)
+    z0=_db_atmosphere(tab,kind); z0.delta_logrho=zeros(size(z0.temperature))
+    bz,dz,_=_db_prepare(tab,eos,z0;correction=:delta_logrho); bn,dn,_=_db_prepare(tab,eos,_db_atmosphere(tab,kind))
+    @test _db_fields(dz.local_atmosphere)==_db_fields(dn.local_atmosphere)
+    # q1, q2, q1: bit-identical; ρ_ref never changes; the native coordinate stays the axis
+    T1=copy(a.temperature); f1=_db_at_q!(b,d,ctx,T1,q0); f2=_db_at_q!(b,d,ctx,T1,q0.+0.3)
+    @test f2.rho≈rho0 .* exp10.(q0.+0.3) rtol=1e-14 && f2.pgas!=f1.pgas && b.rho_reference==rho0
+    @test _db_at_q!(b,d,ctx,T1,q0)==f1
+    kind===:log10tau500 && @test f2.logtau500==f1.logtau500
+    kind===:z_m && @test f2.z==f1.z
+    kind===:log10m && @test f2.z!=f1.z                              # on a column-mass axis z follows ρ
+    # an external change of a.rho is overwritten from ρ_ref and q
+    a.rho.=1.0; @test _db_at_q!(b,d,ctx,T1,q0)==f1
+    # a q that takes ρ out of the table: the trial is rejected collectively; then the valid state comes back
+    copyto!(a.delta_logrho,q0); a.delta_logrho[3,2,1]=40.0
+    bad=reconstruct_equilibrium!(b,d,ctx); @test !bad.valid && equilibrium_rejects_trial(b,bad)
+    @test _db_at_q!(b,d,ctx,T1,q0)==f1
+    # stale q: the derivatives refuse it
+    a.delta_logrho[2,1,1]+=1e-9
+    @test_throws ArgumentError equilibrium_jvp!(AtmosphereCotangent(a),b,d,ctx)
+    _db_at_q!(b,d,ctx,T1,q0)
+    # refused: a correction without q, q without a correction
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_atmosphere(tab,kind);correction=:delta_logrho)
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_corrected_atmosphere(tab,kind))
+    @test_throws ArgumentError _db_prepare(tab,eos,_db_corrected_atmosphere(tab,kind);correction=:other)
+end
+
+@testset "Density backend, correction: exact tangent and adjoint in (T, q) ($kind, $(name))" for (kind,name,opts,view,field,eos_ne) in (
+        (:log10tau500,"total pressure (default)",(;),ViewGeometry(),false,false),
+        (:log10tau500,"total pressure, field, inclined mu 0.7",(;),ViewGeometry(0.7,30.0,:inclined),true,false),
+        (:log10tau500,"native level 0",(;anchor=:native_level),ViewGeometry(),false,false),
+        (:log10tau500,"EOS ne",(;),ViewGeometry(),false,true),
+        (:log10m,"total pressure, field",(;),ViewGeometry(),true,false),
+        (:log10m,"native level",(;anchor=:native_level),ViewGeometry(),false,false),
+        (:log10m,"tau unity, EOS ne",(;anchor=:tau_unity),ViewGeometry(),false,true),
+        (:z_m,"grid, mu 0.6",(;),ViewGeometry(mu=0.6),false,false),
+        (:z_m,"grid, EOS ne",(;),ViewGeometry(),false,true))
+    b,d,ctx=_db_prepare(tab,eos,_db_corrected_atmosphere(tab,kind;view,field,eos_ne);correction=:delta_logrho,
+        electron_density=eos_ne ? :eos : :prescribed,opts...)
+    err,dot_err=_db_check_correction_derivatives(b,d,ctx)
+    @info "density backend derivatives, correction ($kind, $name)" fd_rel_rho=err[:rho] fd_rel_pgas=err[:pgas] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] fd_rel_ne=get(err,:ne,0.0) dot_rel=dot_err
+    @test err[:rho]<1e-7 && err[:pgas]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && get(err,:ne,0.0)<1e-7
+    @test dot_err<1e-10
+    kind===:z_m && @test err[:z]==0.0                               # z mode: the grid
+end
+
+@testset "Density backend, correction: no allocation after warm-up ($kind)" for kind in (:log10tau500,:log10m,:z_m)
+    b,d,ctx=_db_prepare(tab,eos,_db_corrected_atmosphere(tab,kind;nx=8,ny=6,field=true);correction=:delta_logrho)
+    a=d.local_atmosphere; t=AtmosphereCotangent(a); t.temperature.=_db_dT(a.temperature); t.delta_logrho.=0.01
+    bar=AtmosphereCotangent(a); bar.pgas.=1 ./a.pgas; bar.chi500.=1 ./a.chi500; bar.z.=1e-5; bar.rho.=1 ./a.rho
+    kernel=_db_bytes(()->_db_kernel!(b,d,ctx))
+    jvp=_db_bytes(()->equilibrium_jvp!(t,b,d,ctx))
+    vjp=_db_bytes(()->equilibrium_vjp!(bar,b,d,ctx))
+    @info "density backend bytes per call after warm-up, correction ($kind)" threads=Threads.nthreads() kernel jvp vjp
+    if Threads.nthreads()==1
+        @test kernel==0 && jvp==0 && vjp==0
+    else
+        @test kernel<=4*16_384 && jvp<=2*16_384 && vjp<=16_384
+    end
+    nz,nx,ny=size(a.temperature)
+    @info "density backend persistent memory, correction ($kind)" bytes_per_point=DB.density_backend_bytes(b)/(nz*nx*ny)
 end
 
 @testset "Density backend: Kurucz LTE lines in the synthesis setup follow the nₑ source" begin

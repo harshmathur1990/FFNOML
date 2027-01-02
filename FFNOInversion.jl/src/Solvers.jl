@@ -1,4 +1,4 @@
-const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vx_sky,:vy_sky,:vturb,:Bx,:By,:Bz,:Blos,:Bhor,:azi)
+const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vx_sky,:vy_sky,:vturb,:Bx,:By,:Bz,:Blos,:Bhor,:azi,:delta_logrho)
 """Velocity and field controls in the observer's frame (ObserverFrame.jl): each sets one component and keeps the others."""
 _observer_control(variable::Symbol)=variable in VELOCITY_CONTROLS || variable in FIELD_CONTROLS
 
@@ -151,6 +151,7 @@ function _control_destination(atmosphere::Atmosphere3D,variable::Symbol)
         throw(ArgumentError("vlos off the vertical is n·v, not one stored field: use _control_values/_set_vlos!"))
     end
     variable in (:vx,:vy,:vz,:vturb) && return getfield(atmosphere,variable)
+    variable===:delta_logrho && return _density_correction_field(atmosphere)      # q, which the density backend applies
     if variable in (:Bx,:By,:Bz)
         atmosphere.magnetic_field===nothing && throw(ArgumentError("$variable control requested but B is unavailable"))
         return getfield(atmosphere.magnetic_field,variable)

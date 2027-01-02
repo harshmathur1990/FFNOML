@@ -17,6 +17,7 @@ function _variable_tangent(a,d,variable)
     end
     variable===:pgas_boundary && return @view(d.pgas[1:1,:,:])
     variable in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z) && return getfield(d,variable)
+    variable===:delta_logrho && return _density_correction_field(d)
     variable in (:Bx,:By,:Bz) && return getfield(d.magnetic_field,variable)
     if variable in (:B,:inc,:azi,:Blos,:Bhor)
         # in the observer's frame (ObserverFrame.jl): the field and its tangent along e1, e2 and n
@@ -86,8 +87,7 @@ end
 function _distributed_residual_blocks(problem,context)
     a=problem.distributed.local_atmosphere;spec=problem.regularization
     axis=_vertical_spacing_axis(a.grid,spec);blocks=NamedTuple[]
-    for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
-        typ=spec.vertical.types[i];weight=spec.vertical.regularize*spec.vertical.weights[i]
+    for (var,typ,weight) in _vertical_terms(spec)
         (typ==0 || weight==0) && continue
         values=_vertical_values!(_atmospheric_variable(a,var),var,typ)./get(spec.scales,var,1.0)
         boundary=var===:pgas_boundary && typ==1

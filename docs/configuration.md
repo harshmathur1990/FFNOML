@@ -71,7 +71,8 @@ equilibrium is not solved and what is given is used as is ([A given atmosphere](
 `z_columns_m` gives every column its own heights (forward, given atmosphere, on z; or any run with `[density]` on z).
 With [`[density]`](#density-electron_density-densitygeometry) an inversion too maps `rho` (required) and `ne`
 (required with `[electron_density] source = "prescribed"`, refused with `"eos"`), and on
-log τ or log m optionally `z_reference_m`; `top_column_mass` on log τ or z ([Inputs and
+log τ or log m optionally `z_reference_m`; `top_column_mass` on log τ or z; `delta_logrho` (the start's density correction,
+with `correction = "delta_logrho"`) ([Inputs and
 outputs](io.md#a-prescribed-density-density)). `pgas` and `hydrogen_populations` are refused with `[density]`.
 
 ## `[equilibrium]`
@@ -125,15 +126,15 @@ only if HSEMHS reports unresolved cells.
 ## `[density]`, `[electron_density]`, `[density.geometry]`
 
 In development ([Physics](physics.md#prescribed-density-and-electron-density-in-development)). A `[density]` section
-selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ is the input's and stays
-fixed while T changes; P = P(T, ρ) from the EOS table; nₑ the input's (fixed) or the EOS table's nₑ(T, P) at that P
+selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ is the input's (ρ_ref) and
+stays fixed while T changes, or, with `correction = "delta_logrho"`, ρ = ρ_ref 10^q with q an inverted control; P = P(T, ρ) from the EOS table; nₑ the input's (fixed) or the EOS table's nₑ(T, P) at that P
 (recomputed with T); χ₅₀₀ from the 500 nm continuum with that nₑ; z, τ₅₀₀ and m are integrated along the native axis
 (trapezoids in z). Without `[density]` nothing changes. The table in Physics says which quantities use which nₑ.
 
 | Key | Values (default first) | |
 |---|---|---|
 | `[density] reference` | `"prescribed"` | the input's `rho`; `"hse"` and `"mhs"` are not implemented yet |
-| `[density] correction` | `"none"` | `"delta_logrho"` is not implemented yet |
+| `[density] correction` | `"none"`, `"delta_logrho"` | `"delta_logrho"`: ρ = ρ_ref 10^q, q = log₁₀(ρ/ρ_ref) the control `delta_logrho` (required in an inversion), applied anew from the immutable ρ_ref at every evaluation; the start's q is the `delta_logrho` dataset, else 0 |
 | `[electron_density] source` | `"prescribed"`, `"eos"` | required section; `"prescribed"`: the input's `ne`, fixed; `"eos"`: the EOS table's nₑ(T, P) at P(T, ρ), with its derivatives (no `ne` dataset) |
 | `[density.geometry] anchor` | `"total_pressure"`; `"native_level"` when `z_reference_m` is given; also `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights); a configured anchor overrides the default |
 | `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | `"native_level"` only: its level, in the axis's unit; must lie inside the axis |
@@ -419,6 +420,14 @@ with `horizontal_order = 2`). Because of the metres, a step of one scale unit be
 10⁻¹⁰ × the strength: strengths of order dx² (10¹⁰ at 100 km) are needed to matter. It is the only smoothness on vx and
 vy. Control maps coarser than the grid smooth horizontally too.
 
+**`[regularization.delta_logrho]`** (with `[density] correction = "delta_logrho"`): the density correction's own block,
+F = χ² + λ_ρ ‖q‖² + λ_v ‖D_s² q‖² + λ_h ‖∇_h q‖²: `zero` (λ_ρ, its departure from zero, vertical type 3), `vertical` (λ_v,
+its second derivative along the native coordinate, type 4, per `length_scale_dex` or `length_scale_m`) and `horizontal`
+(λ_h, as a `[regularization.horizontal]` entry, which may give it instead but not as well). All three act on the native
+coordinate surfaces (constant log τ, log m or z), not at common geometrical heights; on log τ and log m axes these differ,
+since the surfaces move with the reconstructed heights. The seven vertical slots are unchanged. Defaults 0; q is in dex,
+so its scale is 1.
+
 **`[regularization.scales]`**: the unit of each field in the penalties, per variable: `temperature`, `vlos`,
 `vx_sky`, `vy_sky`, `vx`, `vy`, `vz`, `vturb`, `B`, `Blos`, `Bhor`, `inc`, `azi`, `pgas_boundary`. A missing scale is 1 (in SI units, so give them all); the
 examples use 1000 K, 1000 m/s, 0.1 T, 1 rad and 0.1 Pa.
@@ -437,11 +446,12 @@ One **`[[inversion.controls]]`** table per inverted variable:
 
 | Key | Meaning |
 |---|---|
-| `variable` | `temperature`, `vturb`, and in the observer's frame (the main view's): `vlos` (along the line of sight, positive toward the observer), `vx_sky`, `vy_sky` (along the image axes), `Blos`, `Bhor` (the transverse strength, ≥ 0) and `azi` (its azimuth on the sky from the image's +x axis, radians). Each sets its own component and keeps the others; at μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x. The local vx, vy, vz, Bx, By, Bz are not controls. Variables without a table keep the start atmosphere's values |
+| `variable` | `temperature`, `vturb`, `delta_logrho` (with `[density] correction = "delta_logrho"`: q = log₁₀(ρ/ρ_ref), dex; bounds any sign, e.g. −2 to 2, scale 0.3), and in the observer's frame (the main view's): `vlos` (along the line of sight, positive toward the observer), `vx_sky`, `vy_sky` (along the image axes), `Blos`, `Bhor` (the transverse strength, ≥ 0) and `azi` (its azimuth on the sky from the image's +x axis, radians). Each sets its own component and keeps the others; at μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x. The local vx, vy, vz, Bx, By, Bz are not controls. Variables without a table keep the start atmosphere's values |
 | `log_tau_nodes`, `log_m_nodes`, `z_nodes_m` | node positions on the input's axis. More nodes resolve more structure but are harder to constrain; 10 per variable from log τ −8 to 1.5 fitted FAL-C. The top node sets where the transition region starts, since the corona is added above the column |
 | `control_nx`, `control_ny` (1) | the control map size. Equal to the grid: one set of nodes per pixel. Smaller: the nodes are interpolated horizontally, which smooths and reduces the number of controls |
 | `lower`, `upper` | physical bounds of the field; points carried past them are held at them. Make the temperature bound high enough for a transition region (150 kK) |
 | `scale` | the control unit: steps, step limits and tolerances are in multiples of it, so it balances variables against each other (1000 K and 1000 m/s by default in the examples) |
+| `fixed_nodes` (none) | nodes (among the node positions) held at their start: no step moves them. With `delta_logrho` at the deepest node, q stays 0 in the deep photosphere (with linear interpolation, below it too) |
 
 ## `[solver]`
 

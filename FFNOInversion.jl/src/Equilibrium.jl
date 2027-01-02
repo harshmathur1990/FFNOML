@@ -514,7 +514,7 @@ backend is prepared (`read_density_column_map`).
 """
 struct DensityConfig
     reference::Symbol                         # :prescribed
-    correction::Symbol                        # :none
+    correction::Symbol                        # :none or :delta_logrho (ρ = ρ_ref 10^q, q the control)
     electron_density::Symbol                  # :prescribed (datasets.ne) or :eos (the EOS table's nₑ(T, P))
     anchor::Symbol                            # :total_pressure, :native_level, :tau_unity, :top; :none on z
     anchor_value::Union{Nothing,Float64}      # native-coordinate value; nothing: the default
@@ -573,7 +573,7 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     unknown=setdiff(collect(keys(raw)),collect(_DENSITY_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [density]: $(join(sort(unknown),", "))"))
     density_reference=_density_choice(raw,"reference","density","prescribed",("prescribed",),Dict("hse"=>"PR 4","mhs"=>"PR 4"))
-    correction=_density_choice(raw,"correction","density","none",("none",),Dict("delta_logrho"=>"PR 3"))
+    correction=_density_choice(raw,"correction","density","none",("none","delta_logrho"),Dict{String,String}())
     haskey(cfg,"electron_density") || throw(ArgumentError("[density] needs [electron_density] source = \"prescribed\" (the "*
         "input's ne, datasets.ne) or \"eos\" (the EOS table's ne at (T, P))"))
     er=cfg["electron_density"]; er isa AbstractDict || throw(ArgumentError("[electron_density] must be a table"))

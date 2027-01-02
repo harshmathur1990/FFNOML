@@ -42,7 +42,7 @@ function density_inversion_bytes(f)
     t=AtmosphereCotangent(a); t.temperature.=0.01 .* a.temperature
     bar=AtmosphereCotangent(a); bar.pgas.=1 ./a.pgas; bar.chi500.=1 ./a.chi500; bar.z.=1e-5
     v=sin.(1:length(params)); w=cos.(1:length(lin.residual))
-    kernel()=(DIN._density_state!(b,a.temperature); DIN._density_reduce!(b.counts,ctx); DIN._density_finish!(b,a); nothing)
+    kernel()=(DIN._density_state!(b,a.temperature,a.delta_logrho); DIN._density_reduce!(b.counts,ctx); DIN._density_finish!(b,a); nothing)
     r=(reconstruction_kernel=_din_bytes(kernel),
        equilibrium_jvp=_din_bytes(()->equilibrium_jvp!(t,b,d,ctx)),
        equilibrium_vjp=_din_bytes(()->equilibrium_vjp!(bar,b,d,ctx)),
@@ -123,7 +123,10 @@ end
     end
     accepted=count(r->r.accepted,history); rejected_steps=count(r->!r.accepted,history)
     @info "density inversion LM ($kind, $name)" objective_start=base.components.total objective_end=one.state.objective accepted rejected_steps
-    @test accepted>=1 && rejected_steps>=1 && one.state.objective<base.components.total
+    @test accepted>=1 && one.state.objective<base.components.total
+    # rejected LM steps: the high acceptance ratio rejects early undamped steps with a prescribed nₑ; with the EOS's nₑ
+    # they can all pass (the rejected trial above covers the rejection path in every case)
+    get(get(opts,:options,(;)),:electron_density,:prescribed)===:eos || @test rejected_steps>=1
     # no cumulative correction: back at the start parameters, the start's fields bitwise
     _din_quiet(()->evaluate_objective!(f.problem,f.layout,p0,f.context))
     @test a.temperature==start.T && a.z==start.z && a.pgas==start.pgas && f.workspace.output.data==start.out
@@ -149,6 +152,65 @@ end
     @test resumed.state.objective≈straight.state.objective rtol=1e-10
     @test resumed.state.history[end].accepted==straight.state.history[end].accepted
     @test isempty(density_invariant_failures(hb,h.distributed.local_atmosphere,density_frozen_values(g.backend)))
+end
+
+# a density correction: T and q = delta_logrho controls, the density regularization block (zero, vertical, horizontal)
+DCASES=[(:log10tau500,"total pressure",(;)),(:log10tau500,"native level, inclined main view, field",
+            (anchor=:native_level,view=ViewGeometry(0.7,30.0,:inclined),field=true)),
+        (:log10m,"total pressure, field",(field=true,)),(:log10m,"native level",(anchor=:native_level,)),
+        (:z_m,"grid, EOS ne",(options=(electron_density=:eos,),))]
+_din_p(layout)=(p0=initial_parameters(layout); p0.+[i<=8 ? 40.0*sin(i) : 0.06*cos(1.7i) for i in eachindex(p0)])
+
+@testset "Density inversion, correction: gradient, residual products ($kind, $name)" for (kind,name,opts) in DCASES
+    f=_din_quiet(()->density_inversion_problem(tab,eos,kind;lines=(:CA,),density_control=true,id="dinq-$kind-$name",opts...))
+    @test [s.variable for s in f.layout.specs]==[:temperature,:delta_logrho]
+    p=_din_p(f.layout)
+    lin=_din_quiet(()->DIN.coupled_residual_linearization(f.problem,f.layout,p,f.context))
+    v=sin.(1:length(p)); w=cos.(1:length(lin.residual))
+    jv=DIN.residual_jvp(lin,v); vjw=DIN.residual_vjp(lin,w)
+    dot_rel=abs(dot(jv,w)-dot(v,vjw))/max(abs(dot(jv,w)),abs(dot(v,vjw)))
+    adjoint=_din_quiet(()->objective_gradient!(HybridAdjointObjectiveGradient(),f.problem,f.layout,p,f.context))
+    oracle=_din_oracle(f.problem,f.layout,p,f.context)
+    g_lin=2 .*DIN.residual_vjp(lin,lin.residual)
+    directional=_din_directional(f.problem,f.layout,p,v,f.context)
+    terms=lin.evaluation.components
+    @info "density inversion derivatives with a correction, Ca II 8542 ($kind, $name)" adjoint_vs_central_fd=_din_rel(adjoint.gradient,oracle) q_part=_din_rel(adjoint.gradient[9:16],oracle[9:16]) residual_dot_rel=dot_rel jtr_directional_rel=abs(dot(g_lin,v)-directional)/abs(directional) objective=terms.total
+    @test norm(oracle[9:16])>0 && _din_rel(adjoint.gradient,oracle)<1e-5 && _din_rel(adjoint.gradient[9:16],oracle[9:16])<1e-5
+    @test _din_rel(g_lin,adjoint.gradient)<1e-10
+    @test abs(dot(g_lin,v)-directional)<=1e-5*abs(directional)
+    @test dot_rel<1e-10
+end
+
+@testset "Density inversion, correction: LM, invariants, no accumulation, restart ($kind, $name)" for (kind,name,opts) in DCASES
+    f=_din_quiet(()->density_inversion_problem(tab,eos,kind;density_control=true,id="lmq-$kind-$name",opts...))
+    b=f.backend; a=f.distributed.local_atmosphere; frozen=density_frozen_values(b); rho_ref=copy(b.rho_reference)
+    p0=initial_parameters(f.layout)
+    base=_din_quiet(()->evaluate_objective!(f.problem,f.layout,p0,f.context)); start=(rho=copy(a.rho),z=copy(a.z),pgas=copy(a.pgas))
+    @test a.rho==rho_ref && isempty(density_invariant_failures(b,a,frozen))          # q = 0: ρ = ρ_ref exactly
+    # a uniform q: ρ = ρ_ref 10^q everywhere; ρ_ref untouched; back at the start, the start's fields bitwise
+    p1=copy(p0); p1[9:16].=0.2
+    _din_quiet(()->evaluate_objective!(f.problem,f.layout,p1,f.context))
+    @test a.rho≈rho_ref .* exp10(0.2) rtol=1e-13 && b.rho_reference==rho_ref && isempty(density_invariant_failures(b,a,frozen))
+    kind===:log10tau500 && @test all(a.logtau500[k,x,y]===b.axis[k] for k in axes(a.logtau500,1),x in axes(a.logtau500,2),y in axes(a.logtau500,3))
+    again=_din_quiet(()->evaluate_objective!(f.problem,f.layout,p0,f.context))
+    @test again.components.total==base.components.total && a.rho==start.rho && a.z==start.z && a.pgas==start.pgas
+    # the density regularization is part of the objective: zero at q = 0 (no horizontal or vertical structure either)
+    @test get(base.components.regularization_terms,:delta_logrho,0.0)==0.0
+    pen=_din_quiet(()->evaluate_objective!(f.problem,f.layout,_din_p(f.layout),f.context))
+    @test get(pen.components.regularization_terms,:delta_logrho,0.0)>0
+    # LM: 3 iterations at once equal 2 + a restart; the invariants hold after each
+    path=joinpath(dir,"lmq_$(kind)_$(hash(name)).checkpoint")
+    options=LMSolverOptions(linear_solver=:krylov,max_iterations=3,cg_max_iterations=20,curvature_probes=0,initial_damping=1e-3,
+        acceptance_ratio=0.5,maximum_scaled_step=2.0,checkpoint_path=path,objective_tolerance=0.0,gradient_tolerance=0.0)
+    straight=_din_quiet(()->lm_invert!(f.problem,f.layout,f.context;options))
+    @test isempty(density_invariant_failures(b,a,frozen)) && straight.state.objective<base.components.total
+    two=_din_quiet(()->density_inversion_problem(tab,eos,kind;density_control=true,id="lmq-$kind-$name",opts...))
+    _din_quiet(()->lm_invert!(two.problem,two.layout,two.context;options=DIN._with_options(options;max_iterations=2,checkpoint_path=path*".2")))
+    h=_din_quiet(()->density_inversion_problem(tab,eos,kind;density_control=true,id="lmq-$kind-$name",opts...))
+    resumed=_din_quiet(()->lm_invert!(h.problem,h.layout,h.context;restart=true,options=DIN._with_options(options;checkpoint_path=path*".2")))
+    @info "density inversion LM with a correction ($kind, $name)" objective_start=base.components.total objective_end=straight.state.objective q_nodes=straight.state.parameters[9:16]
+    @test resumed.state.parameters≈straight.state.parameters rtol=1e-10
+    @test resumed.state.objective≈straight.state.objective rtol=1e-10
 end
 
 @testset "Density inversion: two cameras accumulate through the backend" begin

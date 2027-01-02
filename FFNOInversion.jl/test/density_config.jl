@@ -244,7 +244,7 @@ end
             @test verdicts(kind)=="accepted"
             @test occursin("Wittmann's own electron pressure",verdicts(kind;eos_model="lte"))
             @test occursin("not implemented before PR 4",verdicts(kind;reference="hse"))
-            @test occursin("not implemented before PR 3",verdicts(kind;density="correction = \"delta_logrho\""))
+            @test occursin("needs a [[inversion.controls]] entry",verdicts(kind;density="correction = \"delta_logrho\""))
             @test occursin("HDF5 dataset not found: missing (electron density)",verdicts(kind;ne="missing"))
             @test occursin("has shape",verdicts(kind;rho="short"))
             if kind===:z_m

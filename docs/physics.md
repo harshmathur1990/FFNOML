@@ -43,6 +43,13 @@ every evaluation it computes:
 - χ₅₀₀, from Muspel's continuum at 500 nm with that nₑ;
 - the coordinates z, τ₅₀₀ and m along the native axis, with an anchor fixed at the start.
 
+With `[density] correction = "delta_logrho"` the density is ρ = ρ_ref 10^q, where q = log₁₀(ρ/ρ_ref) is an inversion
+control (`delta_logrho`, nodes on the native axis like any other) and ρ_ref the input's density, never overwritten: every
+evaluation builds ρ from ρ_ref and the current q, so corrections do not accumulate across trials. P(T, ρ), nₑ, χ₅₀₀ and
+the coordinates follow, and the population network and the opacities take the corrected ρ. On a column-mass axis z then
+moves with ρ; on log τ and z the axis stays as it is. Derivatives: δρ = ρ ln 10 δq, δP = (∂P/∂T)_ρ δT + (∂P/∂ρ)_T δρ, and
+q̄ += ρ ln 10 ρ̄, with ρ̄ from the spectrum, the pressure and the coordinates.
+
 Its tangent and adjoint are exact. With the EOS's nₑ they carry δnₑ = (∂nₑ/∂T)_P δT + (∂nₑ/∂P)_T δP, δP = (∂P/∂T)_ρ δT,
 into χ₅₀₀ (through the continuum's nₑ dependence), the network input log₁₀ nₑ and the spectral opacities; the pressure
 dependence is counted once.

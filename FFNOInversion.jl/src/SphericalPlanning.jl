@@ -649,13 +649,13 @@ function hold_uncovered_controls(layout::ControlMapLayout, model, context)
         c = spherical_coverage(v, pixel_rays(v, first(ds).table, kernels); weak_rays=1).covered
         covered = covered === nothing ? c : covered .| c
     end
-    held = fill(false, layout.parameter_count)
+    held = isempty(layout.held) ? fill(false, layout.parameter_count) : copy(layout.held)   # fixed nodes stay held
     for (spec, range) in zip(layout.specs, layout.ranges)
         n, cnx, cny = size(spec.initial)
         reached = control_columns(SphericalCoverage(zeros(Int32, 0, 0, 0), zeros(Int32, 0, 0), zeros(0, 0), covered,
             fill(false, size(covered)), 1, 0.0), cnx, cny)
         for b in 1:cny, a in 1:cnx, node in 1:n
-            held[range[node+(a-1)*n+(b-1)*n*cnx]] = !reached[a, b]
+            held[range[node+(a-1)*n+(b-1)*n*cnx]] |= !reached[a, b]
         end
     end
     _log_line(context, "SPHERICAL controls held at their start (no valid sample reaches them): $(count(held)) of " *

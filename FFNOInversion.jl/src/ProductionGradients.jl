@@ -3,7 +3,7 @@
 Every field is allocated so pullbacks can accumulate without optional-value
 branches. Magnetic cotangents exist only when the primal atmosphere has B.
 """
-mutable struct AtmosphereCotangent{T<:AbstractFloat,A<:AbstractArray{T,3},B}
+mutable struct AtmosphereCotangent{T<:AbstractFloat,A<:AbstractArray{T,3},B,D<:Union{Nothing,A}}
     temperature::A
     vx::A
     vy::A
@@ -15,18 +15,26 @@ mutable struct AtmosphereCotangent{T<:AbstractFloat,A<:AbstractArray{T,3},B}
     z::A
     chi500::A
     magnetic_field::B
+    delta_logrho::D           # q of a density correction (the control), or nothing when the atmosphere has none
 end
+AtmosphereCotangent(t,vx,vy,vz,vturb,pgas,rho,ne,z,chi500,magnetic_field)=
+    AtmosphereCotangent(t,vx,vy,vz,vturb,pgas,rho,ne,z,chi500,magnetic_field,nothing)
 
 function AtmosphereCotangent(atmosphere::Atmosphere3D{T}) where T
     shape=size(atmosphere.temperature); field()=zeros(T,shape)
     magnetic=atmosphere.magnetic_field===nothing ? nothing :
         MagneticField3D(field(),field(),field())
-    AtmosphereCotangent(field(),field(),field(),field(),field(),field(),field(),field(),field(),field(),magnetic)
+    AtmosphereCotangent(field(),field(),field(),field(),field(),field(),field(),field(),field(),field(),magnetic,
+        atmosphere.delta_logrho===nothing ? nothing : field())
 end
 
 function _accumulate!(destination::AtmosphereCotangent,source::AtmosphereCotangent)
     for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500)
         getfield(destination,name).+=getfield(source,name)
+    end
+    if destination.delta_logrho!==nothing
+        source.delta_logrho===nothing && throw(DimensionMismatch("density-correction cotangent is missing"))
+        destination.delta_logrho.+=source.delta_logrho
     end
     if destination.magnetic_field!==nothing
         source.magnetic_field===nothing && throw(DimensionMismatch("magnetic cotangent is missing"))
@@ -39,11 +47,12 @@ end
 
 function _zero_cotangent!(b::AtmosphereCotangent)
     for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500);fill!(getfield(b,name),0);end
+    b.delta_logrho===nothing || fill!(b.delta_logrho,0)
     b.magnetic_field===nothing || foreach(n->fill!(getfield(b.magnetic_field,n),0),(:Bx,:By,:Bz))
     b
 end
 _cotangent_bytes(b::AtmosphereCotangent)=sum(sizeof(getfield(b,n)) for n in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500))+
-    (b.magnetic_field===nothing ? 0 : 3sizeof(b.magnetic_field.Bx))
+    (b.magnetic_field===nothing ? 0 : 3sizeof(b.magnetic_field.Bx))+(b.delta_logrho===nothing ? 0 : sizeof(b.delta_logrho))
 
 _zero_populations!(p::AbstractArray)=fill!(p,zero(eltype(p)))
 _zero_populations!(p::AbstractDict)=(foreach(v->fill!(v,zero(eltype(v))),values(p));p)

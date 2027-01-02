@@ -34,17 +34,21 @@ _dif_truth(T,x0=0,y0=0)=T.*[1.04+0.02sin(0.15k+0.9(x+x0)-0.6(y+y0)) for k in axe
 Collective. `tab` the LTE EOS table, `eos` the WittmannEOS of the synthesis (and of the backend's hydrogen); `kind` the
 native axis; `view` the main view (on log τ and log m an inclined one makes the columns its rays, `[atmosphere]
 columns = "main"`: the mesh model moves them to vertical columns); `lines` (:H, :CA) or (:H,); `populations` :smooth (the
-CPU stand-in on every rank's mesh columns) or a `(root_model, features)` pair (a service on rank 0). Returns the problem
+CPU stand-in on every rank's mesh columns) or a `(root_model, features)` pair (a service on rank 0); `density_control`: a
+density correction too (q = delta_logrho at 2 x 2 x 2 nodes, zero at the start, with its regularization block). Returns the problem
 (corrections of T at 2 x 2 x 2 nodes, observations of `_dif_truth`), its layout, backend, model, workspace, distributed
 atmosphere and the observation's data.
 """
 function density_inversion_problem(tab,eos,kind;context=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads())),
         view=ViewGeometry(),field=false,nx=4,ny=3,lines=(:H,:CA),anchor=:default,populations=:smooth,id="density-$kind",
-        options=(;))
+        options=(;),density_control=false)
     root=isroot(context)
     atmosphere=root ? density_test_atmosphere(tab,kind;nx,ny,view,field) : nothing
     root && (atmosphere.vturb.=1.5e3; atmosphere.vz.=[300sin(0.2k+x-y) for k in axes(atmosphere.vz,1),x in 1:nx,y in 1:ny])
     root && get(options,:electron_density,:prescribed)===:eos && (atmosphere.ne=nothing)      # nₑ from the EOS
+    # a density correction: q (the control) zero at the start; ρ = ρ_ref 10^q in the backend
+    density_control && (options=merge(options,(correction=:delta_logrho,)))
+    root && density_control && (atmosphere.delta_logrho=zeros(size(atmosphere.temperature)))
     d=distribute_atmosphere(Float64,atmosphere,context)
     backend=prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,anchor,options...),d,context;synthesis_eos=eos)
     a=d.local_atmosphere
@@ -84,10 +88,14 @@ function density_inversion_problem(tab,eos,kind;context=serial_context(options=P
     observation=ObservationCube(SpectralCube(data,wave,StokesSet(:I)),fill(1e-2*FFNOInversion.allreduce_max(maximum(abs,data),context),size(data)),
         ones(size(data)))
     nodes=NodeField(fill(5000.0,2,2,2),DIF_NODES[kind],kind)
-    layout=ControlMapLayout(ControlMapSpec(:temperature,nodes;lower=10.0,upper=3.0e4,scale=1000.0))
+    layout=density_control ? ControlMapLayout([ControlMapSpec(:temperature,nodes;lower=10.0,upper=3.0e4,scale=1000.0),
+            ControlMapSpec(:delta_logrho,NodeField(zeros(2,2,2),DIF_NODES[kind],kind);lower=-1.0,upper=1.0,scale=0.1)]) :
+        ControlMapLayout(ControlMapSpec(:temperature,nodes;lower=10.0,upper=3.0e4,scale=1000.0))
     regularization=RegularizationSpec(vertical=VerticalRegularizationSpec((1,0,0,0,0,0,1),1e-5,ntuple(_->1.0,7);
             length_scale_m=kind===:z_m ? 1e5 : nothing),
-        horizontal=Dict(:temperature=>1e-6),scales=Dict(:temperature=>1000.0,:pgas_boundary=>1.0),horizontal_order=1)
+        horizontal=density_control ? Dict(:temperature=>1e-6,:delta_logrho=>1e-5) : Dict(:temperature=>1e-6),
+        scales=Dict(:temperature=>1000.0,:pgas_boundary=>1.0),horizontal_order=1,
+        density_zero=density_control ? 1e-2 : 0.0,density_vertical=density_control ? 1e-4 : 0.0)
     problem=DistributedInversionProblem(model,ws,d,observation,regularization,4.8e4,4.8e4,context;control_layout=layout,reference_id=id)
     (;problem,layout,backend,model,workspace=ws,distributed=d,context,data)
 end
@@ -97,7 +105,7 @@ broken ones, empty when all hold): ρ bitwise the prescribed one, nₑ the presc
 (z mode); m₁ (τ, z) and the anchor's frozen values bitwise `frozen`."""
 function density_invariant_failures(b,a,frozen)
     broken=String[]
-    a.rho==b.rho_reference || push!(broken,"rho")
+    a.rho==(isempty(b.correction) ? b.rho_reference : b.correction) || push!(broken,"rho")
     a.ne==(isempty(b.electron) ? b.ne_reference : b.electron.ne) || push!(broken,"ne")
     b.mode===:log10tau500 && (all(a.logtau500[k,x,y]===b.axis[k] for k in axes(a.logtau500,1),x in axes(a.logtau500,2),y in axes(a.logtau500,3)) ||
         push!(broken,"logtau500 axis"))

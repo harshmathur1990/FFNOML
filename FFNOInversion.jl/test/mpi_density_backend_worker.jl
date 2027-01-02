@@ -34,21 +34,27 @@ function evaluate(b,d,ctx)
     field=a.magnetic_field!==nothing
     t=AtmosphereCotangent(a); t.temperature.=0.01 .* a.temperature .* g(0.1)
     field && (t.magnetic_field.Bx.=0.01 .* g(0.5); t.magnetic_field.Bz.=0.01 .* g(0.6))
+    corrected=a.delta_logrho!==nothing; corrected && (t.delta_logrho.=0.02 .* g(0.7))
     equilibrium_jvp!(t,b,d,ctx)
     bar=AtmosphereCotangent(a); bar.pgas.=g(0.2)./a.pgas; bar.chi500.=g(0.3)./a.chi500; bar.z.=g(0.4)./1e5; bar.ne.=g(0.45)./a.ne
     equilibrium_vjp!(bar,b,d,ctx)
     (pgas=copy(a.pgas),chi500=copy(a.chi500),z=copy(a.z),logtau500=copy(a.logtau500),ne=copy(a.ne),dne=copy(t.ne),dpgas=copy(t.pgas),dchi500=copy(t.chi500),
         dz=copy(t.z),Tbar=copy(bar.temperature),Bxbar=field ? copy(bar.magnetic_field.Bx) : zeros(size(a.z)),
-        Bzbar=field ? copy(bar.magnetic_field.Bz) : zeros(size(a.z)))
+        Bzbar=field ? copy(bar.magnetic_field.Bz) : zeros(size(a.z)),rho=copy(a.rho),drho=copy(t.rho),
+        qbar=corrected ? copy(bar.delta_logrho) : zeros(size(a.z)))
 end
 
 ts=@testset "density backend n=$R" begin
     for (kind,opts,field) in ((:log10tau500,(;),false),(:log10tau500,(;),true),(:log10m,(;),true),(:log10m,(;anchor=:native_level),false),
             (:log10tau500,(;anchor=:native_level),true),(:log10m,(;anchor=:tau_unity),false),(:z_m,(;),false),
-            (:log10tau500,(;electron_density=:eos),true),(:log10m,(;electron_density=:eos),false),(:z_m,(;electron_density=:eos),false))
+            (:log10tau500,(;electron_density=:eos),true),(:log10m,(;electron_density=:eos),false),(:z_m,(;electron_density=:eos),false),
+            (:log10tau500,(;correction=:delta_logrho),true),(:log10m,(;correction=:delta_logrho,anchor=:native_level),false),
+            (:z_m,(;correction=:delta_logrho,electron_density=:eos),false))
         options=DensityBackendOptions(;eos_table=tab,eos_model=MODEL,opts...)
         root=isroot(context) ? density_test_atmosphere(tab,kind;nx,ny,field) : nothing
         isroot(context) && get(opts,:electron_density,:prescribed)===:eos && (root.ne=nothing)       # nₑ from the EOS
+        isroot(context) && get(opts,:correction,:none)===:delta_logrho &&                            # q, from global indices
+            (root.delta_logrho=[0.05*sin(0.3k+0.8i-0.4j) for k in axes(root.temperature,1),i in 1:nx,j in 1:ny])
         serial=if isroot(context)
             sc=serial_context(options=ParallelOptions(threads_per_rank=Threads.nthreads()))
             sd=distribute_atmosphere(Float64,deepcopy(root),sc)

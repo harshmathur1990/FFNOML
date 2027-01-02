@@ -26,9 +26,11 @@ struct AtmosphereInputConfig{T<:AbstractFloat}
     # vy_dataset vx_sky and vy_sky ("" for zero); magnetic_datasets are Blos, Bhor, azi
     observer_velocity::Bool
     observer_field::Bool
+    delta_logrho_dataset::Union{Nothing,String}   # [density] correction = "delta_logrho": the start's q (zero when absent)
 end
 AtmosphereInputConfig{T}(args::Vararg{Any,18}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,nothing)
 AtmosphereInputConfig{T}(args::Vararg{Any,19}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,false,false)
+AtmosphereInputConfig{T}(args::Vararg{Any,21}) where {T<:AbstractFloat} = AtmosphereInputConfig{T}(args...,nothing)
 
 """The velocity and field datasets of `[atmosphere.datasets]`: the local vx, vy, vz and Bx, By, Bz, or the observer's
 vlos (with vx_sky, vy_sky, zero when absent) and Blos, Bhor, azi [radians from the image's +x axis]. Returns the three
@@ -111,7 +113,11 @@ struct ControlMapConfig{T<:AbstractFloat}
     scale::T
     model::Symbol             # [inversion] node_model: :value (STiC's depth_model = 0) or :correction (SIR/NICOLE)
     interpolation::Symbol     # [inversion] node_interpolation: :hermite (STiC's depth_interpolation = 2) or :linear
+    fixed_nodes::Vector{T}    # nodes held at their start (`fixed_nodes`, in the nodes' unit): no step moves them
 end
+ControlMapConfig(variable::Symbol,nodes::Vector{T},kind::Symbol,control_nx::Int,control_ny::Int,lower::T,upper::T,scale::T,
+    model::Symbol,interpolation::Symbol) where {T<:AbstractFloat}=
+    ControlMapConfig(variable,nodes,kind,control_nx,control_ny,lower,upper,scale,model,interpolation,T[])
 
 """Positional form without the node model: corrections, linear in depth (the code's behaviour before STiC's model)."""
 ControlMapConfig(variable::Symbol,nodes::Vector{T},kind::Symbol,control_nx::Int,control_ny::Int,lower::T,upper::T,scale::T) where {T<:AbstractFloat} =
@@ -201,7 +207,7 @@ function _controls_in_code_sign(controls,vz_positive)
     vz_positive===:up && return controls
     map(controls) do c
         c.variable===:vz || return c
-        ControlMapConfig(c.variable,c.nodes,c.kind,c.control_nx,c.control_ny,-c.upper,-c.lower,c.scale,c.model,c.interpolation)
+        ControlMapConfig(c.variable,c.nodes,c.kind,c.control_nx,c.control_ny,-c.upper,-c.lower,c.scale,c.model,c.interpolation,c.fixed_nodes)
     end
 end
 
@@ -281,8 +287,33 @@ function _regularization(section)
         get(section,"horizontal",Dict{String,Any}()))
     scales = Dict{Symbol,Float64}(Symbol(k)=>Float64(v) for (k,v) in
         get(section,"scales",Dict{String,Any}()))
+    # [regularization.delta_logrho]: the density correction's own block (zero, vertical; horizontal joins the others)
+    density=get(section,"delta_logrho",Dict{String,Any}())
+    density isa AbstractDict || throw(ArgumentError("[regularization.delta_logrho] must be a table"))
+    unknown=setdiff(collect(keys(density)),["zero","vertical","horizontal"])
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [regularization.delta_logrho]: $(join(sort(unknown),", ")) "*
+        "(zero, vertical, horizontal)"))
+    haskey(density,"horizontal") && haskey(horizontal,:delta_logrho) && throw(ArgumentError(
+        "the horizontal weight of delta_logrho is given twice: [regularization.delta_logrho] horizontal and [regularization.horizontal]"))
+    haskey(density,"horizontal") && (horizontal[:delta_logrho]=Float64(density["horizontal"]))
     RegularizationSpec(vertical=vertical,horizontal=horizontal,scales=scales,
-        horizontal_order=Int(get(section,"horizontal_order",1)))
+        horizontal_order=Int(get(section,"horizontal_order",1)),density_zero=Float64(get(density,"zero",0.0)),
+        density_vertical=Float64(get(density,"vertical",0.0)))
+end
+
+"""The density correction's pieces belong together: a `delta_logrho` control, a `[regularization.delta_logrho]` weight and a
+`delta_logrho` dataset need `[density] correction = "delta_logrho"`, and an inversion with that correction needs the
+control (without it q stays at its start)."""
+function _check_density_correction(equilibrium,controls,regularization,datasets;forward_only::Bool)
+    corrected=equilibrium.backend=="density" && equilibrium.density.correction===:delta_logrho
+    has_control=any(c->c.variable===:delta_logrho,controls)
+    weighted=regularization.density_zero>0 || regularization.density_vertical>0 || get(regularization.horizontal,:delta_logrho,0.0)>0
+    corrected || !has_control || throw(ArgumentError("inversion.controls variable = \"delta_logrho\" needs [density] correction = \"delta_logrho\""))
+    corrected || !weighted || throw(ArgumentError("[regularization.delta_logrho] needs [density] correction = \"delta_logrho\""))
+    corrected || !haskey(datasets,"delta_logrho") || throw(ArgumentError("datasets.delta_logrho needs [density] correction = \"delta_logrho\""))
+    corrected && !forward_only && !has_control && throw(ArgumentError("[density] correction = \"delta_logrho\" in an inversion needs "*
+        "a [[inversion.controls]] entry with variable = \"delta_logrho\""))
+    nothing
 end
 
 const _CONTROL_NAMES=Dict("bx"=>:Bx,"by"=>:By,"bz"=>:Bz,"blos"=>:Blos,"bhor"=>:Bhor,"azi"=>:azi,"vlos"=>:vlos,
@@ -338,7 +369,11 @@ function _controls(section,vertical_coordinate::Symbol=:log10tau500)
         variable===:temperature && lower<=0 && throw(ArgumentError("temperature lower bound must be positive"))
         variable===:vturb && lower<0 && throw(ArgumentError("vturb lower bound must be non-negative"))
         variable===:Bhor && lower<0 && throw(ArgumentError("Bhor lower bound must be non-negative"))
-        push!(controls,ControlMapConfig(variable,nodes,vertical_coordinate,nx,ny,lower,upper,scale,model,interpolation))
+        # fixed_nodes: nodes of this control held at their start (the density correction at 0 in the deep photosphere)
+        fixed=Float64.(get(raw,"fixed_nodes",Float64[]))
+        all(f->f in nodes,fixed) || throw(ArgumentError("inversion.controls[$i].fixed_nodes must be among its $key"))
+        length(unique(fixed))<length(nodes) || throw(ArgumentError("inversion.controls[$i].fixed_nodes holds every node: remove the control"))
+        push!(controls,ControlMapConfig(variable,nodes,vertical_coordinate,nx,ny,lower,upper,scale,model,interpolation,fixed))
     end
     variables=getfield.(controls,:variable)
     length(unique(variables))==length(variables) || throw(ArgumentError("inversion control variables must be unique"))
@@ -448,7 +483,8 @@ function _sample_control_field(atmosphere::Atmosphere3D{T},config::ControlMapCon
     NodeField(values,config.nodes,config.kind)
 end
 
-"""Initialize configured control maps by sampling the input atmosphere."""
+"""Initialize configured control maps by sampling the input atmosphere; the nodes of each control's `fixed_nodes` held
+at their start (`hold_controls`)."""
 function build_control_layout(atmosphere::Atmosphere3D{T},configs::AbstractVector{ControlMapConfig{T}}) where T
     specs=ControlMapSpec{T}[]
     for config in configs
@@ -456,7 +492,17 @@ function build_control_layout(atmosphere::Atmosphere3D{T},configs::AbstractVecto
         field=NodeField(f.values,f.nodes,f.kind,config.interpolation)
         push!(specs,ControlMapSpec(config.variable,field;lower=config.lower,upper=config.upper,scale=config.scale))
     end
-    ControlMapLayout(specs)
+    layout=ControlMapLayout(specs)
+    any(c->!isempty(c.fixed_nodes),configs) || return layout
+    held=fill(false,layout.parameter_count)
+    for (config,range) in zip(configs,layout.ranges)
+        n=length(config.nodes)
+        for (k,node) in enumerate(config.nodes)
+            node in config.fixed_nodes || continue
+            for c in 0:(config.control_nx*config.control_ny-1); held[range[k+c*n]]=true; end
+        end
+    end
+    hold_controls(layout,held)
 end
 
 """Native vertical coordinate, its dataset and the explicit x/y datasets.
@@ -612,7 +658,7 @@ function _load_run_config(path,cfg,observed_files)
     has_populations=haskey(datasets,"hydrogen_populations")
     density=haskey(cfg,"density")
     density || !haskey(cfg,"electron_density") || throw(ArgumentError("[electron_density] needs [density] (the prescribed-density backend)"))
-    for key in ("z_reference_m","top_column_mass")
+    for key in ("z_reference_m","top_column_mass","delta_logrho")
         density || !haskey(datasets,key) || throw(ArgumentError("datasets.$key needs [density] (the prescribed-density backend)"))
     end
     density && snapshot && throw(ArgumentError("[density] needs an HDF5 atmosphere (atmos_model_format = \"hdf5\"), not \"$model_format\""))
@@ -635,7 +681,7 @@ function _load_run_config(path,cfg,observed_files)
         haskey(datasets,"rho") ? String(datasets["rho"]) : nothing,
         haskey(datasets,"pgas") ? String(datasets["pgas"]) : nothing,
         model_format,temperature_floor_k,haskey(datasets,"z_columns_m") ? String(datasets["z_columns_m"]) : nothing,
-        observer_velocity,observer_field)
+        observer_velocity,observer_field,haskey(datasets,"delta_logrho") ? String(datasets["delta_logrho"]) : nothing)
 
     density_kurucz_lte_conflict(equilibrium,regions;lte_hydrogen=equilibrium.eos_model=="lte") &&
         throw(ArgumentError(_DENSITY_KURUCZ_LTE_REFUSAL))
@@ -681,6 +727,7 @@ function _load_run_config(path,cfg,observed_files)
     regularization = forward_only ? _regularization(Dict{String,Any}("vertical"=>Dict{String,Any}("types"=>fill(0,7)))) : _regularization(get(cfg,"regularization",Dict{String,Any}()))
     controls=forward_only ? ControlMapConfig{Float64}[] : _controls(_required(cfg,"inversion"),vertical_coordinate)
     controls=_controls_in_code_sign(controls,vz_positive)
+    _check_density_correction(equilibrium,controls,regularization,datasets;forward_only)
     _check_main_view(multi_camera,vertical_coordinate,controls,population_raw=get(get(cfg,"population",Dict{String,Any}()),"mesh",Dict{String,Any}()))
     if solver isa LMSolverOptions && solver.preconditioner===:block_diagonal && solver.curvature_probes>0 &&
             (solver.linear_solver===:krylov || (solver.linear_solver===:auto &&
@@ -824,6 +871,7 @@ end
 function dry_run_summary(config::RunConfig)
     nlambda = length(config.synthesis.wavelength_m)
     vertical_vars = Symbol[VERTICAL_PARAMETER_ORDER[i] for i in 1:7 if config.regularization.vertical.types[i] != 0]
+    (config.regularization.density_zero>0 || config.regularization.density_vertical>0) && push!(vertical_vars,:delta_logrho)
     regvars = sort!(collect(union(vertical_vars,keys(config.regularization.horizontal))))
     nsources=sum(length(r.sources) for r in config.regions)
     controlvars=join(getfield.(config.controls,:variable),',')

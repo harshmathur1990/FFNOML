@@ -1,10 +1,10 @@
 # ---------------------------------------------------------------------------------------------------------------------
-# DensityCorrectionBackend: the equilibrium of an atmosphere whose density is prescribed, with its electron density
-# prescribed too or from the EOS.
+# DensityCorrectionBackend: the equilibrium of an atmosphere whose density is prescribed (ρ_ref) or corrected from it by a
+# control (ρ = ρ_ref 10^q), with its electron density prescribed or from the EOS.
 #
 # Stages of every evaluation (each from immutable references, so nothing accumulates across trials):
-#   controls (T) → reference ρ (prescribed) → correction (none in this version; the slot `correction` is for a later
-#   δ log ρ) → P(T, ρ) (inverse EOS table, `pressure_from_density!`) → nₑ (prescribed, or the table's nₑ(T, P),
+#   controls (T, and q = delta_logrho) → reference ρ (prescribed) → correction (ρ = ρ_ref 10^q into `correction`, or
+#   none) → P(T, ρ) (inverse EOS table, `pressure_from_density!`) → nₑ (prescribed, or the table's nₑ(T, P),
 #   `electron_density_from_table!`) → χ₅₀₀ (`chi500_continuum!`, Muspel's continuum at 500 nm with that nₑ; the EOS
 #   table's χ₅₀₀ with the EOS's nₑ, or behind an explicit experimental flag with a prescribed one) → coordinates on the
 #   native axis (`reconstruct_vertical!`: z, τ₅₀₀, m).
@@ -24,16 +24,19 @@
 # between calls (for instance `_restore_trial_reference!`) cannot make them inconsistent; they check that
 # `a.temperature` is still the stamped one.
 #
-# Derivatives (ρ prescribed: δρ = 0). Partials of nₑ and χ₅₀₀ are at fixed P (Thermodynamics.jl), so the pressure
-# dependence enters once, through P_T = ∂P/∂T|ρ:
-#   tangent   δP = P_T δT,  δρ = 0,  δnₑ = ne_T δT + ne_P δP (0 when prescribed),  δχ = χ_T δT + χ_P δP + χ_ne δnₑ,
-#             δz = R_z(δχ) + A(δP, δB) (reconstruct_vertical_jvp!)
+# Derivatives. Partials of nₑ and χ₅₀₀ are at fixed P (Thermodynamics.jl), so the pressure dependence enters once,
+# through P_T = ∂P/∂T|ρ and P_ρ = ∂P/∂ρ|T:
+#   tangent   δρ = ρ ln 10 δq (0 without a correction),  δP = P_T δT + P_ρ δρ,  δnₑ = ne_T δT + ne_P δP (0 when prescribed),  δχ = χ_T δT + χ_P δP + χ_ne δnₑ,
+#             δz = R_z(δχ, δρ) + A(δP, δB, δρ) (reconstruct_vertical_jvp!)
 #   adjoint   χ̄ = bar.chi500 + R_zᵀ(bar.z),  n̄ₑ = bar.ne + χ_ne χ̄ (EOS nₑ; dropped when prescribed),
-#             P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ + A_Pᵀ(bar.z),  T̄ += χ_T χ̄ + ne_T n̄ₑ + P_T P̄,  B̄ += A_Bᵀ(bar.z)
+#             P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ + A_Pᵀ(bar.z),  T̄ += χ_T χ̄ + ne_T n̄ₑ + P_T P̄,  B̄ += A_Bᵀ(bar.z),
+#             q̄ += ρ ln 10 (bar.rho + P_ρ P̄ + R_ρᵀ(bar.z))  (with a correction)
 # R_z: τ mode, the height recurrence and the anchor; m mode, zero with a native-level (or top) anchor (z depends on ρ
 # only), the τ = 1 crossing with TauUnityAnchor; z mode, zero (the grid). A: the total-pressure anchor's shift, through
 # P_tot = P + B²/(2μ₀) at the crossing (TotalPressureAnchor; zero otherwise), so with that anchor a magnetic control gets
-# its height derivative too. bar.rho is dropped (ρ does not depend on the controls), and bar.ne with a prescribed nₑ.
+# its height derivative too. Without a correction bar.rho is dropped (ρ does not depend on the controls), and bar.ne with
+# a prescribed nₑ. R_ρ: m mode, the height recurrence in ρ (and the τ = 1 crossing); τ mode, the total-pressure anchor's
+# hydrostatic extrapolation below a column's bottom only.
 # τ off a τ axis and m are not in the tangent or cotangent (nothing in the spectrum uses them: the m-axis formal solution
 # integrates in m with weight m/ρ, the z-axis one along z).
 #
@@ -66,7 +69,9 @@ Settings of a `DensityCorrectionBackend` (what `[density]`, `[electron_density]`
   tangent or the adjoint (δm₁ = 0).
 - `anchor_value_source`, `reference_heights_source`: free text for the provenance and the log (the configuration's
   reason for the default it took), recorded as given.
-- `reference = :prescribed`, `correction = :none`: the only values of this version.
+- `correction`: `:none` (ρ = ρ_ref) or `:delta_logrho` (ρ = ρ_ref 10^q with q = `atmosphere.delta_logrho`, the control,
+  applied anew from the immutable ρ_ref at every reconstruction, so corrections never accumulate).
+- `reference = :prescribed`: the only value of this version.
 """
 Base.@kwdef struct DensityBackendOptions
     eos_table_file::String=""
@@ -102,7 +107,8 @@ mutable struct DensityCorrectionBackend{H,C,A<:Union{Nothing,VerticalAnchor}} <:
     rho_reference::Array{Float64,3}                 # immutable after preparation
     ne_reference::Array{Float64,3}                  # immutable after preparation (prescribed nₑ; empty with the EOS's)
     electron::ElectronDensityWorkspace              # nₑ(T, P) of the EOS and its partials (empty with a prescribed nₑ)
-    correction::Nothing                             # a later δ log ρ correction; none here
+    correction::Array{Float64,3}                    # ρ = ρ_ref 10^q of the last reconstruction (empty without a correction)
+    correction_stamp::Array{Float64,3}              # q of the last valid reconstruction (empty without a correction)
     pressure::PressureWorkspace
     chi500::Chi500Workspace
     chi::Array{Float64,3}                           # χ₅₀₀ of the last reconstruction (the derivatives' copy)
@@ -111,7 +117,7 @@ mutable struct DensityCorrectionBackend{H,C,A<:Union{Nothing,VerticalAnchor}} <:
     temperature_stamp::Array{Float64,3}
     stamped::Bool                                   # the last reconstruction was valid and the partials belong to the stamp
     chi_bar::Array{Float64,3}                       # adjoint scratch: χ̄ total
-    rho_bar::Nothing                                # ρ̄ of the reconstruction (dropped here: ρ prescribed)
+    rho_bar::Array{Float64,3}                       # adjoint scratch: the coordinates' ρ̄ (empty without a correction: ρ fixed)
     p_bar::Array{Float64,3}                         # adjoint scratch: the total-pressure anchor's P̄ (empty with other anchors)
     counts::Vector{Int}                             # out_of_table, not_converged, χ₅₀₀ out_of_range, hydrogen_failed
     provenance::Dict{String,Any}
@@ -161,7 +167,15 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     local table,hydrogen,continuum,provenance
     _density_agree(context,"preparing the density backend") do
         opt.reference===:prescribed || throw(ArgumentError("density reference \"$(opt.reference)\" is not available (only \"prescribed\")"))
-        opt.correction===:none || throw(ArgumentError("density correction \"$(opt.correction)\" is not available (only \"none\")"))
+        opt.correction in (:none,:delta_logrho) || throw(ArgumentError(
+            "density correction \"$(opt.correction)\" is not available (\"none\" or \"delta_logrho\")"))
+        if opt.correction===:delta_logrho
+            a.delta_logrho===nothing && throw(ArgumentError("density correction \"delta_logrho\": the atmosphere has no delta_logrho "*
+                "field (q, the control; zero at the start unless the input gives one)"))
+            all(isfinite,a.delta_logrho) || throw(ArgumentError("delta_logrho must be finite"))
+        else
+            a.delta_logrho===nothing || throw(ArgumentError("the atmosphere carries delta_logrho but the density correction is \"none\""))
+        end
         opt.electron_density in (:prescribed,:eos) || throw(ArgumentError(
             "electron density source \"$(opt.electron_density)\" is not available (\"prescribed\" or \"eos\")"))
         eltype(a.temperature)===Float64 || throw(ArgumentError("the density backend needs a Float64 atmosphere"))
@@ -219,13 +233,14 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     local vertical
     _density_agree(()->(vertical=VerticalReconstructionWorkspace(mode,axis,nx,ny;mu=reconstruction_mu(a.grid.view),column_z)),
         context,"setting up the vertical reconstruction")
-    eos_ne=opt.electron_density===:eos
+    eos_ne=opt.electron_density===:eos; corrected=opt.correction===:delta_logrho
+    tile()=corrected ? fill(NaN,nz,nx,ny) : zeros(0,0,0)
     b=DensityCorrectionBackend(opt,mode,axis,table,hydrogen,continuum,opt.gravity_m_s2,copy(a.rho),eos_ne ? zeros(0,0,0) : copy(a.ne),
-        eos_ne ? ElectronDensityWorkspace(nz,nx,ny) : ElectronDensityWorkspace(),nothing,
-        PressureWorkspace(nz,nx,ny),Chi500Workspace(nz,nx,ny;ne_partial=eos_ne),fill(NaN,nz,nx,ny),vertical,nothing,fill(NaN,nz,nx,ny),false,
-        zeros(nz,nx,ny),nothing,zeros(0,0,0),zeros(Int,4),provenance,nothing)
+        eos_ne ? ElectronDensityWorkspace(nz,nx,ny) : ElectronDensityWorkspace(),tile(),tile(),
+        PressureWorkspace(nz,nx,ny;density_partial=corrected),Chi500Workspace(nz,nx,ny;ne_partial=eos_ne),fill(NaN,nz,nx,ny),vertical,
+        nothing,fill(NaN,nz,nx,ny),false,zeros(nz,nx,ny),corrected ? zeros(nz,nx,ny) : zeros(0,0,0),zeros(0,0,0),zeros(Int,4),provenance,nothing)
     # the initial state: outside the tables is an error here, not a rejected trial
-    _density_agree(()->_density_state!(b,a.temperature),context,"solving the initial state")
+    _density_agree(()->_density_state!(b,a.temperature,a.delta_logrho),context,"solving the initial state")
     _density_reduce!(b.counts,context)
     any(!iszero,b.counts) && throw(ArgumentError("the initial atmosphere has no state with the prescribed density: "*
         join(_density_messages(b.counts),"; ")))
@@ -247,7 +262,8 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     # the initial equilibrium into the atmosphere
     _density_agree(()->_density_finish!(b,a),context,"writing the initial equilibrium")
     provenance["mode"]=_DENSITY_MODE_NAMES[mode]; provenance["gravity_m_s2"]=b.gravity; provenance["eos_model"]=opt.eos_model
-    provenance["density_reference"]="prescribed"; provenance["density_correction"]="none"
+    provenance["density_reference"]="prescribed"
+    provenance["density_correction"]=corrected ? "delta_logrho: rho = rho_ref 10^q, q the control (atmosphere delta_logrho)" : "none"
     provenance["electron_density"]=eos_ne ? "eos: the EOS table's ne(T, P) at P(T, rho), recomputed with every reconstruction" : "prescribed"
     provenance["chi500_source"]=opt.chi500===:continuum ? (eos_ne ? "muspel_continuum_eos_ne" : "muspel_continuum_prescribed_ne") :
         (eos_ne ? "eos_table" : "eos_table_experimental")
@@ -307,14 +323,14 @@ function _total_pressure_alignment(b,distributed,context)
     a=distributed.local_atmosphere; nz,nx,ny=size(b.chi); g=distributed.global_grid
     local anchor,bottom,heights
     _density_agree(context,"the bottom total pressure") do
-        anchor=TotalPressureAnchor(nx,ny;ln_reference=0.0,gravity=b.gravity,pressure=b.pressure.P,rho=b.rho_reference,field=a.magnetic_field)
+        anchor=TotalPressureAnchor(nx,ny;ln_reference=0.0,gravity=b.gravity,pressure=b.pressure.P,rho=_density_rho(b),field=a.magnetic_field)
         bottom=[log(_ptot(anchor,nz,x,y)) for x in 1:nx, y in 1:ny]
     end
     all_bottoms=gather_field(DistributedField(bottom,(length(g.x),length(g.y)),distributed.tile),context;tag=338)
     lref=mpi_broadcast(isroot(context) ? _density_median(vec(all_bottoms)) : nothing,context)
     anchor.ln_reference=lref
     _density_agree(context,"the total-pressure alignment") do
-        reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,anchor)
+        reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,_density_rho(b),anchor)
         heights=tau_unity_heights!(zeros(nx,ny),b.vertical)
     end
     anchor.gauge=allreduce_sum(sum(heights),context)/allreduce_sum(nx*ny,context)
@@ -341,7 +357,7 @@ function _density_anchor(b,opt,distributed,context,initial_z)
             # the initial τ = 1 surface (τ does not depend on the anchor): the mean of log₁₀ m over all columns, once
             local level
             _density_agree(context,"the initial τ = 1 surface") do
-                reconstruct_vertical!(b.vertical,mode,b.axis,b.chi,b.rho_reference,TopAnchor(zeros(nx,ny);source=:zero))
+                reconstruct_vertical!(b.vertical,mode,b.axis,b.chi,_density_rho(b),TopAnchor(zeros(nx,ny);source=:zero))
                 level=tau_unity_log10m!(zeros(nx,ny),b.vertical)
             end
             allreduce_sum(sum(level),context)/allreduce_sum(length(level),context)
@@ -388,8 +404,14 @@ end
 
 """P and χ₅₀₀ (with their partials) of temperature `T` at the prescribed ρ and nₑ, and the local failure counts in
 `b.counts`. Column-local, no collective, no allocation."""
-function _density_state!(b::DensityCorrectionBackend,T)
-    pressure_from_density!(b.pressure,T,b.rho_reference;tab=b.table)
+function _density_state!(b::DensityCorrectionBackend,T,q=nothing)
+    if !isempty(b.correction)                    # ρ = ρ_ref 10^q, anew from the immutable reference
+        q===nothing && throw(ArgumentError("the density backend has a correction but no delta_logrho was given"))
+        size(q)==size(b.correction) || throw(DimensionMismatch("delta_logrho $(size(q)), tile $(size(b.correction))"))
+        r=b.rho_reference; c=b.correction
+        @inbounds for i in eachindex(c,r,q); c[i]=r[i]*exp10(q[i]); end
+    end
+    pressure_from_density!(b.pressure,T,_density_rho(b);tab=b.table)
     eos_ne=!isempty(b.electron)
     eos_ne && electron_density_from_table!(b.electron,b.table,T,b.pressure.P)
     if b.continuum===nothing
@@ -412,6 +434,11 @@ function _density_state!(b::DensityCorrectionBackend,T)
     b.counts[1]=out; b.counts[2]=failed; b.counts[3]=range; b.counts[4]=hydrogen
     nothing
 end
+
+"""The ρ of the last reconstruction: the corrected ρ_ref 10^q, or the prescribed reference."""
+_density_rho(b::DensityCorrectionBackend)=isempty(b.correction) ? b.rho_reference : b.correction
+"""The coordinates' ρ̄ scratch, or nothing when ρ is fixed."""
+_density_rho_bar(b::DensityCorrectionBackend)=isempty(b.rho_bar) ? nothing : b.rho_bar
 
 """The nₑ of the last reconstruction: the EOS's or the prescribed reference."""
 _density_ne(b::DensityCorrectionBackend)=isempty(b.electron) ? b.ne_reference : b.electron.ne
@@ -446,12 +473,12 @@ end
 """Coordinates and the atmosphere's fields from a valid state; stamps T. m₁ is never changed here (frozen)."""
 function _density_finish!(b::DensityCorrectionBackend,a)
     _bind_density_field!(b.anchor,a)
-    reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,b.anchor)
+    reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,_density_rho(b),b.anchor)
     T=a.temperature
-    copyto!(_density_field!(a,:rho,T),b.rho_reference); copyto!(_density_field!(a,:ne,T),_density_ne(b))
+    copyto!(_density_field!(a,:rho,T),_density_rho(b)); copyto!(_density_field!(a,:ne,T),_density_ne(b))
     copyto!(_density_field!(a,:pgas,T),b.pressure.P); copyto!(_density_field!(a,:chi500,T),b.chi)
     copyto!(_density_field!(a,:z,T),b.vertical.z); logtau500!(_density_field!(a,:logtau500,T),b.vertical)
-    copyto!(b.temperature_stamp,T); b.stamped=true
+    copyto!(b.temperature_stamp,T); isempty(b.correction_stamp) || copyto!(b.correction_stamp,a.delta_logrho); b.stamped=true
     nothing
 end
 
@@ -468,7 +495,7 @@ function reconstruct_equilibrium!(b::DensityCorrectionBackend,distributed::Distr
     started=time(); a=distributed.local_atmosphere
     size(a.temperature)==size(b.rho_reference) || throw(DimensionMismatch("atmosphere $(size(a.temperature)), backend $(size(b.rho_reference))"))
     _forward_stage(context,"equilibrium begin mode=$(_DENSITY_MODE_NAMES[b.mode])")
-    _density_state!(b,a.temperature)
+    _density_state!(b,a.temperature,a.delta_logrho)
     _density_reduce!(b.counts,context)
     valid=all(iszero,b.counts)
     if valid
@@ -490,13 +517,20 @@ equilibrium_rejects_trial(::DensityCorrectionBackend,outcome::EquilibriumOutcome
     "index $i): reconstruct_equilibrium! before equilibrium_jvp!/equilibrium_vjp!"))
 @noinline _no_state()=throw(ArgumentError("the density backend has no valid reconstruction to differentiate (the last one was "*
     "outside the EOS or continuum tables)"))
-"""Throws unless `T` is bitwise the temperature of the last valid reconstruction. No allocation."""
-function _check_density_stamp(b::DensityCorrectionBackend,T)
+"""Throws unless the atmosphere's temperature (and density correction) are bitwise those of the last valid
+reconstruction. No allocation."""
+function _check_density_stamp(b::DensityCorrectionBackend,a)
     b.stamped || _no_state()
-    S=b.temperature_stamp
+    T=a.temperature; S=b.temperature_stamp
     size(T)==size(S) || throw(DimensionMismatch("temperature $(size(T)), stamp $(size(S))"))
     @inbounds for i in eachindex(T,S)
         T[i]===S[i] || _stale_stamp(i)
+    end
+    if !isempty(b.correction_stamp)
+        q=a.delta_logrho; Q=b.correction_stamp
+        @inbounds for i in eachindex(q,Q)
+            q[i]===Q[i] || _stale_stamp(i)
+        end
     end
     nothing
 end
@@ -507,17 +541,23 @@ supports_equilibrium_tangent(::DensityCorrectionBackend)=true
 """
     equilibrium_jvp!(d, backend::DensityCorrectionBackend, distributed, context) -> d
 
-From `d.temperature` (δT) and, with the total-pressure anchor, `d.magnetic_field` (δB): d.pgas = P_T δT, d.rho = d.ne = 0,
-d.chi500 = χ_T δT + χ_P δP (χ_T at fixed P; P enters once, through δP), d.z = the coordinates' tangent of δχ (τ mode; m
+From `d.temperature` (δT), with a density correction `d.delta_logrho` (δq), and with the total-pressure anchor
+`d.magnetic_field` (δB): d.rho = ρ ln 10 δq (0 without a correction), d.pgas = P_T δT + P_ρ δρ, d.ne = ne_T δT + ne_P δP
+(the EOS's nₑ; 0 when prescribed), d.chi500 = χ_T δT + χ_P δP + χ_ne δnₑ (partials at fixed P; P enters once, through δP), d.z = the coordinates' tangent of δχ (τ mode; m
 mode only with TauUnityAnchor, otherwise exactly 0; z mode 0) plus the total-pressure anchor's shift tangent from δP and δB
 (a uniform translation of each column). Column-local, no allocation; throws if the temperature is not that of the last
 valid reconstruction.
 """
 function equilibrium_jvp!(d,b::DensityCorrectionBackend,distributed,context)
-    _check_density_stamp(b,distributed.local_atmosphere.temperature)
+    _check_density_stamp(b,distributed.local_atmosphere)
     dT=d.temperature
-    pressure_jvp!(d.pgas,b.pressure,dT)
-    fill!(d.rho,0)
+    if isempty(b.correction)
+        fill!(d.rho,0); pressure_jvp!(d.pgas,b.pressure,dT); drho=nothing
+    else                                         # δρ = ρ ln 10 δq, δP = P_T δT + P_ρ δρ
+        dq=d.delta_logrho; drho=d.rho; c=b.correction
+        @inbounds for i in eachindex(drho,dq,c); drho[i]=c[i]*log(10.0)*dq[i]; end
+        pressure_jvp!(d.pgas,b.pressure,dT,drho)
+    end
     chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; dchi=d.chi500; dP=d.pgas; dne=d.ne
     if isempty(b.electron)
         fill!(dne,0)
@@ -531,7 +571,7 @@ function equilibrium_jvp!(d,b::DensityCorrectionBackend,distributed,context)
             dchi[i]=chiT[i]*dT[i]+chiP[i]*dP[i]+chine[i]*n
         end
     end
-    reconstruct_vertical_jvp!(d.z,nothing,nothing,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,dchi,nothing,b.anchor;
+    reconstruct_vertical_jvp!(d.z,nothing,nothing,b.vertical,b.mode,b.axis,b.chi,_density_rho(b),dchi,drho,b.anchor;
         _anchor_tangent_inputs(b.anchor,d)...)
     d
 end
@@ -544,22 +584,37 @@ _anchor_tangent_inputs(anchor::TotalPressureAnchor,d)=(dpressure=d.pgas,dfield=d
 
 χ̄ = bar.chi500 + (coordinates' transpose of bar.z); with the EOS's nₑ n̄ₑ = bar.ne + χ_ne χ̄ (a prescribed nₑ drops
 bar.ne); P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ (+ the total-pressure anchor's P̄ from bar.z); bar.temperature += χ_T χ̄ +
-ne_T n̄ₑ + P_T P̄, and with the total-pressure anchor and a field bar.magnetic_field += its B̄. bar.rho is dropped (ρ
-prescribed); bar itself is not changed but for its temperature (and magnetic field). Column-local, no allocation; throws if the temperature is not that of the last valid reconstruction.
+ne_T n̄ₑ + P_T P̄, and with the total-pressure anchor and a field bar.magnetic_field += its B̄; with a density correction
+bar.delta_logrho += ρ ln 10 (bar.rho + P_ρ P̄ + the coordinates' ρ̄), else bar.rho is dropped (ρ fixed); bar itself is not
+changed but for its temperature, magnetic field and density correction. Column-local, no allocation; throws if the temperature is not that of the last valid reconstruction.
 """
 function equilibrium_vjp!(bar,b::DensityCorrectionBackend,distributed,context)
-    _check_density_stamp(b,distributed.local_atmosphere.temperature)
-    cb=copyto!(b.chi_bar,bar.chi500)
+    _check_density_stamp(b,distributed.local_atmosphere)
+    cb=copyto!(b.chi_bar,bar.chi500); rb=_density_rho_bar(b); rb===nothing || fill!(rb,0.0)
     if b.anchor isa TotalPressureAnchor
         fill!(b.p_bar,0.0)
-        reconstruct_vertical_vjp!(cb,b.rho_bar,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,bar.z,nothing,nothing,b.anchor;
+        reconstruct_vertical_vjp!(cb,rb,b.vertical,b.mode,b.axis,b.chi,_density_rho(b),bar.z,nothing,nothing,b.anchor;
             pressure_bar=b.p_bar,field_bar=b.anchor.field===nothing ? nothing : bar.magnetic_field)
         _density_temperature_bar!(bar.temperature,cb,bar.pgas,bar.ne,b.p_bar,b)
+        rb===nothing || _density_correction_bar!(bar,cb,b.p_bar,b)
     else
-        reconstruct_vertical_vjp!(cb,b.rho_bar,b.vertical,b.mode,b.axis,b.chi,b.rho_reference,bar.z,nothing,nothing,b.anchor)
+        reconstruct_vertical_vjp!(cb,rb,b.vertical,b.mode,b.axis,b.chi,_density_rho(b),bar.z,nothing,nothing,b.anchor)
         _density_temperature_bar!(bar.temperature,cb,bar.pgas,bar.ne,nothing,b)
+        rb===nothing || _density_correction_bar!(bar,cb,nothing,b)
     end
     :exact
+end
+"""q̄ += ρ ln 10 ρ̄ with ρ̄ = bar.rho + P_ρ P̄ + the coordinates' ρ̄, P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ (+ the anchor's P̄), the same
+P̄ as the temperature's. No allocation."""
+function _density_correction_bar!(bar,cb,Ab,b)
+    qb=bar.delta_logrho; rb=b.rho_bar; c=b.correction; Prho=b.pressure.P_rho; chiP=b.chi500.chi_P
+    eos_ne=!isempty(b.electron); neP=b.electron.ne_P; chine=b.chi500.chi_ne; Pb=bar.pgas; Nb=bar.ne; Rb=bar.rho
+    @inbounds for i in eachindex(qb,rb,c)
+        cc=cb[i]; p=Pb[i]+chiP[i]*cc+(Ab===nothing ? 0.0 : Ab[i])
+        eos_ne && (p+=neP[i]*(Nb[i]+chine[i]*cc))
+        qb[i]+=c[i]*log(10.0)*(Rb[i]+Prho[i]*p+rb[i])
+    end
+    nothing
 end
 function _density_temperature_bar!(Tb,cb,Pb,Nb,Ab,b)
     chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; PT=b.pressure.P_T
@@ -677,7 +732,7 @@ end
 
 """Persistent bytes of the backend's per-point arrays on this rank (workspaces, references, stamp, scratch)."""
 function density_backend_bytes(b::DensityCorrectionBackend)
-    arrays=(b.rho_reference,b.ne_reference,b.electron.ne,b.electron.ne_T,b.electron.ne_P,b.electron.status,b.chi,b.temperature_stamp,
+    arrays=(b.rho_reference,b.ne_reference,b.correction,b.correction_stamp,b.rho_bar,b.electron.ne,b.electron.ne_T,b.electron.ne_P,b.electron.status,b.chi,b.temperature_stamp,
         b.chi_bar,b.pressure.P,b.pressure.P_T,b.pressure.P_rho,
         b.pressure.status,b.chi500.chi_T,b.chi500.chi_P,b.chi500.chi_ne,b.chi500.status,b.vertical.z,b.vertical.tau,b.vertical.m,
         b.vertical.m_top,b.vertical.top_length,b.vertical.anchor_level,b.vertical.scratch,b.p_bar)
@@ -755,7 +810,7 @@ function check_density_inputs(config,atmosphere_file::AbstractString)
         selected(shape,n,label)=length(shape)==n ? shape : length(shape)==n+1 ? Base.tail(shape) :
             throw(DimensionMismatch("$label needs $n dimensions, optionally preceded by time; got $shape"))
         tshape=selected(storage(size(file[a.temperature_dataset])),3,"temperature")
-        for (dataset,label) in ((a.rho_dataset,"mass density"),(a.ne_dataset,"electron density"))
+        for (dataset,label) in ((a.rho_dataset,"mass density"),(a.ne_dataset,"electron density"),(a.delta_logrho_dataset,"delta_logrho"))
             dataset===nothing && continue
             haskey(file,dataset) || throw(ArgumentError("HDF5 dataset not found: $dataset ($label)"))
             s=selected(storage(size(file[dataset])),3,label)
