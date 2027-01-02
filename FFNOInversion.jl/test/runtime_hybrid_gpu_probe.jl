@@ -43,7 +43,7 @@ try
         try
             launch_gpu!(coordinator,context)
         catch exception
-            caught=occursin("rank-0 GPU launcher failed",sprint(showerror,exception))
+            caught=occursin("the root's work failed",sprint(showerror,exception))     # DistributedBridge.root_execute
             record("expected_failure_caught";details="matched=$caught")
         end
         allreduce_sum(caught ? 1 : 0,context)==context.size ||
