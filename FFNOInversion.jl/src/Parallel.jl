@@ -538,247 +538,21 @@ function _gpu_diagnostics_directory(context::ParallelContext)
     isempty(job_id) ? "" : abspath("gpu-control-diagnostics-slurm-$job_id")
 end
 
-# Bytes of the agreement after rank 0's status: a peer acknowledges the status; rank 0 lets every peer proceed to the
-# post-launch barrier once all have acknowledged, and cancels the call on every peer otherwise.
-const _GPU_STATUS_ACK=0x01
-const _GPU_STATUS_PROCEED=0x02
-const _GPU_STATUS_CANCEL=0x03
-# (functions of their own, so that the MPI tests can make one of them fail)
-_acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control); nothing)
-_let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
-"""How long a peer waits for rank 0's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. Rank 0 sends
-one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
-timeout that wait ends when every peer has acknowledged or, at its status timeout, closed its connection. Twice that
-bound leaves room for a slow rank 0."""
-_gpu_decision_timeout(connect_timeout,status_timeout)=connect_timeout>0 ? 2connect_timeout :
-    status_timeout>0 ? 2status_timeout : 0.0
-"""Rank 0's PROCEED or CANCEL byte, within `timeout` seconds (0: no limit). The read is not interrupted on expiry: the
-caller aborts the job, since other ranks may wait in the post-launch barrier already."""
-function _read_gpu_decision(control,timeout)
-    timeout>0 || return read(control,UInt8)
-    reply=@async read(control,UInt8)
-    timedwait(() -> istaskdone(reply),timeout;pollint=0.01)===:ok ||
-        error("no PROCEED or CANCEL from rank 0 within $timeout s of acknowledging its status")
-    fetch(reply)
+# DistributedBridge.root_execute's steps, into the GPU-control diagnostics under the names they have always had there
+# (gpu_status_timeout, ...); nothing without diagnostics
+_gpu_events(::Nothing)=nothing
+_gpu_events(diagnostics)=function(kind,name;data...)
+    kind===:phase ? set_diagnostic_context!(diagnostics;phase=name) :
+    kind===:checkpoint ? diagnostic_checkpoint!(diagnostics,"gpu_"*name;data...) :
+    diagnostic_event!(diagnostics,"gpu_"*name;data...)
 end
 
-"""Runs `f()`, closing every socket of `peers` if it has not returned after `seconds` (0: no limit). Returns "" if it
-returned, otherwise what went wrong."""
-function _peer_step_error(f,peers,seconds)
-    guard=ReentrantLock(); finished=Ref(false); expired=Ref(false)
-    timer=seconds>0 ? Timer(seconds) do _
-        lock(guard) do
-            finished[] && return
-            expired[]=true
-            foreach(socket -> isopen(socket) && close(socket),peers)
-        end
-    end : nothing
-    try
-        f(); ""
-    catch exception
-        expired[] ? "timed out after $seconds s" : sprint(showerror,exception)
-    finally
-        lock(() -> finished[]=true,guard)
-        timer===nothing || close(timer)
-    end
-end
-
-function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelContext,
-        diagnostics,args...;kwargs...)
-    connect_timeout=_gpu_timeout(context,"FFNO_GPU_CONNECT_TIMEOUT",
-        context.options.gpu_connect_timeout_seconds)
-    status_timeout=_gpu_timeout(context,"FFNO_GPU_STATUS_TIMEOUT",
-        context.options.gpu_status_timeout_seconds)
-    set_diagnostic_context!(diagnostics;phase="control_setup")
-    diagnostic_checkpoint!(diagnostics,"gpu_control_setup_start";
-        connect_timeout_s=connect_timeout,status_timeout_s=status_timeout)
-
-    coordinator.launcher_rank == context.root || throw(ArgumentError("the GPU launcher rank must be the context root, which gathers the fields the launcher works on"))
-    _assert_mpi_thread(context)
-
-    # Establish the non-MPI control path before the nested GPU operation. This
-    # is the charge-branch pattern that avoids holding an outer MPI collective
-    # open while Slurm/NCCL launches overlapping work.
-    server=isroot(context) ? listen(ip"0.0.0.0",0) : nothing
-    endpoint=mpi_broadcast(isroot(context) ?
-        (get(ENV,"FFNO_GPU_CONTROL_HOST",string(getipaddr())),Int(getsockname(server)[2])) : nothing,context)
-    # Some MPI transports need root to keep entering MPI until every peer has
-    # consumed the serialized endpoint. Finish that exchange before root blocks
-    # in accept; otherwise a peer can remain inside Bcast and never connect.
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_control_endpoint_ready";host=endpoint[1],port=endpoint[2])
-    peers=TCPSocket[]
-    control=nothing
-    if isroot(context)
-        ranks=Set{Int}()
-        accept_timed_out=Ref(false)
-        accept_timer=connect_timeout>0 ? Timer(connect_timeout) do _
-            accept_timed_out[]=true
-            isopen(server) && close(server)
-        end : nothing
-        try
-            for _ in 1:context.size-1
-                socket=accept(server); rank=Int(read(socket,Int32))
-                rank in ranks && error("duplicate GPU-control connection from MPI rank $rank")
-                push!(ranks,rank); push!(peers,socket)
-                diagnostic_event!(diagnostics,"gpu_control_peer_connected";
-                    peer_rank=rank,connected=length(ranks),expected=context.size-1)
-            end
-        catch exception
-            accept_timed_out[] && error("timed out after $connect_timeout s accepting GPU-control peers; connected=$(length(ranks))/$(context.size-1)$(diagnostic_location(diagnostics))")
-            rethrow(exception)
-        finally
-            accept_timer===nothing || close(accept_timer)
-            isopen(server) && close(server)
-        end
-    else
-        deadline=connect_timeout>0 ? time()+connect_timeout : Inf
-        attempts=0
-        while control===nothing
-            attempts+=1
-            try
-                control=connect(endpoint[1],endpoint[2])
-            catch exception
-                time()>=deadline && error("timed out after $connect_timeout s connecting to rank-0 GPU control at $(endpoint[1]):$(endpoint[2]); attempts=$attempts$(diagnostic_location(diagnostics))")
-                sleep(0.05)
-            end
-        end
-        write(control,Int32(context.rank)); flush(control)
-        diagnostic_checkpoint!(diagnostics,"gpu_control_connected_to_root";attempts=attempts)
-    end
-    set_diagnostic_context!(diagnostics;phase="prelaunch_barrier")
-    diagnostic_checkpoint!(diagnostics,"gpu_prelaunch_barrier_start")
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_prelaunch_barrier_complete")
-    result=nothing; success=true; message=""
-    if isroot(context)
-        set_diagnostic_context!(diagnostics;phase="launcher")
-        launch_start=time()
-        diagnostic_checkpoint!(diagnostics,"gpu_launcher_start")
-        try
-            result=coordinator.launcher(args...;kwargs...)
-        catch exception
-            success=false; message=sprint(showerror,exception,catch_backtrace())
-        end
-        diagnostic_checkpoint!(diagnostics,"gpu_launcher_returned";
-            seconds=time()-launch_start,success=success)
-        notification_errors=String[]
-        for socket in peers
-            try
-                serialize(socket,(success=success,message=message)); flush(socket)
-            catch exception
-                push!(notification_errors,sprint(showerror,exception))
-            end
-        end
-        # Every rank enters the post-launch barrier, or none does. A write to a peer that has given up waiting can
-        # still succeed, so rank 0 waits for every peer's acknowledgement (a peer that gave up has closed its socket)
-        # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
-        # late acknowledgement does not close them), and waits until each peer has closed its end (closing first, with
-        # an acknowledgement unread, could reset the connection before the cancellation is read); all ranks raise. A
-        # peer left without either reply once it has tried to acknowledge (connection lost, or no reply within
-        # _gpu_decision_timeout) cannot know whether the others proceeded, and aborts the job; so does rank 0 when
-        # telling a peer to proceed fails.
-        acknowledgement_error=""
-        acknowledgements=Task[]
-        if isempty(notification_errors)
-            acknowledgements=[@async(read(socket,UInt8)) for socket in peers]
-            arrived=connect_timeout>0 ? timedwait(() -> all(istaskdone,acknowledgements),connect_timeout;
-                pollint=0.01)===:ok : (foreach(task -> (try wait(task) catch end),acknowledgements); true)
-            if !arrived
-                acknowledgement_error="not every acknowledgement arrived within $connect_timeout s"
-            else
-                for task in acknowledgements
-                    reply=try fetch(task) catch exception; sprint(showerror,exception) end
-                    reply===_GPU_STATUS_ACK && continue
-                    acknowledgement_error=reply isa String ? reply : "unexpected GPU-control acknowledgement $reply"
-                    break
-                end
-            end
-        end
-        if isempty(notification_errors) && isempty(acknowledgement_error)
-            diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
-            for (index,socket) in enumerate(peers)
-                try
-                    _let_gpu_peer_proceed(socket)
-                catch exception
-                    # the byte may have reached this peer, and the earlier ones wait in the barrier: none can recover
-                    abort_on_rank_failure(ErrorException("GPU control: telling peer $index of $(length(peers)) to proceed to the post-launch barrier failed: $(sprint(showerror,exception))"),
-                        catch_backtrace(),context)
-                    rethrow()
-                end
-            end
-            foreach(close,peers)
-        else
-            for socket in peers
-                try
-                    write(socket,_GPU_STATUS_CANCEL); flush(socket)
-                catch
-                end
-            end
-            _peer_step_error(peers,connect_timeout) do     # a peer that does not close in time is closed
-                foreach(task -> (try wait(task) catch end),acknowledgements)   # reads still pending on a socket
-                foreach(socket -> while !eof(socket) read(socket,UInt8) end,peers)
-            end
-            foreach(socket -> isopen(socket) && close(socket),peers)
-        end
-        isempty(notification_errors) || error("failed to notify $(length(notification_errors)) GPU-control peers after launcher return: $(join(notification_errors,"; "))$(diagnostic_location(diagnostics))")
-        isempty(acknowledgement_error) || error("GPU-control peers did not acknowledge rank 0's launcher status (a rank stopped waiting for it): $acknowledgement_error$(diagnostic_location(diagnostics))")
-    else
-        set_diagnostic_context!(diagnostics;phase="status_wait")
-        wait_start=time(); timed_out=Ref(false); received=Ref(false); guard=ReentrantLock()
-        diagnostic_checkpoint!(diagnostics,"gpu_status_wait_start";timeout_s=status_timeout)
-        # the status timeout applies until the status is here; then rank 0 decides whether the ranks proceed, within
-        # decision_timeout of the acknowledgement
-        timeout_timer=status_timeout>0 ? Timer(status_timeout) do _
-            lock(guard) do
-                received[] && return
-                timed_out[]=true
-                isopen(control) && close(control)
-            end
-        end : nothing
-        acknowledged=false; cancelled=false
-        status=try
-            value=deserialize(control)
-            lock(() -> timed_out[] || (received[]=true),guard)
-            received[] || error("the status arrived as the timeout closed the connection")
-            acknowledged=true       # from here rank 0 may have the acknowledgement, even if writing it fails
-            _acknowledge_gpu_status(control)
-            reply=_read_gpu_decision(control,_gpu_decision_timeout(connect_timeout,status_timeout))
-            cancelled=reply==_GPU_STATUS_CANCEL
-            cancelled && error("cancelled")
-            reply==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply $reply")
-            value
-        catch exception
-            if timed_out[]
-                diagnostic_checkpoint!(diagnostics,"gpu_status_timeout";
-                    seconds=time()-wait_start,timeout_s=status_timeout)
-                error("timed out after $status_timeout s waiting for rank-0 GPU launcher status$(diagnostic_location(diagnostics))")
-            end
-            cancelled && error("rank 0 cancelled the GPU-control call after its launcher returned, because another rank did not acknowledge its status$(diagnostic_location(diagnostics))")
-            if acknowledged     # the other ranks may wait in the post-launch barrier already
-                abort_on_rank_failure(ErrorException("GPU control: lost rank 0 after acknowledging its status, before it said whether to proceed: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))"),
-                    catch_backtrace(),context)
-                rethrow()
-            end
-            error("lost rank-0 GPU-control connection: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
-        finally
-            timeout_timer===nothing || close(timeout_timer)
-            isopen(control) && close(control)
-        end
-        success=status.success; message=status.message
-        diagnostic_checkpoint!(diagnostics,"gpu_status_received";
-            seconds=time()-wait_start,success=success)
-    end
-    set_diagnostic_context!(diagnostics;phase="postlaunch_barrier")
-    diagnostic_checkpoint!(diagnostics,"gpu_postlaunch_barrier_start")
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_postlaunch_barrier_complete")
-    success || error("rank-0 GPU launcher failed:\n$message$(diagnostic_location(diagnostics))")
-    set_diagnostic_context!(diagnostics;phase="complete")
-    diagnostic_checkpoint!(diagnostics,"gpu_control_complete")
-    result
-end
-
+"""Runs `coordinator.launcher(args...;kwargs...)` on the launcher rank (the context's root) while every other rank waits
+for its verdict outside MPI (`DistributedBridge.root_execute`: a TCP connection per call, the agreement on the status,
+an abort when a rank may be left in the final barrier). The launcher's result stays on the root; every rank throws
+when it throws. `FFNO_GPU_CONNECT_TIMEOUT`, `FFNO_GPU_STATUS_TIMEOUT` and `FFNO_GPU_CONTROL_HOST` override the
+options; the steps go to the GPU-control diagnostics (`FFNO_GPU_DIAGNOSTICS_DIR`), whose location is added to an
+error's message."""
 function launch_gpu!(coordinator::RootGPUCoordinator,context::ParallelContext,args...;
         diagnostics=nothing,kwargs...)
     coordinator.launcher_rank == context.root || throw(ArgumentError("the GPU launcher rank must be the context root, which gathers the fields the launcher works on"))
@@ -793,9 +567,14 @@ function launch_gpu!(coordinator::RootGPUCoordinator,context::ParallelContext,ar
         owned=true
     end
     try
-        _launch_gpu_control!(coordinator,context,active,args...;kwargs...)
+        DistributedBridge.root_execute(() -> coordinator.launcher(args...;kwargs...),context.bridge;
+            connect_timeout=_gpu_timeout(context,"FFNO_GPU_CONNECT_TIMEOUT",context.options.gpu_connect_timeout_seconds),
+            status_timeout=_gpu_timeout(context,"FFNO_GPU_STATUS_TIMEOUT",context.options.gpu_status_timeout_seconds),
+            host=get(ENV,"FFNO_GPU_CONTROL_HOST",nothing),label="FFNO_RANK_FAILURE",events=_gpu_events(active))
     catch exception
         record_diagnostic_failure!(active,exception,catch_backtrace())
+        location=diagnostic_location(active)
+        isempty(location) || !(exception isa ErrorException) || error(exception.msg*location)
         rethrow(exception)
     finally
         owned && stop_diagnostics!(active)
