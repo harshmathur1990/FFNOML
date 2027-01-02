@@ -205,21 +205,24 @@ function _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
     if isroot(context)
         mkpath(dirname(abspath(options.checkpoint_path)))
         checkpoint!(options.checkpoint_path,(kind=:lm_analytic,schema_version=v"1.1.0",
-            layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state,
-            step_limit_policy=options.step_limit_policy,step_radius=radius);manifest)
+            layout_signature=_layout_signature(problem,layout),control_mapping=_checkpoint_mapping(problem),state=state,
+            step_limit_policy=options.step_limit_policy,step_radius=radius,equilibrium_state=_checkpoint_equilibrium_state(problem));manifest)
     end
     barrier(context)
 end
 function _restore_lm(options,layout,manifest,context,problem)
     isempty(options.checkpoint_path) && throw(ArgumentError("LM restart requires checkpoint_path"))
-    _checkpoint_read_collectively(context) do
+    restored=_checkpoint_read_collectively(context) do
         payload=restore_checkpoint(options.checkpoint_path;expected=manifest).state
         payload.kind===:lm_analytic && payload.schema_version in (v"1.0.0",v"1.1.0") || throw(ArgumentError("checkpoint is not an analytic LM state"))
         _same_layout(payload.layout_signature,layout,problem) || throw(ArgumentError("LM checkpoint control layout differs"))
         _check_checkpoint_mapping(payload,problem)
         saved=payload.schema_version==v"1.1.0"
-        (state=payload.state,step_limit_policy=saved ? payload.step_limit_policy : :fixed,step_radius=saved ? payload.step_radius : nothing)
+        (state=payload.state,step_limit_policy=saved ? payload.step_limit_policy : :fixed,step_radius=saved ? payload.step_radius : nothing,
+            equilibrium_state=hasproperty(payload,:equilibrium_state) ? payload.equilibrium_state : nothing)
     end
+    _restore_checkpoint_equilibrium!(problem,restored,context)
+    restored
 end
 """Start controls for a fresh LM run from another LM run's checkpoint at `path`: its accepted parameters, after checking that
 the control layout and the atmosphere reference/control representation match this problem. Nothing else of its state

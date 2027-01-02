@@ -22,6 +22,18 @@
 * bf16 in the services is for forward runs only; its derivatives are not validated for inversions.
 * A service of several ranks streams a map that does not fit its GPUs more slowly than one process with the same GPUs:
   its ranks exchange the 2D FFTs' transposes. On one machine, run it as one process (the default).
+* With a prescribed nₑ (the density backend, in development), four inputs still use the EOS's electron density at
+  (T, P): the hydrogen ionisation, neutral-H broadening, the LTE Kurucz populations of the LTE EOS and the population
+  mesh's extensions (`[electron_density] source = "eos"` has one nₑ throughout). See [What a run computes](physics.md#prescribed-density-and-electron-density-in-development).
+* The density backend (in development) on log τ and log m: the default total-pressure alignment assumes lateral
+  balance of P + B²/(2μ₀) at one height for the column offsets (not for ρ); its derivative kinks where the reference's
+  crossing moves to another level, and columns whose bottom lies below the reference are placed by a hydrostatic
+  extrapolation. P_ref and m₁ are those of the initial atmosphere for the whole run. Only temperature and magnetic
+  controls enter it, and the density correction q (ρ = ρ_ref 10^q, nₑ prescribed or the EOS's); column mass and τ off the
+  τ axis reach no spectrum yet. The density regularization acts on the native coordinate surfaces only; regularization at
+  common geometrical heights is not implemented. With an HSE or MHS reference the correction's response (P, nₑ, χ₅₀₀, z)
+  comes from the density pipelines' conventions (trapezoids in z, the frozen anchors), applied to HSEMHS's state as a
+  ratio or difference; the column mass written out is the corrected pipeline's.
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

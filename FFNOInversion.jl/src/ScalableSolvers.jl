@@ -149,8 +149,9 @@ function _save_lbfgs_checkpoint(path,layout,state,manifest,history_length,contex
     isempty(path) && return nothing
     if isroot(context)
         mkpath(dirname(abspath(path)))
-        checkpoint!(path,(kind=:phase6_lbfgs,layout_signature=_layout_signature(layout),
-            control_mapping=_checkpoint_mapping(problem),history_length=history_length,state=state);manifest=manifest)
+        checkpoint!(path,(kind=:phase6_lbfgs,layout_signature=_layout_signature(problem,layout),
+            control_mapping=_checkpoint_mapping(problem),history_length=history_length,state=state,
+            equilibrium_state=_checkpoint_equilibrium_state(problem));manifest=manifest)
     end
     barrier(context); path
 end
@@ -165,9 +166,10 @@ function _restore_lbfgs_checkpoint(path,layout,manifest,history_length,context,p
             "checkpoint control-map layout differs from requested layout"))
         state_payload.history_length==history_length || throw(ArgumentError(
             "checkpoint L-BFGS history length differs from requested solver"))
-        state_payload.state
+        state_payload
     end
-    payload
+    _restore_checkpoint_equilibrium!(problem,payload,context)
+    payload.state
 end
 
 function _projected_gradient(x,g,lower,upper)

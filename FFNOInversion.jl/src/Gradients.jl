@@ -163,6 +163,8 @@ function _scaled_bounds(layout::ControlMapLayout{T}) where T
     for (spec,range) in zip(layout.specs,layout.ranges)
         @views lower[range].=spec.lower/spec.scale
         @views upper[range].=spec.upper/spec.scale
+        # a held control is pinned: both bounds at its start
+        isempty(layout.held) || for (k,i) in enumerate(range); layout.held[i] && (lower[i]=upper[i]=spec.initial[k]/spec.scale); end
     end
     lower,upper
 end

@@ -137,7 +137,7 @@ function _fit!(rw::RayColumnWorkspace, n, nλ, m)
     T, vx, vy, vz, vturb, pgas, rho, ne, z, hn, hp = (col(f) for f in _RAY_COLUMN_FIELDS)
     rw.atmosphere = Atmosphere3D{Float64,Array{Float64,3},Nothing}(Grid3D(VerticalAxis(:z_m, [1.0, 0.0]), [0.0], [0.0]),
         T, vx, vy, vz, vturb, nothing, pgas, rho, ne, z, nothing, nothing, hydrogen ? hn : nothing, hydrogen ? hp : nothing,
-        false)
+        false, nothing)
     rw.bar = AtmosphereCotangent((col(Symbol(:bar_, f)) for f in _RAY_BAR_FIELDS)..., nothing)
     wrap(key, L) = reshape(_vector!(rw.pstore, key, n * L), n, 1, 1, L)
     rw.populations, rw.population_bar = if levels === nothing

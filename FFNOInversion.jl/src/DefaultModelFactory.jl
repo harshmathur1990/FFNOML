@@ -40,7 +40,8 @@ end
 """The `build_model` of `default_model_factory` (see `InversionModelFactory`)."""
 function build_default_model(config,distributed,workspace,context)
     # Synthesis uses the Wittmann library; the equilibrium (pressure, density, electron density, heights) comes from
-    # HSEMHS ([equilibrium]), which checks that its EOS table was built with the library's partition functions and abundances.
+    # HSEMHS ([equilibrium]), which checks that its EOS table was built with the library's partition functions and abundances,
+    # or, with [density], from the prescribed-density backend (DensityCorrectionBackend: rho and ne of the input, the same check).
     # Each rank checks the files itself: a failure on one aborts them all, rather than leaving the others in collectives.
     specs,eos=try
         _ffno_specs(config,ffno_species(config)),_synthesis_eos(config.models)

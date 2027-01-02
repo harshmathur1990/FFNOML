@@ -68,7 +68,12 @@ The velocity is `vx`, `vy`, `vz` (the local frame: z up, x and y the box axes) o
 zero when absent). The field is `Bx`, `By`, `Bz` or, in the observer's frame, `Blos`, `Bhor` and `azi` (the transverse
 strength and its azimuth on the sky from the image's +x axis, radians), all three or none. Forward runs may also map `ne`, `rho`, `pgas` and `hydrogen_populations`: then the
 equilibrium is not solved and what is given is used as is ([A given atmosphere](io.md#a-given-atmosphere)).
-`z_columns_m` gives every column its own heights (forward, given atmosphere, on z).
+`z_columns_m` gives every column its own heights (forward, given atmosphere, on z; or any run with `[density]` on z).
+With [`[density]`](#density-electron_density-densitygeometry) an inversion too maps `rho` (required) and `ne`
+(required with `[electron_density] source = "prescribed"`, refused with `"eos"`), and on
+log τ or log m optionally `z_reference_m`; `top_column_mass` on log τ or z; `delta_logrho` (the start's density correction,
+with `correction = "delta_logrho"`) ([Inputs and
+outputs](io.md#a-prescribed-density-density)). `pgas` and `hydrogen_populations` are refused with `[density]`.
 
 ## `[equilibrium]`
 
@@ -117,6 +122,127 @@ optical depth assigned above the top level: an exponential tail, half a cell, or
 `rk_tol` (1e-6), `n_sub_max` (64) and `H_max_m` (5 Mm) control HSEMHS's integrator: substeps per cell, adaptive
 refinement to the tolerance, the most substeps, the largest scale height. The defaults are accurate; raise `n_sub_max`
 only if HSEMHS reports unresolved cells.
+
+## `[density]`, `[electron_density]`, `[density.geometry]`
+
+In development ([Physics](physics.md#prescribed-density-and-electron-density-in-development)). A `[density]` section
+selects the prescribed-density backend instead of HSEMHS, in forward runs and inversions: ρ is the input's (ρ_ref) and
+stays fixed while T changes, or, with `correction = "delta_logrho"`, ρ = ρ_ref 10^q with q an inverted control; P = P(T, ρ) from the EOS table; nₑ the input's (fixed) or the EOS table's nₑ(T, P) at that P
+(recomputed with T); χ₅₀₀ from the 500 nm continuum with that nₑ; z, τ₅₀₀ and m are integrated along the native axis
+(trapezoids in z). Without `[density]` nothing changes. The table in Physics says which quantities use which nₑ.
+
+| Key | Values (default first) | |
+|---|---|---|
+| `[density] reference` | `"prescribed"`, `"hse"`, `"mhs"` | `"prescribed"`: the input's `rho`. `"hse"`, `"mhs"`: ρ_ref is HSEMHS's column HSE or MHS density, recomputed from T (and B) at every evaluation with the `[equilibrium]` settings of that model (`model` may be left out; `column_*`, `poisson` as for HSEMHS). They need `correction = "delta_logrho"` and `[electron_density] source = "eos"`, take no `rho` dataset, and default `chi500` to `"eos_table"`, HSEMHS's. At q = 0 the run is the HSE (MHS) inversion, bitwise |
+| `[density] correction` | `"none"`, `"delta_logrho"` | `"delta_logrho"`: ρ = ρ_ref 10^q, q = log₁₀(ρ/ρ_ref) the control `delta_logrho` (required in an inversion), applied anew from the immutable ρ_ref at every evaluation; the start's q is the `delta_logrho` dataset, else 0 |
+| `[electron_density] source` | `"prescribed"`, `"eos"` | required section; `"prescribed"`: the input's `ne`, fixed; `"eos"`: the EOS table's nₑ(T, P) at P(T, ρ), with its derivatives (no `ne` dataset) |
+| `[density.geometry] anchor` | `"total_pressure"`; `"native_level"` when `z_reference_m` is given; also `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights); a configured anchor overrides the default |
+| `[density.geometry] anchor_value` | log τ: 0; log m: the mean log₁₀ m of the initial τ₅₀₀ = 1 surface | `"native_level"` only: its level, in the axis's unit; must lie inside the axis |
+| `[density.geometry] reference_heights` | `"dataset"` with `z_reference_m`, else `"initial"` | `"native_level"` and `"top"` only: the height of the anchored level in each column; `"initial"`: the initial atmosphere's heights under the total-pressure alignment (an input on log τ or log m has none of its own), `"zero"`: flat (logged) |
+| `[density.geometry] chi500` | `"continuum"`, `"eos_table"` | `"eos_table"`: the EOS table's χ₅₀₀(T, P); consistent with `source = "eos"`, experimental (warned) with a prescribed nₑ, whose value it does not carry |
+| `[density.geometry] top_column_mass` | `"initial"` | log τ and z: m₁ is fixed once at the start (the `top_column_mass` dataset, else P₁/(μ g) of the initial state) and frozen; `"hydrostatic"` was removed |
+
+**Anchors** (log τ and log m). The native axis fixes every column's spacing; the anchor fixes its absolute height (the
+corrugation between columns), [Physics](physics.md#coordinates-on-the-native-axis-and-the-anchors):
+
+- `"total_pressure"` (default without `z_reference_m`): HSEMHS's alignment. Each column is shifted so that
+  P_tot = P + B²/(2μ₀) equals one reference P_ref at z = 0, and then all columns by one gauge that puts the initial mean
+  height of τ₅₀₀ = 1 at zero. P is that of the present (T, ρ); ρ is not changed. P_ref is the median over all columns of
+  the initial atmosphere's bottom P_tot (HSEMHS's `align_reference = "initial"`); P_ref and the gauge are fixed once at
+  the start and never recomputed, also not on a restart, which takes them from the checkpoint. A temperature or field
+  change then moves each column as a whole (on log m its spacing is ρ's alone), with exact derivatives.
+- `"native_level"` (default with `z_reference_m`): the height of one native level (`anchor_value`) stays at its
+  reference height in each column (`z_reference_m`, or the initial aligned heights). On log m with ρ prescribed, z then
+  does not move at all.
+- `"tau_unity"`: z(τ₅₀₀ = 1) = 0 in every column (its derivative kinks where τ = 1 crosses a level). `"top"`: the top level
+  at the reference heights.
+
+Precedence: a configured `anchor` is used as given; without it the `z_reference_m` dataset selects `"native_level"`,
+its absence `"total_pressure"`. Contradictions are errors: `z_reference_m` or `reference_heights` with
+`"total_pressure"` or `"tau_unity"`, `anchor_value` with any anchor but `"native_level"`.
+
+**Top column mass m₁** (log τ and z). m (output and later column-mass terms) is integrated down from m₁, the mass
+above the top level along the columns. It is fixed once at the start: the `top_column_mass` dataset when given, else
+P₁/(μ g) of the initial state (the log says which), and kept through every iteration, rejected trial and restart (the
+checkpoint holds it), so δm₁ = 0. On log m, m₁ is the axis.
+
+Examples (only the density-specific parts; the rest as in `examples/inversion/inversion.toml`):
+
+```toml
+# log tau: total-pressure alignment (default), m1 from the initial state
+[atmosphere]
+vertical_coordinate = "log10tau500"
+[atmosphere.datasets]
+logtau500 = "logtau_500"
+temperature = "temperature"
+rho = "rho"                            # kg m^-3, prescribed
+ne = "ne"                              # m^-3, prescribed
+# Bx, By, Bz = ...                     # enter P_tot = P + B^2/(2 mu0) of the alignment
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+eos_model = "nlte"                     # Kurucz LTE lines need it with [density]
+gravity_m_s2 = 274.0
+[density]
+reference = "prescribed"
+correction = "none"
+[electron_density]
+source = "prescribed"
+# [density.geometry]                   # all defaults
+# anchor = "total_pressure"
+```
+
+```toml
+# log m: the initial heights of one native level kept (z_reference_m), so z does not move with T
+[atmosphere]
+vertical_coordinate = "log10m"
+[atmosphere.datasets]
+log10m = "log10m"
+temperature = "temperature"
+rho = "rho"
+ne = "ne"
+z_reference_m = "z_reference"          # (y, x) [m]: the height of the anchor level in each column
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+[density]
+[electron_density]
+source = "prescribed"
+[density.geometry]
+anchor = "native_level"                # the default with z_reference_m
+anchor_value = 0.5                     # log10 m [kg m^-2] of the anchored level
+```
+
+```toml
+# z: the heights are the grid (no anchor); m1 from a dataset
+[atmosphere]
+vertical_coordinate = "z"
+[atmosphere.datasets]
+z_m = "z"
+x_m = "x"
+y_m = "y"
+temperature = "temperature"
+rho = "rho"
+ne = "ne"
+top_column_mass = "m1"                 # (y, x) [kg m^-2], optional
+# z_columns_m = "z_columns"            # every column's own heights
+[equilibrium]
+eos_table_file = "inputs/eos_table_fullz.h5"
+[density]
+[electron_density]
+source = "prescribed"
+```
+
+`[equilibrium]` then takes only `eos_table_file` (required), `eos_model` and `gravity_m_s2`; `model`, `backend`,
+`on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors, except with `reference = "hse"` or
+`"mhs"`, where `[equilibrium]` is HSEMHS's full section for the reference. The geometry keys are in
+`[density.geometry]` because the top-level `geometry` key ([[observations]] geometry) is a string.
+
+Refused combinations: Kurucz LTE lines with `eos_model = "lte"` and a prescribed nₑ (their lower levels take Wittmann's
+own nₑ; with `"nlte"` they take the prescribed one, and with `source = "eos"` the two agree); an `ne` dataset with
+`source = "eos"`; any anchor key, or `z_reference_m`, on z; `anchor_value` with any anchor but
+`"native_level"`; `z_reference_m` or `reference_heights` with `"total_pressure"` or `"tau_unity"`; `top_column_mass` on
+log m; `top_column_mass = "hydrostatic"`; `z_reference_m` with `reference_heights` other than `"dataset"`; a snapshot
+(`atmos_model_format`) input. Spherical views with columns along an inclined main view stay refused, as without `[density]`. The submission
+preflight makes the same checks of these sections and of the datasets' shapes.
 
 ## `[grid]`
 
@@ -295,6 +421,14 @@ with `horizontal_order = 2`). Because of the metres, a step of one scale unit be
 10⁻¹⁰ × the strength: strengths of order dx² (10¹⁰ at 100 km) are needed to matter. It is the only smoothness on vx and
 vy. Control maps coarser than the grid smooth horizontally too.
 
+**`[regularization.delta_logrho]`** (with `[density] correction = "delta_logrho"`): the density correction's own block,
+F = χ² + λ_ρ ‖q‖² + λ_v ‖D_s² q‖² + λ_h ‖∇_h q‖²: `zero` (λ_ρ, its departure from zero, vertical type 3), `vertical` (λ_v,
+its second derivative along the native coordinate, type 4, per `length_scale_dex` or `length_scale_m`) and `horizontal`
+(λ_h, as a `[regularization.horizontal]` entry, which may give it instead but not as well). All three act on the native
+coordinate surfaces (constant log τ, log m or z), not at common geometrical heights; on log τ and log m axes these differ,
+since the surfaces move with the reconstructed heights. The seven vertical slots are unchanged. Defaults 0; q is in dex,
+so its scale is 1.
+
 **`[regularization.scales]`**: the unit of each field in the penalties, per variable: `temperature`, `vlos`,
 `vx_sky`, `vy_sky`, `vx`, `vy`, `vz`, `vturb`, `B`, `Blos`, `Bhor`, `inc`, `azi`, `pgas_boundary`. A missing scale is 1 (in SI units, so give them all); the
 examples use 1000 K, 1000 m/s, 0.1 T, 1 rad and 0.1 Pa.
@@ -313,11 +447,12 @@ One **`[[inversion.controls]]`** table per inverted variable:
 
 | Key | Meaning |
 |---|---|
-| `variable` | `temperature`, `vturb`, and in the observer's frame (the main view's): `vlos` (along the line of sight, positive toward the observer), `vx_sky`, `vy_sky` (along the image axes), `Blos`, `Bhor` (the transverse strength, ≥ 0) and `azi` (its azimuth on the sky from the image's +x axis, radians). Each sets its own component and keeps the others; at μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x. The local vx, vy, vz, Bx, By, Bz are not controls. Variables without a table keep the start atmosphere's values |
+| `variable` | `temperature`, `vturb`, `delta_logrho` (with `[density] correction = "delta_logrho"`: q = log₁₀(ρ/ρ_ref), dex; bounds any sign, e.g. −2 to 2, scale 0.3), and in the observer's frame (the main view's): `vlos` (along the line of sight, positive toward the observer), `vx_sky`, `vy_sky` (along the image axes), `Blos`, `Bhor` (the transverse strength, ≥ 0) and `azi` (its azimuth on the sky from the image's +x axis, radians). Each sets its own component and keeps the others; at μ = 1 they are vz, vx, vy, Bz, the horizontal field and its azimuth from +x. The local vx, vy, vz, Bx, By, Bz are not controls. Variables without a table keep the start atmosphere's values |
 | `log_tau_nodes`, `log_m_nodes`, `z_nodes_m` | node positions on the input's axis. More nodes resolve more structure but are harder to constrain; 10 per variable from log τ −8 to 1.5 fitted FAL-C. The top node sets where the transition region starts, since the corona is added above the column |
 | `control_nx`, `control_ny` (1) | the control map size. Equal to the grid: one set of nodes per pixel. Smaller: the nodes are interpolated horizontally, which smooths and reduces the number of controls |
 | `lower`, `upper` | physical bounds of the field; points carried past them are held at them. Make the temperature bound high enough for a transition region (150 kK) |
 | `scale` | the control unit: steps, step limits and tolerances are in multiples of it, so it balances variables against each other (1000 K and 1000 m/s by default in the examples) |
+| `fixed_nodes` (none) | nodes (among the node positions) held at their start: no step moves them. With `delta_logrho` at the deepest node, q stays 0 in the deep photosphere (with linear interpolation, below it too) |
 
 ## `[solver]`
 

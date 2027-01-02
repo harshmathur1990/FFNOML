@@ -31,6 +31,108 @@ T, B or the velocities. A failure (outside the table, a column that folds) stops
 not depend on the number of controls. With `align = "ptot"` the columns are shifted so that one total pressure is at one
 height; the reference is fixed at the start (`align_reference = "initial"`) so that the heights stay differentiable.
 
+### Prescribed density and electron density (in development)
+
+`DensityCorrectionBackend` (`src/DensityBackend.jl`; selected by `[density]`,
+[Configuration](configuration.md#density-electron_density-densitygeometry)) keeps the input's ρ
+fixed while T changes, and nₑ either fixed too (`[electron_density] source = "prescribed"`) or the EOS's (`"eos"`). On
+every evaluation it computes:
+
+- P(T, ρ), by inverting the EOS table;
+- with `source = "eos"`, nₑ = nₑ(T, P) from the same table (its ln nₑ, the interpolant HSEMHS's equilibrium uses);
+- χ₅₀₀, from Muspel's continuum at 500 nm with that nₑ;
+- the coordinates z, τ₅₀₀ and m along the native axis, with an anchor fixed at the start.
+
+With `[density] correction = "delta_logrho"` the density is ρ = ρ_ref 10^q, where q = log₁₀(ρ/ρ_ref) is an inversion
+control (`delta_logrho`, nodes on the native axis like any other) and ρ_ref the input's density, never overwritten: every
+evaluation builds ρ from ρ_ref and the current q, so corrections do not accumulate across trials. P(T, ρ), nₑ, χ₅₀₀ and
+the coordinates follow, and the population network and the opacities take the corrected ρ. On a column-mass axis z then
+moves with ρ; on log τ and z the axis stays as it is. Derivatives: δρ = ρ ln 10 δq, δP = (∂P/∂T)_ρ δT + (∂P/∂ρ)_T δρ, and
+q̄ += ρ ln 10 ρ̄, with ρ̄ from the spectrum, the pressure and the coordinates.
+
+With `[density] reference = "hse"` or `"mhs"` (`ReferenceDensityBackend`, `src/ReferenceDensity.jl`) the reference is
+HSEMHS's column HSE or MHS state, recomputed from T (and B) at every evaluation and never from the corrected density, so
+the correction stays independent of it. Two density pipelines then take ρ_ref: one with ρ_ref 10^q, one with ρ_ref, and
+the state is the reference corrected by their difference: ρ = ρ_ref 10^q, P, nₑ, χ₅₀₀ = the reference's times the
+corrected over the uncorrected value, z (and log τ) = the reference's plus the corrected minus the uncorrected. At q = 0
+the ratios are exactly 1 and the differences exactly 0: the state, the spectra and the derivatives are those of the HSE
+(MHS) inversion, whatever the pipelines' own quadrature, anchors and χ₅₀₀; they contribute only the response to q. The
+derivatives chain through HSEMHS's tangent and adjoint: δρ = 10^q δρ_ref + ρ ln 10 δq, with δρ_ref HSEMHS's.
+
+Its tangent and adjoint are exact. With the EOS's nₑ they carry δnₑ = (∂nₑ/∂T)_P δT + (∂nₑ/∂P)_T δP, δP = (∂P/∂T)_ρ δT,
+into χ₅₀₀ (through the continuum's nₑ dependence), the network input log₁₀ nₑ and the spectral opacities; the pressure
+dependence is counted once.
+
+#### Coordinates on the native axis and the anchors
+
+The coordinate the axis does not give is integrated along each column by trapezoids in z (`src/VerticalReconstruction.jl`).
+τ₅₀₀ and m are line-of-sight quantities, along the columns, whose direction makes the angle arccos μ with the vertical
+(μ of the main view; μ = 1 on z grids and for vertical columns); z is always vertical height. So dτ = χ₅₀₀ |dz|/μ and
+dm = ρ |dz|/μ:
+
+| Native axis | z | τ₅₀₀ | m |
+|---|---|---|---|
+| log τ₅₀₀ | z_k = z_{k−1} − 2μ Δτ_k/(χ_k + χ_{k−1}), plus the anchor's shift | the axis (bitwise) | trapezoid of ρ from m₁ |
+| log m | z_k = z_{k−1} − 2μ Δm_k/(ρ_k + ρ_{k−1}), plus the anchor's shift | trapezoid of χ₅₀₀ from τ₁ = (χ₁/ρ₁) m₁ | the axis |
+| z | the grid (or each column's heights), never changed | trapezoid from τ₁ = χ₁ L/μ (L half the top cell) | trapezoid of ρ from m₁ |
+
+Slanted columns (an inclined main view with columns along its rays, x = ξ + t z) are integrated along the ray, with the
+same formulas; the ray's horizontal displacement does not enter.
+
+The recurrences fix a column's spacing; one constant per column, its absolute height, is the anchor's:
+
+- **Total pressure** (default without `z_reference_m`): HSEMHS's `align_ptot!` with a fixed reference. P_tot =
+  P(T, ρ) + B²/(2μ₀) is followed up from the bottom level while it stays at or above P_ref; the column is shifted so that
+  the crossing, linear in ln P_tot between the two levels around it, is at z = 0. With several crossings this is the
+  deepest; when even the bottom is below P_ref the height is extrapolated below the column with the bottom's gas scale
+  height, z_r = z_n − (ln P_ref − ln P_tot,n) P_n/(g ρ_n), and when the whole column is at or above P_ref its top level is
+  put at zero, as in HSEMHS (whose implementation the tests compare with). On slanted columns the height is that of the
+  point where the ray reaches P_ref, with vertical gravity, as HSEMHS does for its inclined τ and m columns. Then all
+  columns are shifted by one gauge, the initial mean height of τ₅₀₀ = 1 (HSEMHS's `gauge!`, here fixed). P_ref (the
+  median over all columns of the initial bottom P_tot) and the gauge are fixed at the start and kept in the checkpoints:
+  never recomputed from a trial or from a restarted atmosphere. The shift depends on T (through P(T, ρ)) and on B, and its
+  tangent and adjoint include both, so a magnetic control gets the heights' share of its derivative. It kinks where the
+  crossing changes level, as the τ = 1 anchor does.
+- **Native level** (default with `z_reference_m`): z at one native level, interpolated in τ or m between its two
+  levels, held at its reference height. On log m with a prescribed ρ, z then depends on ρ alone: δz = 0 for any change
+  of T. With the total-pressure anchor on log m, a change of T translates each column, δ(z_k − z_{k−1}) = 0.
+- **τ = 1** and **top**: z(τ₅₀₀ = 1) = 0 in each column, or the top level at the reference heights.
+
+The total-pressure alignment is a mechanical-equilibrium assumption on the column offsets only: it supposes lateral
+balance of total pressure at one height. It does not change ρ, which stays the input's, nor the spacing within a
+column. A test that must keep the input's exact geometry should run on z, or give `z_reference_m`.
+
+m₁, the column mass above the top level (log τ and z), is fixed once at the start: the `top_column_mass` dataset, else
+P₁/(μ g) of the initial state, hydrostatic material above the top along the column. It is never recomputed from a
+trial's pressure, so it introduces no hydrostatic constraint into the inversion, and δm₁ = 0. m enters no spectrum in
+this version (the log m formal solution integrates in m with weight m/ρ).
+
+A prescribed nₑ does not reach every quantity. The rest of the forward model still uses the EOS's own electron
+density at (T, P), here with P = P(T, ρ). With `source = "eos"` the "prescribed nₑ" of every row is that EOS nₑ, so all
+rows agree (the LTE hydrogen ionisation and Kurucz populations come from the Wittmann library itself, the nₑ from the
+table's interpolant of it: they differ at the table's accuracy, as in an HSEMHS run):
+
+| Quantity | Electron density used | Code |
+|---|---|---|
+| χ₅₀₀ (default) | prescribed nₑ (`α_cont(T, nₑ, n_HI, n_p)`) | `ext/FFNOInversionMuspelExt.jl` `_chi500_point` |
+| χ₅₀₀, EOS table (experimental flag only) | EOS nₑ (the table's χ₅₀₀(T, P)) | `src/Thermodynamics.jl` `chi500_table!` |
+| Muspel spectral continuum | prescribed nₑ | `ext/FFNOInversionMuspelExt.jl` `add_opacity_emissivity!` (`atmosphere.ne`) |
+| Wittmann LTE continuum | EOS nₑ (Wittmann's Pₑ at T, P); not used by the default synthesis (`include_continuum = false`) | `src/ContinuumOpacity.jl`, `src/LinePhysics.jl` `continuum_state` |
+| Hydrogen ionisation n_HI, n_p (no given populations) | EOS at (T, P): Wittmann-Kurucz, or the NLTE table with `eos_model = "nlte"`; nₑ is not an input | `src/LinePhysics.jl` `eos_neutral_hydrogen!`, `eos_protons`; `src/NativeEOSDerivatives.jl` |
+| Stark (electron) broadening, FFNO and Kurucz lines | prescribed nₑ | `ext/FFNOInversionMuspelExt.jl` (`calc_broadening(γ, T, nₑ, n_HI)`, `gstark · atmosphere.ne`); `src/LinePhysics.jl` |
+| Neutral-H (van der Waals, Barklem) broadening | EOS n_HI at (T, P) | `ext/FFNOInversionMuspelExt.jl` `_line_neutral`; `src/LinePhysics.jl` |
+| Kurucz LTE lower-level populations, LTE EOS | **EOS nₑ**: Wittmann's own Pₑ at (T, P) (`witt_kurucz_populations` takes no nₑ) | `src/LinePhysics.jl` `_kurucz_line_lower!` |
+| Kurucz LTE lower-level populations, NLTE EOS | prescribed nₑ (`witt_kurucz_populations_given_ne`) | `src/LinePhysics.jl` `_kurucz_line_lower!` |
+| FFNO input feature 5, log₁₀ nₑ | prescribed nₑ (`atmosphere.ne`) | `src/PopulationModels.jl`, `src/PopulationMesh.jl` |
+| Population mesh, deep and corona extensions | EOS table nₑ at (T, P(T, ρ)) beyond the column's ends | `src/PopulationMesh.jl` `_mesh_deep!`, `_mesh_corona!` |
+
+Kurucz LTE lines with the LTE EOS and a prescribed nₑ would therefore mix two electron densities: a `[density]`
+configuration refuses them, and allows them with `eos_model = "nlte"`, whose entry takes the given nₑ, or with
+`source = "eos"`. The Wittmann LTE continuum is never
+enabled by a configuration. The hydrogen ionisation stays the EOS's at (T, P), so
+the prescribed nₑ enters χ₅₀₀ and the continuum only through the continuum's own nₑ dependence, not through n_HI or
+n_p.
+
 ## Population mesh
 
 The networks were trained on simulation grids: one set of heights for every column, 12–30 km spacing through the

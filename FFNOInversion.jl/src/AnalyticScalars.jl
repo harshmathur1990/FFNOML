@@ -67,13 +67,6 @@ function WittBifrostEOS.state(eos::WittBifrostEOS.EOSTable,X::Differential{N},Y:
     lift(v,dx,dy)=Differential{N}(v,ntuple(i->dx*X.partials[i]+dy*Y.partials[i],Val(N)))
     lift(r,rx,ry),lift(n,nx,ny),lift(c,cx,cy),status
 end
-function _mesh_lnP(eos,lnT::Differential{N},lnrho::Differential{N}) where N
-    pressure=_mesh_lnP(eos,lnT.value,lnrho.value)
-    density,_,_,rx,ry,_,_,_,_,_=WittBifrostEOS.state_d(eos,lnT.value,pressure)
-    isfinite(ry) && ry>0 && abs(density-lnrho.value)<=1e-9 ||
-        error("analytic mesh derivative requires a converged EOS pressure inversion")
-    Differential{N}(pressure,ntuple(i->(lnrho.partials[i]-rx*lnT.partials[i])/ry,Val(N)))
-end
 
 """Derivatives of a mesh extension in (base height, ln temperature, ln density)."""
 function _extension_differential(extension,eos,g,extra,z,t,r,heights)

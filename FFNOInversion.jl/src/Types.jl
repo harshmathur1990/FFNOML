@@ -169,11 +169,13 @@ mutable struct Atmosphere3D{T<:AbstractFloat,A<:AbstractArray{T,3},BM}
     h_neutral::Union{Nothing,A}   # a given atmosphere's neutral hydrogen and protons (m^-3): the continuum and broadening use them
     h_proton::Union{Nothing,A}
     column_heights::Bool
+    delta_logrho::Union{Nothing,A}  # q = log₁₀(ρ/ρ_ref) of a `[density] correction = "delta_logrho"` run (the control), else nothing
 end
 
 function Atmosphere3D(grid::Grid3D{T}, temperature::A, vx::A, vy::A, vz::A, vturb::A;
                       magnetic_field=nothing, pgas=nothing, rho=nothing, ne=nothing, z=nothing,
-                      logtau500=nothing, chi500=nothing, h_neutral=nothing, h_proton=nothing, column_heights::Bool=false) where {T<:AbstractFloat,A<:AbstractArray{T,3}}
+                      logtau500=nothing, chi500=nothing, h_neutral=nothing, h_proton=nothing, column_heights::Bool=false,
+                      delta_logrho=nothing) where {T<:AbstractFloat,A<:AbstractArray{T,3}}
     expected = (nlevels(grid), length(grid.x), length(grid.y))
     for (name, value) in ((:temperature,temperature),(:vx,vx),(:vy,vy),(:vz,vz),(:vturb,vturb))
         size(value) == expected || throw(DimensionMismatch("$name has size $(size(value)); expected $expected"))
@@ -181,12 +183,22 @@ function Atmosphere3D(grid::Grid3D{T}, temperature::A, vx::A, vy::A, vz::A, vtur
     end
     minimum(temperature) > 0 || throw(ArgumentError("temperature must be positive"))
     magnetic_field === nothing || size(magnetic_field.Bx) == expected || throw(DimensionMismatch("magnetic field shape differs from grid"))
-    for (name, value) in ((:pgas,pgas),(:rho,rho),(:ne,ne),(:z,z),(:logtau500,logtau500),(:chi500,chi500),(:h_neutral,h_neutral),(:h_proton,h_proton))
+    for (name, value) in ((:pgas,pgas),(:rho,rho),(:ne,ne),(:z,z),(:logtau500,logtau500),(:chi500,chi500),(:h_neutral,h_neutral),(:h_proton,h_proton),
+            (:delta_logrho,delta_logrho))
         value === nothing && continue
         size(value) == expected || throw(DimensionMismatch("$name shape differs from grid"))
         all(isfinite, value) || throw(ArgumentError("$name must be finite"))
     end
-    Atmosphere3D{T,A,typeof(magnetic_field)}(grid, temperature, vx, vy, vz, vturb, magnetic_field, pgas, rho, ne, z, logtau500, chi500, h_neutral, h_proton, column_heights)
+    Atmosphere3D{T,A,typeof(magnetic_field)}(grid, temperature, vx, vy, vz, vturb, magnetic_field, pgas, rho, ne, z, logtau500, chi500, h_neutral, h_proton, column_heights,
+        delta_logrho)
+end
+
+"""The density correction q = log₁₀(ρ/ρ_ref) of an atmosphere (or of a tangent or cotangent of one); an error when it has
+none (no `[density] correction = "delta_logrho"`)."""
+function _density_correction_field(x)
+    q=x.delta_logrho
+    q===nothing && throw(ArgumentError("delta_logrho needs [density] correction = \"delta_logrho\" (the atmosphere has no density correction)"))
+    q
 end
 
 """Throw unless the 3-D coordinate field of the native kind (`z` for a height

@@ -1,4 +1,4 @@
-const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vx_sky,:vy_sky,:vturb,:Bx,:By,:Bz,:Blos,:Bhor,:azi)
+const PROTOTYPE_CONTROL_VARIABLES = (:temperature,:vx,:vy,:vz,:vlos,:vx_sky,:vy_sky,:vturb,:Bx,:By,:Bz,:Blos,:Bhor,:azi,:delta_logrho)
 """Velocity and field controls in the observer's frame (ObserverFrame.jl): each sets one component and keeps the others."""
 _observer_control(variable::Symbol)=variable in VELOCITY_CONTROLS || variable in FIELD_CONTROLS
 
@@ -88,6 +88,8 @@ function project_parameters!(parameters::AbstractVector,layout::ControlMapLayout
     _check_parameter_length(layout,parameters)
     for (spec,range) in zip(layout.specs,layout.ranges)
         @views clamp!(parameters[range],spec.lower,spec.upper)
+        # held controls (fixed nodes, spherical coverage) back at their start, whatever a solver proposed
+        isempty(layout.held) || for (k,i) in enumerate(range); layout.held[i] && (parameters[i]=spec.initial[k]); end
     end
     parameters
 end
@@ -151,6 +153,7 @@ function _control_destination(atmosphere::Atmosphere3D,variable::Symbol)
         throw(ArgumentError("vlos off the vertical is n·v, not one stored field: use _control_values/_set_vlos!"))
     end
     variable in (:vx,:vy,:vz,:vturb) && return getfield(atmosphere,variable)
+    variable===:delta_logrho && return _density_correction_field(atmosphere)      # q, which the density backend applies
     if variable in (:Bx,:By,:Bz)
         atmosphere.magnetic_field===nothing && throw(ArgumentError("$variable control requested but B is unavailable"))
         return getfield(atmosphere.magnetic_field,variable)
@@ -285,6 +288,9 @@ struct DistributedInversionProblem{M,W,D,O,R,T,A}
     # tile-sized fields of the control maps (expanded values, clamp masks, masked cotangents, tangents), by role and
     # variable (`_control_work`): made by the first use and reused, so that no control step allocates them
     control_work::Dict{Tuple{Symbol,Symbol},Array{T,3}}
+    # (layout, its signature) of the last layout serialized: the same layout object is not serialized again (the signature
+    # lists every initial node value), so evaluations and checkpoints do not allocate for it; nothing before the first
+    checked_layout::Base.RefValue{Any}
 end
 """The problem's tile-sized work field for (`role`, `variable`), made by its first use (contents: the caller's)."""
 _control_work(problem::DistributedInversionProblem,role::Symbol,variable::Symbol)=
@@ -324,12 +330,14 @@ function DistributedInversionProblem(model,workspace,distributed::DistributedAtm
             "starting atmosphere violates physical control bounds; it will not be clipped"))
         isempty(reference_id) && throw(ArgumentError("correction mapping requires a reference atmosphere ID"))
     end
-    signature=control_layout===nothing ? "absolute-v1" : "corrections-v1:" * _layout_signature(control_layout)
+    layout_signature=control_layout===nothing ? "" : _layout_signature(control_layout)
+    signature=control_layout===nothing ? "absolute-v1" : "corrections-v1:" * layout_signature
     DistributedInversionProblem{typeof(model),typeof(workspace),typeof(distributed),typeof(observation),
         typeof(regularization),T,typeof(reference)}(model,workspace,distributed,observation,regularization,
         T(dx_m),T(dy_m),reference,active,controls,String(reference_id),signature,
         Ref(control_layout!==nothing && hasproperty(model,:prepared_equilibrium) &&
-            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing),Dict{Tuple{Symbol,Symbol},Array{T,3}}())
+            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing),Dict{Tuple{Symbol,Symbol},Array{T,3}}(),
+        Ref{Any}(control_layout===nothing ? nothing : (control_layout,layout_signature)))
 end
 
 """The evaluation the workspace still holds at `parameters`: that of the last complete `evaluate_objective!`, when no
@@ -385,8 +393,15 @@ function apply_control_maps!(problem::DistributedInversionProblem,layout::Contro
     problem.evaluated[]=nothing
     !_correction_model(problem) && return apply_control_maps!(problem.distributed,layout,parameters;
         work=v->_control_work(problem,:values,v),field_reference=_field_reference!(problem,layout))
-    problem.correction_signature=="corrections-v1:" * _layout_signature(layout) || throw(ArgumentError(
-        "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
+    # the problem's own layout matches by construction (its signature was made from it); any other is compared once
+    held=problem.checked_layout[]
+    if held===nothing || first(held)!==layout
+        sig=_layout_signature(layout)
+        (startswith(problem.correction_signature,"corrections-v1:") && endswith(problem.correction_signature,sig) &&
+            ncodeunits(problem.correction_signature)==15+ncodeunits(sig)) || throw(ArgumentError(
+            "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
+        problem.checked_layout[]=(layout,sig)             # cached only once it matched
+    end
     _check_parameter_length(layout,parameters)
     a=problem.distributed.local_atmosphere; ref=problem.control_reference
     haskey(ref,:vlos_prior_vx) && (a.vx.=ref[:vlos_prior_vx]; a.vy.=ref[:vlos_prior_vy]; a.vz.=ref[:vlos_prior_vz])
@@ -417,7 +432,10 @@ end
 into `out` (by default the problem's work field of this control's values)."""
 function _unclamped_control_values(problem::DistributedInversionProblem,spec,indices,parameters;
         out=_control_work(problem,:values,spec.variable))
-    delta=reshape(parameters[indices],size(spec.initial)).-spec.initial
+    # the corrections in the problem's node-sized buffer of this control (no copy of the parameters per call)
+    delta=get!(()->similar(spec.initial),problem.control_work,(:nodes,spec.variable))
+    size(delta)==size(spec.initial) || (delta=problem.control_work[(:nodes,spec.variable)]=similar(spec.initial))
+    @views delta.=reshape(parameters[indices],size(spec.initial)).-spec.initial
     expand_nodes!(out,NodeField(delta,spec.nodes,spec.kind),problem.distributed.global_grid,problem.distributed.tile)
     out.+=problem.control_reference[spec.variable]
 end
@@ -449,6 +467,21 @@ end
 
 # Camera datasets are part of the mapping, so a restart with other datasets, views or data is rejected: `camera` holds the
 # operator and the data, `camera_operator` the operator alone.
+"""The problem's equilibrium backend, or nothing."""
+_problem_equilibrium(problem)=hasproperty(problem,:model) && hasproperty(problem.model,:equilibrium) ? problem.model.equilibrium : nothing
+"""What every solver checkpoint keeps of the equilibrium backend (`equilibrium_run_state`; only rank 0 writes)."""
+_checkpoint_equilibrium_state(problem)=equilibrium_run_state(_problem_equilibrium(problem))
+"""A restart (collective, after the checkpoint is read and broadcast): the equilibrium backend's frozen boundary values
+back from the checkpoint's `payload` (`restore_equilibrium_run_state!`). The prepared initial equilibrium and the last
+evaluation are then not reused."""
+function _restore_checkpoint_equilibrium!(problem,payload,context)
+    state=hasproperty(payload,:equilibrium_state) ? payload.equilibrium_state : nothing
+    backend=_problem_equilibrium(problem)
+    restore_equilibrium_run_state!(backend,state,problem.distributed,context) || return false
+    problem.prepared_initial_available[]=false; problem.evaluated[]=nothing
+    true
+end
+
 function _checkpoint_mapping(problem)
     m=(mapping=problem.correction_signature,reference_id=problem.reference_id)
     problem.model.observation isa CameraObservation || return m
@@ -514,8 +547,10 @@ function evaluate_objective!(problem::DistributedInversionProblem,layout::Contro
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)
     end
-    # an MHS solve that did not converge ([equilibrium] on_nonconvergence = "reject_trial"): an infeasible trial
-    if !forward_result.valid && forward_result.reason===:equilibrium && forward_result.equilibrium.reason===:not_converged
+    # an MHS solve that did not converge ([equilibrium] on_nonconvergence = "reject_trial"), or a prescribed-density state
+    # outside the EOS tables: an infeasible trial (`equilibrium_rejects_trial`)
+    if !forward_result.valid && forward_result.reason===:equilibrium &&
+            equilibrium_rejects_trial(problem.model.equilibrium,forward_result.equilibrium)
         T=eltype(parameters)
         return ObjectiveEvaluation(ObjectiveComponents(T(Inf),T(Inf),zero(T),Dict{Symbol,T}()),forward_result.equilibrium,
             forward_result.timings)
@@ -627,9 +662,18 @@ function write_prototype_diagnostics(directory::AbstractString,result::Prototype
     (summary=summary_path,history=history_path)
 end
 
+"""The layout's signature: the problem's cached one for its checked layout (`checked_layout`, set only by a successful
+check in `apply_control_maps!` or at construction), else serialized anew."""
+function _layout_signature(problem::DistributedInversionProblem,layout::ControlMapLayout)
+    held=problem.checked_layout[]
+    held!==nothing && first(held)===layout ? last(held) : _layout_signature(layout)
+end
+_layout_signature(problem,layout::ControlMapLayout)=_layout_signature(layout)
 function _layout_signature(layout::ControlMapLayout)
-    join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
+    signature=join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
         "|",repr(spec.lower),"|",repr(spec.upper),"|",repr(spec.scale),"|",join(repr.(vec(spec.initial)),",")) for spec in layout.specs),";")
+    # the held controls belong to the mapping (a checkpoint with other fixed nodes is another problem); none: as before
+    isempty(layout.held) ? signature : signature*";held:"*join(findall(layout.held),",")
 end
 """A checkpoint's layout (or correction-mapping) signature in the present control names. Checkpoints written before the
 observer-frame controls name the velocity controls vz, vx, vy; on an observer frame of the box's own axes (ẑ, x̂, ŷ: μ = 1)
@@ -649,7 +693,8 @@ function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
     if isroot(context)
         mkpath(dirname(abspath(path)))
-        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state);
+        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(problem,layout),control_mapping=_checkpoint_mapping(problem),state=state,
+            equilibrium_state=_checkpoint_equilibrium_state(problem));
             manifest=manifest)
     end
     barrier(context); path
@@ -664,9 +709,10 @@ function _restore_prototype_checkpoint(path,layout,manifest,context,problem)
         state_payload.kind===:phase5_prototype || throw(ArgumentError("checkpoint is not a Phase 5 prototype state"))
         _same_layout(state_payload.layout_signature,layout,problem) || throw(ArgumentError(
             "checkpoint control-map layout differs from requested layout"))
-        state_payload.state
+        state_payload
     end
-    payload
+    _restore_checkpoint_equilibrium!(problem,payload,context)
+    payload.state
 end
 
 function _candidate(layout,state,coordinate,direction)

@@ -85,8 +85,7 @@ function regularization_residual_blocks(a,spec,dx,dy)
             pullback=seed->(g.=reshape(seed,size(value)).*factor; transpose!(out,g); out./=scale; out)))
     end
     copy_into!(out,g)=copyto!(out,g)
-    for (i,variable) in enumerate(VERTICAL_PARAMETER_ORDER)
-        typ=spec.vertical.types[i]; weight=spec.vertical.regularize*spec.vertical.weights[i]
+    for (variable,typ,weight) in _vertical_terms(spec)
         (typ==0 || weight==0) && continue
         v=_vertical_values!(_atmospheric_variable(a,variable),variable,typ)./get(spec.scales,variable,1.0); shape=size(v)
         if variable===:pgas_boundary && typ==1
@@ -134,6 +133,7 @@ function _regularization_seed(problem,atmosphere,block,coordinate,
     for name in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:chi500)
         getfield(bar,name).=@view getfield(global_bar,name)[:,tile.xrange,tile.yrange]
     end
+    bar.delta_logrho===nothing || (bar.delta_logrho.=@view global_bar.delta_logrho[:,tile.xrange,tile.yrange])
     if bar.magnetic_field!==nothing
         for name in (:Bx,:By,:Bz)
             getfield(bar.magnetic_field,name).=@view getfield(global_bar.magnetic_field,name)[:,tile.xrange,tile.yrange]

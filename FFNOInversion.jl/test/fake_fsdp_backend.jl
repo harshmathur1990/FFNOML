@@ -1,19 +1,23 @@
 using Sockets, Test, FFNOInversion
 
 # A population service on a local socket, speaking the FSDP protocol: PREDICT returns a constant (or the temperature
-# feature scaled to 1 at 5000 K) on every level; VJP returns zeros. The production-backend checks accept it.
+# feature scaled to 1 at 5000 K) on every level; VJP returns zeros. The production-backend checks accept it. It keeps
+# the last inputs for a request marked SAME_INPUTS (the client then sends none) and sends no height cotangent for one
+# marked FIXED_HEIGHTS, as the service does.
 function fake_fsdp_population_backend(;levels=1,value=1.0f10,temperature_scaled=false)
     listener=listen(ip"127.0.0.1",0); port=Int(getsockname(listener)[2])
     server=@async begin
-        peer=accept(listener)
+        peer=accept(listener); features=nothing
         try
             while true
                 fields=split(readline(peer)); operation=fields[1]
                 if operation=="PREDICT"
                     nz,nx,ny,nlevels=parse.(Int,fields[3:6])
                     @test nlevels==levels
-                    features=FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
-                    FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+                    if !("SAME_INPUTS" in fields)
+                        features=FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
+                        FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+                    end
                     println(peer,"OK PREDICT $nz $nx $ny $nlevels")
                     base=temperature_scaled ? value.*(@view(features[1,:,:,:]))./5000f0 :
                         fill(value,nz,nx,ny)
@@ -21,12 +25,15 @@ function fake_fsdp_population_backend(;levels=1,value=1.0f10,temperature_scaled=
                     FFNOInversion._write_float32_array(peer,predicted); flush(peer)
                 elseif operation=="VJP"
                     nz,nx,ny,nlevels=parse.(Int,fields[3:6])
-                    FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
-                    FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+                    if !("SAME_INPUTS" in fields)
+                        features=FFNOInversion._read_float32_array(peer,(6,nz,nx,ny))
+                        FFNOInversion._read_float32_array(peer,(nz,nx,ny))
+                    end
                     FFNOInversion._read_float32_array(peer,(nz,nx,ny,nlevels))
                     println(peer,"OK VJP $nz $nx $ny $nlevels")
                     FFNOInversion._write_float32_array(peer,zeros(Float32,6,nz,nx,ny))
-                    FFNOInversion._write_float32_array(peer,zeros(Float32,nz,nx,ny)); flush(peer)
+                    "FIXED_HEIGHTS" in fields || FFNOInversion._write_float32_array(peer,zeros(Float32,nz,nx,ny))
+                    flush(peer)
                 elseif operation=="MEMORY"
                     # two GPUs on this host: peak allocated, reserved and total bytes
                     println(peer,"OK MEMORY 2\n$(gethostname()) 0 3221225472 4294967296 85899345920\n"*

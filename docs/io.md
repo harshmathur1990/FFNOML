@@ -26,7 +26,10 @@ Vertical columns on one of three axes, chosen by `[atmosphere] vertical_coordina
 | `vx`, `vy`, `vz`, or `vlos` with `vx_sky`, `vy_sky` | as temperature | m s⁻¹ | required: the local frame (z up, x and y the box axes) or [the observer's frame](views.md#the-observers-frame) (vlos positive toward the observer; vx_sky, vy_sky zero when absent) |
 | `vturb` | as temperature | m s⁻¹ | optional, zero when absent |
 | `Bx`, `By`, `Bz`, or `Blos`, `Bhor`, `azi` | as temperature | T (azi in radians) | optional, all three or none; local or the observer's frame |
-| `ne`, `rho`, `pgas` | as temperature | m⁻³, kg m⁻³, Pa | optional, forward only |
+| `ne`, `rho`, `pgas` | as temperature | m⁻³, kg m⁻³, Pa | optional, forward only; `ne` and `rho` also in inversions with `[density]` |
+| `z_reference_m` | (y, x), time optional first | m | optional, `[density]` on log τ or log m: one reference height per column (the integration constant), that of the native-level anchor's level; with it the anchor defaults to `"native_level"` |
+| `top_column_mass` | (y, x), time optional first | kg m⁻² | optional, `[density]` on log τ or z: m₁, the column mass above the top level along the columns, fixed for the whole run (without it: P₁/(μ g) of the initial state) |
+| `z_columns_m` | as temperature | m | optional, on z: every column's own heights (given atmosphere, forward; or `[density]`) |
 | `hydrogen_populations` | (level, z, y, x), time optional first | m⁻³ | optional, forward only; the last level the protons |
 
 The shapes are as NumPy writes them; set `storage_order = "python"` for such files. The vertical axis may run either
@@ -55,6 +58,28 @@ thermodynamic state; the EOS is LTE, so values it fills in can differ from a non
 
 The heights follow from ρ and χ₅₀₀, and every column has z(τ₅₀₀ = 1) = 0. On a log τ axis the axis must fit the
 given state. These runs also write `column_mass`.
+
+### A prescribed density (`[density]`)
+
+With [`[density]`](configuration.md#density-electron_density-densitygeometry) the input's `rho` (and, with
+`[electron_density] source = "prescribed"`, its `ne`) are kept as they are while T changes, in an inversion too; P comes
+from the EOS table at (T, ρ), with `source = "eos"` nₑ too (the input then has no `ne`), χ₅₀₀ from the continuum with
+that nₑ, and the coordinates the axis does not give from trapezoids in z along the columns. On log τ and log m
+the absolute height of each column comes from an anchor: by default the total-pressure alignment (P + B²/(2μ₀) at a
+reference P_ref at z = 0, as HSEMHS aligns its columns), or, when `z_reference_m` is given, the native level
+(log τ₅₀₀ = 0, or the mean log m of the initial τ₅₀₀ = 1 surface) held at `z_reference_m` in each column. Every other
+height stays dependent on the reconstructed state. `z_reference_m` is optional: without it nothing about the heights
+needs to be known in advance. The atmosphere file then holds `column_mass` (kg m⁻²) and `logtau500` as the backend
+reconstructed them, and root attributes `equilibrium_backend = "density"` and `density_*`: the mode, the anchor (type,
+value and where it came from), the reference heights and their source, P_ref, the gauge and how many columns the
+reference missed (`density_ptot_*`), the χ₅₀₀ source, the quadrature, the μ convention and where m₁ came from.
+With `correction = "delta_logrho"` the input may give the start's q as `delta_logrho` (z, y, x; dex), else q starts at
+0; the atmosphere output holds the inverted `delta_logrho` and the corrected `rho`. Solver checkpoints keep P_ref, the
+gauge, m₁ and the reference heights, and a restart takes them from there; the output
+metadata then reports the restored values, with `density_boundary_values_source` saying they came from the checkpoint.
+A checkpoint belongs to one atmosphere: its reference ID covers the prescribed ρ, nₑ and per-column heights, so a run
+with other densities does not restart from it. Which quantities still use the EOS's own nₑ is in
+[Physics](physics.md#prescribed-density-and-electron-density-in-development).
 
 ### Simulation snapshots
 

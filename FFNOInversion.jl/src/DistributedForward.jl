@@ -15,7 +15,7 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
          rho=root_atmosphere.rho!==nothing,ne=root_atmosphere.ne!==nothing,z=root_atmosphere.z!==nothing,
          logtau500=root_atmosphere.logtau500!==nothing,chi500=root_atmosphere.chi500!==nothing,
          h_neutral=root_atmosphere.h_neutral!==nothing,h_proton=root_atmosphere.h_proton!==nothing,
-         column_heights=root_atmosphere.column_heights)
+         column_heights=root_atmosphere.column_heights,delta_logrho=root_atmosphere.delta_logrho!==nothing)
     else nothing end,context)
     shape=metadata.shape; tile=local_tile(context,shape[2],shape[3])
     getroot(name)=isroot(context) ? getfield(root_atmosphere,name) : nothing
@@ -29,6 +29,7 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     ne=optional(:ne,metadata.ne,308); z=optional(:z,metadata.z,309)
     logtau500=optional(:logtau500,metadata.logtau500,313); chi500=optional(:chi500,metadata.chi500,314)
     h_neutral=optional(:h_neutral,metadata.h_neutral,315); h_proton=optional(:h_proton,metadata.h_proton,316)
+    delta_logrho=optional(:delta_logrho,metadata.delta_logrho,317)
     B=if metadata.magnetic
         rootB=isroot(context) ? root_atmosphere.magnetic_field : nothing
         bx=distribute_field(T,isroot(context) ? rootB.Bx : nothing,shape,context;tag=310).values
@@ -39,7 +40,8 @@ function distribute_atmosphere(::Type{T},root_atmosphere,context::ParallelContex
     local_grid=Grid3D(metadata.grid.vertical,copy(metadata.grid.x[tile.xrange]),copy(metadata.grid.y[tile.yrange]),
         metadata.grid.view,tile_frame(metadata.grid.frame,tile.xrange,tile.yrange))
     local_atmos=Atmosphere3D(local_grid,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=metadata.column_heights)
+        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=metadata.column_heights,
+        delta_logrho=delta_logrho)
     DistributedAtmosphere(local_atmos,metadata.grid,tile)
 end
 
@@ -58,6 +60,7 @@ function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelC
     chi500=a.chi500===nothing ? nothing : gather(a.chi500,334)
     h_neutral=a.h_neutral===nothing ? nothing : gather(a.h_neutral,335)
     h_proton=a.h_proton===nothing ? nothing : gather(a.h_proton,336)
+    delta_logrho=a.delta_logrho===nothing ? nothing : gather(a.delta_logrho,341)
     B=if a.magnetic_field===nothing
         nothing
     else
@@ -65,11 +68,12 @@ function gather_atmosphere(distributed::DistributedAtmosphere,context::ParallelC
         isroot(context) ? MagneticField3D(bx,by,bz) : nothing
     end
     isroot(context) ? Atmosphere3D(g,temperature,vx,vy,vz,vturb;magnetic_field=B,pgas=pgas,rho=rho,ne=ne,z=z,
-        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights) : nothing
+        logtau500=logtau500,chi500=chi500,h_neutral=h_neutral,h_proton=h_proton,column_heights=a.column_heights,
+        delta_logrho=delta_logrho) : nothing
 end
 
 const _GATHERED_FIELDS=((:temperature,321),(:vx,322),(:vy,323),(:vz,324),(:vturb,325),(:pgas,326),(:rho,327),(:ne,328),
-    (:z,329),(:logtau500,333),(:chi500,334),(:h_neutral,335),(:h_proton,336))
+    (:z,329),(:logtau500,333),(:chi500,334),(:h_neutral,335),(:h_proton,336),(:delta_logrho,341))
 _same_fields(a::Atmosphere3D,b::Atmosphere3D)=all(((name,_),)->(getfield(a,name)===nothing)==(getfield(b,name)===nothing),
     _GATHERED_FIELDS) && (a.magnetic_field===nothing)==(b.magnetic_field===nothing)
 
@@ -537,13 +541,13 @@ is allocated per call); a new one by default."""
 function distributed_regularization_penalty(distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context;
         work=RegularizationWork(eltype(distributed.local_atmosphere.temperature),distributed.local_atmosphere))
     a=distributed.local_atmosphere; terms=Dict{Symbol,Float64}()
-    for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
-        typ=spec.vertical.types[i]; typ==0 && continue
+    for (var,typ,strength) in _vertical_terms(spec)
+        _skip_vertical_term(var,typ,strength) && continue
         values=_vertical_values!(_regularized_field!(work.values,a,var),var,typ); scale=get(spec.scales,var,one(eltype(values)))
         localpen=var===:pgas_boundary && typ==1 ? _boundary_penalty(values,scale) :
             _vertical_penalty_loop(values,scale,_vertical_spacing_axis(a.grid,spec),typ)
         weight=length(values); globalpen=allreduce_sum(localpen*weight,context)/allreduce_sum(weight,context)
-        terms[var]=spec.vertical.regularize*spec.vertical.weights[i]*globalpen
+        terms[var]=get(terms,var,0.0)+strength*globalpen
     end
     # Horizontal terms use a root-free global reduction over uniquely owned forward differences.
     for (var,weight) in spec.horizontal
@@ -561,7 +565,7 @@ end
 """The regularized variable `var` of `a` (`_atmospheric_variable`): a stored field itself, or a derived one computed
 into `out`."""
 function _regularized_field!(out,a,var::Symbol)
-    var in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:pgas_boundary) && return _atmospheric_variable(a,var)
+    var in (:temperature,:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z,:pgas_boundary,:delta_logrho) && return _atmospheric_variable(a,var)
     if var in VELOCITY_CONTROLS
         u=velocity_axis(a.grid.frame,var); u==(0.0,0.0,1.0) && return a.vz
         out.=u[1].*a.vx.+u[2].*a.vy.+u[3].*a.vz; return out
@@ -732,6 +736,8 @@ end
 function _add_variable_cotangent!(bar,atmosphere,variable::Symbol,g)
     if variable===:temperature || variable in (:vx,:vy,:vz,:vturb,:pgas,:rho,:ne,:z)
         getfield(bar,variable).+=g
+    elseif variable===:delta_logrho
+        _density_correction_field(bar).+=g
     elseif variable in VELOCITY_CONTROLS
         u=velocity_axis(atmosphere.grid.frame,variable)
         if u==(0.0,0.0,1.0)
@@ -762,10 +768,10 @@ Collective (the horizontal terms send their halo cotangents back to their owners
 function distributed_regularization_vjp!(bar,distributed::DistributedAtmosphere,spec::RegularizationSpec,dx,dy,context;
         work=RegularizationWork(eltype(distributed.local_atmosphere.temperature),distributed.local_atmosphere))
     a=distributed.local_atmosphere
-    for (i,var) in enumerate(VERTICAL_PARAMETER_ORDER)
-        typ=spec.vertical.types[i]; typ==0 && continue
+    for (var,typ,strength) in _vertical_terms(spec)
+        _skip_vertical_term(var,typ,strength) && continue
         values=_vertical_values!(_regularized_field!(work.values,a,var),var,typ); scale=get(spec.scales,var,one(eltype(values)))
-        factor=spec.vertical.regularize*spec.vertical.weights[i]*length(values)/allreduce_sum(length(values),context)
+        factor=strength*length(values)/allreduce_sum(length(values),context)
         if var===:pgas_boundary && typ==1
             @views bar.pgas[1:1,:,:].+=(factor/scale).*(2 .*(values./scale.-1)./length(values))
         else

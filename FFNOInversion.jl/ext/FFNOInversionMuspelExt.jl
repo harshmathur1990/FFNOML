@@ -8,6 +8,8 @@ FFNOInversion.supports_analytic_derivatives(::MuspelContinuumModel)=true
 
 const _CONTINUUM_ATOMS=("Al.yaml","C.yaml","Ca.yaml","Fe.yaml","H_6.yaml","He.yaml","KI.yaml","Mg.yaml","N.yaml","Na.yaml","NiI.yaml","O.yaml","S.yaml","Si.yaml")
 const _CONTINUUM_TABLES=Ref{Any}(nothing)
+const _CONTINUUM_LOG10_T=(3.2,7.5)      # the fixed (log10 T [K], log10 nₑ [m⁻³]) range of every continuum interpolator
+const _CONTINUUM_LOG10_NE=(8.0,24.0)
 
 """Muspel's continuum interpolator at `λ_nm` on one fixed (T, nₑ) range, so that it does not depend on the rank's slab or on an inversion's
 trial temperatures. The atoms are read once."""
@@ -18,7 +20,7 @@ function _continuum_itp(λ_nm)
         _CONTINUUM_TABLES[]=(atoms,Muspel.get_atoms_bf_interpolant(atoms))
     end
     atoms,interpolants=_CONTINUUM_TABLES[]
-    Muspel.create_σ_itp_NLTE(Float64(λ_nm),LinRange(3.2,7.5,216),LinRange(8.0,24.0,161),atoms,interpolants)
+    Muspel.create_σ_itp_NLTE(Float64(λ_nm),LinRange(_CONTINUUM_LOG10_T...,216),LinRange(_CONTINUUM_LOG10_NE...,161),atoms,interpolants)
 end
 
 FFNOInversion.build_muspel_continuum_model(λ_nm;eos=nothing)=FFNOInversion.MuspelContinuumModel(_continuum_itp(λ_nm),eos)
@@ -111,6 +113,57 @@ function FFNOInversion.given_chi500(temperature,ne,neutral,protons)
     nz,nx,ny=size(temperature); continuum=_continuum_itp(500)
     [Muspel.α_cont(continuum,Float64(temperature[k,x,y]),Float64(ne[k,x,y]),Float64(neutral[k,x,y]),Float64(protons[k,x,y]))
         for k in 1:nz,x in 1:nx,y in 1:ny]
+end
+
+# χ₅₀₀ with a prescribed nₑ and its partials at fixed P (the representation in Thermodynamics.jl): α(T, nₑ, n_HI, n_p) and
+# its differential (`_continuum_differential`), with n_HI, n_p and their (T, P) partials from the hydrogen state
+# (`hydrogen_differential`). χ itself is `Muspel.α_cont`, the value `given_chi500` gives, bit for bit.
+_chi500_native(state::FFNOInversion.WittmannKuruczState)=FFNOInversion._native_hydrogen_differential(state)
+_chi500_native(state)=nothing
+@inline _chi500_hydrogen_ok(state::FFNOInversion.NLTEHydrogenState,t,p)=FFNOInversion.WittBifrostEOS.in_table(state.table,log(t),log(p))
+@inline _chi500_hydrogen_ok(state,t,p)=true
+
+"""χ₅₀₀ and its partials at fixed P at one point: (χ, χ_T|P, χ_P|T, χ_nₑ, status code)."""
+@inline function _chi500_point(itp,state,native,t::Float64,p::Float64,ne::Float64)
+    nan=(NaN,NaN,NaN,NaN)
+    (isfinite(t) && isfinite(p) && t>0 && p>0) || return nan...,FFNOInversion.CHI500_HYDROGEN_FAILED
+    (isfinite(ne) && ne>0 && _CONTINUUM_LOG10_T[1]<=log10(t)<=_CONTINUUM_LOG10_T[2] &&
+        _CONTINUUM_LOG10_NE[1]<=log10(ne)<=_CONTINUUM_LOG10_NE[2]) || return nan...,FFNOInversion.CHI500_OUT_OF_RANGE
+    _chi500_hydrogen_ok(state,t,p) || return nan...,FFNOInversion.CHI500_HYDROGEN_FAILED
+    h=FFNOInversion.hydrogen_differential(state,t,p;native=native)
+    (all(isfinite,h) && h[1]>=0 && h[4]>=0) || return nan...,FFNOInversion.CHI500_HYDROGEN_FAILED
+    values=(t,ne,h[1],h[4])
+    td,nd,hd,pd=ntuple(i->FFNOInversion._seed(values[i],Val(4),i),Val(4))
+    a_t,a_ne,a_hi,a_hp=_continuum_differential(itp,td,nd,hd,pd).partials
+    chi=Muspel.α_cont(itp,t,ne,h[1],h[4])
+    chi,a_t+a_hi*h[2]+a_hp*h[5],a_hi*h[3]+a_hp*h[6],a_ne,FFNOInversion.CHI500_OK
+end
+
+function _chi500_column!(chi,cw,itp,state,native,T,P,ne,x,y,with_ne)
+    @inbounds for k in axes(cw.chi_T,1)
+        c,cT,cP,cn,code=_chi500_point(itp,state,native,Float64(T[k,x,y]),Float64(P[k,x,y]),Float64(ne[k,x,y]))
+        chi[k,x,y]=c; cw.chi_T[k,x,y]=cT; cw.chi_P[k,x,y]=cP; cw.status[k,x,y]=code
+        with_ne && (cw.chi_ne[k,x,y]=cn)
+    end
+    nothing
+end
+
+function FFNOInversion.chi500_continuum!(chi::AbstractArray{<:Real,3},cw::FFNOInversion.Chi500Workspace,model::FFNOInversion.MuspelContinuumModel,
+        T::AbstractArray{<:Real,3},P::AbstractArray{<:Real,3},ne::AbstractArray{<:Real,3})
+    size(chi)==size(T)==size(P)==size(ne)==size(cw.chi_T) || throw(DimensionMismatch(
+        "χ $(size(chi)), T $(size(T)), P $(size(P)), nₑ $(size(ne)), workspace $(size(cw.chi_T))"))
+    itp=model.continuum; state=model.eos
+    itp isa Muspel.ExtinctionItpNLTE && itp.λ==500 || throw(ArgumentError("χ₅₀₀ needs the Muspel continuum at 500 nm (build_muspel_continuum_model(500; eos))"))
+    state===nothing && throw(ArgumentError("χ₅₀₀ with a prescribed nₑ needs the hydrogen state: build_muspel_continuum_model(500; eos = state)"))
+    native=_chi500_native(state); with_ne=FFNOInversion.has_ne_partial(cw); _,nx,ny=size(chi); n=nx*ny
+    if Threads.nthreads()==1 || n==1
+        for c in 1:n; _chi500_column!(chi,cw,itp,state,native,T,P,ne,(c-1)%nx+1,(c-1)÷nx+1,with_ne); end
+    else
+        Threads.@threads :static for c in 1:n
+            _chi500_column!(chi,cw,itp,state,native,T,P,ne,(c-1)%nx+1,(c-1)÷nx+1,with_ne)
+        end
+    end
+    FFNOInversion._chi500_counts(cw.status)
 end
 
 """The Voigt and Faraday-Voigt functions H(a, v) + i F(a, v) = erfcx(a - iv) on a table, with the exact values outside

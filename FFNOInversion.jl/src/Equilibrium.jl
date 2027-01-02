@@ -34,6 +34,11 @@ struct EquilibriumOutcome
     detail::Any
 end
 
+"""Whether an invalid `EquilibriumOutcome` rejects the trial (the solver treats it as infeasible, J = Inf) instead of
+stopping the run: a Poisson solve that did not converge (`[equilibrium] on_nonconvergence = "reject_trial"`). Backends
+add their own reasons."""
+equilibrium_rejects_trial(backend,outcome::EquilibriumOutcome)=outcome.reason===:not_converged
+
 # ---------------------------------------------------------------------------------------------------------------------
 # configuration
 # ---------------------------------------------------------------------------------------------------------------------
@@ -55,7 +60,10 @@ struct EquilibriumConfig
     align_reference::Symbol           # τ and mass axes, align = "ptot": :initial (fixed at the initial atmosphere's median), :median (of each solve) or :fixed (given)
     warm_start::Bool                  # model = "mhs" on τ and mass axes: each solve starts from the last valid one (HSEMHS start = :previous)
     layer_scales::Symbol              # model = "mhs": :initial (the weights' layer scales fixed at the initial atmosphere's) or :median (of each solve)
+    density::Any                      # backend = "density" ([density]): its DensityConfig; else nothing
 end
+EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,warm_start,layer_scales)=
+    EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,align_reference,warm_start,layer_scales,nothing)
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson)=EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,"lte")
 EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model)=
     EquilibriumConfig(backend,model,mode,g,table,policy,column,poisson,eos_model,:median)
@@ -495,6 +503,207 @@ function _given_equilibrium_config(raw,vertical_coordinate::Symbol,base::Abstrac
 end
 
 # ---------------------------------------------------------------------------------------------------------------------
+# a prescribed density: [density], [electron_density], [density.geometry] (DensityCorrectionBackend, DensityBackend.jl)
+# ---------------------------------------------------------------------------------------------------------------------
+
+"""
+Parsed `[density]`, `[electron_density]` and `[density.geometry]` (docs/configuration.md): what `DensityBackendOptions` needs
+besides `[equilibrium]`, with the defaults resolved for the input's native coordinate and datasets. The per-column maps
+(`z_reference_dataset`, `top_column_mass_dataset`, 2-D, in the initial atmosphere file `map_file`) are read when the
+backend is prepared (`read_density_column_map`).
+"""
+struct DensityConfig
+    reference::Symbol                         # :prescribed (datasets.rho), :hse or :mhs (HSEMHS, `hsemhs`)
+    correction::Symbol                        # :none or :delta_logrho (ρ = ρ_ref 10^q, q the control)
+    electron_density::Symbol                  # :prescribed (datasets.ne) or :eos (the EOS table's nₑ(T, P))
+    anchor::Symbol                            # :total_pressure, :native_level, :tau_unity, :top; :none on z
+    anchor_value::Union{Nothing,Float64}      # native-coordinate value; nothing: the default
+    anchor_value_source::String
+    reference_heights::Symbol                 # :dataset, :initial, :zero; :none (z, or the tau-unity anchor)
+    reference_heights_source::String          # why (the default taken, or "configured")
+    chi500::Symbol                            # :continuum or :eos_table (experimental)
+    top_column_mass::Symbol                   # :dataset (datasets.top_column_mass) or :initial (P1/(mu g) once), frozen; :axis on log m
+    map_file::String
+    storage_order::Symbol
+    time_index::Int
+    z_reference_dataset::Union{Nothing,String}
+    top_column_mass_dataset::Union{Nothing,String}
+    hsemhs::Any                               # reference "hse"/"mhs": the HSEMHS EquilibriumConfig of [equilibrium]; else nothing
+end
+DensityConfig(args::Vararg{Any,15})=DensityConfig(args...,nothing)
+
+const _DENSITY_KEYS=("reference","correction","geometry")
+const _DENSITY_KURUCZ_LTE_REFUSAL="Kurucz LTE lines (mode = \"kurucz_lte\") with [density], a prescribed ne and the LTE EOS: "*
+    "their lower levels take Wittmann's own electron pressure at (T, P), not the prescribed ne (docs/physics.md); use "*
+    "[electron_density] source = \"eos\", or [equilibrium] eos_model = \"nlte\", whose Kurucz populations take the prescribed ne, "*
+    "or leave the Kurucz lines out"
+"""
+    density_kurucz_lte_conflict(equilibrium, regions; lte_hydrogen) -> Bool
+
+Whether Kurucz LTE lines in `regions` would mix two electron densities: a `[density]` run with a prescribed nₑ whose
+synthesis takes the LTE EOS's Wittmann-Kurucz hydrogen (`lte_hydrogen`), where their lower levels take Wittmann's own
+electron pressure at (T, P). With the EOS's nₑ, or the NLTE EOS (whose Kurucz populations take the atmosphere's nₑ),
+there is no conflict. The one rule of the configuration check (IO.jl) and of `build_synthesis_setup`.
+"""
+density_kurucz_lte_conflict(equilibrium,regions;lte_hydrogen::Bool)=equilibrium!==nothing && equilibrium.backend=="density" &&
+    lte_hydrogen && equilibrium.density.electron_density===:prescribed &&
+    any(source.mode===:kurucz_lte for region in regions for source in region.sources)
+
+const _DENSITY_GEOMETRY_KEYS=("anchor","anchor_value","reference_heights","chi500","top_column_mass")
+const _ELECTRON_DENSITY_KEYS=("source",)
+const _DENSITY_EQUILIBRIUM_KEYS=("gravity_m_s2","eos_table_file","eos_model")
+
+function _density_choice(raw,key,section,default,allowed,later)
+    v=get(raw,key,default); v isa AbstractString || throw(ArgumentError("[$section] $key must be a string, got $(repr(v))"))
+    value=lowercase(v)
+    haskey(later,value) && throw(ArgumentError("[$section] $key = \"$value\" is not implemented before $(later[value]); use "*
+        join(("\"$a\"" for a in allowed)," or ")))
+    value in allowed || throw(ArgumentError("[$section] $key must be "*join(("\"$a\"" for a in allowed)," or ")*
+        (isempty(later) ? "" : " (later: "*join(("\"$k\"" for k in sort!(collect(keys(later))))," and ")*")")*", got \"$value\""))
+    Symbol(value)
+end
+
+"""
+`[density]` (with `[density.geometry]`), `[electron_density]` and `[equilibrium]` of a prescribed-density run; `datasets` the
+atmosphere's `[atmosphere.datasets]`, `vertical_coordinate` the input's native axis, `base` the TOML file's directory,
+`file`, `storage_order`, `time_index` where the per-column maps are read. Returns the `EquilibriumConfig` (backend
+"density", mode density_ltau, density_logm or density_z). Every unsupported value and combination is an error here.
+"""
+function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,base::AbstractString;file::AbstractString,
+        storage_order::Symbol,time_index::Integer)
+    raw=cfg["density"]; raw isa AbstractDict || throw(ArgumentError("[density] must be a table"))
+    unknown=setdiff(collect(keys(raw)),collect(_DENSITY_KEYS))
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [density]: $(join(sort(unknown),", "))"))
+    density_reference=_density_choice(raw,"reference","density","prescribed",("prescribed","hse","mhs"),Dict{String,String}())
+    dynamic=density_reference in (:hse,:mhs)
+    correction=_density_choice(raw,"correction","density","none",("none","delta_logrho"),Dict{String,String}())
+    haskey(cfg,"electron_density") || throw(ArgumentError("[density] needs [electron_density] source = \"prescribed\" (the "*
+        "input's ne, datasets.ne) or \"eos\" (the EOS table's ne at (T, P))"))
+    er=cfg["electron_density"]; er isa AbstractDict || throw(ArgumentError("[electron_density] must be a table"))
+    unknown=setdiff(collect(keys(er)),collect(_ELECTRON_DENSITY_KEYS))
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [electron_density]: $(join(sort(unknown),", "))"))
+    electron=_density_choice(er,"source","electron_density","prescribed",("prescribed","eos"),Dict{String,String}())
+    # the datasets the backend takes as they are
+    if dynamic
+        haskey(datasets,"rho") && throw(ArgumentError("[density] reference = \"$density_reference\": the reference density comes "*
+            "from HSEMHS; remove datasets.rho"))
+        correction===:delta_logrho || throw(ArgumentError("[density] reference = \"$density_reference\" needs correction = "*
+            "\"delta_logrho\" (without a correction it is the HSEMHS equilibrium: configure [equilibrium] without [density])"))
+        electron===:eos || throw(ArgumentError("[density] reference = \"$density_reference\" needs [electron_density] source = "*
+            "\"eos\" (the reference's nₑ is the EOS's)"))
+    else
+        haskey(datasets,"rho") || throw(ArgumentError("[density] reference = \"prescribed\" needs the density: map datasets.rho [kg m^-3]"))
+    end
+    electron===:prescribed && !haskey(datasets,"ne") && throw(ArgumentError(
+        "[electron_density] source = \"prescribed\" needs the electron density: map datasets.ne [m^-3]"))
+    electron===:eos && haskey(datasets,"ne") && throw(ArgumentError("[electron_density] source = \"eos\" computes nₑ from the "*
+        "EOS: remove datasets.ne (or use source = \"prescribed\")"))
+    for (key,why) in (("pgas","the density backend takes P from (T, rho) through the EOS table"),
+                      ("hydrogen_populations","the density backend takes hydrogen from the EOS"))
+        haskey(datasets,key) && throw(ArgumentError("atmosphere.datasets.$key is not allowed with [density]: $why"))
+    end
+    # [equilibrium]: the EOS table and gravity only; with an HSE or MHS reference, HSEMHS's full section (its model the
+    # reference's: column_hse for "hse", mhs for "mhs")
+    haskey(cfg,"equilibrium") || throw(ArgumentError("[density] needs [equilibrium] eos_table_file (the EOS table of P(T, rho))"))
+    eq=cfg["equilibrium"]
+    hsemhs=nothing
+    if dynamic
+        want=density_reference===:hse ? "column_hse" : "mhs"
+        lowercase(String(get(eq,"model",want)))==want || throw(ArgumentError("[density] reference = \"$density_reference\" takes "*
+            "[equilibrium] model = \"$want\", got \"$(eq["model"])\""))
+        hsemhs=_equilibrium_config(merge(Dict{String,Any}(eq),Dict{String,Any}("model"=>want)),vertical_coordinate,base)
+    else
+        refused=sort([k for k in keys(eq) if !(k in _DENSITY_EQUILIBRIUM_KEYS)])
+        isempty(refused) || throw(ArgumentError("[equilibrium] $(join(refused,", ")): with [density] only "*
+            join(_DENSITY_EQUILIBRIUM_KEYS,", ")*" apply (the density backend solves no HSEMHS equilibrium)"))
+    end
+    g=Float64(get(eq,"gravity_m_s2",274.0)); isfinite(g)&&g>0 || throw(ArgumentError("equilibrium.gravity_m_s2 must be positive"))
+    haskey(eq,"eos_table_file") || throw(ArgumentError("[density] needs [equilibrium] eos_table_file (the EOS table of P(T, rho))"))
+    table=String(eq["eos_table_file"]); table=isabspath(table) ? table : normpath(joinpath(base,table))
+    # [density.geometry]
+    geometry=get(raw,"geometry",Dict{String,Any}()); geometry isa AbstractDict || throw(ArgumentError("[density.geometry] must be a table"))
+    unknown=setdiff(collect(keys(geometry)),collect(_DENSITY_GEOMETRY_KEYS))
+    isempty(unknown) || throw(ArgumentError("unknown key(s) in [density.geometry]: $(join(sort(unknown),", "))"))
+    height=vertical_coordinate===:z_m; mass=vertical_coordinate===:log10m
+    has_zref=haskey(datasets,"z_reference_m"); has_m1=haskey(datasets,"top_column_mass")
+    # χ₅₀₀: the continuum by default; with an HSE or MHS reference the EOS table's, HSEMHS's own
+    chi500=_density_choice(geometry,"chi500","density.geometry",dynamic ? "eos_table" : "continuum",("continuum","eos_table"),Dict{String,String}())
+    if height
+        lowercase(string(get(geometry,"anchor","")))=="tau_unity" && throw(ArgumentError("[density.geometry] anchor = \"tau_unity\" on a z "*
+            "axis: the heights are the grid, there is nothing to anchor"))
+        for key in ("anchor","anchor_value","reference_heights")
+            haskey(geometry,key) && throw(ArgumentError("[density.geometry] $key does not apply on a z axis: the heights are the grid"))
+        end
+        has_zref && throw(ArgumentError("datasets.z_reference_m does not apply on a z axis: the heights are the grid (per-column "*
+            "heights: z_columns_m)"))
+        anchor=:none; value=nothing; value_source="none"; reference=:none; reference_source="none (z axis)"
+    else
+        # the default anchor: native level when the reference heights are given (z_reference_m), else total pressure
+        default_anchor=has_zref ? "native_level" : "total_pressure"
+        anchor=_density_choice(geometry,"anchor","density.geometry",default_anchor,("total_pressure","native_level","tau_unity","top"),
+            Dict{String,String}())
+        anchor_source=haskey(geometry,"anchor") ? "configured" : has_zref ? "default: datasets.z_reference_m is given" :
+            "default: no datasets.z_reference_m"
+        value=nothing; value_source="none"
+        if haskey(geometry,"anchor_value")
+            anchor===:native_level || throw(ArgumentError("[density.geometry] anchor_value is the level of anchor = "*
+                "\"native_level\"; anchor = \"$anchor\" takes none"))
+            v=geometry["anchor_value"]; v isa Real && isfinite(v) || throw(ArgumentError("[density.geometry] anchor_value must be a "*
+                "finite number ($(vertical_unit(vertical_coordinate)))"))
+            value=Float64(v); value_source="configured: $(vertical_coordinate) = $value"
+        elseif anchor===:native_level
+            value_source=mass ? "default: the mean log10 m over all columns of the initial tau500 = 1 surface" :
+                "default: log10 tau500 = 0"
+        end
+        if anchor in (:tau_unity,:total_pressure)
+            what=anchor===:tau_unity ? "puts z(tau500 = 1) = 0 in every column" :
+                "aligns every column on the reference total pressure (P_tot = P_ref at z = 0)"
+            haskey(geometry,"reference_heights") && throw(ArgumentError("[density.geometry] reference_heights: anchor = "*
+                "\"$anchor\" $what and takes no reference heights"))
+            has_zref && throw(ArgumentError("datasets.z_reference_m: anchor = \"$anchor\" $what and takes no reference heights "*
+                "(remove the dataset, or use anchor = \"native_level\")"))
+            reference=:none; reference_source="none ($(anchor===:tau_unity ? "tau-unity" : "total-pressure") anchor)"
+        else
+            if haskey(geometry,"reference_heights")
+                reference=_density_choice(geometry,"reference_heights","density.geometry","initial",("dataset","initial","zero"),Dict{String,String}())
+                reference===:dataset && !has_zref && throw(ArgumentError("[density.geometry] reference_heights = \"dataset\" "*
+                    "needs datasets.z_reference_m (the height of the anchor level in every column, (y, x) [m])"))
+                reference!==:dataset && has_zref && throw(ArgumentError("datasets.z_reference_m is given but [density.geometry] "*
+                    "reference_heights = \"$reference\" would not use it: remove one"))
+                reference_source="configured: $reference"
+            elseif has_zref
+                reference=:dataset; reference_source="default: datasets.z_reference_m is given"
+            else
+                # an input on log tau500 or log m carries no heights: the initial total-pressure alignment's, once
+                reference=:initial; reference_source="default: the initial atmosphere's heights (an input on "*
+                    "$(vertical_coordinate) has none: those of the total-pressure alignment at preparation)"
+            end
+        end
+        value_source=anchor_source*"; "*value_source
+    end
+    top=if mass
+        haskey(geometry,"top_column_mass") && throw(ArgumentError("[density.geometry] top_column_mass does not apply on a log10m "*
+            "axis: the top column mass is the axis"))
+        has_m1 && throw(ArgumentError("datasets.top_column_mass does not apply on a log10m axis: the top column mass is the axis"))
+        :axis
+    else
+        if haskey(geometry,"top_column_mass")
+            t=get(geometry,"top_column_mass",nothing)
+            lowercase(string(t))=="hydrostatic" && throw(ArgumentError("[density.geometry] top_column_mass = \"hydrostatic\" was "*
+                "removed: m1 is determined once at the start (datasets.top_column_mass, else P1/(mu g) of the initial state) and "*
+                "frozen; remove the key"))
+            _density_choice(geometry,"top_column_mass","density.geometry","initial",("initial",),Dict{String,String}())
+        end
+        has_m1 ? :dataset : :initial
+    end
+    mode=height ? :density_z : mass ? :density_logm : :density_ltau
+    density=DensityConfig(density_reference,correction,electron,anchor,value,value_source,reference,reference_source,chi500,top,String(file),
+        storage_order,Int(time_index),has_zref ? String(datasets["z_reference_m"]) : nothing,has_m1 ? String(datasets["top_column_mass"]) : nothing,
+        hsemhs)
+    EquilibriumConfig("density",:density,mode,g,table,:abort,nothing,nothing,_eos_model(eq),:median,false,:median,density)
+end
+
+# ---------------------------------------------------------------------------------------------------------------------
 # HSEMHS backend
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -557,8 +766,9 @@ function prepare_equilibrium(config,distributed::DistributedAtmosphere,context::
     eq=config.equilibrium
     eq===nothing && throw(ArgumentError("the configuration has no [equilibrium] section"))
     # HSEMHS's view: on log τ and log m that of the columns (the main view's lines of sight, or vertical with
-    # [atmosphere] columns = "normal"); on z the main view, along which τ₅₀₀ is integrated
+    # [atmosphere] columns = "normal"); on z the main view, along which τ₅₀₀ is integrated (also an HSE or MHS reference's)
     view=vertical_coordinate(distributed.global_grid)===:z_m ? primary_view(config.multi_camera) : distributed.global_grid.view
+    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
     prepare_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
 end
 
@@ -568,6 +778,8 @@ slanted columns); on a z axis HSEMHS solves on the vertical columns and τ₅₀
 function prepare_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;
         synthesis_eos=nothing,view::ViewGeometry=distributed.global_grid.view)
     eq.backend=="given" && return GivenAtmosphereBackend(eq,distributed;synthesis_eos=synthesis_eos)
+    # [density]: the prescribed-density backend (DensityBackend.jl), on the atmosphere's own columns
+    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
     try
         _prepare_hsemhs(eq,distributed,context,synthesis_eos,view)
     catch e

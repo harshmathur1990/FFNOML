@@ -84,22 +84,26 @@ function expand_nodes!(out::AbstractArray{T,3},field::NodeField{T},grid::Grid3D{
     field.interpolation===:hermite && return _expand_hermite!(out,field,grid,tile.xrange,tile.yrange)
     nnode,ncx,ncy=size(field.values); depth=native_depth(grid); nz=length(depth)
     size(out)==(nz,length(tile.xrange),length(tile.yrange)) || throw(DimensionMismatch("expanded field size differs from the tile"))
-    cx=ncx==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncx))
-    cy=ncy==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=ncy))
-    xn=length(grid.x)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.x)))
-    yn=length(grid.y)==1 ? T[zero(T)] : collect(range(zero(T),one(T),length=length(grid.y)))
-    _expand_linear!(out,field.values,field.nodes,depth,cx,cy,xn,yn,tile.xrange,tile.yrange,_node_shift(grid))
+    _expand_linear!(out,field.values,field.nodes,depth,ncx,ncy,length(grid.x),length(grid.y),tile.xrange,tile.yrange,_node_shift(grid))
 end
-# a function barrier: the node values' array type is a parameter of NodeField
-function _expand_linear!(out::AbstractArray{T,3},values,nodes,depth,cx,cy,xn,yn,xrange,yrange,shift) where T
-    ncx=length(cx); ncy=length(cy)
-    for iz in eachindex(depth),(ii,ix) in enumerate(xrange),(jj,iy) in enumerate(yrange)
-        z0,z1,wz=_bracket(nodes,depth[iz]-T(_shift_at(shift,ix,iy)))
-        x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _bracket(cx,xn[ix])
-        y0,y1,wy=ncy==1 ? (1,1,zero(T)) : _bracket(cy,yn[iy])
-        v0=(1-wx)*((1-wy)*values[z0,x0,y0]+wy*values[z0,x0,y1])+wx*((1-wy)*values[z0,x1,y0]+wy*values[z0,x1,y1])
-        v1=(1-wx)*((1-wy)*values[z1,x0,y0]+wy*values[z1,x0,y1])+wx*((1-wy)*values[z1,x1,y0]+wy*values[z1,x1,y1])
-        out[iz,ii,jj]=(1-wz)*v0+wz*v1
+"""Pixel `i` of `n` on the unit interval: `collect(range(0, 1, length=n))[i]` without the array (0 for one pixel)."""
+_unit_coordinate(::Type{T},n,i) where T = n==1 ? zero(T) : range(zero(T),one(T),length=n)[i]
+# a function barrier: the node values' array type is a parameter of NodeField. The control-map and pixel coordinates are
+# not materialized (no allocation per call): `_unit_bracket` and `_unit_coordinate` give the collected vectors' values.
+# Column by column, depth innermost (the output's memory order): the horizontal brackets once per column, not per level.
+function _expand_linear!(out::AbstractArray{T,3},values,nodes,depth,ncx,ncy,nxg,nyg,xrange,yrange,shift) where T
+    for (jj,iy) in enumerate(yrange)
+        y0,y1,wy=ncy==1 ? (1,1,zero(T)) : _unit_bracket(T,ncy,_unit_coordinate(T,nyg,iy))
+        for (ii,ix) in enumerate(xrange)
+            x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _unit_bracket(T,ncx,_unit_coordinate(T,nxg,ix))
+            s=T(_shift_at(shift,ix,iy))
+            for iz in eachindex(depth)
+                z0,z1,wz=_bracket(nodes,depth[iz]-s)
+                v0=(1-wx)*((1-wy)*values[z0,x0,y0]+wy*values[z0,x0,y1])+wx*((1-wy)*values[z0,x1,y0]+wy*values[z0,x1,y1])
+                v1=(1-wx)*((1-wy)*values[z1,x0,y0]+wy*values[z1,x0,y1])+wx*((1-wy)*values[z1,x1,y0]+wy*values[z1,x1,y1])
+                out[iz,ii,jj]=(1-wz)*v0+wz*v1
+            end
+        end
     end
     out
 end
