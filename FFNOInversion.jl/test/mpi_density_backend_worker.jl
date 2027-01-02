@@ -7,7 +7,8 @@ import WittBifrostEOS
 # The prescribed-density backend across ranks: `mpiexec -n R julia --project test/mpi_density_backend_worker.jl` (R = 1,
 # 2, 3; x slabs, nx = 7 gives uneven splits). Rank 0 also runs the backend serially on the whole map and broadcasts the
 # result; every rank compares its tile's reconstruction, tangent and adjoint with it, and the collective rejection of a
-# trial that leaves the table on one rank only. Uses the NLTE table's hydrogen (no Wittmann library to build).
+# trial that leaves the table on one rank only. Preparation inputs invalid on one rank only must stop every rank. Uses the
+# NLTE table's hydrogen (no Wittmann library to build).
 
 const TABLE=get(ENV,"HSEMHS_NLTE_EOS_TABLE","")
 isfile(TABLE) || error("set HSEMHS_NLTE_EOS_TABLE")
@@ -76,6 +77,22 @@ ts=@testset "density backend n=$R" begin
         copyto!(a.temperature,T0)
         @test reconstruct_equilibrium!(b,d,context).valid && a.pgas==mine.pgas && a.z==mine.z
     end
+    # a preparation input invalid on the last rank's tile only (a reference height, a top column mass): every rank throws,
+    # the failing one its own message, the others naming it; none waits in a collective, and the next preparation works
+    bad_zref=zeros(nx,ny); bad_zref[nx,1]=NaN
+    bad_m1=fill(1e-3,nx,ny); bad_m1[nx,ny]=-1.0
+    for (opts,what) in (((;anchor=:native_level,reference_heights=bad_zref),"reference heights must be finite"),
+                        ((;top_column_mass=bad_m1),"top column mass must be finite and positive"))
+        root=isroot(context) ? density_test_atmosphere(tab,:log10tau500;nx,ny) : nothing
+        d=distribute_atmosphere(Float64,root,context)
+        err=try prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model="nlte",opts...),d,context); nothing catch e; e end
+        @test err isa ArgumentError && occursin(what,err.msg)
+        @test context.rank==context.size-1 ? !occursin("failed on rank",err.msg) : occursin("failed on rank $(context.size-1)",err.msg)
+    end
+    root=isroot(context) ? density_test_atmosphere(tab,:log10tau500;nx,ny) : nothing
+    d=distribute_atmosphere(Float64,root,context)
+    b=prepare_density_equilibrium(DensityBackendOptions(;eos_table=tab,eos_model="nlte"),d,context)
+    @test reconstruct_equilibrium!(b,d,context).valid
 end
 isroot(context) && println("MPI_DENSITY_BACKEND_DONE ranks=$R")
 finalize_parallel!(context)

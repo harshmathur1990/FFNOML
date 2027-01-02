@@ -77,6 +77,16 @@ function _db_kernel!(b,d,ctx)
     nothing
 end
 
+"""An atmosphere with hydrogen populations (either field) is refused at preparation: χ₅₀₀ and the heights would take
+hydrogen from the EOS, the synthesis from the atmosphere."""
+function _db_hydrogen_refused(tab,eos,model)
+    for field in (:h_neutral,:h_proton)
+        a=_db_atmosphere(tab,:log10tau500); setproperty!(a,field,0.5 .* a.rho ./ 1.67e-27)
+        err=try _db_prepare(tab,eos,a;eos_model=model); nothing catch e; e end
+        @test err isa ArgumentError && occursin("hydrogen populations",err.msg)
+    end
+end
+
 if isfile(DB_LTE_TABLE)
 mktempdir() do dir
 tab=WittBifrostEOS.load_table(DB_LTE_TABLE)
@@ -333,19 +343,27 @@ end
     @test err[:chi500]<1e-7 && err[:z]<1e-7 && dot_err<1e-10
 end
 
+@testset "Density backend: given hydrogen populations refused (LTE)" begin
+    _db_hydrogen_refused(tab,eos,"lte")
+end
+end
+else
+    @info "HSEMHS EOS table not found; skipping the LTE density backend tests" DB_LTE_TABLE
+end
+
+# independent of the LTE table: the NLTE table carries its own hydrogen (no Wittmann library)
 if isfile(DB_NLTE_TABLE)
+    nlte=WittBifrostEOS.load_table(DB_NLTE_TABLE;model="nlte")
     @testset "Density backend: NLTE EOS hydrogen ($kind)" for kind in (:log10tau500,:log10m)
-        nlte=WittBifrostEOS.load_table(DB_NLTE_TABLE;model="nlte")
         b,d,ctx=_db_prepare(nlte,nothing,_db_atmosphere(nlte,kind);eos_model="nlte")
         @test synthesis_hydrogen(b) isa NLTEHydrogenState && synthesis_hydrogen(b)===b.hydrogen
         err,dot_err=_db_check_derivatives(b,d,ctx)
         @info "density backend derivatives (NLTE hydrogen, $kind)" fd_rel_pgas=err[:pgas] fd_rel_chi500=err[:chi500] fd_rel_z=err[:z] dot_rel=dot_err
         @test err[:pgas]<1e-7 && err[:chi500]<1e-7 && err[:z]<1e-7 && dot_err<1e-10
     end
+    @testset "Density backend: given hydrogen populations refused (NLTE)" begin
+        _db_hydrogen_refused(nlte,nothing,"nlte")
+    end
 else
-    @info "HSEMHS_NLTE_EOS_TABLE not set; skipping the NLTE density-backend test"
-end
-end
-else
-    @info "HSEMHS EOS table not found; skipping the density backend tests" DB_LTE_TABLE
+    @info "HSEMHS_NLTE_EOS_TABLE not set; skipping the NLTE density-backend tests"
 end

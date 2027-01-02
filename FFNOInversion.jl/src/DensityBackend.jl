@@ -16,9 +16,10 @@
 # and, overwritten by every reconstruction, the partials (pressure.P_T, chi500.chi_T, chi500.chi_P), its own χ₅₀₀ (`chi`),
 # the coordinates (`vertical`) and a copy of the temperature they belong to (`temperature_stamp`). A reconstruction
 # copies rho_reference and ne_reference into `a.rho` and `a.ne`, and writes `a.pgas`, `a.chi500`, `a.z` and
-# `a.logtau500` (τ mode: the axis, bitwise); `h_neutral` and `h_proton` stay `nothing`. The derivative calls read only
-# the backend's arrays, so a field of the atmosphere changed between calls (for instance `_restore_trial_reference!`)
-# cannot make them inconsistent; they check that `a.temperature` is still the stamped one.
+# `a.logtau500` (τ mode: the axis, bitwise); `h_neutral` and `h_proton` stay `nothing` (preparation refuses an
+# atmosphere with either). The derivative calls read only the backend's arrays, so a field of the atmosphere changed
+# between calls (for instance `_restore_trial_reference!`) cannot make them inconsistent; they check that
+# `a.temperature` is still the stamped one.
 #
 # Derivatives (ρ and nₑ prescribed: δρ = δnₑ = 0). Partials of χ₅₀₀ are at fixed P (Thermodynamics.jl), so the pressure
 # dependence enters once, through P_T = ∂P/∂T|ρ:
@@ -110,7 +111,8 @@ end
 
 const _DENSITY_MODE_NAMES=Dict(:log10tau500=>"density-ltau",:log10m=>"density-logm",:z_m=>"density-z")
 
-"""Throws the same error on every rank when any rank's `f()` throws (the local message where it failed)."""
+"""Throws on every rank when any rank's `f()` throws: the local message where it failed, elsewhere the message of the
+highest failing rank, named. Collective: every rank must call it, whatever `f` does."""
 function _density_agree(f,context,what)
     message=try
         f(); ""
@@ -118,9 +120,11 @@ function _density_agree(f,context,what)
         e isa InterruptException && rethrow()
         sprint(showerror,e)
     end
-    failed=allreduce_max(isempty(message) ? 0 : 1,context)
+    failed=allreduce_max(isempty(message) ? 0 : context.rank+1,context)
     failed==0 && return nothing
-    throw(ArgumentError(isempty(message) ? "$what failed on another rank" : message))
+    relayed=context.enabled ? (_assert_mpi_thread(context); MPI.bcast(message,context.comm;root=failed-1)) : message
+    isempty(message) || throw(ArgumentError(message))
+    throw(ArgumentError("$what failed on rank $(failed-1): $relayed"))
 end
 
 """A per-column input: a scalar, the global (nx, ny) map (sliced to the tile) or the tile itself."""
@@ -155,6 +159,10 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
             v===nothing && throw(ArgumentError("a prescribed-density equilibrium needs the input's $name"))
             all(x->isfinite(x)&&x>0,v) || throw(ArgumentError("the prescribed $name must be finite and positive"))
         end
+        # χ₅₀₀ and the heights take hydrogen from the EOS, the synthesis would take the atmosphere's: refused until
+        # prescribed hydrogen populations are supported throughout
+        (a.h_neutral===nothing && a.h_proton===nothing) || throw(ArgumentError("the atmosphere holds hydrogen populations "*
+            "(h_neutral or h_proton); the density backend takes hydrogen from the EOS and does not support given populations"))
         opt.eos_model in EOS_MODELS || throw(ArgumentError("eos_model must be \"lte\" or \"nlte\", got \"$(opt.eos_model)\""))
         (isfinite(opt.gravity_m_s2) && opt.gravity_m_s2>0) || throw(ArgumentError("gravity_m_s2 must be positive"))
         opt.chi500 in (:continuum,:eos_table) || throw(ArgumentError("chi500 must be :continuum or :eos_table, got :$(opt.chi500)"))
@@ -193,12 +201,16 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     mode=vertical_coordinate(a.grid); axis=Vector{Float64}(native_depth(a.grid))
     initial_z=a.z===nothing ? nothing : copy(a.z)
     column_z=mode===:z_m && a.column_heights ? a.z : nothing
-    vertical=VerticalReconstructionWorkspace(mode,axis,nx,ny;mu=reconstruction_mu(a.grid.view),column_z)
+    # Each rank-local stage below runs under _density_agree (a failure on one rank is the same error on all); the
+    # collectives between them (the failure counts, the anchor's reductions) run outside, on every rank.
+    local vertical
+    _density_agree(()->(vertical=VerticalReconstructionWorkspace(mode,axis,nx,ny;mu=reconstruction_mu(a.grid.view),column_z)),
+        context,"setting up the vertical reconstruction")
     b=DensityCorrectionBackend(opt,mode,axis,table,hydrogen,continuum,opt.gravity_m_s2,copy(a.rho),copy(a.ne),nothing,
         PressureWorkspace(nz,nx,ny),Chi500Workspace(nz,nx,ny),fill(NaN,nz,nx,ny),vertical,nothing,fill(NaN,nz,nx,ny),false,
         zeros(nz,nx,ny),nothing,zeros(0,0,0),zeros(Int,4),provenance,nothing)
     # the initial state: outside the tables is an error here, not a rejected trial
-    _density_state!(b,a.temperature)
+    _density_agree(()->_density_state!(b,a.temperature),context,"solving the initial state")
     _density_reduce!(b.counts,context)
     any(!iszero,b.counts) && throw(ArgumentError("the initial atmosphere has no state with the prescribed density: "*
         join(_density_messages(b.counts),"; ")))
@@ -206,9 +218,11 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     top_source="the axis (log10 m: m1 is the native coordinate)"
     if mode!==:log10m
         if opt.top_column_mass===:initial
-            hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity); top_source="P1/(mu g) of the initial state, frozen"
+            _density_agree(()->hydrostatic_top_column_mass!(vertical,b.pressure.P,b.gravity),context,"freezing the top column mass")
+            top_source="P1/(mu g) of the initial state, frozen"
         else
-            set_top_column_mass!(vertical,_tile_matrix(opt.top_column_mass,distributed,"top_column_mass"))
+            _density_agree(()->set_top_column_mass!(vertical,_tile_matrix(opt.top_column_mass,distributed,"top_column_mass")),
+                context,"freezing the top column mass")
             top_source="the top_column_mass of the initial atmosphere, frozen"
         end
     end
@@ -216,7 +230,7 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     b=DensityCorrectionBackend((n===:anchor ? anchor : n===:p_bar && anchor isa TotalPressureAnchor ? zeros(nz,nx,ny) : getfield(b,n)
         for n in fieldnames(DensityCorrectionBackend))...)
     # the initial equilibrium into the atmosphere
-    _density_finish!(b,a)
+    _density_agree(()->_density_finish!(b,a),context,"writing the initial equilibrium")
     provenance["mode"]=_DENSITY_MODE_NAMES[mode]; provenance["gravity_m_s2"]=b.gravity; provenance["eos_model"]=opt.eos_model
     provenance["density_reference"]="prescribed"; provenance["density_correction"]="none"; provenance["electron_density"]="prescribed"
     provenance["chi500_source"]=opt.chi500===:continuum ? "muspel_continuum_prescribed_ne" : "eos_table_experimental"
@@ -273,13 +287,18 @@ workspace holds the aligned, ungauged reconstruction afterwards.
 """
 function _total_pressure_alignment(b,distributed,context)
     a=distributed.local_atmosphere; nz,nx,ny=size(b.chi); g=distributed.global_grid
-    anchor=TotalPressureAnchor(nx,ny;ln_reference=0.0,gravity=b.gravity,pressure=b.pressure.P,rho=b.rho_reference,field=a.magnetic_field)
-    bottom=[log(_ptot(anchor,nz,x,y)) for x in 1:nx, y in 1:ny]
+    local anchor,bottom,heights
+    _density_agree(context,"the bottom total pressure") do
+        anchor=TotalPressureAnchor(nx,ny;ln_reference=0.0,gravity=b.gravity,pressure=b.pressure.P,rho=b.rho_reference,field=a.magnetic_field)
+        bottom=[log(_ptot(anchor,nz,x,y)) for x in 1:nx, y in 1:ny]
+    end
     all_bottoms=gather_field(DistributedField(bottom,(length(g.x),length(g.y)),distributed.tile),context;tag=338)
     lref=mpi_broadcast(isroot(context) ? _density_median(vec(all_bottoms)) : nothing,context)
     anchor.ln_reference=lref
-    reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,anchor)
-    heights=tau_unity_heights!(zeros(nx,ny),b.vertical)
+    _density_agree(context,"the total-pressure alignment") do
+        reconstruct_vertical!(b.vertical,b.mode,b.axis,b.chi,b.rho_reference,anchor)
+        heights=tau_unity_heights!(zeros(nx,ny),b.vertical)
+    end
     anchor.gauge=allreduce_sum(sum(heights),context)/allreduce_sum(nx*ny,context)
     below=allreduce_sum(count(==(nz+1),b.vertical.anchor_level),context); above=allreduce_sum(count(==(1),b.vertical.anchor_level),context)
     p=Dict{String,Any}("ptot_reference_pa"=>exp(lref),"ptot_reference_ln_pa"=>lref,"ptot_gauge_m"=>anchor.gauge,
@@ -302,8 +321,11 @@ function _density_anchor(b,opt,distributed,context,initial_z)
             0.0
         else
             # the initial τ = 1 surface (τ does not depend on the anchor): the mean of log₁₀ m over all columns, once
-            reconstruct_vertical!(b.vertical,mode,b.axis,b.chi,b.rho_reference,TopAnchor(zeros(nx,ny);source=:zero))
-            level=tau_unity_log10m!(zeros(nx,ny),b.vertical)
+            local level
+            _density_agree(context,"the initial τ = 1 surface") do
+                reconstruct_vertical!(b.vertical,mode,b.axis,b.chi,b.rho_reference,TopAnchor(zeros(nx,ny);source=:zero))
+                level=tau_unity_log10m!(zeros(nx,ny),b.vertical)
+            end
             allreduce_sum(sum(level),context)/allreduce_sum(length(level),context)
         end
     else
@@ -314,27 +336,34 @@ function _density_anchor(b,opt,distributed,context,initial_z)
     alignment=nothing
     level_heights(z)=kind===:native_level ? native_level_heights!(zeros(nx,ny),NativeLevelAnchor(mode,b.axis,value,zeros(nx,ny);source=:zero),z) :
         Matrix{Float64}(z[1,:,:])
-    zref,src=if source===:zero
-        zeros(nx,ny),:zero
-    elseif source===:initial
-        if initial_z!==nothing
-            level_heights(initial_z),:initial
+    # no input heights: the initial atmosphere's heights under the total-pressure alignment (HSEMHS's), once (collective)
+    source===:initial && initial_z===nothing && ((_,alignment)=_total_pressure_alignment(b,distributed,context))
+    # rank-local from here: the reference heights (a map may be invalid on one rank only) and the anchor
+    local anchor
+    _density_agree(context,"the density backend's anchor") do
+        zref,src=if source===:zero
+            zeros(nx,ny),:zero
+        elseif source===:initial
+            if initial_z!==nothing
+                level_heights(initial_z),:initial
+            else
+                ws=b.vertical; gauge=alignment["ptot_gauge_m"]
+                for i in eachindex(ws.z); ws.z[i]-=gauge; end
+                level_heights(ws.z),:alignment
+            end
         else
-            # no input heights: the initial atmosphere's heights under the total-pressure alignment (HSEMHS's), once
-            _,alignment=_total_pressure_alignment(b,distributed,context)
-            ws=b.vertical; gauge=alignment["ptot_gauge_m"]
-            for i in eachindex(ws.z); ws.z[i]-=gauge; end
-            level_heights(ws.z),:alignment
+            _tile_matrix(source,distributed,"reference_heights"),:dataset
         end
-    else
-        _tile_matrix(source,distributed,"reference_heights"),:dataset
-    end
-    kind===:top && return TopAnchor(zref;source=src),alignment
-    anchor=try
-        NativeLevelAnchor(mode,b.axis,value,zref;source=src)
-    catch e
-        e isa ArgumentError || rethrow()
-        throw(ArgumentError("density backend anchor: $(e.msg); set anchor_value inside the axis, or another anchor"))
+        anchor=if kind===:top
+            TopAnchor(zref;source=src)
+        else
+            try
+                NativeLevelAnchor(mode,b.axis,value,zref;source=src)
+            catch e
+                e isa ArgumentError || rethrow()
+                throw(ArgumentError("density backend anchor: $(e.msg); set anchor_value inside the axis, or another anchor"))
+            end
+        end
     end
     anchor,alignment
 end
