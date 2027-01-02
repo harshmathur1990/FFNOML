@@ -50,6 +50,15 @@ the coordinates follow, and the population network and the opacities take the co
 moves with ρ; on log τ and z the axis stays as it is. Derivatives: δρ = ρ ln 10 δq, δP = (∂P/∂T)_ρ δT + (∂P/∂ρ)_T δρ, and
 q̄ += ρ ln 10 ρ̄, with ρ̄ from the spectrum, the pressure and the coordinates.
 
+With `[density] reference = "hse"` or `"mhs"` (`ReferenceDensityBackend`, `src/ReferenceDensity.jl`) the reference is
+HSEMHS's column HSE or MHS state, recomputed from T (and B) at every evaluation and never from the corrected density, so
+the correction stays independent of it. Two density pipelines then take ρ_ref: one with ρ_ref 10^q, one with ρ_ref, and
+the state is the reference corrected by their difference: ρ = ρ_ref 10^q, P, nₑ, χ₅₀₀ = the reference's times the
+corrected over the uncorrected value, z (and log τ) = the reference's plus the corrected minus the uncorrected. At q = 0
+the ratios are exactly 1 and the differences exactly 0: the state, the spectra and the derivatives are those of the HSE
+(MHS) inversion, whatever the pipelines' own quadrature, anchors and χ₅₀₀; they contribute only the response to q. The
+derivatives chain through HSEMHS's tangent and adjoint: δρ = 10^q δρ_ref + ρ ln 10 δq, with δρ_ref HSEMHS's.
+
 Its tangent and adjoint are exact. With the EOS's nₑ they carry δnₑ = (∂nₑ/∂T)_P δT + (∂nₑ/∂P)_T δP, δP = (∂P/∂T)_ρ δT,
 into χ₅₀₀ (through the continuum's nₑ dependence), the network input log₁₀ nₑ and the spectral opacities; the pressure
 dependence is counted once.

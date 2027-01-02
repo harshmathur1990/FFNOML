@@ -133,7 +133,7 @@ stays fixed while T changes, or, with `correction = "delta_logrho"`, ρ = ρ_ref
 
 | Key | Values (default first) | |
 |---|---|---|
-| `[density] reference` | `"prescribed"` | the input's `rho`; `"hse"` and `"mhs"` are not implemented yet |
+| `[density] reference` | `"prescribed"`, `"hse"`, `"mhs"` | `"prescribed"`: the input's `rho`. `"hse"`, `"mhs"`: ρ_ref is HSEMHS's column HSE or MHS density, recomputed from T (and B) at every evaluation with the `[equilibrium]` settings of that model (`model` may be left out; `column_*`, `poisson` as for HSEMHS). They need `correction = "delta_logrho"` and `[electron_density] source = "eos"`, take no `rho` dataset, and default `chi500` to `"eos_table"`, HSEMHS's. At q = 0 the run is the HSE (MHS) inversion, bitwise |
 | `[density] correction` | `"none"`, `"delta_logrho"` | `"delta_logrho"`: ρ = ρ_ref 10^q, q = log₁₀(ρ/ρ_ref) the control `delta_logrho` (required in an inversion), applied anew from the immutable ρ_ref at every evaluation; the start's q is the `delta_logrho` dataset, else 0 |
 | `[electron_density] source` | `"prescribed"`, `"eos"` | required section; `"prescribed"`: the input's `ne`, fixed; `"eos"`: the EOS table's nₑ(T, P) at P(T, ρ), with its derivatives (no `ne` dataset) |
 | `[density.geometry] anchor` | `"total_pressure"`; `"native_level"` when `z_reference_m` is given; also `"tau_unity"`, `"top"` | log τ and log m only (a z axis is its own heights); a configured anchor overrides the default |
@@ -232,7 +232,8 @@ source = "prescribed"
 ```
 
 `[equilibrium]` then takes only `eos_table_file` (required), `eos_model` and `gravity_m_s2`; `model`, `backend`,
-`on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors. The geometry keys are in
+`on_nonconvergence`, `[equilibrium.column_*]` and `[equilibrium.poisson]` are errors, except with `reference = "hse"` or
+`"mhs"`, where `[equilibrium]` is HSEMHS's full section for the reference. The geometry keys are in
 `[density.geometry]` because the top-level `geometry` key ([[observations]] geometry) is a string.
 
 Refused combinations: Kurucz LTE lines with `eos_model = "lte"` and a prescribed nₑ (their lower levels take Wittmann's

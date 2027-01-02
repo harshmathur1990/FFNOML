@@ -31,7 +31,9 @@
   extrapolation. P_ref and m₁ are those of the initial atmosphere for the whole run. Only temperature and magnetic
   controls enter it, and the density correction q (ρ = ρ_ref 10^q, nₑ prescribed or the EOS's); column mass and τ off the
   τ axis reach no spectrum yet. The density regularization acts on the native coordinate surfaces only; regularization at
-  common geometrical heights is not implemented. The reference density is the input's (HSE or MHS references: later).
+  common geometrical heights is not implemented. With an HSE or MHS reference the correction's response (P, nₑ, χ₅₀₀, z)
+  comes from the density pipelines' conventions (trapezoids in z, the frozen anchors), applied to HSEMHS's state as a
+  ratio or difference; the column mass written out is the corrected pipeline's.
 * Inclined views sample the columns on one fixed ray height mesh, with constant values outside a column's height range.
 * Output files of a run are overwritten; use a new run directory per experiment.
 

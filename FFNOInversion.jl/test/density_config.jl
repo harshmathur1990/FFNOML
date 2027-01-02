@@ -243,7 +243,7 @@ end
         for kind in (:log10tau500,:log10m,:z_m)
             @test verdicts(kind)=="accepted"
             @test occursin("Wittmann's own electron pressure",verdicts(kind;eos_model="lte"))
-            @test occursin("not implemented before PR 4",verdicts(kind;reference="hse"))
+            @test occursin("remove datasets.rho",verdicts(kind;reference="hse"))          # the reference comes from HSEMHS
             @test verdicts(kind;density="correction = \"delta_logrho\"")=="accepted"   # a forward run: q = 0, no control
             @test occursin("HDF5 dataset not found: missing (electron density)",verdicts(kind;ne="missing"))
             @test occursin("has shape",verdicts(kind;rho="short"))

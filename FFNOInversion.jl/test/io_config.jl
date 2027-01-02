@@ -174,8 +174,8 @@ using HDF5
             c=base(kind); c["electron_density"]["source"]="eos"; @test occursin("remove datasets.ne",refusal(c))
             # refused everywhere
             for (mutate,message) in (
-                    (c->c["density"]["reference"]="hse","not implemented before PR 4"),
-                    (c->c["density"]["reference"]="mhs","not implemented before PR 4"),
+                    (c->c["density"]["reference"]="hse","remove datasets.rho"),
+                    (c->c["density"]["reference"]="mhs","remove datasets.rho"),
                     (c->c["density"]["reference"]="other","must be \"prescribed\""),
                     (c->c["density"]["correction"]="delta_logrho","needs a [[inversion.controls]] entry with variable = \"delta_logrho\""),
                     (c->c["density"]["correction"]="other","must be \"none\" or \"delta_logrho\""),
@@ -243,6 +243,25 @@ using HDF5
             c["regularization"]=Dict{String,Any}("delta_logrho"=>Dict{String,Any}("horizontal"=>1.0),"horizontal"=>Dict{String,Any}("delta_logrho"=>1.0))
             @test occursin("given twice",refusal(c))
             c=base(kind); c["density"]["correction"]="delta_logrho"; c["solver"]["max_iterations"]=0; @test load(c).mode===:forward
+            # an HSE or MHS reference: HSEMHS's [equilibrium], the correction and the EOS's nₑ, no rho dataset
+            function hse(kind;reference="hse")
+                c=base(kind); c["density"]["reference"]=reference; c["density"]["correction"]="delta_logrho"
+                c["electron_density"]["source"]="eos"; delete!(c["atmosphere"]["datasets"],"rho"); delete!(c["atmosphere"]["datasets"],"ne")
+                push!(c["inversion"]["controls"],qcontrol())
+                kind=="z" && (c["equilibrium"]["column_z"]=Dict{String,Any}("P_ref_pa"=>1.2e4))
+                c
+            end
+            cfg=load(hse(kind)); dd=cfg.equilibrium.density
+            @test cfg.equilibrium.backend=="density" && dd.reference===:hse && dd.chi500===:eos_table
+            @test dd.hsemhs isa F.EquilibriumConfig && dd.hsemhs.model===:column_hse &&
+                dd.hsemhs.mode===(kind=="z" ? :column_hse_z : kind=="log10m" ? :column_hse_logm : :column_hse_ltau)
+            c=hse(kind); c["equilibrium"]["model"]="column_hse"; @test load(c).equilibrium.density.hsemhs.model===:column_hse
+            c=hse(kind); geometry!(c,"chi500"=>"continuum"); @test load(c).equilibrium.density.chi500===:continuum
+            c=hse(kind); c["equilibrium"]["model"]="mhs"; @test occursin("takes [equilibrium] model = \"column_hse\"",refusal(c))
+            c=hse(kind;reference="mhs"); c["equilibrium"]["model"]="column_hse"; @test occursin("takes [equilibrium] model = \"mhs\"",refusal(c))
+            c=hse(kind); c["density"]["correction"]="none"; @test occursin("needs correction = \"delta_logrho\"",refusal(c))
+            c=hse(kind); c["electron_density"]["source"]="prescribed"; datasets!(c,"ne"=>"ne")
+            @test occursin("needs [electron_density] source = \"eos\"",refusal(c))
         end
         # the anchor: τ and m axes
         for kind in ("log10tau500","log10m")

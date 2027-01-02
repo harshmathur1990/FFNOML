@@ -15,8 +15,10 @@
 # Derivatives (chain through HSEMHS's tangent and adjoint):
 #   tangent  δ(ρ_ref, X_h, z_h) = HSEMHS(δT, δB);  the pipelines with δρ_ref (δρ_c = 10^q δρ_ref + ρ ln 10 δq,
 #            δρ_b = δρ_ref);  δX = X (δX_h/X_h + δX_c/X_c − δX_b/X_b),  δz = δz_h + δz_c − δz_b,  δρ = δρ_c
-#   adjoint  X̄_h = X̄ X/X_h, X̄_c = X̄ X/X_c, X̄_b = −X̄ X/X_b, z̄_h = z̄_c = z̄, z̄_b = −z̄, ρ̄_c = ρ̄;  the pipelines' adjoints
-#            give T̄, B̄, q̄ and ρ̄_ref (from c and b); HSEMHS's adjoint takes ρ̄_ref with X̄_h, z̄_h and adds T̄, B̄.
+#   adjoint  X̄_h = X̄ X/X_h, X̄_c = X̄ X/X_c, X̄_b = −X̄ X/X_b, z̄_h = z̄_c = z̄, z̄_b = −z̄;  the pipelines' adjoints give
+#            T̄, B̄, q̄ and ρ̄_ref (from c and b); ρ's own cotangent adds 10^q ρ̄ to ρ̄_ref and ρ ln 10 ρ̄ to q̄; HSEMHS's
+#            adjoint takes ρ̄_ref with X̄_h, z̄_h and adds T̄, B̄. Every q-dependent term is a factor exactly 1 or a sum
+#            exactly 0 at q = 0 (the pipelines' T̄ and B̄ are summed apart first), so the derivatives are HSEMHS's there.
 # The two pipelines share the frozen boundary values (P_ref, gauge, m₁, reference heights): those of `base`, copied into
 # `corrected` at preparation and after a restart, so their anchors cancel at q = 0 too.
 # ---------------------------------------------------------------------------------------------------------------------
@@ -32,6 +34,9 @@ mutable struct ReferenceDensityBackend{H,C,B,D,HT,CT} <: AbstractEquilibriumBack
     href::HT                         # tangent and cotangent scratch of the three (their input fields alias the caller's)
     cref::CT
     bref::HT
+    # the two pipelines' own T̄ and B̄ (their adjoints accumulate there; the sum, exactly 0 at q = 0, is added to the caller's)
+    corrected_bar::HT
+    base_bar::HT
     provenance::Dict{String,Any}
 end
 
@@ -78,7 +83,8 @@ function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed
         "corrected/uncorrected ratio, z = the reference's plus the corrected minus uncorrected difference (exact at q = 0)"
     provenance["hsemhs_mode"]=reference.provenance["mode"]
     b=ReferenceDensityBackend(reference,hview,corrected,cview,base,bview,d.reference,AtmosphereCotangent(ha),
-        AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),provenance)
+        AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),AtmosphereCotangent(ha),
+        AtmosphereCotangent(ha),provenance)
     _combine_reference_state!(b,a)
     _log_line(context,"EQUILIBRIUM density backend: $(provenance["density_reference"]); correction delta_logrho relative to it")
     b
@@ -185,7 +191,8 @@ function equilibrium_jvp!(d,b::ReferenceDensityBackend,distributed,context)
     for name in (:pgas,:ne,:chi500)
         out=getfield(d,name); x=getfield(a,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
         th=getfield(hd,name); tc=getfield(cd,name); tb=getfield(bd,name)
-        @inbounds for i in eachindex(out); out[i]=x[i]*(th[i]/xh[i]+tc[i]/xc[i]-tb[i]/xb[i]); end
+        # δX = δX_h (X/X_h) + X (δX_c/X_c − δX_b/X_b): at q = 0 exactly δX_h (X/X_h = 1 and the bracket 0, bitwise)
+        @inbounds for i in eachindex(out); out[i]=th[i]*(x[i]/xh[i])+x[i]*(tc[i]/xc[i]-tb[i]/xb[i]); end
     end
     @inbounds for i in eachindex(d.z); d.z[i]=hd.z[i]+(cd.z[i]-bd.z[i]); end
     d
@@ -200,16 +207,38 @@ HSEMHS's with its share and ρ̄_ref (file header). `bar`'s output fields are no
 function equilibrium_vjp!(bar,b::ReferenceDensityBackend,distributed,context)
     a=distributed.local_atmosphere; h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere
     r=b.base_distributed.local_atmosphere
-    cb=_alias_inputs!(b.cref,bar); bb=_alias_inputs!(b.bref,bar); hb=_alias_inputs!(b.href,bar)
+    # the pipelines' T̄ and B̄ in their own scratch, q̄ into the caller's; HSEMHS's T̄ and B̄ straight into the caller's
+    cb=b.cref; bb=b.bref; cs=b.corrected_bar; bs=b.base_bar
+    fill!(cs.temperature,0.0); fill!(bs.temperature,0.0)
+    if cs.magnetic_field!==nothing
+        for n in (:Bx,:By,:Bz); fill!(getfield(cs.magnetic_field,n),0.0); fill!(getfield(bs.magnetic_field,n),0.0); end
+    end
+    cb.temperature=cs.temperature; cb.magnetic_field=cs.magnetic_field; cb.delta_logrho=bar.delta_logrho
+    bb.temperature=bs.temperature; bb.magnetic_field=bs.magnetic_field
+    hb=_alias_inputs!(b.href,bar)
     for name in (:pgas,:ne,:chi500)
         g=getfield(bar,name); x=getfield(a,name)
         oh=getfield(hb,name); oc=getfield(cb,name); ob=getfield(bb,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
-        @inbounds for i in eachindex(g); w=g[i]*x[i]; oh[i]=w/xh[i]; oc[i]=w/xc[i]; ob[i]=-w/xb[i]; end
+        # X̄_h = X̄ X/X_h (exactly X̄ at q = 0); X̄_c = −X̄_b = X̄ X/X_c at q = 0 (their shares then cancel exactly)
+        @inbounds for i in eachindex(g); oh[i]=g[i]*(x[i]/xh[i]); oc[i]=g[i]*(x[i]/xc[i]); ob[i]=-(g[i]*(x[i]/xb[i])); end
     end
     @inbounds for i in eachindex(bar.z); z=bar.z[i]; hb.z[i]=z; cb.z[i]=z; bb.z[i]=-z; end
-    copyto!(cb.rho,bar.rho); fill!(bb.rho,0.0)
+    # ρ = ρ_ref 10^q: its own cotangent is added here (ρ̄_ref += 10^q ρ̄, q̄ += ρ ln 10 ρ̄), not through the pipelines, so that
+    # their ρ̄_ref shares cancel exactly at q = 0
+    fill!(cb.rho,0.0); fill!(bb.rho,0.0)
     equilibrium_vjp!(cb,b.corrected,b.corrected_distributed,context)
     equilibrium_vjp!(bb,b.base,b.base_distributed,context)
-    @inbounds for i in eachindex(hb.rho); hb.rho[i]=b.corrected.rho_ref_bar[i]+b.base.rho_ref_bar[i]; end
+    rc=b.corrected.rho_ref_bar; rb=b.base.rho_ref_bar; rho=c.rho; rref=h.rho; q=bar.delta_logrho
+    @inbounds for i in eachindex(hb.rho)
+        hb.rho[i]=(rc[i]+rb[i])+(rho[i]/rref[i])*bar.rho[i]
+        q[i]+=rho[i]*log(10.0)*bar.rho[i]
+        bar.temperature[i]+=cs.temperature[i]+bs.temperature[i]
+    end
+    if bar.magnetic_field!==nothing && cs.magnetic_field!==nothing
+        for n in (:Bx,:By,:Bz)
+            out=getfield(bar.magnetic_field,n); u=getfield(cs.magnetic_field,n); v=getfield(bs.magnetic_field,n)
+            @inbounds for i in eachindex(out); out[i]+=u[i]+v[i]; end
+        end
+    end
     equilibrium_vjp!(hb,b.reference,b.reference_distributed,context)
 end
