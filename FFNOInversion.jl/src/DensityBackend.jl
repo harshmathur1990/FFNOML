@@ -874,7 +874,7 @@ function density_output_attributes(p::AbstractDict)
     for key in ("mode","anchor_type","anchor_value","anchor_value_source","reference_heights","reference_heights_source",
             "chi500_source","quadrature","mu","mu_convention","top_column_mass","density_reference","electron_density","eos_model","gravity_m_s2",
             "ptot_reference_pa","ptot_gauge_m","ptot_reference_source","ptot_columns_below","ptot_columns_above",
-            "boundary_values_source")
+            "boundary_values_source","logtau500_correction","hsemhs_mode")
         haskey(p,key) && (out["density_"*key]=p[key])
     end
     out

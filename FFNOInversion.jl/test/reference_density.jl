@@ -104,9 +104,12 @@ end
     a=rd_atmosphere(:z_m); a.delta_logrho=rd_q(a); d=distribute_atmosphere(Float64,a,rd_context)
     b=prepare_equilibrium(rd_config(:z_m),d,rd_context;synthesis_eos=eos,view)
     @test b.ray!==nothing && occursin("slanted rays",b.provenance["logtau500_correction"])
+    attributes=RDF.density_output_attributes(b.provenance)                  # the HDF5 output says so too
+    @test occursin("slanted rays",attributes["density_logtau500_correction"]) && occursin("slanted rays",attributes["density_mu_convention"])
+    @test occursin("vertical columns",attributes["density_mu_convention"])
     @test reconstruct_equilibrium!(b,d,rd_context).valid
     la=d.local_atmosphere; ws=b.reference.workspace
-    ray(chi)=(c=permutedims(chi,(1,3,2)); t=similar(c); zt=zeros(size(c,2),size(c,3)); tt=zeros(UInt8,size(zt))
+    ray(chi)=(c=permutedims(chi,(1,3,2)); t=similar(c); zt=zeros(size(c,2),size(c,3)); tt=zeros(UInt8,size(zt));
         HSEMHS.inclined_tau!(t,zt,tt,ws.par,c,ws.axis,ws.dx,ws.dy,ws.view.mu,HSEMHS.slant(ws.view);top=ws.column.tau_top,
             H_max=ws.column.H_max); log10.(permutedims(t,(1,3,2))))
     direct=ray(la.chi500); h=b.reference_distributed.local_atmosphere

@@ -93,8 +93,13 @@ function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed
     b=ReferenceDensityBackend(reference,hview,corrected,cview,base,bview,d.reference,AtmosphereCotangent(ha),
         AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),AtmosphereCotangent(ha),
         AtmosphereCotangent(ha),_ray_buffers(reference,distributed),provenance)
-    b.ray===nothing || (b.provenance["logtau500_correction"]="along the main view's slanted rays (HSEMHS inclined_tau!), "*
-        "as the reference's"; _ray_logtau500!(b))
+    if b.ray!==nothing
+        b.provenance["logtau500_correction"]="along the main view's slanted rays (HSEMHS inclined_tau!), as the reference's"
+        # τ₅₀₀ is along the view's slanted rays here; m stays the vertical columns' (the pipelines' convention)
+        b.provenance["mu_convention"]="z the grid (vertical); tau500 along the main view's slanted rays (mu = $(b.reference.workspace.view.mu), "*
+            "HSEMHS's, for the reference and the correction); column mass m along the vertical columns: dm = rho |dz|"
+        _ray_logtau500!(b)
+    end
     folded=allreduce_sum(_combine_reference_state!(b,a),context)
     folded==0 || throw(ArgumentError("the initial atmosphere's combined heights fold in $folded column(s): the reference's "*
         "heights plus the corrected minus the uncorrected are not strictly decreasing"))
