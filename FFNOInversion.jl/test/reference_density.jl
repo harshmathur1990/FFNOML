@@ -85,6 +85,35 @@ eos=WittmannEOS(WittBifrostEOS.build_libwitt(dir),joinpath(@__DIR__,"..","..","s
     close_equilibrium!(h); close_equilibrium!(b)
 end
 
+@testset "HSE reference density: an inclined main view on z (mu = 0.5), q = 0 is the HSEMHS backend, bitwise" begin
+    view=ViewGeometry(mu=0.5,azimuth_deg=30.0,geometry=:inclined)
+    hd=distribute_atmosphere(Float64,rd_atmosphere(:z_m),rd_context)
+    h=prepare_equilibrium(rd_hsemhs(:z_m),hd,rd_context;synthesis_eos=eos,view)
+    @test reconstruct_equilibrium!(h,hd,rd_context).valid; ref=rd_fields(hd.local_atmosphere)
+    a=rd_atmosphere(:z_m); a.delta_logrho=zeros(size(a.temperature)); d=distribute_atmosphere(Float64,a,rd_context)
+    b=prepare_equilibrium(rd_config(:z_m),d,rd_context;synthesis_eos=eos,view)
+    @test reconstruct_equilibrium!(b,d,rd_context).valid
+    @test rd_fields(d.local_atmosphere)==ref                              # log τ₅₀₀ along the main view's rays too
+    # the vertical view gives another log τ: the view did reach HSEMHS
+    hv=distribute_atmosphere(Float64,rd_atmosphere(:z_m),rd_context); v=prepare_equilibrium(rd_hsemhs(:z_m),hv,rd_context;synthesis_eos=eos)
+    @test reconstruct_equilibrium!(v,hv,rd_context).valid && hv.local_atmosphere.logtau500!=ref.logtau500
+    close_equilibrium!(h); close_equilibrium!(b); close_equilibrium!(v)
+end
+
+@testset "HSE reference density: folded combined heights are detected and rejected" begin
+    @test RDF._folded_columns(reshape([3.0,2.0,1.0,3.0,1.0,2.0],3,2,1))==1
+    a=rd_atmosphere(:log10tau500); a.delta_logrho=zeros(size(a.temperature)); d=distribute_atmosphere(Float64,a,rd_context)
+    b=prepare_equilibrium(rd_config(:log10tau500),d,rd_context;synthesis_eos=eos)
+    @test reconstruct_equilibrium!(b,d,rd_context).valid
+    # layer thicknesses 80, 10 and 100 km (reference, corrected, uncorrected) at one level of one column: −10 km combined
+    h=b.reference_distributed.local_atmosphere.z; c=b.corrected_distributed.local_atmosphere.z; r=b.base_distributed.local_atmosphere.z
+    k=10; h[k,1,1]=h[k-1,1,1]-8e4; c[k,1,1]=c[k-1,1,1]-1e4; r[k,1,1]=r[k-1,1,1]-1e5
+    @test RDF._combine_reference_state!(b,d.local_atmosphere)==1
+    @test equilibrium_rejects_trial(b,EquilibriumOutcome(false,:folded_column,:density,:column_hse_ltau,0,0.0,String[],nothing))
+    @test reconstruct_equilibrium!(b,d,rd_context).valid                  # recomputed: a height grid again
+    close_equilibrium!(b)
+end
+
 """The joint (T, q) tangent against central differences of reconstruct_equilibrium! and the dot test."""
 function rd_check(b,d;h=1e-4,rng=MersenneTwister(7))
     a=d.local_atmosphere; T0=copy(a.temperature); q0=copy(a.delta_logrho)

@@ -669,6 +669,8 @@ function _load_run_config(path,cfg,observed_files)
         given ? _given_equilibrium_config(get(cfg,"equilibrium",Dict{String,Any}()),vertical_coordinate,dirname(abspath(path))) :
         _equilibrium_config(cfg["equilibrium"],vertical_coordinate,dirname(abspath(path)))
     if haskey(datasets,"z_columns_m")
+        density && equilibrium.density.reference in (:hse,:mhs) && throw(ArgumentError("datasets.z_columns_m is not supported with "*
+            "[density] reference = \"$(equilibrium.density.reference)\" (HSEMHS solves on the common height axis)"))
         (forward_only && given || density) && vertical_coordinate===:z_m || throw(ArgumentError(
             "datasets.z_columns_m requires a run on z with a given atmosphere (forward) or [density]"))
     end

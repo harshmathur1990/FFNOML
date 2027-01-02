@@ -809,9 +809,10 @@ end
 Collective: the backend of a `[density]` configuration (what `prepare_equilibrium` returns for it). Every rank reads the
 per-column maps (small, global) and takes its tile.
 """
-function prepare_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;synthesis_eos=nothing)
-    # an HSE or MHS reference density: the composite backend (ReferenceDensity.jl)
-    eq.density.reference in (:hse,:mhs) && return prepare_reference_density_equilibrium(eq,distributed,context;synthesis_eos)
+function prepare_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;synthesis_eos=nothing,
+        view::ViewGeometry=distributed.global_grid.view)
+    # an HSE or MHS reference density: the composite backend (ReferenceDensity.jl), HSEMHS with the run's view
+    eq.density.reference in (:hse,:mhs) && return prepare_reference_density_equilibrium(eq,distributed,context;synthesis_eos,view)
     local options
     g=distributed.global_grid
     _density_agree(()->(options=density_backend_options(eq,length(g.x),length(g.y))),context,"reading the density backend's inputs")

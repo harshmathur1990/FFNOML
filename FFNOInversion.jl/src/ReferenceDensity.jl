@@ -56,19 +56,23 @@ pipelines from it (the base first; its frozen boundary values are copied into th
 state into the atmosphere.
 """
 function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;
-        synthesis_eos=nothing)
+        synthesis_eos=nothing,view::ViewGeometry=distributed.global_grid.view)
     d=eq.density; a=distributed.local_atmosphere
     d.reference in (:hse,:mhs) || throw(ArgumentError("reference density \"$(d.reference)\" is not an HSE or MHS reference"))
     a.delta_logrho===nothing && throw(ArgumentError("an HSE or MHS reference density needs the density correction (delta_logrho)"))
+    # HSEMHS solves on the common axis: per-column heights would be dropped from the reference and cancel in the correction
+    a.column_heights && throw(ArgumentError("per-column heights (z_columns_m) are not supported with an HSE or MHS reference density"))
     hview=_distributed_view(distributed,_reference_view(a))
-    reference=prepare_equilibrium(d.hsemhs,hview,context;synthesis_eos)
+    reference=prepare_equilibrium(d.hsemhs,hview,context;synthesis_eos,view)
     outcome=reconstruct_equilibrium!(reference,hview,context)
     outcome.valid || throw(ArgumentError("the initial atmosphere has no $(uppercase(String(d.reference))) reference state: "*
         "$(outcome.reason); $(join(outcome.messages,"; "))"))
     ha=hview.local_atmosphere
     bview=_distributed_view(distributed,_reference_view(a;rho=copy(ha.rho)))
     cview=_distributed_view(distributed,_reference_view(a;rho=copy(ha.rho),delta_logrho=a.delta_logrho))
-    options=density_backend_options(eq,length(distributed.global_grid.x),length(distributed.global_grid.y))
+    local options                                # the per-column maps: read on every rank, a failure on one is an error on all
+    _density_agree(()->(options=density_backend_options(eq,length(distributed.global_grid.x),length(distributed.global_grid.y))),
+        context,"reading the density backend's inputs")
     inner(correction)=DensityBackendOptions((n===:reference ? :prescribed : n===:correction ? correction :
         n===:external_reference ? true : getfield(options,n) for n in fieldnames(DensityBackendOptions))...)
     base=prepare_density_equilibrium(inner(:none),bview,context;synthesis_eos)
@@ -85,7 +89,9 @@ function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed
     b=ReferenceDensityBackend(reference,hview,corrected,cview,base,bview,d.reference,AtmosphereCotangent(ha),
         AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),AtmosphereCotangent(ha),
         AtmosphereCotangent(ha),provenance)
-    _combine_reference_state!(b,a)
+    folded=allreduce_sum(_combine_reference_state!(b,a),context)
+    folded==0 || throw(ArgumentError("the initial atmosphere's combined heights fold in $folded column(s): the reference's "*
+        "heights plus the corrected minus the uncorrected are not strictly decreasing"))
     _log_line(context,"EQUILIBRIUM density backend: $(provenance["density_reference"]); correction delta_logrho relative to it")
     b
 end
@@ -106,7 +112,9 @@ function _copy_frozen_values!(dst::DensityCorrectionBackend,src::DensityCorrecti
     dst
 end
 
-"""The run's state from the three: ρ = ρ_c; P, nₑ, χ₅₀₀ = X_h (X_c/X_b); z and log τ = h + (c − b). No allocation."""
+"""The run's state from the three: ρ = ρ_c; P, nₑ, χ₅₀₀ = X_h (X_c/X_b); z and log τ = h + (c − b). Returns the number of
+this rank's columns whose combined z is not strictly decreasing (a sum of three monotonic height grids need not be);
+the caller reduces it. No allocation."""
 function _combine_reference_state!(b::ReferenceDensityBackend,a)
     h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere; r=b.base_distributed.local_atmosphere
     T=a.temperature
@@ -119,7 +127,15 @@ function _combine_reference_state!(b::ReferenceDensityBackend,a)
         out=_density_field!(a,name,T); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
         @inbounds for i in eachindex(out); out[i]=xh[i]+(xc[i]-xb[i]); end
     end
-    nothing
+    _folded_columns(a.z)
+end
+"""Columns of `z` (nz, nx, ny) that are not strictly decreasing from the top."""
+function _folded_columns(z)
+    n=0
+    @inbounds for y in axes(z,3),x in axes(z,2)
+        for k in 2:size(z,1); z[k,x,y]<z[k-1,x,y] || (n+=1; break); end
+    end
+    n
 end
 
 """
@@ -138,11 +154,14 @@ function reconstruct_equilibrium!(b::ReferenceDensityBackend,distributed::Distri
         o=reconstruct_equilibrium!(p,view,context)
         o.valid || return o
     end
-    _combine_reference_state!(b,distributed.local_atmosphere)
+    # the combined heights must be a height grid in every column of every rank: else the trial is rejected
+    folded=allreduce_sum(_combine_reference_state!(b,distributed.local_atmosphere),context)
+    folded==0 || return EquilibriumOutcome(false,:folded_column,:density,outcome.effective_mode,outcome.steps,time()-started,
+        ["the combined heights fold in $folded column(s) (reference + corrected − uncorrected not strictly decreasing)"],nothing)
     EquilibriumOutcome(true,:converged,:density,outcome.effective_mode,outcome.steps,time()-started,outcome.messages,outcome.detail)
 end
 
-equilibrium_rejects_trial(b::ReferenceDensityBackend,outcome::EquilibriumOutcome)=outcome.reason===:eos_out_of_envelope ||
+equilibrium_rejects_trial(b::ReferenceDensityBackend,outcome::EquilibriumOutcome)=outcome.reason in (:eos_out_of_envelope,:folded_column) ||
     equilibrium_rejects_trial(b.reference,outcome)
 supports_equilibrium_adjoint(b::ReferenceDensityBackend)=supports_equilibrium_adjoint(b.reference)
 supports_equilibrium_tangent(b::ReferenceDensityBackend)=supports_equilibrium_tangent(b.reference)

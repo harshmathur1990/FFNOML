@@ -765,10 +765,10 @@ function prepare_equilibrium(config,distributed::DistributedAtmosphere,context::
         synthesis_eos=nothing)                                 # config::RunConfig (defined later, in IO.jl)
     eq=config.equilibrium
     eq===nothing && throw(ArgumentError("the configuration has no [equilibrium] section"))
-    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos)
     # HSEMHS's view: on log τ and log m that of the columns (the main view's lines of sight, or vertical with
-    # [atmosphere] columns = "normal"); on z the main view, along which τ₅₀₀ is integrated
+    # [atmosphere] columns = "normal"); on z the main view, along which τ₅₀₀ is integrated (also an HSE or MHS reference's)
     view=vertical_coordinate(distributed.global_grid)===:z_m ? primary_view(config.multi_camera) : distributed.global_grid.view
+    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
     prepare_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
 end
 
@@ -779,7 +779,7 @@ function prepare_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmos
         synthesis_eos=nothing,view::ViewGeometry=distributed.global_grid.view)
     eq.backend=="given" && return GivenAtmosphereBackend(eq,distributed;synthesis_eos=synthesis_eos)
     # [density]: the prescribed-density backend (DensityBackend.jl), on the atmosphere's own columns
-    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos)
+    eq.backend=="density" && return prepare_density_equilibrium(eq,distributed,context;synthesis_eos=synthesis_eos,view)
     try
         _prepare_hsemhs(eq,distributed,context,synthesis_eos,view)
     catch e

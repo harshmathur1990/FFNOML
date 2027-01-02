@@ -262,6 +262,7 @@ using HDF5
             c=hse(kind); c["density"]["correction"]="none"; @test occursin("needs correction = \"delta_logrho\"",refusal(c))
             c=hse(kind); c["electron_density"]["source"]="prescribed"; datasets!(c,"ne"=>"ne")
             @test occursin("needs [electron_density] source = \"eos\"",refusal(c))
+            kind=="z" && (c=hse(kind); datasets!(c,"z_columns_m"=>"zc"); @test occursin("z_columns_m is not supported",refusal(c)))
         end
         # the anchor: τ and m axes
         for kind in ("log10tau500","log10m")
