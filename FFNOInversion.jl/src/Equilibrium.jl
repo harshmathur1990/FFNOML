@@ -513,7 +513,7 @@ besides `[equilibrium]`, with the defaults resolved for the input's native coord
 backend is prepared (`read_density_column_map`).
 """
 struct DensityConfig
-    reference::Symbol                         # :prescribed
+    reference::Symbol                         # :prescribed (datasets.rho), :hse or :mhs (HSEMHS, `hsemhs`)
     correction::Symbol                        # :none or :delta_logrho (ρ = ρ_ref 10^q, q the control)
     electron_density::Symbol                  # :prescribed (datasets.ne) or :eos (the EOS table's nₑ(T, P))
     anchor::Symbol                            # :total_pressure, :native_level, :tau_unity, :top; :none on z
@@ -528,7 +528,9 @@ struct DensityConfig
     time_index::Int
     z_reference_dataset::Union{Nothing,String}
     top_column_mass_dataset::Union{Nothing,String}
+    hsemhs::Any                               # reference "hse"/"mhs": the HSEMHS EquilibriumConfig of [equilibrium]; else nothing
 end
+DensityConfig(args::Vararg{Any,15})=DensityConfig(args...,nothing)
 
 const _DENSITY_KEYS=("reference","correction","geometry")
 const _DENSITY_KURUCZ_LTE_REFUSAL="Kurucz LTE lines (mode = \"kurucz_lte\") with [density], a prescribed ne and the LTE EOS: "*
@@ -572,7 +574,8 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     raw=cfg["density"]; raw isa AbstractDict || throw(ArgumentError("[density] must be a table"))
     unknown=setdiff(collect(keys(raw)),collect(_DENSITY_KEYS))
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [density]: $(join(sort(unknown),", "))"))
-    density_reference=_density_choice(raw,"reference","density","prescribed",("prescribed",),Dict("hse"=>"PR 4","mhs"=>"PR 4"))
+    density_reference=_density_choice(raw,"reference","density","prescribed",("prescribed","hse","mhs"),Dict{String,String}())
+    dynamic=density_reference in (:hse,:mhs)
     correction=_density_choice(raw,"correction","density","none",("none","delta_logrho"),Dict{String,String}())
     haskey(cfg,"electron_density") || throw(ArgumentError("[density] needs [electron_density] source = \"prescribed\" (the "*
         "input's ne, datasets.ne) or \"eos\" (the EOS table's ne at (T, P))"))
@@ -581,7 +584,16 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [electron_density]: $(join(sort(unknown),", "))"))
     electron=_density_choice(er,"source","electron_density","prescribed",("prescribed","eos"),Dict{String,String}())
     # the datasets the backend takes as they are
-    haskey(datasets,"rho") || throw(ArgumentError("[density] reference = \"prescribed\" needs the density: map datasets.rho [kg m^-3]"))
+    if dynamic
+        haskey(datasets,"rho") && throw(ArgumentError("[density] reference = \"$density_reference\": the reference density comes "*
+            "from HSEMHS; remove datasets.rho"))
+        correction===:delta_logrho || throw(ArgumentError("[density] reference = \"$density_reference\" needs correction = "*
+            "\"delta_logrho\" (without a correction it is the HSEMHS equilibrium: configure [equilibrium] without [density])"))
+        electron===:eos || throw(ArgumentError("[density] reference = \"$density_reference\" needs [electron_density] source = "*
+            "\"eos\" (the reference's nₑ is the EOS's)"))
+    else
+        haskey(datasets,"rho") || throw(ArgumentError("[density] reference = \"prescribed\" needs the density: map datasets.rho [kg m^-3]"))
+    end
     electron===:prescribed && !haskey(datasets,"ne") && throw(ArgumentError(
         "[electron_density] source = \"prescribed\" needs the electron density: map datasets.ne [m^-3]"))
     electron===:eos && haskey(datasets,"ne") && throw(ArgumentError("[electron_density] source = \"eos\" computes nₑ from the "*
@@ -590,12 +602,21 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
                       ("hydrogen_populations","the density backend takes hydrogen from the EOS"))
         haskey(datasets,key) && throw(ArgumentError("atmosphere.datasets.$key is not allowed with [density]: $why"))
     end
-    # [equilibrium]: the EOS table and gravity only
+    # [equilibrium]: the EOS table and gravity only; with an HSE or MHS reference, HSEMHS's full section (its model the
+    # reference's: column_hse for "hse", mhs for "mhs")
     haskey(cfg,"equilibrium") || throw(ArgumentError("[density] needs [equilibrium] eos_table_file (the EOS table of P(T, rho))"))
     eq=cfg["equilibrium"]
-    refused=sort([k for k in keys(eq) if !(k in _DENSITY_EQUILIBRIUM_KEYS)])
-    isempty(refused) || throw(ArgumentError("[equilibrium] $(join(refused,", ")): with [density] only "*
-        join(_DENSITY_EQUILIBRIUM_KEYS,", ")*" apply (the density backend solves no HSEMHS equilibrium)"))
+    hsemhs=nothing
+    if dynamic
+        want=density_reference===:hse ? "column_hse" : "mhs"
+        lowercase(String(get(eq,"model",want)))==want || throw(ArgumentError("[density] reference = \"$density_reference\" takes "*
+            "[equilibrium] model = \"$want\", got \"$(eq["model"])\""))
+        hsemhs=_equilibrium_config(merge(Dict{String,Any}(eq),Dict{String,Any}("model"=>want)),vertical_coordinate,base)
+    else
+        refused=sort([k for k in keys(eq) if !(k in _DENSITY_EQUILIBRIUM_KEYS)])
+        isempty(refused) || throw(ArgumentError("[equilibrium] $(join(refused,", ")): with [density] only "*
+            join(_DENSITY_EQUILIBRIUM_KEYS,", ")*" apply (the density backend solves no HSEMHS equilibrium)"))
+    end
     g=Float64(get(eq,"gravity_m_s2",274.0)); isfinite(g)&&g>0 || throw(ArgumentError("equilibrium.gravity_m_s2 must be positive"))
     haskey(eq,"eos_table_file") || throw(ArgumentError("[density] needs [equilibrium] eos_table_file (the EOS table of P(T, rho))"))
     table=String(eq["eos_table_file"]); table=isabspath(table) ? table : normpath(joinpath(base,table))
@@ -605,7 +626,8 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     isempty(unknown) || throw(ArgumentError("unknown key(s) in [density.geometry]: $(join(sort(unknown),", "))"))
     height=vertical_coordinate===:z_m; mass=vertical_coordinate===:log10m
     has_zref=haskey(datasets,"z_reference_m"); has_m1=haskey(datasets,"top_column_mass")
-    chi500=_density_choice(geometry,"chi500","density.geometry","continuum",("continuum","eos_table"),Dict{String,String}())
+    # χ₅₀₀: the continuum by default; with an HSE or MHS reference the EOS table's, HSEMHS's own
+    chi500=_density_choice(geometry,"chi500","density.geometry",dynamic ? "eos_table" : "continuum",("continuum","eos_table"),Dict{String,String}())
     if height
         lowercase(string(get(geometry,"anchor","")))=="tau_unity" && throw(ArgumentError("[density.geometry] anchor = \"tau_unity\" on a z "*
             "axis: the heights are the grid, there is nothing to anchor"))
@@ -676,7 +698,8 @@ function _density_equilibrium_config(cfg,datasets,vertical_coordinate::Symbol,ba
     end
     mode=height ? :density_z : mass ? :density_logm : :density_ltau
     density=DensityConfig(density_reference,correction,electron,anchor,value,value_source,reference,reference_source,chi500,top,String(file),
-        storage_order,Int(time_index),has_zref ? String(datasets["z_reference_m"]) : nothing,has_m1 ? String(datasets["top_column_mass"]) : nothing)
+        storage_order,Int(time_index),has_zref ? String(datasets["z_reference_m"]) : nothing,has_m1 ? String(datasets["top_column_mass"]) : nothing,
+        hsemhs)
     EquilibriumConfig("density",:density,mode,g,table,:abort,nothing,nothing,_eos_model(eq),:median,false,:median,density)
 end
 

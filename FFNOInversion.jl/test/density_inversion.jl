@@ -15,9 +15,9 @@ isdefined(Main,:density_inversion_problem) || include("density_inversion_fixture
 _din_rel(a,b)=norm(a.-b)/max(norm(b),eps())
 # Central differences with one Richardson step at scaled steps 2e-3 and 1e-3 (2 K and 1 K): the forward model rounds the
 # line opacities in Float32 (Muspel), so smaller steps see its rounding, not the derivative
-function _din_oracle(problem,layout,p,ctx)
+function _din_oracle(problem,layout,p,ctx;h=1e-3)
     g(h)=_din_quiet(()->objective_gradient!(FiniteDifferenceObjectiveGradient(step=h),problem,layout,p,ctx)).gradient
-    (4 .*g(1e-3).-g(2e-3))./3
+    (4 .*g(h).-g(2h))./3
 end
 function _din_directional(problem,layout,p,v,ctx)
     x=scaled_parameters(layout,p)
@@ -170,7 +170,8 @@ _din_p(layout)=(p0=initial_parameters(layout); p0.+[i<=8 ? 40.0*sin(i) : 0.06*co
     jv=DIN.residual_jvp(lin,v); vjw=DIN.residual_vjp(lin,w)
     dot_rel=abs(dot(jv,w)-dot(v,vjw))/max(abs(dot(jv,w)),abs(dot(v,vjw)))
     adjoint=_din_quiet(()->objective_gradient!(HybridAdjointObjectiveGradient(),f.problem,f.layout,p,f.context))
-    oracle=_din_oracle(f.problem,f.layout,p,f.context)
+    # h = 1e-4 (0.1 K): steps of 1 K cross cells of the EOS table's nₑ interpolant, whose derivative jumps there
+    oracle=_din_oracle(f.problem,f.layout,p,f.context;h=1e-4)
     g_lin=2 .*DIN.residual_vjp(lin,lin.residual)
     directional=_din_directional(f.problem,f.layout,p,v,f.context)
     terms=lin.evaluation.components

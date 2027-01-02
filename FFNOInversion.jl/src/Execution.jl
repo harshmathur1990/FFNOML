@@ -228,7 +228,7 @@ function read_inversion_inputs(config::RunConfig{T}) where T
         config.equilibrium.backend=="given" && set_given_inputs!(atmosphere;rho=rho===nothing ? nothing : flip(rho),
             pgas=pgas===nothing ? nothing : flip(pgas),hydrogen=hydrogen===nothing ? nothing : flip(hydrogen))
         # a prescribed density ([density]): ρ and nₑ as they are, the backend's references; with a correction, q (the control)
-        config.equilibrium.backend=="density" && (atmosphere.rho=flip(rho))
+        config.equilibrium.backend=="density" && rho!==nothing && (atmosphere.rho=flip(rho))
         q===nothing || (atmosphere.delta_logrho=flip(q))
         (atmosphere=atmosphere,)
     end

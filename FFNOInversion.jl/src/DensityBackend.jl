@@ -71,7 +71,9 @@ Settings of a `DensityCorrectionBackend` (what `[density]`, `[electron_density]`
   reason for the default it took), recorded as given.
 - `correction`: `:none` (ρ = ρ_ref) or `:delta_logrho` (ρ = ρ_ref 10^q with q = `atmosphere.delta_logrho`, the control,
   applied anew from the immutable ρ_ref at every reconstruction, so corrections never accumulate).
-- `reference = :prescribed`: the only value of this version.
+- `reference = :prescribed`: the backend itself always takes ρ_ref as given; `external_reference = true` marks a ρ_ref that
+  an outer backend replaces before every reconstruction (`set_density_reference!`, the HSE/MHS reference of
+  `ReferenceDensityBackend`), with its tangent in `rho_ref_tangent` and the adjoint's ρ̄_ref in `rho_ref_bar`.
 """
 Base.@kwdef struct DensityBackendOptions
     eos_table_file::String=""
@@ -89,6 +91,7 @@ Base.@kwdef struct DensityBackendOptions
     reference::Symbol=:prescribed
     correction::Symbol=:none
     electron_density::Symbol=:prescribed
+    external_reference::Bool=false            # ρ_ref set by an outer backend before every reconstruction (HSE/MHS reference)
 end
 
 """
@@ -117,7 +120,9 @@ mutable struct DensityCorrectionBackend{H,C,A<:Union{Nothing,VerticalAnchor}} <:
     temperature_stamp::Array{Float64,3}
     stamped::Bool                                   # the last reconstruction was valid and the partials belong to the stamp
     chi_bar::Array{Float64,3}                       # adjoint scratch: χ̄ total
-    rho_bar::Array{Float64,3}                       # adjoint scratch: the coordinates' ρ̄ (empty without a correction: ρ fixed)
+    rho_bar::Array{Float64,3}                       # adjoint scratch: the coordinates' ρ̄ (empty when ρ is fixed)
+    rho_ref_tangent::Array{Float64,3}               # external reference: δρ_ref for the next equilibrium_jvp! (set by the outer backend)
+    rho_ref_bar::Array{Float64,3}                   # external reference: ρ̄_ref of the last equilibrium_vjp! (overwritten)
     p_bar::Array{Float64,3}                         # adjoint scratch: the total-pressure anchor's P̄ (empty with other anchors)
     counts::Vector{Int}                             # out_of_table, not_converged, χ₅₀₀ out_of_range, hydrogen_failed
     provenance::Dict{String,Any}
@@ -233,12 +238,13 @@ function prepare_density_equilibrium(opt::DensityBackendOptions,distributed::Dis
     local vertical
     _density_agree(()->(vertical=VerticalReconstructionWorkspace(mode,axis,nx,ny;mu=reconstruction_mu(a.grid.view),column_z)),
         context,"setting up the vertical reconstruction")
-    eos_ne=opt.electron_density===:eos; corrected=opt.correction===:delta_logrho
+    eos_ne=opt.electron_density===:eos; corrected=opt.correction===:delta_logrho; external=opt.external_reference
     tile()=corrected ? fill(NaN,nz,nx,ny) : zeros(0,0,0)
     b=DensityCorrectionBackend(opt,mode,axis,table,hydrogen,continuum,opt.gravity_m_s2,copy(a.rho),eos_ne ? zeros(0,0,0) : copy(a.ne),
         eos_ne ? ElectronDensityWorkspace(nz,nx,ny) : ElectronDensityWorkspace(),tile(),tile(),
-        PressureWorkspace(nz,nx,ny;density_partial=corrected),Chi500Workspace(nz,nx,ny;ne_partial=eos_ne),fill(NaN,nz,nx,ny),vertical,
-        nothing,fill(NaN,nz,nx,ny),false,zeros(nz,nx,ny),corrected ? zeros(nz,nx,ny) : zeros(0,0,0),zeros(0,0,0),zeros(Int,4),provenance,nothing)
+        PressureWorkspace(nz,nx,ny;density_partial=corrected||external),Chi500Workspace(nz,nx,ny;ne_partial=eos_ne),fill(NaN,nz,nx,ny),
+        vertical,nothing,fill(NaN,nz,nx,ny),false,zeros(nz,nx,ny),corrected||external ? zeros(nz,nx,ny) : zeros(0,0,0),
+        external ? zeros(nz,nx,ny) : zeros(0,0,0),external ? zeros(nz,nx,ny) : zeros(0,0,0),zeros(0,0,0),zeros(Int,4),provenance,nothing)
     # the initial state: outside the tables is an error here, not a rejected trial
     _density_agree(()->_density_state!(b,a.temperature,a.delta_logrho),context,"solving the initial state")
     _density_reduce!(b.counts,context)
@@ -551,11 +557,17 @@ valid reconstruction.
 function equilibrium_jvp!(d,b::DensityCorrectionBackend,distributed,context)
     _check_density_stamp(b,distributed.local_atmosphere)
     dT=d.temperature
-    if isempty(b.correction)
+    corrected=!isempty(b.correction); external=!isempty(b.rho_ref_tangent)
+    if !corrected && !external
         fill!(d.rho,0); pressure_jvp!(d.pgas,b.pressure,dT); drho=nothing
-    else                                         # δρ = ρ ln 10 δq, δP = P_T δT + P_ρ δρ
-        dq=d.delta_logrho; drho=d.rho; c=b.correction
-        @inbounds for i in eachindex(drho,dq,c); drho[i]=c[i]*log(10.0)*dq[i]; end
+    else                                         # δρ = 10^q δρ_ref + ρ ln 10 δq, δP = P_T δT + P_ρ δρ
+        drho=d.rho; r=b.rho_reference
+        @inbounds for i in eachindex(drho)
+            v=0.0
+            external && (v+=(corrected ? b.correction[i]/r[i] : 1.0)*b.rho_ref_tangent[i])
+            corrected && (v+=b.correction[i]*log(10.0)*d.delta_logrho[i])
+            drho[i]=v
+        end
         pressure_jvp!(d.pgas,b.pressure,dT,drho)
     end
     chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; dchi=d.chi500; dP=d.pgas; dne=d.ne
@@ -596,25 +608,35 @@ function equilibrium_vjp!(bar,b::DensityCorrectionBackend,distributed,context)
         reconstruct_vertical_vjp!(cb,rb,b.vertical,b.mode,b.axis,b.chi,_density_rho(b),bar.z,nothing,nothing,b.anchor;
             pressure_bar=b.p_bar,field_bar=b.anchor.field===nothing ? nothing : bar.magnetic_field)
         _density_temperature_bar!(bar.temperature,cb,bar.pgas,bar.ne,b.p_bar,b)
-        rb===nothing || _density_correction_bar!(bar,cb,b.p_bar,b)
+        rb===nothing || _density_rho_bar!(bar,cb,b.p_bar,b)
     else
         reconstruct_vertical_vjp!(cb,rb,b.vertical,b.mode,b.axis,b.chi,_density_rho(b),bar.z,nothing,nothing,b.anchor)
         _density_temperature_bar!(bar.temperature,cb,bar.pgas,bar.ne,nothing,b)
-        rb===nothing || _density_correction_bar!(bar,cb,nothing,b)
+        rb===nothing || _density_rho_bar!(bar,cb,nothing,b)
     end
     :exact
 end
-"""q̄ += ρ ln 10 ρ̄ with ρ̄ = bar.rho + P_ρ P̄ + the coordinates' ρ̄, P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ (+ the anchor's P̄), the same
-P̄ as the temperature's. No allocation."""
-function _density_correction_bar!(bar,cb,Ab,b)
-    qb=bar.delta_logrho; rb=b.rho_bar; c=b.correction; Prho=b.pressure.P_rho; chiP=b.chi500.chi_P
+"""ρ̄ = bar.rho + P_ρ P̄ + the coordinates' ρ̄ (P̄ = bar.pgas + χ_P χ̄ + ne_P n̄ₑ + the anchor's P̄, the temperature's), then
+q̄ += ρ ln 10 ρ̄ (a correction) and, with an external reference, ρ̄_ref = 10^q ρ̄ into `rho_ref_bar` (overwritten). No
+allocation."""
+function _density_rho_bar!(bar,cb,Ab,b)
+    corrected=!isempty(b.correction); external=!isempty(b.rho_ref_bar)
+    rb=b.rho_bar; Prho=b.pressure.P_rho; chiP=b.chi500.chi_P; r=b.rho_reference
     eos_ne=!isempty(b.electron); neP=b.electron.ne_P; chine=b.chi500.chi_ne; Pb=bar.pgas; Nb=bar.ne; Rb=bar.rho
-    @inbounds for i in eachindex(qb,rb,c)
+    @inbounds for i in eachindex(rb)
         cc=cb[i]; p=Pb[i]+chiP[i]*cc+(Ab===nothing ? 0.0 : Ab[i])
         eos_ne && (p+=neP[i]*(Nb[i]+chine[i]*cc))
-        qb[i]+=c[i]*log(10.0)*(Rb[i]+Prho[i]*p+rb[i])
+        total=Rb[i]+Prho[i]*p+rb[i]
+        corrected && (bar.delta_logrho[i]+=b.correction[i]*log(10.0)*total)
+        external && (b.rho_ref_bar[i]=(corrected ? b.correction[i]/r[i] : 1.0)*total)
     end
     nothing
+end
+
+"""The reference density of an external-reference backend, replaced before a reconstruction (copied; no allocation)."""
+function set_density_reference!(b::DensityCorrectionBackend,rho)
+    isempty(b.rho_ref_bar) && throw(ArgumentError("the density backend's reference is its own (no external_reference)"))
+    copyto!(b.rho_reference,rho); b
 end
 function _density_temperature_bar!(Tb,cb,Pb,Nb,Ab,b)
     chiT=b.chi500.chi_T; chiP=b.chi500.chi_P; PT=b.pressure.P_T
@@ -732,7 +754,7 @@ end
 
 """Persistent bytes of the backend's per-point arrays on this rank (workspaces, references, stamp, scratch)."""
 function density_backend_bytes(b::DensityCorrectionBackend)
-    arrays=(b.rho_reference,b.ne_reference,b.correction,b.correction_stamp,b.rho_bar,b.electron.ne,b.electron.ne_T,b.electron.ne_P,b.electron.status,b.chi,b.temperature_stamp,
+    arrays=(b.rho_reference,b.ne_reference,b.correction,b.correction_stamp,b.rho_bar,b.rho_ref_tangent,b.rho_ref_bar,b.electron.ne,b.electron.ne_T,b.electron.ne_P,b.electron.status,b.chi,b.temperature_stamp,
         b.chi_bar,b.pressure.P,b.pressure.P_T,b.pressure.P_rho,
         b.pressure.status,b.chi500.chi_T,b.chi500.chi_P,b.chi500.chi_ne,b.chi500.status,b.vertical.z,b.vertical.tau,b.vertical.m,
         b.vertical.m_top,b.vertical.top_length,b.vertical.anchor_level,b.vertical.scratch,b.p_bar)
@@ -788,6 +810,8 @@ Collective: the backend of a `[density]` configuration (what `prepare_equilibriu
 per-column maps (small, global) and takes its tile.
 """
 function prepare_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;synthesis_eos=nothing)
+    # an HSE or MHS reference density: the composite backend (ReferenceDensity.jl)
+    eq.density.reference in (:hse,:mhs) && return prepare_reference_density_equilibrium(eq,distributed,context;synthesis_eos)
     local options
     g=distributed.global_grid
     _density_agree(()->(options=density_backend_options(eq,length(g.x),length(g.y))),context,"reading the density backend's inputs")

@@ -1,0 +1,215 @@
+# ---------------------------------------------------------------------------------------------------------------------
+# ReferenceDensityBackend: a density correction relative to an HSE or MHS reference ([density] reference = "hse" | "mhs").
+#
+# Every evaluation: HSEMHS (column HSE or MHS, the HSEMHSBackend of the run's [equilibrium]) reconstructs the reference
+# state from T (and B) on its own view of the atmosphere (`reference_distributed`: the same T, velocity and field
+# arrays, its own output fields): ρ_ref, P_h, nₑ_h, χ_h, z_h (and log τ_h). It is never run on the corrected density,
+# which keeps the correction an independent degree of freedom. Two density pipelines (DensityCorrectionBackend with an
+# external reference, each on its own view) then take ρ_ref: `corrected` with ρ = ρ_ref 10^q (q = delta_logrho, the
+# control) and `base` with ρ_ref itself. The run's state is the reference corrected by their difference:
+#   ρ = ρ_ref 10^q,   X = X_h · X_c / X_b  for X = P, nₑ, χ₅₀₀ (positive),   z = z_h + (z_c − z_b),   log τ likewise,
+# so q = 0 gives X_c = X_b bitwise, a ratio of exactly 1 and a difference of exactly 0: the state, its tangent and its
+# adjoint are HSEMHS's, bitwise (the zero-correction regression), whatever the conventions of the two pipelines (their
+# quadrature, anchors and χ₅₀₀ cancel; only their response to q remains).
+#
+# Derivatives (chain through HSEMHS's tangent and adjoint):
+#   tangent  δ(ρ_ref, X_h, z_h) = HSEMHS(δT, δB);  the pipelines with δρ_ref (δρ_c = 10^q δρ_ref + ρ ln 10 δq,
+#            δρ_b = δρ_ref);  δX = X (δX_h/X_h + δX_c/X_c − δX_b/X_b),  δz = δz_h + δz_c − δz_b,  δρ = δρ_c
+#   adjoint  X̄_h = X̄ X/X_h, X̄_c = X̄ X/X_c, X̄_b = −X̄ X/X_b, z̄_h = z̄_c = z̄, z̄_b = −z̄, ρ̄_c = ρ̄;  the pipelines' adjoints
+#            give T̄, B̄, q̄ and ρ̄_ref (from c and b); HSEMHS's adjoint takes ρ̄_ref with X̄_h, z̄_h and adds T̄, B̄.
+# The two pipelines share the frozen boundary values (P_ref, gauge, m₁, reference heights): those of `base`, copied into
+# `corrected` at preparation and after a restart, so their anchors cancel at q = 0 too.
+# ---------------------------------------------------------------------------------------------------------------------
+
+mutable struct ReferenceDensityBackend{H,C,B,D,HT,CT} <: AbstractEquilibriumBackend
+    reference::H                     # HSEMHSBackend: the HSE or MHS reference
+    reference_distributed::D         # its view of the atmosphere (T, v, B shared with the run's atmosphere)
+    corrected::C                     # DensityCorrectionBackend, ρ = ρ_ref 10^q
+    corrected_distributed::D
+    base::B                          # DensityCorrectionBackend, ρ = ρ_ref
+    base_distributed::D
+    kind::Symbol                     # :hse or :mhs
+    href::HT                         # tangent and cotangent scratch of the three (their input fields alias the caller's)
+    cref::CT
+    bref::HT
+    provenance::Dict{String,Any}
+end
+
+"""A view of `a` for an inner backend: the same T, velocity, field (and density correction) arrays, its own outputs."""
+function _reference_view(a::Atmosphere3D;rho=nothing,delta_logrho=nothing)
+    Atmosphere3D(a.grid,a.temperature,a.vx,a.vy,a.vz,a.vturb;magnetic_field=a.magnetic_field,rho,delta_logrho,
+        z=a.column_heights ? copy(a.z) : vertical_coordinate(a.grid)===:z_m ? copy(a.z) : nothing,column_heights=a.column_heights)
+end
+_distributed_view(d::DistributedAtmosphere,a)=DistributedAtmosphere(a,d.global_grid,d.tile)
+
+"""
+    prepare_reference_density_equilibrium(eq, distributed, context; synthesis_eos=nothing) -> ReferenceDensityBackend
+
+Collective, once. `eq` is a `[density]` configuration with reference "hse" or "mhs" (its `density.hsemhs` the HSEMHS
+equilibrium). Prepares HSEMHS on its view of the atmosphere, reconstructs the reference once, prepares the two density
+pipelines from it (the base first; its frozen boundary values are copied into the corrected one) and writes the initial
+state into the atmosphere.
+"""
+function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed::DistributedAtmosphere,context::ParallelContext;
+        synthesis_eos=nothing)
+    d=eq.density; a=distributed.local_atmosphere
+    d.reference in (:hse,:mhs) || throw(ArgumentError("reference density \"$(d.reference)\" is not an HSE or MHS reference"))
+    a.delta_logrho===nothing && throw(ArgumentError("an HSE or MHS reference density needs the density correction (delta_logrho)"))
+    hview=_distributed_view(distributed,_reference_view(a))
+    reference=prepare_equilibrium(d.hsemhs,hview,context;synthesis_eos)
+    outcome=reconstruct_equilibrium!(reference,hview,context)
+    outcome.valid || throw(ArgumentError("the initial atmosphere has no $(uppercase(String(d.reference))) reference state: "*
+        "$(outcome.reason); $(join(outcome.messages,"; "))"))
+    ha=hview.local_atmosphere
+    bview=_distributed_view(distributed,_reference_view(a;rho=copy(ha.rho)))
+    cview=_distributed_view(distributed,_reference_view(a;rho=copy(ha.rho),delta_logrho=a.delta_logrho))
+    options=density_backend_options(eq,length(distributed.global_grid.x),length(distributed.global_grid.y))
+    inner(correction)=DensityBackendOptions((n===:reference ? :prescribed : n===:correction ? correction :
+        n===:external_reference ? true : getfield(options,n) for n in fieldnames(DensityBackendOptions))...)
+    base=prepare_density_equilibrium(inner(:none),bview,context;synthesis_eos)
+    corrected=prepare_density_equilibrium(inner(:delta_logrho),cview,context;synthesis_eos)
+    _copy_frozen_values!(corrected,base)
+    reconstruct_equilibrium!(corrected,cview,context).valid || throw(ArgumentError(
+        "the initial atmosphere's corrected density has no state in the EOS or continuum tables"))
+    provenance=merge(Dict{String,Any}(),base.provenance)
+    provenance["density_reference"]="$(d.reference): $(reference.provenance["mode"]) (HSEMHS), reconstructed from T"*
+        (d.reference===:mhs ? " and B" : "")*" at every evaluation"
+    provenance["density_correction"]="delta_logrho: rho = rho_ref 10^q; P, ne, chi500 = the reference's times the "*
+        "corrected/uncorrected ratio, z = the reference's plus the corrected minus uncorrected difference (exact at q = 0)"
+    provenance["hsemhs_mode"]=reference.provenance["mode"]
+    b=ReferenceDensityBackend(reference,hview,corrected,cview,base,bview,d.reference,AtmosphereCotangent(ha),
+        AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),provenance)
+    _combine_reference_state!(b,a)
+    _log_line(context,"EQUILIBRIUM density backend: $(provenance["density_reference"]); correction delta_logrho relative to it")
+    b
+end
+
+"""The frozen boundary values of `src` (anchor, m₁) into `dst`, a pipeline of the same mode and anchor."""
+function _copy_frozen_values!(dst::DensityCorrectionBackend,src::DensityCorrectionBackend)
+    dst.mode===src.mode && typeof(dst.anchor)===typeof(src.anchor) || throw(ArgumentError("the two density pipelines differ"))
+    copyto!(dst.vertical.m_top,src.vertical.m_top)
+    a=dst.anchor; s=src.anchor
+    if a isa TotalPressureAnchor
+        a.ln_reference=s.ln_reference; a.gauge=s.gauge
+    elseif a isa NativeLevelAnchor
+        dst.anchor=NativeLevelAnchor(dst.mode,dst.axis,s.value,copy(s.z_reference);source=s.source)
+    elseif a isa TopAnchor
+        dst.anchor=TopAnchor(copy(s.z_reference);source=s.source)
+    end
+    dst.run_state=src.run_state; dst.stamped=false
+    dst
+end
+
+"""The run's state from the three: ρ = ρ_c; P, nₑ, χ₅₀₀ = X_h (X_c/X_b); z and log τ = h + (c − b). No allocation."""
+function _combine_reference_state!(b::ReferenceDensityBackend,a)
+    h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere; r=b.base_distributed.local_atmosphere
+    T=a.temperature
+    copyto!(_density_field!(a,:rho,T),c.rho)
+    for name in (:pgas,:ne,:chi500)
+        out=_density_field!(a,name,T); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
+        @inbounds for i in eachindex(out); out[i]=xh[i]*(xc[i]/xb[i]); end
+    end
+    for name in (:z,:logtau500)
+        out=_density_field!(a,name,T); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
+        @inbounds for i in eachindex(out); out[i]=xh[i]+(xc[i]-xb[i]); end
+    end
+    nothing
+end
+
+"""
+    reconstruct_equilibrium!(backend::ReferenceDensityBackend, distributed, context) -> EquilibriumOutcome
+
+Collective. The reference (HSEMHS), then the two pipelines from its ρ_ref, then the combination. An invalid reference or
+pipeline is that outcome (rejected as a trial as its backend rejects it); the atmosphere's fields are then not to be used.
+"""
+function reconstruct_equilibrium!(b::ReferenceDensityBackend,distributed::DistributedAtmosphere,context::ParallelContext)
+    started=time()
+    outcome=reconstruct_equilibrium!(b.reference,b.reference_distributed,context)
+    outcome.valid || return outcome
+    rho_ref=b.reference_distributed.local_atmosphere.rho
+    set_density_reference!(b.base,rho_ref); set_density_reference!(b.corrected,rho_ref)
+    for (p,view) in ((b.base,b.base_distributed),(b.corrected,b.corrected_distributed))
+        o=reconstruct_equilibrium!(p,view,context)
+        o.valid || return o
+    end
+    _combine_reference_state!(b,distributed.local_atmosphere)
+    EquilibriumOutcome(true,:converged,:density,outcome.effective_mode,outcome.steps,time()-started,outcome.messages,outcome.detail)
+end
+
+equilibrium_rejects_trial(b::ReferenceDensityBackend,outcome::EquilibriumOutcome)=outcome.reason===:eos_out_of_envelope ||
+    equilibrium_rejects_trial(b.reference,outcome)
+supports_equilibrium_adjoint(b::ReferenceDensityBackend)=supports_equilibrium_adjoint(b.reference)
+supports_equilibrium_tangent(b::ReferenceDensityBackend)=supports_equilibrium_tangent(b.reference)
+set_equilibrium_record!(b::ReferenceDensityBackend,on::Bool)=(set_equilibrium_record!(b.reference,on); b)
+equilibrium_recording(b::ReferenceDensityBackend)=equilibrium_recording(b.reference)
+equilibrium_recorded(b::ReferenceDensityBackend)=equilibrium_recorded(b.reference)
+synthesis_hydrogen(b::ReferenceDensityBackend)=synthesis_hydrogen(b.corrected)
+close_equilibrium!(b::ReferenceDensityBackend)=close_equilibrium!(b.reference)
+equilibrium_run_state(b::ReferenceDensityBackend)=equilibrium_run_state(b.base)
+function restore_equilibrium_run_state!(b::ReferenceDensityBackend,state,distributed,context)
+    restored=restore_equilibrium_run_state!(b.base,state,b.base_distributed,context)
+    _copy_frozen_values!(b.corrected,b.base)
+    _restored_provenance!(b.corrected)
+    merge!(b.provenance,filter(((k,_),)->!startswith(k,"density_"),b.base.provenance))
+    restored
+end
+"""The corrected pipeline's column mass [kg m⁻²] (from the corrected ρ), with the reference backend's attributes."""
+function gather_equilibrium_outputs(b::ReferenceDensityBackend,distributed,context)
+    out=gather_equilibrium_outputs(b.corrected,b.corrected_distributed,context)
+    out===nothing || (out["attributes"]=density_output_attributes(b.provenance))
+    out
+end
+
+"""Point `t`'s input fields (temperature, field, density correction) at `d`'s arrays; its outputs stay its own."""
+function _alias_inputs!(t,d)
+    t.temperature=d.temperature; t.magnetic_field=d.magnetic_field
+    t.delta_logrho===nothing || (t.delta_logrho=d.delta_logrho)
+    t
+end
+
+"""
+    equilibrium_jvp!(d, backend::ReferenceDensityBackend, distributed, context) -> d
+
+From δT (δB, δq): HSEMHS's tangent, then each pipeline's with its δρ_ref, then the combination (file header).
+"""
+function equilibrium_jvp!(d,b::ReferenceDensityBackend,distributed,context)
+    hd=_alias_inputs!(b.href,d)
+    equilibrium_jvp!(hd,b.reference,b.reference_distributed,context)
+    copyto!(b.base.rho_ref_tangent,hd.rho); copyto!(b.corrected.rho_ref_tangent,hd.rho)
+    cd=_alias_inputs!(b.cref,d); bd=_alias_inputs!(b.bref,d)
+    equilibrium_jvp!(cd,b.corrected,b.corrected_distributed,context)
+    equilibrium_jvp!(bd,b.base,b.base_distributed,context)
+    a=distributed.local_atmosphere; h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere
+    r=b.base_distributed.local_atmosphere
+    copyto!(d.rho,cd.rho)
+    for name in (:pgas,:ne,:chi500)
+        out=getfield(d,name); x=getfield(a,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
+        th=getfield(hd,name); tc=getfield(cd,name); tb=getfield(bd,name)
+        @inbounds for i in eachindex(out); out[i]=x[i]*(th[i]/xh[i]+tc[i]/xc[i]-tb[i]/xb[i]); end
+    end
+    @inbounds for i in eachindex(d.z); d.z[i]=hd.z[i]+(cd.z[i]-bd.z[i]); end
+    d
+end
+
+"""
+    equilibrium_vjp!(bar, backend::ReferenceDensityBackend, distributed, context) -> HSEMHS's status
+
+The pipelines' adjoints with their shares of the cotangent (T̄, B̄, q̄ into `bar`, ρ̄_ref into their `rho_ref_bar`), then
+HSEMHS's with its share and ρ̄_ref (file header). `bar`'s output fields are not changed.
+"""
+function equilibrium_vjp!(bar,b::ReferenceDensityBackend,distributed,context)
+    a=distributed.local_atmosphere; h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere
+    r=b.base_distributed.local_atmosphere
+    cb=_alias_inputs!(b.cref,bar); bb=_alias_inputs!(b.bref,bar); hb=_alias_inputs!(b.href,bar)
+    for name in (:pgas,:ne,:chi500)
+        g=getfield(bar,name); x=getfield(a,name)
+        oh=getfield(hb,name); oc=getfield(cb,name); ob=getfield(bb,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
+        @inbounds for i in eachindex(g); w=g[i]*x[i]; oh[i]=w/xh[i]; oc[i]=w/xc[i]; ob[i]=-w/xb[i]; end
+    end
+    @inbounds for i in eachindex(bar.z); z=bar.z[i]; hb.z[i]=z; cb.z[i]=z; bb.z[i]=-z; end
+    copyto!(cb.rho,bar.rho); fill!(bb.rho,0.0)
+    equilibrium_vjp!(cb,b.corrected,b.corrected_distributed,context)
+    equilibrium_vjp!(bb,b.base,b.base_distributed,context)
+    @inbounds for i in eachindex(hb.rho); hb.rho[i]=b.corrected.rho_ref_bar[i]+b.base.rho_ref_bar[i]; end
+    equilibrium_vjp!(hb,b.reference,b.reference_distributed,context)
+end
