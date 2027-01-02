@@ -40,13 +40,13 @@ the density correction q = log₁₀(ρ/ρ_ref) has its own block (`[regularizat
 its departure from zero (vertical type 3) and `density_vertical` λ_v of its second derivative along the native
 coordinate (type 4, the seven slots' length scales), both on the native coordinate surfaces (never at common geometrical
 heights); its horizontal weight λ_h is `horizontal[:delta_logrho]`."""
-Base.@kwdef struct RegularizationSpec{T<:AbstractFloat}
-    vertical::VerticalRegularizationSpec{T} = VerticalRegularizationSpec(ntuple(_->0,7),zero(T),ntuple(_->one(T),7))
-    horizontal::Dict{Symbol,T} = Dict{Symbol,T}()
-    scales::Dict{Symbol,T} = Dict{Symbol,T}()
-    horizontal_order::Int = 1
-    density_zero::T = 0.0                 # plain defaults: the keyword constructor has no T; the inner one converts
-    density_vertical::T = 0.0
+struct RegularizationSpec{T<:AbstractFloat}
+    vertical::VerticalRegularizationSpec{T}
+    horizontal::Dict{Symbol,T}
+    scales::Dict{Symbol,T}
+    horizontal_order::Int
+    density_zero::T
+    density_vertical::T
     function RegularizationSpec(vertical::VerticalRegularizationSpec{T},horizontal::Dict{Symbol,T},
                                 scales::Dict{Symbol,T},horizontal_order::Int,density_zero::Real=zero(T),
                                 density_vertical::Real=zero(T)) where T<:AbstractFloat
@@ -58,6 +58,17 @@ Base.@kwdef struct RegularizationSpec{T<:AbstractFloat}
         new{T}(vertical,horizontal,scales,horizontal_order,T(density_zero),T(density_vertical))
     end
 end
+"""`RegularizationSpec{T}(; vertical, horizontal, scales, horizontal_order = 1, density_zero = 0, density_vertical = 0)`: every
+keyword optional (no regularization by default)."""
+function RegularizationSpec{T}(;vertical=VerticalRegularizationSpec(ntuple(_->0,7),zero(T),ntuple(_->one(T),7)),
+        horizontal=Dict{Symbol,T}(),scales=Dict{Symbol,T}(),horizontal_order::Integer=1,density_zero::Real=0,
+        density_vertical::Real=0) where T<:AbstractFloat
+    RegularizationSpec(vertical,Dict{Symbol,T}(horizontal),Dict{Symbol,T}(scales),Int(horizontal_order),density_zero,density_vertical)
+end
+"""`RegularizationSpec(; kwargs...)`: T from `vertical` (Float64 without one)."""
+RegularizationSpec(;vertical=nothing,kwargs...)=vertical===nothing ? RegularizationSpec{Float64}(;kwargs...) :
+    RegularizationSpec{_regularization_type(vertical)}(;vertical,kwargs...)
+_regularization_type(::VerticalRegularizationSpec{T}) where T=T
 
 """Every vertical term as (variable, type, weight): the seven STiC slots, then the density correction's departure from
 zero (type 3) and second derivative (type 4). A tuple (no allocation); a caller skips type 0, and a density term of

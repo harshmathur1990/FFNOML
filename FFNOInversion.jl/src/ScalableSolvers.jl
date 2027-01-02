@@ -149,7 +149,7 @@ function _save_lbfgs_checkpoint(path,layout,state,manifest,history_length,contex
     isempty(path) && return nothing
     if isroot(context)
         mkpath(dirname(abspath(path)))
-        checkpoint!(path,(kind=:phase6_lbfgs,layout_signature=_layout_signature(layout),
+        checkpoint!(path,(kind=:phase6_lbfgs,layout_signature=_layout_signature(problem,layout),
             control_mapping=_checkpoint_mapping(problem),history_length=history_length,state=state,
             equilibrium_state=_checkpoint_equilibrium_state(problem));manifest=manifest)
     end

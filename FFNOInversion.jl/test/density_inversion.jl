@@ -187,6 +187,18 @@ end
     p0=initial_parameters(f.layout)
     base=_din_quiet(()->evaluate_objective!(f.problem,f.layout,p0,f.context)); start=(rho=copy(a.rho),z=copy(a.z),pgas=copy(a.pgas))
     @test a.rho==rho_ref && isempty(density_invariant_failures(b,a,frozen))          # q = 0: ρ = ρ_ref exactly
+    # the layout check serializes the layout once: the problem's own layout is not serialized per evaluation, an equal copy
+    # is checked once and cached, another layout is refused
+    @test first(f.problem.checked_layout[])===f.layout
+    DIN.apply_control_maps!(f.problem,f.layout,p0); bytes=@allocated DIN.apply_control_maps!(f.problem,f.layout,p0)
+    @test bytes<length(DIN._layout_signature(f.layout))                              # no copy of the signature
+    copy_layout=ControlMapLayout(copy(f.layout.specs)); DIN.apply_control_maps!(f.problem,copy_layout,p0)
+    @test first(f.problem.checked_layout[])===copy_layout
+    other=ControlMapLayout([f.layout.specs[1],ControlMapSpec(:delta_logrho,NodeField(zeros(2,2,2),DIF_NODES[kind],kind);
+        lower=-1.0,upper=1.0,scale=0.2)])
+    @test_throws ArgumentError DIN.apply_control_maps!(f.problem,other,p0)
+    @test first(f.problem.checked_layout[])===copy_layout
+    DIN.apply_control_maps!(f.problem,f.layout,p0)
     # a uniform q: ρ = ρ_ref 10^q everywhere; ρ_ref untouched; back at the start, the start's fields bitwise
     p1=copy(p0); p1[9:16].=0.2
     _din_quiet(()->evaluate_objective!(f.problem,f.layout,p1,f.context))

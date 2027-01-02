@@ -288,6 +288,9 @@ struct DistributedInversionProblem{M,W,D,O,R,T,A}
     # tile-sized fields of the control maps (expanded values, clamp masks, masked cotangents, tangents), by role and
     # variable (`_control_work`): made by the first use and reused, so that no control step allocates them
     control_work::Dict{Tuple{Symbol,Symbol},Array{T,3}}
+    # (layout, its signature) of the last layout serialized: the same layout object is not serialized again (the signature
+    # lists every initial node value), so evaluations and checkpoints do not allocate for it; nothing before the first
+    checked_layout::Base.RefValue{Any}
 end
 """The problem's tile-sized work field for (`role`, `variable`), made by its first use (contents: the caller's)."""
 _control_work(problem::DistributedInversionProblem,role::Symbol,variable::Symbol)=
@@ -327,12 +330,14 @@ function DistributedInversionProblem(model,workspace,distributed::DistributedAtm
             "starting atmosphere violates physical control bounds; it will not be clipped"))
         isempty(reference_id) && throw(ArgumentError("correction mapping requires a reference atmosphere ID"))
     end
-    signature=control_layout===nothing ? "absolute-v1" : "corrections-v1:" * _layout_signature(control_layout)
+    layout_signature=control_layout===nothing ? "" : _layout_signature(control_layout)
+    signature=control_layout===nothing ? "absolute-v1" : "corrections-v1:" * layout_signature
     DistributedInversionProblem{typeof(model),typeof(workspace),typeof(distributed),typeof(observation),
         typeof(regularization),T,typeof(reference)}(model,workspace,distributed,observation,regularization,
         T(dx_m),T(dy_m),reference,active,controls,String(reference_id),signature,
         Ref(control_layout!==nothing && hasproperty(model,:prepared_equilibrium) &&
-            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing),Dict{Tuple{Symbol,Symbol},Array{T,3}}())
+            model.prepared_equilibrium[]!==nothing),Ref{Any}(nothing),Dict{Tuple{Symbol,Symbol},Array{T,3}}(),
+        Ref{Any}(control_layout===nothing ? nothing : (control_layout,layout_signature)))
 end
 
 """The evaluation the workspace still holds at `parameters`: that of the last complete `evaluate_objective!`, when no
@@ -388,8 +393,15 @@ function apply_control_maps!(problem::DistributedInversionProblem,layout::Contro
     problem.evaluated[]=nothing
     !_correction_model(problem) && return apply_control_maps!(problem.distributed,layout,parameters;
         work=v->_control_work(problem,:values,v),field_reference=_field_reference!(problem,layout))
-    problem.correction_signature=="corrections-v1:" * _layout_signature(layout) || throw(ArgumentError(
-        "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
+    # the problem's own layout matches by construction (its signature was made from it); any other is compared once
+    held=problem.checked_layout[]
+    if held===nothing || first(held)!==layout
+        sig=_layout_signature(layout)
+        (startswith(problem.correction_signature,"corrections-v1:") && endswith(problem.correction_signature,sig) &&
+            ncodeunits(problem.correction_signature)==15+ncodeunits(sig)) || throw(ArgumentError(
+            "correction layout changed; start a fresh problem and optimizer history when refining nodes"))
+        problem.checked_layout[]=(layout,sig)             # cached only once it matched
+    end
     _check_parameter_length(layout,parameters)
     a=problem.distributed.local_atmosphere; ref=problem.control_reference
     haskey(ref,:vlos_prior_vx) && (a.vx.=ref[:vlos_prior_vx]; a.vy.=ref[:vlos_prior_vy]; a.vz.=ref[:vlos_prior_vz])
@@ -647,6 +659,13 @@ function write_prototype_diagnostics(directory::AbstractString,result::Prototype
     (summary=summary_path,history=history_path)
 end
 
+"""The layout's signature: the problem's cached one for its checked layout (`checked_layout`, set only by a successful
+check in `apply_control_maps!` or at construction), else serialized anew."""
+function _layout_signature(problem::DistributedInversionProblem,layout::ControlMapLayout)
+    held=problem.checked_layout[]
+    held!==nothing && first(held)===layout ? last(held) : _layout_signature(layout)
+end
+_layout_signature(problem,layout::ControlMapLayout)=_layout_signature(layout)
 function _layout_signature(layout::ControlMapLayout)
     signature=join((string(spec.variable,"|",size(spec.initial),"|",spec.kind,"[",vertical_unit(spec.kind),"]:",join(repr.(spec.nodes),","),
         "|",repr(spec.lower),"|",repr(spec.upper),"|",repr(spec.scale),"|",join(repr.(vec(spec.initial)),",")) for spec in layout.specs),";")
@@ -671,7 +690,7 @@ function _save_prototype_checkpoint(path,layout,state,manifest,context,problem)
     isempty(path) && return nothing
     if isroot(context)
         mkpath(dirname(abspath(path)))
-        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state,
+        checkpoint!(path,(kind=:phase5_prototype,layout_signature=_layout_signature(problem,layout),control_mapping=_checkpoint_mapping(problem),state=state,
             equilibrium_state=_checkpoint_equilibrium_state(problem));
             manifest=manifest)
     end

@@ -205,7 +205,7 @@ function _lm_checkpoint(options,layout,state,manifest,context,problem,radius)
     if isroot(context)
         mkpath(dirname(abspath(options.checkpoint_path)))
         checkpoint!(options.checkpoint_path,(kind=:lm_analytic,schema_version=v"1.1.0",
-            layout_signature=_layout_signature(layout),control_mapping=_checkpoint_mapping(problem),state=state,
+            layout_signature=_layout_signature(problem,layout),control_mapping=_checkpoint_mapping(problem),state=state,
             step_limit_policy=options.step_limit_policy,step_radius=radius,equilibrium_state=_checkpoint_equilibrium_state(problem));manifest)
     end
     barrier(context)
