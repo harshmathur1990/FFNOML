@@ -98,6 +98,24 @@ end
     hv=distribute_atmosphere(Float64,rd_atmosphere(:z_m),rd_context); v=prepare_equilibrium(rd_hsemhs(:z_m),hv,rd_context;synthesis_eos=eos)
     @test reconstruct_equilibrium!(v,hv,rd_context).valid && hv.local_atmosphere.logtau500!=ref.logtau500
     close_equilibrium!(h); close_equilibrium!(b); close_equilibrium!(v)
+    # q ≠ 0, varying horizontally: the log τ₅₀₀ correction runs along HSEMHS's slanted rays. With the EOS table's χ₅₀₀ the
+    # reference's and the pipelines' χ agree, so log τ₅₀₀ is, to the inverse EOS's accuracy, that of the rays through the
+    # final χ₅₀₀; a vertical correction would not be
+    a=rd_atmosphere(:z_m); a.delta_logrho=rd_q(a); d=distribute_atmosphere(Float64,a,rd_context)
+    b=prepare_equilibrium(rd_config(:z_m),d,rd_context;synthesis_eos=eos,view)
+    @test b.ray!==nothing && occursin("slanted rays",b.provenance["logtau500_correction"])
+    @test reconstruct_equilibrium!(b,d,rd_context).valid
+    la=d.local_atmosphere; ws=b.reference.workspace
+    ray(chi)=(c=permutedims(chi,(1,3,2)); t=similar(c); zt=zeros(size(c,2),size(c,3)); tt=zeros(UInt8,size(zt))
+        HSEMHS.inclined_tau!(t,zt,tt,ws.par,c,ws.axis,ws.dx,ws.dy,ws.view.mu,HSEMHS.slant(ws.view);top=ws.column.tau_top,
+            H_max=ws.column.H_max); log10.(permutedims(t,(1,3,2))))
+    direct=ray(la.chi500); h=b.reference_distributed.local_atmosphere
+    vc=RDF.logtau500!(zeros(size(la.z)),b.corrected.vertical); vb=RDF.logtau500!(zeros(size(la.z)),b.base.vertical)
+    vertical=h.logtau500 .+ (vc .- vb)
+    err=maximum(abs.(la.logtau500 .- direct)); verr=maximum(abs.(vertical .- direct))
+    @info "inclined view, q ≠ 0: log τ₅₀₀ against the rays through the final χ₅₀₀ [dex]" slanted_correction=err vertical_correction=verr
+    @test err<1e-6 && verr>100err
+    close_equilibrium!(b)
 end
 
 @testset "HSE reference density: folded combined heights are detected and rejected" begin

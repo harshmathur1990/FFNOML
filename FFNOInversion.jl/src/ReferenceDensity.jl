@@ -37,6 +37,10 @@ mutable struct ReferenceDensityBackend{H,C,B,D,HT,CT} <: AbstractEquilibriumBack
     # the two pipelines' own T̄ and B̄ (their adjoints accumulate there; the sum, exactly 0 at q = 0, is added to the caller's)
     corrected_bar::HT
     base_bar::HT
+    # z axis with an inclined main view: HSEMHS's slanted-ray τ₅₀₀ (inclined_tau!) of the two pipelines' χ₅₀₀, so that the
+    # log τ₅₀₀ correction runs along the same rays as the reference's; buffers in HSEMHS's (nz, ny, nx) layout. nothing
+    # otherwise (log τ and log m axes, or a vertical or plane-parallel view: the pipelines' own τ is consistent there)
+    ray::Any
     provenance::Dict{String,Any}
 end
 
@@ -88,12 +92,34 @@ function prepare_reference_density_equilibrium(eq::EquilibriumConfig,distributed
     provenance["hsemhs_mode"]=reference.provenance["mode"]
     b=ReferenceDensityBackend(reference,hview,corrected,cview,base,bview,d.reference,AtmosphereCotangent(ha),
         AtmosphereCotangent(cview.local_atmosphere),AtmosphereCotangent(bview.local_atmosphere),AtmosphereCotangent(ha),
-        AtmosphereCotangent(ha),provenance)
+        AtmosphereCotangent(ha),_ray_buffers(reference,distributed),provenance)
+    b.ray===nothing || (b.provenance["logtau500_correction"]="along the main view's slanted rays (HSEMHS inclined_tau!), "*
+        "as the reference's"; _ray_logtau500!(b))
     folded=allreduce_sum(_combine_reference_state!(b,a),context)
     folded==0 || throw(ArgumentError("the initial atmosphere's combined heights fold in $folded column(s): the reference's "*
         "heights plus the corrected minus the uncorrected are not strictly decreasing"))
     _log_line(context,"EQUILIBRIUM density backend: $(provenance["density_reference"]); correction delta_logrho relative to it")
     b
+end
+
+"""The slanted-ray buffers (z axis, inclined main view), else nothing."""
+function _ray_buffers(reference,distributed)
+    vertical_coordinate(distributed.global_grid)===:z_m || return nothing
+    ws=reference.workspace; HSEMHS.slant(ws.view)==(0.0,0.0) && return nothing
+    nz,nx,ny=size(distributed.local_atmosphere.temperature)
+    (chi=zeros(nz,ny,nx),tau=zeros(nz,ny,nx),zt1=zeros(ny,nx),ttm=zeros(UInt8,ny,nx))
+end
+"""The two pipelines' log τ₅₀₀ along HSEMHS's slanted rays of their χ₅₀₀, with HSEMHS's top closure (collective)."""
+function _ray_logtau500!(b::ReferenceDensityBackend)
+    ws=b.reference.workspace; r=b.ray
+    for view in (b.corrected_distributed,b.base_distributed)
+        a=view.local_atmosphere
+        permutedims!(r.chi,a.chi500,(1,3,2))
+        HSEMHS.inclined_tau!(r.tau,r.zt1,r.ttm,ws.par,r.chi,ws.axis,ws.dx,ws.dy,ws.view.mu,HSEMHS.slant(ws.view);
+            top=ws.column.tau_top,H_max=ws.column.H_max)
+        permutedims!(a.logtau500,r.tau,(1,3,2)); a.logtau500.=log10.(a.logtau500)
+    end
+    nothing
 end
 
 """The frozen boundary values of `src` (anchor, m₁) into `dst`, a pipeline of the same mode and anchor."""
@@ -154,6 +180,7 @@ function reconstruct_equilibrium!(b::ReferenceDensityBackend,distributed::Distri
         o=reconstruct_equilibrium!(p,view,context)
         o.valid || return o
     end
+    b.ray===nothing || _ray_logtau500!(b)
     # the combined heights must be a height grid in every column of every rank: else the trial is rejected
     folded=allreduce_sum(_combine_reference_state!(b,distributed.local_atmosphere),context)
     folded==0 || return EquilibriumOutcome(false,:folded_column,:density,outcome.effective_mode,outcome.steps,time()-started,
