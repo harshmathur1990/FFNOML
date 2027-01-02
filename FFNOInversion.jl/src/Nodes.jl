@@ -90,14 +90,20 @@ end
 _unit_coordinate(::Type{T},n,i) where T = n==1 ? zero(T) : range(zero(T),one(T),length=n)[i]
 # a function barrier: the node values' array type is a parameter of NodeField. The control-map and pixel coordinates are
 # not materialized (no allocation per call): `_unit_bracket` and `_unit_coordinate` give the collected vectors' values.
+# Column by column, depth innermost (the output's memory order): the horizontal brackets once per column, not per level.
 function _expand_linear!(out::AbstractArray{T,3},values,nodes,depth,ncx,ncy,nxg,nyg,xrange,yrange,shift) where T
-    for iz in eachindex(depth),(ii,ix) in enumerate(xrange),(jj,iy) in enumerate(yrange)
-        z0,z1,wz=_bracket(nodes,depth[iz]-T(_shift_at(shift,ix,iy)))
-        x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _unit_bracket(T,ncx,_unit_coordinate(T,nxg,ix))
+    for (jj,iy) in enumerate(yrange)
         y0,y1,wy=ncy==1 ? (1,1,zero(T)) : _unit_bracket(T,ncy,_unit_coordinate(T,nyg,iy))
-        v0=(1-wx)*((1-wy)*values[z0,x0,y0]+wy*values[z0,x0,y1])+wx*((1-wy)*values[z0,x1,y0]+wy*values[z0,x1,y1])
-        v1=(1-wx)*((1-wy)*values[z1,x0,y0]+wy*values[z1,x0,y1])+wx*((1-wy)*values[z1,x1,y0]+wy*values[z1,x1,y1])
-        out[iz,ii,jj]=(1-wz)*v0+wz*v1
+        for (ii,ix) in enumerate(xrange)
+            x0,x1,wx=ncx==1 ? (1,1,zero(T)) : _unit_bracket(T,ncx,_unit_coordinate(T,nxg,ix))
+            s=T(_shift_at(shift,ix,iy))
+            for iz in eachindex(depth)
+                z0,z1,wz=_bracket(nodes,depth[iz]-s)
+                v0=(1-wx)*((1-wy)*values[z0,x0,y0]+wy*values[z0,x0,y1])+wx*((1-wy)*values[z0,x1,y0]+wy*values[z0,x1,y1])
+                v1=(1-wx)*((1-wy)*values[z1,x0,y0]+wy*values[z1,x0,y1])+wx*((1-wy)*values[z1,x1,y0]+wy*values[z1,x1,y1])
+                out[iz,ii,jj]=(1-wz)*v0+wz*v1
+            end
+        end
     end
     out
 end
