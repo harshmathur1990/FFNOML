@@ -67,8 +67,7 @@ end
 function PopulationExchange(::Type{T},distributed,context) where T
     grid=distributed.global_grid; tile=distributed.tile; root=isroot(context)
     nz=nlevels(grid); nx=length(grid.x); ny=length(grid.y); lx=length(tile.xrange); ly=length(tile.yrange)
-    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
-        (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    tilemax=_largest_tile(tile)
     PopulationExchange{T}(nothing,false,zeros(T,6,nz,lx,ly),zeros(T,nz,lx,ly),
         root ? zeros(T,6,nz,nx,ny) : zeros(T,0,0,0,0),root ? zeros(T,nz,nx,ny) : zeros(T,0,0,0),
         Dict{Int,Array{T,4}}(),zeros(T,6nz*tilemax),T[])

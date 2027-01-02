@@ -57,8 +57,7 @@ function _rank_mesh_state!(backend,distributed,context,::Type{T}) where T
     allreduce_max(current ? 0 : 1,context)==0 && return s
     nm=length(model.mesh); nx,ny=length(grid.x),length(grid.y); lx,ly=size(a.temperature,2),size(a.temperature,3)
     if !(s isa RankMeshDerivatives{T} && size(s.f)==(6,nm,lx,ly) && size(s.pm,4)==levels)
-        tilemax=maximum(length(t.xrange)*length(t.yrange) for t in
-            (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+        tilemax=_largest_tile(tile)
         g(dims...)=root ? dims : map(_->0,dims)
         W=mpi_broadcast(root ? _population_wire_type(backend.root_model.inner,T) : nothing,context)
         pm_d=zeros(T,nm,lx,ly,levels)

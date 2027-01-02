@@ -238,7 +238,7 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
     normal=any(==(0),slots)
     normalcache=normal ? ThreadedSynthesisCache(Float64,nz,n) : nothing
     normalpopbar=normal ? _population_bar(p) : nothing
-    tilemax=maximum(prod(length.((t.xrange,t.yrange))) for t in (tile_for_rank(nx,ny,r,ctx.size;grid=tile.process_grid) for r in 0:ctx.size-1))
+    tilemax=_largest_tile(tile)
     scratch=zeros(max(nz,nr)*tilemax*maximum(values(levels);init=1))
     dnames=Symbol[filter(n->!(n in (:h_neutral,:h_proton)),names);:z]
     cache=MultiViewCache(NaN,slots,normalcache,normalpopbar,names,dnames,source,logsource,sourcepop,plans,ray,raypop,rayatmos,localpop,synths,synthcache,cube,
@@ -458,8 +458,8 @@ end
 
 function _camera_work!(model::CameraObservation,distributed,context)
     w=model.work;isempty(w.scratch) || return w
-    root=isroot(context);tile=distributed.tile;nx,ny=model.input_shape[3:4]
-    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    root=isroot(context);tile=distributed.tile
+    tilemax=_largest_tile(tile)
     global4(shape)=root ? zeros(shape) : zeros(0,0,0,0)
     w.gathered=global4(model.input_shape);w.inputbar=global4(model.input_shape)
     w.packed=global4(model.packed_shape);w.packedbar=global4(model.packed_shape)
