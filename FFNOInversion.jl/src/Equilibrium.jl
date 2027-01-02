@@ -515,7 +515,7 @@ HSEMHSBackend(config,workspace,provenance,closed,ne_given,record,buffers)=
     HSEMHSBackend(config,workspace,provenance,closed,ne_given,record,buffers,nothing,workspace)
 
 function _backend_comm(context::ParallelContext)
-    context.enabled && return context.comm
+    context.enabled && return DistributedBridge.communicator(context.bridge)
     MPI.Initialized() || throw(ArgumentError(
         "the HSEMHS backend needs MPI; create the context with initialize_parallel (serial runs use a single-rank MPI)"))
     MPI.COMM_SELF

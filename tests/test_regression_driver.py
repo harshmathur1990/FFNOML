@@ -89,6 +89,7 @@ class RegressionDriver(unittest.TestCase):
 if [[ "$*" == *mpi_phase4_failure_worker.jl* && "${{TEST_RANKS}}" != 2 ]]; then
     echo "MPI_PHASE4_FAILURE_RECOVERY_OK ranks=${{TEST_RANKS}}"
 fi
+[[ "$*" == *mpi_halo_worker.jl* ]] && echo "MPI_HALO_OK ranks=${{TEST_RANKS}}"
 exit 0
 """)
         result = self.regression(["mpi"], REGRESSION_JULIA=str(julia))
@@ -102,6 +103,8 @@ exit 0
         invoked = calls.read_text()
         for ranks in (1, 2, 4):
             self.assertIn(f"test/mpi_phase4_failure_worker.jl ranks={ranks}", invoked)
+        for ranks in (1, 2, 3, 4):
+            self.assertIn(f"test/mpi_halo_worker.jl ranks={ranks}", invoked)
         # the checks after the first failure ran too, the last one included
         self.assertIn("scripts/validate_gpu_control_timeout.jl", invoked)
         self.assertIn("FAIL", (self.output / "summary.txt").read_text())

@@ -355,7 +355,7 @@ function log_memory(context,populations)
     isfinite(rss) || (rss=Sys.maxrss()/2^20); isfinite(hwm) || (hwm=Sys.maxrss()/2^20)
     total,available=_node_memory()
     entry=(host=gethostname(),rss=rss/1024,hwm=hwm/1024,used=(total-available)/2^30,total=total/2^30)
-    entries=context.enabled ? (_assert_mpi_thread(context); MPI.gather(entry,context.comm;root=context.root)) : [entry]
+    entries=DistributedBridge.gather_object(entry,context.bridge;root=context.root)
     isroot(context) || return nothing
     service=population_service(populations)
     # a report only: a service that cannot answer must not cost the run (a forward run lost its finished synthesis that way)
@@ -448,7 +448,7 @@ function launch_fsdp_population_models(specs::AbstractVector{FSDPModelSpec},cont
     end
     isempty(predicted) && return CompositeDistributedPopulationModel(models)
     client=launch_gpu!(RootGPUCoordinator(() -> launch_fsdp_service(predicted;kwargs...);
-        launcher_rank=context.root),context)
+        launcher_rank=gpu_launcher_rank(context)),context)
     # every rank: each builds the mesh features of its own columns
     eos=population_mesh!==nothing ? WittBifrostEOS.load_table(population_mesh.eos_table_file;model=population_mesh.eos_model) : nothing
     for spec in predicted
@@ -467,7 +467,7 @@ function _close_fsdp_services_collectively!(services,context)
     for index in 1:count
         coordinator=RootGPUCoordinator(() -> begin
             close_fsdp_service!(services[index]); true
-        end;launcher_rank=context.root)
+        end;launcher_rank=gpu_launcher_rank(context))
         launch_gpu!(coordinator,context)
     end
     nothing

@@ -406,6 +406,16 @@ function _mesh_buffer(model,key,::Type{T},dims...) where T
     model.buffers[key]=zeros(T,dims...)
 end
 
+"""A kept, grow-only work vector of the model of at least `n` elements, for scratch lent to transfer plans: a plan keeps
+the `Vector` it was lent, not its memory, so this one is resized, never replaced, and the plans of every mesh length
+share its single allocation (a replaced vector would stay alive in each cached plan)."""
+function _grow_buffer!(model,key,::Type{T},n::Int) where T
+    b=get(model.buffers,key,nothing)
+    b isa Vector{T} || return (model.buffers[key]=zeros(T,n))
+    length(b)<n && resize!(b,n)
+    b
+end
+
 _mesh_features(model,atmosphere)=_mesh_features!(Array{Float64}(undef,6,length(model.mesh),size(atmosphere.temperature,2),
     size(atmosphere.temperature,3)),model,atmosphere)
 """The mesh features of every column into `f` (6, nmesh, nx, ny); one column scratch per task. A column that leaves the EOS

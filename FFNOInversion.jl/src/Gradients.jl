@@ -101,7 +101,7 @@ function node_expansion_vjp(atmosphere_cotangent::AbstractArray{T,3},
     _node_expansion_vjp_local!(local_cotangent,atmosphere_cotangent,spec,grid,tile;values)
     if context.enabled
         _assert_mpi_thread(context)
-        MPI.Allreduce!(local_cotangent,MPI.SUM,context.comm)
+        DistributedBridge.global_sum!(local_cotangent,context.bridge)
     end
     local_cotangent
 end

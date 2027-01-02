@@ -238,7 +238,7 @@ function _multi_view_cache(m::MultiViewSynthesizer,a,p)
     normal=any(==(0),slots)
     normalcache=normal ? ThreadedSynthesisCache(Float64,nz,n) : nothing
     normalpopbar=normal ? _population_bar(p) : nothing
-    tilemax=maximum(prod(length.((t.xrange,t.yrange))) for t in (tile_for_rank(nx,ny,r,ctx.size;grid=tile.process_grid) for r in 0:ctx.size-1))
+    tilemax=_largest_tile(tile)
     scratch=zeros(max(nz,nr)*tilemax*maximum(values(levels);init=1))
     dnames=Symbol[filter(n->!(n in (:h_neutral,:h_proton)),names);:z]
     cache=MultiViewCache(NaN,slots,normalcache,normalpopbar,names,dnames,source,logsource,sourcepop,plans,ray,raypop,rayatmos,localpop,synths,synthcache,cube,
@@ -286,7 +286,7 @@ function _ray_fingerprint(m,a,p)
     end
     B=a.magnetic_field;B===nothing || (h=_mix_field(B.Bz,_mix_field(B.By,_mix_field(B.Bx,h))))
     for (k,v) in _population_pairs(p);h=_mix_field(v,hash(k,h));end
-    h=m.context.enabled ? MPI.Allreduce(h,+,m.context.comm) : h
+    h=allreduce_sum(h,m.context)
     Float64(h>>11)
 end
 """`h` mixed with every value of `v` in order: xor, an odd multiply and a shift, so that a change in any bit, the sign's
@@ -298,23 +298,19 @@ function _mix_field(v::AbstractArray,h::UInt64)
     h
 end
 
-# The views' messages: channel c owns the tags 3000+1000c to 3999+1000c (block_tag), one per field or level, above every
-# other tag of the package and below 16000 (MPI guarantees tags up to 32767). Channels: rays 0-3 (gather fields, gather
-# levels, scatter fields, scatter levels), their JVP 4-7 and VJP 8-11 in the same order, the camera operator 12.
-const _VIEW_TAG_BASE=3000
-const _VIEW_TAG_WIDTH=1000
-const _VIEW_TAG_CHANNELS=13
-_view_tag(channel,index)=block_tag(_VIEW_TAG_BASE+_VIEW_TAG_WIDTH*channel,_VIEW_TAG_WIDTH,index)
+# The views' fields move between the root and the tiles on the context's sequential TransferPlans, one field at a time;
+# a population's levels together, one message per rank (`schedule=:sequential`), through the cache's `scratch`, which
+# holds the largest tile's levels.
 
 """Sample every view's rays from the current state into the cache (collective). Allocation-free after the first call."""
 function _update_rays!(m::MultiViewSynthesizer,a,p)
     m.cache===nothing && (m.cache=_multi_view_cache(m,a,p))
     c=m.cache;ctx=m.context;tile=m.distributed.tile;root=isroot(ctx)
     for (i,n) in enumerate((c.names...,:z))
-        gather_field!(c.source[n],_local_field(a,n),tile,ctx,c.scratch;tag=_view_tag(0,i))
+        gather_field!(c.source[n],_local_field(a,n),tile,ctx,c.scratch)
     end
-    for (k,v) in _population_pairs(p),l in axes(v,4)
-        gather_field!(root ? @view(c.sourcepop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=_view_tag(1,l))   # non-root: unused
+    for (k,v) in _population_pairs(p)
+        gather_levels!(root ? c.sourcepop[k] : v,v,tile,ctx,c.scratch;schedule=:sequential)   # non-root: unused
     end
     if root
         _check_ray_heights(c.source[:z])
@@ -336,10 +332,10 @@ function _update_rays!(m::MultiViewSynthesizer,a,p)
         end
         ra=c.rayatmos[vi].local_atmosphere
         for (i,n) in enumerate(c.names)
-            distribute_field!(_local_field(ra,n),root ? c.ray[vi][n] : nothing,tile,ctx,c.scratch;tag=_view_tag(2,i))
+            distribute_field!(_local_field(ra,n),root ? c.ray[vi][n] : nothing,tile,ctx,c.scratch)
         end
-        for (k,P) in c.localpop[vi],l in axes(P,4)
-            distribute_field!(@view(P[:,:,:,l]),root ? @view(c.raypop[vi][k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=_view_tag(3,l))
+        for (k,P) in c.localpop[vi]
+            distribute_levels!(P,root ? c.raypop[vi][k] : nothing,tile,ctx,c.scratch;schedule=:sequential)
         end
     end
     c.fingerprint=_ray_fingerprint(m,a,p)
@@ -368,10 +364,10 @@ end
 function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength;stokes=m.stokes.components)
     c=_rays_at!(m,a,p);ctx=m.context;tile=m.distributed.tile;root=isroot(ctx);n=length(m.wavelength)
     for (i,name) in enumerate(c.dnames)
-        gather_field!(c.dsource[name],_bar_field(d,name),tile,ctx,c.scratch;tag=_view_tag(4,i))
+        gather_field!(c.dsource[name],_bar_field(d,name),tile,ctx,c.scratch)
     end
-    for (k,v) in _population_pairs(pd),l in axes(v,4)
-        gather_field!(root ? @view(c.dsourcepop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=_view_tag(5,l))
+    for (k,v) in _population_pairs(pd)
+        gather_levels!(root ? c.dsourcepop[k] : v,v,tile,ctx,c.scratch;schedule=:sequential)
     end
     rt=c.raytangent;rpt=c.raypoptangent
     for vi in eachindex(m.views)
@@ -394,10 +390,10 @@ function synthesis_jvp!(output,m::MultiViewSynthesizer,a,p,d,pd,wavelength;stoke
         _zero_cotangent!(rt)                        # the ray mesh is fixed: the ray tangent has no height component
         for (i,name) in enumerate(c.dnames)
             name===:z && continue
-            distribute_field!(_bar_field(rt,name),root ? c.dray[name] : nothing,tile,ctx,c.scratch;tag=_view_tag(6,i))
+            distribute_field!(_bar_field(rt,name),root ? c.dray[name] : nothing,tile,ctx,c.scratch)
         end
-        for (k,P) in rpt,l in axes(P,4)
-            distribute_field!(@view(P[:,:,:,l]),root ? @view(c.draypop[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=_view_tag(7,l))
+        for (k,P) in rpt
+            distribute_levels!(P,root ? c.draypop[k] : nothing,tile,ctx,c.scratch;schedule=:sequential)
         end
         synthesis_jvp!(out,c.synths[r],c.rayatmos[r].local_atmosphere,
             _ray_local_pop(c.localpop[r],p),rt,_ray_local_pop(rpt,pd),m.wavelength;stokes)
@@ -426,10 +422,10 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
             c.cube,@view(seed[(vi-1)*n+1:vi*n,:,:,:]);population_bar=_ray_local_pop(c.raypoptangent,p))
         for (i,name) in enumerate(c.dnames)
             name===:z && continue
-            gather_field!(c.dray[name],_bar_field(rb,name),tile,ctx,c.scratch;tag=_view_tag(8,i))
+            gather_field!(c.dray[name],_bar_field(rb,name),tile,ctx,c.scratch)
         end
-        for (k,v) in _population_pairs(rpb),l in axes(v,4)
-            gather_field!(root ? @view(c.draypop[k][:,:,:,l]) : v,@view(v[:,:,:,l]),tile,ctx,c.scratch;tag=_view_tag(9,l))
+        for (k,v) in _population_pairs(rpb)
+            gather_levels!(root ? c.draypop[k] : v,v,tile,ctx,c.scratch;schedule=:sequential)
         end
         if root
             plan=c.plans[r]
@@ -446,12 +442,12 @@ function synthesis_vjp!(bar::AtmosphereCotangent,m::MultiViewSynthesizer,redistr
         end
     end
     for (i,name) in enumerate(c.dnames)
-        distribute_field!(c.localbar[name],root ? c.sourcebar[name] : nothing,tile,ctx,c.scratch;tag=_view_tag(10,i))
+        distribute_field!(c.localbar[name],root ? c.sourcebar[name] : nothing,tile,ctx,c.scratch)
         _bar_field(bar,name).+=c.localbar[name]
     end
     pb=_zero_populations!(population_bar)    # one combined population VJP is called by the existing outer pullback
-    for (k,P) in c.localpopbar,l in axes(P,4)
-        distribute_field!(@view(P[:,:,:,l]),root ? @view(c.sourcepopbar[k][:,:,:,l]) : nothing,tile,ctx,c.scratch;tag=_view_tag(11,l))
+    for (k,P) in c.localpopbar
+        distribute_levels!(P,root ? c.sourcepopbar[k] : nothing,tile,ctx,c.scratch;schedule=:sequential)
     end
     for (k,v) in _population_pairs(pb)
         v.+=c.localpopbar[k]
@@ -462,8 +458,8 @@ end
 
 function _camera_work!(model::CameraObservation,distributed,context)
     w=model.work;isempty(w.scratch) || return w
-    root=isroot(context);tile=distributed.tile;nx,ny=model.input_shape[3:4]
-    tilemax=maximum(length(t.xrange)*length(t.yrange) for t in (tile_for_rank(nx,ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1))
+    root=isroot(context);tile=distributed.tile
+    tilemax=_largest_tile(tile)
     global4(shape)=root ? zeros(shape) : zeros(0,0,0,0)
     w.gathered=global4(model.input_shape);w.inputbar=global4(model.input_shape)
     w.packed=global4(model.packed_shape);w.packedbar=global4(model.packed_shape)
@@ -476,16 +472,16 @@ function _camera_work!(model::CameraObservation,distributed,context)
 end
 function _distributed_observation!(output,intrinsic,model::CameraObservation,distributed,context)
     w=_camera_work!(model,distributed,context);root=isroot(context);tile=distributed.tile
-    gather_field!(root ? w.gathered : intrinsic.data,intrinsic.data,tile,context,w.scratch;tag=_view_tag(12,1))
+    gather_field!(root ? w.gathered : intrinsic.data,intrinsic.data,tile,context,w.scratch)
     root && _camera_forward!(w.packed,model,w.gathered)
-    distribute_field!(output.data,root ? w.packed : nothing,tile,context,w.scratch;tag=_view_tag(12,2))
+    distribute_field!(output.data,root ? w.packed : nothing,tile,context,w.scratch)
     output
 end
 function observation_vjp!(intrinsic_bar,output_bar,model::CameraObservation,intrinsic,distributed,context)
     w=_camera_work!(model,distributed,context);root=isroot(context);tile=distributed.tile
-    gather_field!(root ? w.packedbar : output_bar,output_bar,tile,context,w.scratch;tag=_view_tag(12,3))
+    gather_field!(root ? w.packedbar : output_bar,output_bar,tile,context,w.scratch)
     root && _camera_transpose!(w.inputbar,model,w.packedbar)
-    distribute_field!(intrinsic_bar,root ? w.inputbar : nothing,tile,context,w.scratch;tag=_view_tag(12,4))
+    distribute_field!(intrinsic_bar,root ? w.inputbar : nothing,tile,context,w.scratch)
     intrinsic_bar
 end
 

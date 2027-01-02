@@ -5,6 +5,38 @@
     @test allreduce_sum(3.5,serial) == 3.5
     @test mpi_broadcast((2,3),serial) == (2,3)
 
+    # the serial context wraps a DistributedBridge one; the launcher rank is an option of its own
+    @test serial.bridge isa FFNOInversion.DistributedBridge.Context && !FFNOInversion.DistributedBridge.isparallel(serial.bridge)
+    @test FFNOInversion.gpu_launcher_rank(serial) == 0 && !hasproperty(serial, :comm)
+
+    # the decompositions are DistributedBridge's CartesianLayout: the same tiles as FFNOML's own code before the move
+    # (kept here as the reference), for both decompositions, many shapes and rank counts
+    function reference_tile(nx,ny,rank,nranks,grid)
+        part(n,index,parts)=(q=n÷parts;r=n%parts;f=index*q+min(index,r)+1;f:f+q+(index<r)-1)
+        cx=rank%grid[1]; cy=rank÷grid[1]
+        ((cx,cy),part(nx,cx,grid[1]),part(ny,cy,grid[2]))
+    end
+    function reference_grid(nranks,nx,ny)
+        candidates=[(px,nranks÷px) for px in 1:nranks if nranks%px==0 && px<=nx && nranks÷px<=ny]
+        argmin(g -> abs(log((nx/g[1])/(ny/g[2]))),candidates)
+    end
+    for nranks in 1:12, (nx,ny) in ((200,200),(252,252),(7,5),(5,11),(13,3),(64,9),(9,64),(12,12))
+        nx*ny>=nranks || continue
+        grids=Any[]
+        any(px -> nranks%px==0 && px<=nx && nranks÷px<=ny,1:nranks) && push!(grids,(process_grid(nranks,nx,ny),reference_grid(nranks,nx,ny)))
+        nx÷nranks>=2 && push!(grids,(process_grid(nranks,nx,ny,:x_slabs),(nranks,1)))
+        for (grid,expected) in grids
+            @test grid==expected
+            for r in 0:nranks-1
+                t=tile_for_rank(nx,ny,r,nranks;grid=grid)
+                @test (t.coordinates,t.xrange,t.yrange)==reference_tile(nx,ny,r,nranks,expected) && t.process_grid==expected
+            end
+        end
+    end
+    @test_throws ArgumentError process_grid(4,7,3,:x_slabs)                 # 7 ÷ 4 < 2 columns
+    @test_throws ArgumentError process_grid(7,3,3)                          # no grid of 7 ranks fits (3, 3)
+    @test_throws ArgumentError tile_for_rank(4,4,4,4)                       # rank outside the grid
+
     @test process_grid(16,200,200) == (4,4)
     tiles = [tile_for_rank(200,200,r,16) for r in 0:15]
     @test sum(length(t.xrange)*length(t.yrange) for t in tiles) == 200*200

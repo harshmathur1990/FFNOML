@@ -10,18 +10,19 @@ mode=only(ARGS)
 context=initialize_parallel(options=ParallelOptions(enabled=true,threads_per_rank=Threads.nthreads(),
     gpu_connect_timeout_seconds=5.0))
 try
+    # (the control plane is DistributedBridge.root_execute's)
+    B=FFNOInversion.DistributedBridge
     if mode=="proceed-first" && isroot(context)
-        @eval FFNOInversion _let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket);
+        @eval B _let_peer_proceed(socket)=(write(socket,_STATUS_PROCEED); flush(socket);
             error("injected failure after writing PROCEED"))
     elseif mode=="ack-then-close" && context.rank==1
-        @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control);
-            close(control))
+        @eval B _acknowledge_status(control)=(write(control,_STATUS_ACK); flush(control); close(control))
     elseif mode=="ack-then-raise" && context.rank==1
-        @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control);
+        @eval B _acknowledge_status(control)=(write(control,_STATUS_ACK); flush(control);
             error("injected failure after writing the acknowledgement"))
     elseif mode=="decision-stall" && isroot(context)
         # longer than the peers' decision wait (2 x 5 s) and than the launcher's wait for the job to end
-        @eval FFNOInversion _let_gpu_peer_proceed(socket)=(sleep(600); write(socket,_GPU_STATUS_PROCEED); flush(socket))
+        @eval B _let_peer_proceed(socket)=(sleep(600); write(socket,_STATUS_PROCEED); flush(socket))
     end
     launch_gpu!(RootGPUCoordinator(() -> :sent),context)
     barrier(context)

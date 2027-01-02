@@ -7,6 +7,8 @@ import torch.distributed.nn.functional as dist_nn
 import torch.nn as nn
 import torch.nn.functional as F
 
+import distributed_bridge.partition as _bridge_partition
+
 from ffno.models.ffno_model import SpectralConv2dFull as SpectralConv2dFull3D
 from ffno.models.ffno_model import FFNOBlock3dBalanced, HeightSpectralConv, depth_weights, as_reduced_input, at_least_float32, float32_mlp, spectral_wavenumbers
 
@@ -101,18 +103,15 @@ def block_depth_weights(block, z_scale):
 
 
 def partition_range(n, rank=None, world_size=None):
+    """distributed_bridge.partition_range, by default for this rank of the default process group."""
     rank = get_rank() if rank is None else rank
     world_size = get_world_size() if world_size is None else world_size
-    base = n // world_size
-    rem = n % world_size
-    start = rank * base + min(rank, rem)
-    stop = start + base + (1 if rank < rem else 0)
-    return start, stop
+    return _bridge_partition.partition_range(n, rank, world_size)
 
 
 def partition_sizes(n, world_size=None):
-    world_size = get_world_size() if world_size is None else world_size
-    return [partition_range(n, r, world_size)[1] - partition_range(n, r, world_size)[0] for r in range(world_size)]
+    """distributed_bridge.partition_sizes, by default for the default process group."""
+    return _bridge_partition.partition_sizes(n, get_world_size() if world_size is None else world_size)
 
 
 def _to_spacing_value(spacing):

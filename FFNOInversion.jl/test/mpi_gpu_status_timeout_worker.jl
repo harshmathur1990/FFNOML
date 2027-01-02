@@ -47,8 +47,8 @@ try
     allreduce_sum(isempty(message) ? 0 : 1,context)==context.size ||
         error("a rank-1 status timeout did not end the GPU-control call on every rank")
     # rank 0's write to rank 1 fails, or succeeds and rank 1's acknowledgement is missing
-    expected=context.rank==0 ? r"failed to notify 1 GPU-control peers|did not acknowledge" :
-        context.rank==1 ? r"timed out after 0.3 s waiting" : r"rank 0 cancelled the GPU-control call"
+    expected=context.rank==0 ? r"failed to notify 1 control peers|did not acknowledge" :
+        context.rank==1 ? r"timed out after 0.3 s waiting" : r"the root cancelled the call"
     allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
         error("unexpected GPU-control failure on rank $(context.rank): $message")
     barrier(context)
@@ -58,8 +58,9 @@ try
 
     # Rank 1 reads the status (rank 0's write to it succeeds) and acknowledges it only after rank 0's deadline (5 s),
     # its connection open: rank 0 cancels the call on every peer, rank 1 included, and every rank raises.
-    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(sleep(7.0);
-        write(control,_GPU_STATUS_ACK); flush(control); nothing)
+    # (the control plane is DistributedBridge.root_execute's)
+    context.rank==1 && @eval FFNOInversion.DistributedBridge _acknowledge_status(control)=(sleep(7.0);
+        write(control,_STATUS_ACK); flush(control); nothing)
     barrier(context)
     message=""
     try
@@ -67,11 +68,11 @@ try
     catch exception
         message=sprint(showerror,exception)
     end
-    # (the definition in Parallel.jl again)
-    context.rank==1 && @eval FFNOInversion _acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK);
+    # (the library's definition again)
+    context.rank==1 && @eval FFNOInversion.DistributedBridge _acknowledge_status(control)=(write(control,_STATUS_ACK);
         flush(control); nothing)
-    expected=context.rank==0 ? r"did not acknowledge rank 0's launcher status.*not every acknowledgement arrived" :
-        r"rank 0 cancelled the GPU-control call"
+    expected=context.rank==0 ? r"did not acknowledge the root's status.*not every acknowledgement arrived" :
+        r"the root cancelled the call"
     allreduce_sum(occursin(expected,message) ? 1 : 0,context)==context.size ||
         error("unexpected outcome of a missing acknowledgement on rank $(context.rank): $(repr(message))")
     barrier(context)

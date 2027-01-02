@@ -24,16 +24,32 @@ struct Tile2D
     yrange::UnitRange{Int}
 end
 
-struct ParallelContext{C}
+"""The ranks of a run and their communicator (a `DistributedBridge.Context`, in `bridge`), with FFNO's options. `root` is
+the rank that gathers and scatters the run's fields; the rank that runs the GPU launcher is `gpu_launcher_rank(context)`,
+an option of its own (`launch_gpu!` requires the two to be the same rank, since the launcher works on the gathered
+fields).
+
+Every message goes through DistributedBridge, on the bridge's communicator (its duplicate of `MPI.COMM_WORLD`): its
+collectives, and its plans, each with a tag the library reserves. `plans` caches the run's plans (`transfer_plan`,
+`halo_plan`; the spherical views keep theirs on their engines)."""
+struct ParallelContext
     enabled::Bool
     rank::Int
     size::Int
     root::Int
-    comm::C
     owns_mpi::Bool
     initializing_thread::Int
     options::ParallelOptions
+    bridge::DistributedBridge.Context
+    plans::Any                  # a PlanCache (defined below)
 end
+function ParallelContext(bridge::DistributedBridge.Context,root::Int,options::ParallelOptions)
+    ParallelContext(DistributedBridge.isparallel(bridge),DistributedBridge.rank(bridge),DistributedBridge.nranks(bridge),
+        root,bridge.owns_mpi,bridge.thread,options,bridge,PlanCache())
+end
+
+"""The rank that runs the GPU launcher (`parallel.gpu_launcher_rank`)."""
+gpu_launcher_rank(context::ParallelContext) = context.options.gpu_launcher_rank
 
 """Report a failure on this rank at once and, on a multi-rank run, abort every rank.
 
@@ -41,17 +57,11 @@ An exception on one rank otherwise leaves the others waiting forever in their ne
 rank waits too in the collective cleanup (`close_model_resources!`) before its error is ever printed. Call this in a
 `catch` before any collective cleanup; on a serial run it only prints, and the caller rethrows.
 """
-function abort_on_rank_failure(exception,backtrace,context)
-    message=sprint(showerror,exception,backtrace)
-    println(stderr,"FFNO_RANK_FAILURE rank=$(context.rank) of $(context.size)\n",message); flush(stderr)
-    if context.enabled && context.size>1 && MPI.Initialized() && !MPI.Finalized()
-        MPI.Abort(context.comm,1)
-    end
-    nothing
-end
+abort_on_rank_failure(exception,backtrace,context::ParallelContext) =
+    DistributedBridge.abort_on_rank_failure(exception,backtrace,context.bridge;label="FFNO_RANK_FAILURE")
 
-serial_context(;options=ParallelOptions()) = ParallelContext(false,0,1,options.gpu_launcher_rank,
-    nothing,false,Threads.threadid(),options)
+serial_context(;options=ParallelOptions()) =
+    ParallelContext(DistributedBridge.serial_context(),options.gpu_launcher_rank,options)
 isroot(context::ParallelContext) = context.rank == context.root
 
 """BLAS and FFTW run single-threaded inside each rank: Julia threads parallelize
@@ -73,46 +83,43 @@ function initialize_parallel(;options=ParallelOptions())
     options.gpu_status_timeout_seconds >= 0 || throw(ArgumentError("gpu_status_timeout_seconds must be non-negative"))
     options.gpu_diagnostic_interval_seconds >= 0 || throw(ArgumentError("gpu_diagnostic_interval_seconds must be non-negative"))
     _set_library_threads!()
-    # FFNO owns MPI. Embedded HSEMHS needs at least THREAD_FUNNELED (MPI calls on the main thread only); a serial run is
-    # a managed single-rank MPI run, so the equilibrium backend can use COMM_SELF.
-    owns = !MPI.Initialized()
-    if owns
-        provided = MPI.Init(threadlevel=:funneled)
-        provided >= MPI.THREAD_FUNNELED || throw(ArgumentError("MPI provides thread level $provided; THREAD_FUNNELED is required"))
-    else
-        MPI.Query_thread() >= MPI.THREAD_FUNNELED || throw(ArgumentError(
-            "MPI was initialized with thread level $(MPI.Query_thread()); THREAD_FUNNELED is required"))
-    end
+    # FFNO owns MPI (DistributedBridge initializes it unless it is). Embedded HSEMHS needs at least THREAD_FUNNELED (MPI
+    # calls on the main thread only); a serial run is a managed single-rank MPI run, so the equilibrium backend can use
+    # COMM_SELF.
     if !options.enabled
+        bridge = DistributedBridge.initialize_parallel(parallel=false,threadlevel=:funneled)
         MPI.Comm_size(MPI.COMM_WORLD) == 1 || throw(ArgumentError(
             "parallel.enabled = false under a $(MPI.Comm_size(MPI.COMM_WORLD))-rank launch; set parallel.enabled = true (independent serial runs would collide on outputs and the GPU service)"))
-        return ParallelContext(false,0,1,options.gpu_launcher_rank,nothing,owns,Threads.threadid(),options)
+        return ParallelContext(bridge,options.gpu_launcher_rank,options)
     end
-    comm = MPI.COMM_WORLD
-    size = MPI.Comm_size(comm)
-    rank = MPI.Comm_rank(comm)
-    0 <= options.gpu_launcher_rank < size || throw(ArgumentError("gpu_launcher_rank is outside COMM_WORLD"))
-    ParallelContext(true,rank,size,options.gpu_launcher_rank,comm,owns,Threads.threadid(),options)
+    # the fields are gathered to and scattered from the GPU launcher rank
+    bridge = try
+        DistributedBridge.initialize_parallel(threadlevel=:funneled,root=options.gpu_launcher_rank)
+    catch exception
+        exception isa ArgumentError && occursin("outside the communicator",exception.msg) &&
+            throw(ArgumentError("gpu_launcher_rank is outside COMM_WORLD"))
+        rethrow()
+    end
+    ParallelContext(bridge,options.gpu_launcher_rank,options)
 end
 
-"""Finalize MPI if this context initialized it (serial contexts too). Close
-equilibrium backends first: they own communicators."""
+"""Free the context's plans and its communicator, and finalize MPI if this context initialized it (serial contexts too).
+Close equilibrium backends first: they own communicators. Safe to call more than once."""
 function finalize_parallel!(context::ParallelContext)
-    context.owns_mpi && !MPI.Finalized() && MPI.Finalize()
-    nothing
+    if context.bridge.open
+        _assert_mpi_thread(context)
+        empty!(context.plans)
+    end
+    DistributedBridge.finalize_parallel!(context.bridge)
 end
 
-function _assert_mpi_thread(context::ParallelContext)
-    Threads.threadid() == context.initializing_thread || throw(ArgumentError(
-        "MPI operation attempted from a Julia worker thread; MPI is restricted to the initializing thread"))
-    nothing
-end
+_assert_mpi_thread(context::ParallelContext) = DistributedBridge.assert_mpi_thread(context.bridge)
 
-barrier(context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Barrier(context.comm); nothing) : nothing
-mpi_broadcast(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.bcast(value,context.comm;root=context.root)) : value
-allreduce_sum(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.SUM,context.comm)) : value
-allreduce_max(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MAX,context.comm)) : value
-allreduce_min(value,context::ParallelContext) = context.enabled ? (_assert_mpi_thread(context); MPI.Allreduce(value,MPI.MIN,context.comm)) : value
+barrier(context::ParallelContext) = DistributedBridge.barrier(context.bridge)
+mpi_broadcast(value,context::ParallelContext) = DistributedBridge.broadcast_object(value,context.bridge;root=context.root)
+allreduce_sum(value,context::ParallelContext) = DistributedBridge.global_sum(value,context.bridge)
+allreduce_max(value,context::ParallelContext) = DistributedBridge.global_max(value,context.bridge)
+allreduce_min(value,context::ParallelContext) = DistributedBridge.global_min(value,context.bridge)
 
 """Collect reproducibility metadata for the active MPI/thread topology.
 
@@ -129,7 +136,7 @@ function parallel_provenance(context::ParallelContext,tile::Tile2D;
         "coordinates"=>collect(tile.coordinates),
         "xrange"=>[first(tile.xrange),last(tile.xrange)],
         "yrange"=>[first(tile.yrange),last(tile.yrange)])
-    ranks=context.enabled ? (_assert_mpi_thread(context); MPI.gather(local_entry,context.comm;root=context.root)) : [local_entry]
+    ranks=DistributedBridge.gather_object(local_entry,context.bridge;root=context.root)
     isroot(context) || return nothing
     Dict{String,Any}(
         "schema_version"=>1,
@@ -160,46 +167,23 @@ function write_parallel_provenance(path::AbstractString,provenance)
     path
 end
 
-function _axis_partition(n::Int,index::Int,parts::Int)
-    n >= parts || throw(ArgumentError("cannot split axis of length $n over $parts non-empty tiles"))
-    q,r = divrem(n,parts)
-    first = index*q + min(index,r) + 1
-    count = q + (index < r)
-    first:first+count-1
-end
-
-"""Choose the process grid. `:cartesian_2d` picks a near-square grid that fits
-the domain; `:x_slabs` uses `(nranks,1)`: every rank owns whole y rows of a
-contiguous x range, and at least `min_columns` x columns (checked identically
-on every rank, so an impossible layout fails on all ranks together)."""
+"""Choose the process grid (a `DistributedBridge.CartesianLayout`). `:cartesian_2d` picks a near-square grid that fits
+the domain; `:x_slabs` uses `(nranks,1)`: every rank owns whole y rows of a contiguous x range, and at least
+`min_columns` x columns (checked identically on every rank, so an impossible layout fails on all ranks together)."""
 function process_grid(nranks::Int,nx::Int,ny::Int,decomposition::Symbol;min_columns::Int=2)
     decomposition===:cartesian_2d && return process_grid(nranks,nx,ny)
     decomposition===:x_slabs || throw(ArgumentError("unknown decomposition $decomposition"))
-    nranks > 0 || throw(ArgumentError("nranks must be positive"))
-    nx ÷ nranks >= min_columns || throw(ArgumentError(
-        "x_slabs: $nx x columns over $nranks ranks leave fewer than $min_columns columns on some rank"))
-    (nranks,1)
+    DistributedBridge.process_grid(DistributedBridge.CartesianLayout(nranks,(nx,ny);grid=:x_slabs,min_columns=min_columns))
 end
 
 """Choose a near-square process grid that fits the spatial domain."""
-function process_grid(nranks::Int,nx::Int,ny::Int)
-    nranks > 0 || throw(ArgumentError("nranks must be positive"))
-    nx*ny >= nranks || throw(ArgumentError("more MPI ranks than spatial pixels"))
-    candidates = NTuple{2,Int}[]
-    for px in 1:nranks
-        nranks % px == 0 || continue
-        py = nranks ÷ px
-        px <= nx && py <= ny && push!(candidates,(px,py))
-    end
-    isempty(candidates) && throw(ArgumentError("no non-empty 2D decomposition for ($nx,$ny) over $nranks ranks"))
-    argmin(g -> abs(log((nx/g[1])/(ny/g[2]))),candidates)
-end
+process_grid(nranks::Int,nx::Int,ny::Int) = DistributedBridge.process_grid(DistributedBridge.CartesianLayout(nranks,(nx,ny)))
 
+"""The tile of `rank`: its grid coordinates and the x and y ranges it owns in the `grid` decomposition of (nx, ny)."""
 function tile_for_rank(nx::Int,ny::Int,rank::Int,nranks::Int;grid=process_grid(nranks,nx,ny))
-    0 <= rank < nranks || throw(ArgumentError("rank is outside communicator"))
-    prod(grid) == nranks || throw(ArgumentError("process-grid product must equal rank count"))
-    cx = rank % grid[1]; cy = rank ÷ grid[1]
-    Tile2D(nx,ny,grid,(cx,cy),_axis_partition(nx,cx,grid[1]),_axis_partition(ny,cy,grid[2]))
+    layout=DistributedBridge.CartesianLayout(nranks,(nx,ny);grid=Tuple(grid))
+    Tile2D(nx,ny,DistributedBridge.process_grid(layout),DistributedBridge.coordinates(layout,rank),
+        DistributedBridge.local_ranges(layout,rank)...)
 end
 local_tile(context::ParallelContext,nx::Int,ny::Int) = tile_for_rank(nx,ny,context.rank,context.size;
     grid=process_grid(context.size,nx,ny,context.options.decomposition;min_columns=context.options.min_columns_per_rank))
@@ -224,22 +208,95 @@ function _tile_array(values::AbstractArray,tile::Tile2D)
     copy(@view values[inds...])
 end
 
-"""The tag of message `index` (0 ≤ index < `width`) of a channel that owns the tags `base:base+width-1`. Channels that
-send one message per field or level take their tags from disjoint blocks, so they cannot share a tag however many fields
-or levels there are; an index past the block throws instead of running into the next channel's tags."""
-function block_tag(base::Int,width::Int,index::Int)
-    0<=index<width || throw(ArgumentError("message index $index does not fit the $width tags from $base"))
-    base+index
+"""The most plans a context keeps. A fixed-mesh inversion uses a few tens; a workload that keeps changing shapes (an
+adaptive population mesh) drops its least recently used plans beyond this, so their packing buffers can be freed."""
+const PLAN_CACHE_CAPACITY=64
+
+mutable struct _CachedPlan
+    key::Any
+    plan::Any
+    used::Int                   # the cache's clock at the last use
+end
+
+"""The plans of a context, by a hash of their key, with a clock for least-recently-used eviction."""
+mutable struct PlanCache
+    entries::Dict{UInt64,_CachedPlan}
+    clock::Int
+    capacity::Int
+end
+PlanCache(capacity::Int=PLAN_CACHE_CAPACITY) = PlanCache(Dict{UInt64,_CachedPlan}(),0,capacity)
+Base.length(cache::PlanCache) = length(cache.entries)
+Base.empty!(cache::PlanCache) = (empty!(cache.entries); cache)
+
+"""The context's `DistributedBridge.TransferPlan` for arrays of element type `T` and global size `global_dims` whose
+dimensions `axes` are the (x, y) of the `grid` decomposition: made at the first call and kept on the context.
+
+Making a plan is collective, so the cache must change alike on every rank: the key is made of these arguments only, which
+every rank of a collective transfer knows (the global size, not a rank's tile), and the eviction depends only on the
+sequence of keys, the same on every rank. When the cache holds `PLAN_CACHE_CAPACITY` plans, a new one replaces the least
+recently used, whose packing buffer can then be freed. `buffer` (a `Vector{T}`, used on the root only) is lent to the plan
+when it is made and kept by it while the plan is cached: a later call with another buffer reuses the plan and its first
+buffer, which only ever holds packing scratch. Each plan takes one MPI tag of the bridge's communicator for good (32767
+in all), and FFNOML sends no message of its own. A lookup allocates nothing."""
+function transfer_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int};
+                       axes::NTuple{2,Int}=(N-1,N),schedule::Symbol=:sequential,threads::Bool=false,
+                       buffer::Union{Nothing,Vector{T}}=nothing) where {T,N}
+    key=(T,global_dims,grid,axes,schedule,threads)
+    plan=_cached_plan(context,key)
+    plan===nothing || return plan::DistributedBridge.TransferPlan{T,N}
+    layout=DistributedBridge.CartesianLayout(context.size,(global_dims[axes[1]],global_dims[axes[2]]);grid=grid)
+    _cache_plan!(context,key,DistributedBridge.TransferPlan(context.bridge,layout,T,global_dims;axes=axes,
+        schedule=schedule,threads=threads,buffer=isroot(context) ? buffer : nothing))
+end
+
+"""The context's `DistributedBridge.HaloExchangePlan` for arrays of element type `T` and global size `global_dims` whose
+last two dimensions are the (x, y) of the `grid` decomposition, padded by `width = (wx, wy)` with edge replication at the
+domain's boundaries: made at the first call and kept on the context, in the cache of `transfer_plan` and under its rules
+(the key: these arguments, which every rank of a collective exchange knows). A lookup allocates nothing."""
+function halo_plan(context::ParallelContext,::Type{T},global_dims::NTuple{N,Int},grid::NTuple{2,Int},
+                   width::NTuple{2,Int}) where {T,N}
+    key=(:halo,T,global_dims,grid,width)
+    plan=_cached_plan(context,key)
+    plan===nothing || return plan::DistributedBridge.HaloExchangePlan{T,N}
+    layout=DistributedBridge.CartesianLayout(context.size,(global_dims[N-1],global_dims[N]);grid=grid)
+    _cache_plan!(context,key,DistributedBridge.HaloExchangePlan(context.bridge,layout,T,global_dims;width=width,
+        boundary=:replicate))
+end
+
+# The cached plan of `key`, or nothing; a hit marks it used
+function _cached_plan(context::ParallelContext,key)
+    cache=context.plans::PlanCache
+    cache.clock+=1
+    entry=get(cache.entries,hash(key),nothing)
+    entry===nothing && return nothing
+    entry.key isa typeof(key) && entry.key::typeof(key)==key ||          # typed: no allocation
+        error("plan cache: hash collision between $(entry.key) and $key")
+    entry.used=cache.clock
+    entry.plan
+end
+
+# `plan` cached under `key`, replacing the least recently used plan when the cache is full; returns the plan
+function _cache_plan!(context::ParallelContext,key,plan)
+    cache=context.plans::PlanCache
+    if length(cache.entries)>=cache.capacity
+        oldest=argmin(e->e.used,values(cache.entries))
+        delete!(cache.entries,hash(oldest.key))
+    end
+    cache.entries[hash(key)]=_CachedPlan(key,plan,cache.clock)
+    plan
 end
 
 """Scatter a numeric array whose final two axes are x and y.
 
-Only `context.root` supplies `root_values`; every rank receives one contiguous,
-typed tile. Metadata may be broadcast separately, but atmospheric payloads are
-never serialized as Julia objects.
+Only `context.root` supplies `root_values` (converted to an `Array{T}` there if it is not one); every rank receives one
+contiguous, typed tile, through the context's sequential `TransferPlan` for the shape. Metadata may be broadcast
+separately, but atmospheric payloads are never serialized as Julia objects.
+
+`tag` is accepted for callers written before the plans, and ignored (deprecated): the plan has a tag of its own.
 """
 function distribute_field(::Type{T},root_values,global_shape::NTuple{N,Int},
-                          context::ParallelContext;tag::Int=110) where {T<:Number,N}
+                          context::ParallelContext;tag::Union{Nothing,Integer}=nothing) where {T<:Number,N}
+    tag===nothing || Base.depwarn("distribute_field: `tag` is ignored; the transfer plan has a tag of its own",:distribute_field)
     _assert_mpi_thread(context)
     tile=local_tile(context,global_shape[N-1],global_shape[N])
     local_shape=(global_shape[1:N-2]...,length(tile.xrange),length(tile.yrange))
@@ -248,46 +305,24 @@ function distribute_field(::Type{T},root_values,global_shape::NTuple{N,Int},
         return DistributedField(_tile_array(root_values,tile),global_shape,tile)
     end
     values=Array{T}(undef,local_shape)
-    if isroot(context)
-        root_values === nothing && throw(ArgumentError("MPI root must supply root_values"))
-        size(root_values)==global_shape || throw(DimensionMismatch("root field shape differs from global shape"))
-        for rank in 0:context.size-1
-            target=tile_for_rank(global_shape[N-1],global_shape[N],rank,context.size;grid=tile.process_grid)
-            packed=_tile_array(root_values,target)
-            if rank==context.root
-                values.=packed
-            else
-                MPI.Send(vec(packed),context.comm;dest=rank,tag=tag)
-            end
-        end
-    else
-        MPI.Recv!(vec(values),context.comm;source=context.root,tag=tag)
-    end
+    plan=transfer_plan(context,T,global_shape,tile.process_grid;threads=true)    # the key of distribute_field!'s plan
+    # a root without values, or with the wrong shape, aborts the job inside the scatter (the other ranks wait in it)
+    source=isroot(context) && root_values isa AbstractArray && !(root_values isa Array{T}) ? Array{T}(root_values) : root_values
+    DistributedBridge.scatter!(values,isroot(context) ? source : nothing,plan)
     DistributedField(values,global_shape,tile)
 end
 
-"""Gather a typed distributed field. Only root receives a global array."""
-function gather_field(field::DistributedField,context::ParallelContext;tag::Int=111)
+"""Gather a typed distributed field through the context's sequential `TransferPlan`. Only root receives a global array.
+`tag` is accepted and ignored (deprecated), as in `distribute_field`."""
+function gather_field(field::DistributedField,context::ParallelContext;tag::Union{Nothing,Integer}=nothing)
+    tag===nothing || Base.depwarn("gather_field: `tag` is ignored; the transfer plan has a tag of its own",:gather_field)
     _assert_mpi_thread(context)
     context.enabled || return copy(field.values)
-    if !isroot(context)
-        MPI.Send(vec(field.values),context.comm;dest=context.root,tag=tag)
-        return nothing
-    end
-    result=Array{eltype(field.values)}(undef,field.global_shape)
-    n=ndims(result)
-    for rank in 0:context.size-1
-        tile=tile_for_rank(field.tile.global_nx,field.tile.global_ny,rank,context.size;grid=field.tile.process_grid)
-        inds=(ntuple(_->Colon(),n-2)...,tile.xrange,tile.yrange)
-        if rank==context.root
-            @views result[inds...].=field.values
-        else
-            shape=(field.global_shape[1:n-2]...,length(tile.xrange),length(tile.yrange))
-            packed=Array{eltype(field.values)}(undef,shape)
-            MPI.Recv!(vec(packed),context.comm;source=rank,tag=tag)
-            @views result[inds...].=packed
-        end
-    end
+    T=eltype(field.values)
+    plan=transfer_plan(context,T,field.global_shape,field.tile.process_grid;threads=true)   # the key of gather_field!'s
+    values=field.values isa Array ? field.values : Array{T}(field.values)
+    result=isroot(context) ? Array{T}(undef,field.global_shape) : nothing
+    DistributedBridge.gather!(result,values,plan)
     result
 end
 
@@ -307,124 +342,98 @@ function _threaded_copy!(dst::AbstractArray,src::AbstractArray)
     dst
 end
 
-"""The tiles of fields laid out (n, x, y, levels), each rank's (n, lx, ly, levels) contiguous in rank order: the tiles,
-the values and offset of each in a packed buffer, and the cumulative count of their runs of n·lx contiguous values."""
-function _level_layout(tile::Tile2D,context::ParallelContext,n::Int,levels::Int)
-    tiles=[tile_for_rank(tile.global_nx,tile.global_ny,r,context.size;grid=tile.process_grid) for r in 0:context.size-1]
-    counts=[n*length(t.xrange)*length(t.yrange)*levels for t in tiles]
-    (tiles=tiles,counts=counts,offsets=cumsum([0;counts[1:end-1]]),runs=cumsum([0;[length(t.yrange)*levels for t in tiles]]))
+# `scratch` when it can be a sequential plan's packing buffer for `local_array`'s field: a Vector{T} of at least the
+# largest rank's tile (the plan would refuse a shorter one); else nothing, and the plan keeps a buffer of its own
+function _lendable(scratch,::Type{T},local_array::AbstractArray,tile::Tile2D,context::ParallelContext) where T
+    isroot(context) && scratch isa Vector{T} || return nothing          # only the root's buffer is lent
+    length(scratch)>=prod(size(local_array)[1:end-2];init=1)*_largest_tile(tile) ? scratch : nothing
 end
 
-"""Copies between a field (n, nx, ny, levels) and `buffer`, every rank's tile packed in rank order (`unpack`: buffer to
-field). One threaded loop over all runs of n·lx contiguous values."""
-function _pack_levels!(buffer::DenseVector,field::DenseArray,layout,n::Int;unpack::Bool=false)
-    nx,ny=size(field,2),size(field,3)
-    Threads.@threads for b in 1:layout.runs[end]
-        r=searchsortedlast(layout.runs,b-1); t=layout.tiles[r]; k=b-1-layout.runs[r]
-        ly=length(t.yrange); l=k÷ly+1; y=t.yrange[k%ly+1]; m=n*length(t.xrange)
-        f=1+n*((first(t.xrange)-1)+nx*((y-1)+ny*(l-1))); p=layout.offsets[r]+k*m+1
-        unpack ? copyto!(field,f,buffer,p,m) : copyto!(buffer,p,field,f,m)
-    end
-    buffer
+# the columns of the largest rank's tile: the layout splits each axis into blocks of ⌊n/p⌋ or ⌈n/p⌉ (divrem), so without a
+# scan of the ranks
+_largest_tile(tile::Tile2D)=cld(tile.global_nx,tile.process_grid[1])*cld(tile.global_ny,tile.process_grid[2])
+
+# the buffer a levels plan gets: the batched plan's, always (the caller sizes it for the whole array); a sequential plan's
+# when it holds the largest rank's tile of every level, else nothing (the plan keeps one of its own)
+function _lendable_levels(buffer::Vector,schedule::Symbol,local_array::AbstractArray{<:Any,4},tile::Tile2D,
+                          context::ParallelContext)
+    schedule===:batched && return buffer
+    isroot(context) || return nothing                                  # only the root's buffer is lent
+    length(buffer)>=size(local_array,1)*size(local_array,4)*_largest_tile(tile) ? buffer : nothing
 end
 
-"""Every rank's tile (n, lx, ly, levels) of the root's `root_values` (n, nx, ny, levels) in one message per rank: the
-root packs all tiles into `buffer` (at least n·nx·ny·levels values on the root, unused elsewhere) and sends each rank
-its contiguous part. Serial runs copy. Equal to `distribute_field!` level by level, without a message and a tile copy
-per level and rank."""
+# the global size of a field whose tile is `local_array` (its leading dimensions whole, the last two the tile's)
+_global_dims(local_array::AbstractArray,tile::Tile2D) = (size(local_array)[1:end-2]...,tile.global_nx,tile.global_ny)
+# the global size of levels (n, lx, ly, levels) of `tile`
+_global_level_dims(local_array::AbstractArray{<:Any,4},tile::Tile2D) =
+    (size(local_array,1),tile.global_nx,tile.global_ny,size(local_array,4))
+
+"""Every rank's tile (n, lx, ly, levels) of the root's `root_values` (n, nx, ny, levels) in one message per rank, through
+the context's batched `TransferPlan` for the shape: the root packs all tiles (with Julia threads) into `buffer` (at least
+n·nx·ny·levels values on the root, unused elsewhere; lent to the plan when the plan is made) and posts every rank's
+part at once. Serial runs copy. Equal to `distribute_field!` level by level, without a message and a tile copy per level
+and rank.
+
+`schedule=:sequential` sends one rank's tile at a time instead (the root packs, with threads, and sends each in turn, as
+`distribute_field!` does a field): the root needs a buffer of the largest tile's levels only, and `buffer` is lent to the
+plan when it holds that many (else the plan keeps one of its own)."""
 function distribute_levels!(destination::DenseArray{T,4},root_values,tile::Tile2D,context::ParallelContext,
-                            buffer::DenseVector{T};tag::Int=110) where T
+                            buffer::Vector{T};schedule::Symbol=:batched) where T
     _assert_mpi_thread(context)
     if !context.enabled
         copyto!(destination,root_values); return destination
     end
-    if !isroot(context)
-        MPI.Recv!(destination,context.comm;source=context.root,tag=tag); return destination
-    end
-    n=size(destination,1); layout=_level_layout(tile,context,n,size(destination,4))
-    length(buffer)>=sum(layout.counts) || throw(DimensionMismatch("packed buffer of $(length(buffer)) for $(sum(layout.counts)) values"))
-    _pack_levels!(buffer,root_values,layout,n)
-    requests=MPI.Request[]
-    for rank in 0:context.size-1
-        part=view(buffer,layout.offsets[rank+1]+1:layout.offsets[rank+1]+layout.counts[rank+1])
-        rank==context.root ? copyto!(destination,part) : push!(requests,MPI.Isend(part,context.comm;dest=rank,tag=tag))
-    end
-    MPI.Waitall(requests)
-    destination
+    plan=transfer_plan(context,T,_global_level_dims(destination,tile),tile.process_grid;axes=(2,3),schedule=schedule,
+        threads=true,buffer=_lendable_levels(buffer,schedule,destination,tile,context))
+    DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
 end
 
-"""The reverse of `distribute_levels!`: the root's `destination` (n, nx, ny, levels) receives every rank's tile `values`
-(n, lx, ly, levels) in one message per rank, through `buffer`. Serial runs copy."""
+"""The reverse of `distribute_levels!` (the adjoint): the root's `destination` (n, nx, ny, levels) receives every rank's
+tile `values` (n, lx, ly, levels) in one message per rank, through `buffer` and the same plan (or the sequential one,
+with `schedule=:sequential`). Serial runs copy."""
 function gather_levels!(destination,values::DenseArray{T,4},tile::Tile2D,context::ParallelContext,
-                        buffer::DenseVector{T};tag::Int=111) where T
+                        buffer::Vector{T};schedule::Symbol=:batched) where T
     _assert_mpi_thread(context)
     if !context.enabled
         copyto!(destination,values); return destination
     end
-    if !isroot(context)
-        MPI.Send(values,context.comm;dest=context.root,tag=tag); return destination
-    end
-    n=size(values,1); layout=_level_layout(tile,context,n,size(values,4))
-    length(buffer)>=sum(layout.counts) || throw(DimensionMismatch("packed buffer of $(length(buffer)) for $(sum(layout.counts)) values"))
-    requests=MPI.Request[]
-    for rank in 0:context.size-1
-        part=view(buffer,layout.offsets[rank+1]+1:layout.offsets[rank+1]+layout.counts[rank+1])
-        rank==context.root ? copyto!(part,values) : push!(requests,MPI.Irecv!(part,context.comm;source=rank,tag=tag))
-    end
-    MPI.Waitall(requests)
-    _pack_levels!(buffer,destination,layout,n;unpack=true)
+    plan=transfer_plan(context,T,_global_level_dims(values,tile),tile.process_grid;axes=(2,3),schedule=schedule,
+        threads=true,buffer=_lendable_levels(buffer,schedule,values,tile,context))
+    DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
     destination
 end
 
-"""In-place `gather_field`: the root fills `destination` (the global shape), receiving each rank's tile through
-`scratch`, a vector of at least one tile's length. Serial runs copy. No array is allocated."""
+"""In-place `gather_field`: the root fills `destination` (the global shape) with every rank's tile `values`. Serial runs
+copy. Through the context's sequential `TransferPlan` for the shape (threaded copies on the root): the arrays must be
+dense, of one element type (a wrong one aborts the job), and `scratch` is lent to the plan as the root's packing buffer
+when it is a `Vector` of that type and holds the largest tile (else the plan keeps its own of one tile). No array is
+allocated."""
 function gather_field!(destination::AbstractArray,values::AbstractArray,tile::Tile2D,context::ParallelContext,
-                       scratch::AbstractVector;tag::Int=111)
+                       scratch::AbstractVector)
     _assert_mpi_thread(context)
-    n=ndims(values)
     if !context.enabled
         copyto!(destination,values); return destination
     end
-    if !isroot(context)
-        MPI.Send(values,context.comm;dest=context.root,tag=tag); return destination
-    end
-    for rank in 0:context.size-1
-        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
-        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
-        if rank==context.root
-            _threaded_copy!(view(destination,inds...),values)
-        else
-            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
-            buffer=view(scratch,1:prod(shape)); MPI.Recv!(buffer,context.comm;source=rank,tag=tag)
-            _threaded_copy!(view(destination,inds...),reshape(buffer,shape))
-        end
-    end
+    T=eltype(values)
+    plan=transfer_plan(context,T,_global_dims(values,tile),tile.process_grid;threads=true,
+        buffer=_lendable(scratch,T,values,tile,context))
+    DistributedBridge.gather!(isroot(context) ? destination : nothing,values,plan)
     destination
 end
 
 """In-place `distribute_field`: every rank's `destination` (its local tile) receives its part of the root's
-`root_values`, sent through `scratch` (at least one tile's length). Serial runs copy. No array is allocated."""
+`root_values`. Serial runs copy. Through the context's sequential `TransferPlan` (dense arrays of one element type;
+`scratch` lent as in `gather_field!`). No array is allocated."""
 function distribute_field!(destination::AbstractArray,root_values,tile::Tile2D,context::ParallelContext,
-                           scratch::AbstractVector;tag::Int=110)
+                           scratch::AbstractVector)
     _assert_mpi_thread(context)
-    n=ndims(destination)
     if !context.enabled
         copyto!(destination,root_values); return destination
     end
-    if !isroot(context)
-        MPI.Recv!(destination,context.comm;source=context.root,tag=tag); return destination
-    end
-    for rank in 0:context.size-1
-        t=tile_for_rank(tile.global_nx,tile.global_ny,rank,context.size;grid=tile.process_grid)
-        inds=(ntuple(_->Colon(),n-2)...,t.xrange,t.yrange)
-        if rank==context.root
-            _threaded_copy!(destination,view(root_values,inds...))
-        else
-            shape=(size(destination)[1:n-2]...,length(t.xrange),length(t.yrange))
-            buffer=view(scratch,1:prod(shape)); _threaded_copy!(reshape(buffer,shape),view(root_values,inds...))
-            MPI.Send(buffer,context.comm;dest=rank,tag=tag)
-        end
-    end
+    T=eltype(destination)
+    plan=transfer_plan(context,T,_global_dims(destination,tile),tile.process_grid;threads=true,
+        buffer=_lendable(scratch,T,destination,tile,context))
+    DistributedBridge.scatter!(destination,isroot(context) ? root_values : nothing,plan)
     destination
 end
 
@@ -435,59 +444,16 @@ _rank_at(tile::Tile2D,cx::Int,cy::Int) =
 
 The final two axes are spatial. X boundaries are exchanged first, then Y
 boundaries including the new X halos, which also transfers corner values.
-Physical domain boundaries use edge replication.
+Physical domain boundaries use edge replication. Through the context's
+`DistributedBridge.HaloExchangePlan` for the shape and width (`halo_plan`).
 """
 function exchange_halos(field::DistributedField,context::ParallelContext,width::Int)
     width >= 0 || throw(ArgumentError("halo width must be non-negative"))
     width==0 && return copy(field.values)
-    lx,ly=size(field.values,ndims(field.values)-1),size(field.values,ndims(field.values))
-    width<=min(lx,ly) || throw(ArgumentError("halo width exceeds local tile extent"))
-    lead=size(field.values)[1:end-2]
-    padded=Array{eltype(field.values)}(undef,(lead...,lx+2width,ly+2width))
-    center=(ntuple(_->Colon(),length(lead))...,width+1:width+lx,width+1:width+ly)
-    @views padded[center...].=field.values
-    cx,cy=field.tile.coordinates
-    left=_rank_at(field.tile,cx-1,cy); right=_rank_at(field.tile,cx+1,cy)
-    prefix=ntuple(_->Colon(),length(lead))
-
-    left_recv=Array{eltype(field.values)}(undef,(lead...,width,ly))
-    right_recv=similar(left_recv)
-    if context.enabled
-        _assert_mpi_thread(context)
-        send_right=copy(@view field.values[prefix...,lx-width+1:lx,:])
-        send_left=copy(@view field.values[prefix...,1:width,:])
-        left===nothing && (@views left_recv.=field.values[prefix...,1:1,:])
-        right===nothing && (@views right_recv.=field.values[prefix...,lx:lx,:])
-        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
-            source=something(left,MPI.PROC_NULL),recvtag=201)
-        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
-            source=something(right,MPI.PROC_NULL),recvtag=202)
-    else
-        @views left_recv.=field.values[prefix...,1:1,:]
-        @views right_recv.=field.values[prefix...,lx:lx,:]
-    end
-    @views padded[prefix...,1:width,width+1:width+ly].=left_recv
-    @views padded[prefix...,width+lx+1:width+lx+width,width+1:width+ly].=right_recv
-
-    down=_rank_at(field.tile,cx,cy-1); up=_rank_at(field.tile,cx,cy+1)
-    lower_recv=Array{eltype(field.values)}(undef,(lead...,lx+2width,width))
-    upper_recv=similar(lower_recv)
-    if context.enabled
-        send_up=copy(@view padded[prefix...,:,width+ly-width+1:width+ly])
-        send_down=copy(@view padded[prefix...,:,width+1:width+width])
-        down===nothing && (@views lower_recv.=padded[prefix...,:,width+1:width+1])
-        up===nothing && (@views upper_recv.=padded[prefix...,:,width+ly:width+ly])
-        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
-            source=something(down,MPI.PROC_NULL),recvtag=203)
-        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
-            source=something(up,MPI.PROC_NULL),recvtag=204)
-    else
-        @views lower_recv.=padded[prefix...,:,width+1:width+1]
-        @views upper_recv.=padded[prefix...,:,width+ly:width+ly]
-    end
-    @views padded[prefix...,:,1:width].=lower_recv
-    @views padded[prefix...,:,width+ly+1:width+ly+width].=upper_recv
-    padded
+    T=eltype(field.values)
+    plan=halo_plan(context,T,field.global_shape,field.tile.process_grid,(width,width))
+    values=field.values isa Array ? field.values : Array{T}(field.values)
+    DistributedBridge.exchange_halos!(Array{T}(undef,DistributedBridge.padded_dims(plan)),values,plan)
 end
 
 """
@@ -497,148 +463,37 @@ X, the reverse of the forward); at a physical boundary the replicated edge row o
 """
 function exchange_halos_vjp(padded_bar::AbstractArray,tile::Tile2D,context::ParallelContext,width::Int)
     width==0 && return copy(padded_bar)
-    P=copy(padded_bar)
-    lead=size(P)[1:end-2]; prefix=ntuple(_->Colon(),length(lead))
-    lx=size(P,ndims(P)-1)-2width; ly=size(P,ndims(P))-2width
-    cx,cy=tile.coordinates
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    lower=copy(@view P[prefix...,:,1:width]); upper=copy(@view P[prefix...,:,width+ly+1:width+ly+width])
-    from_up=zeros(eltype(P),size(lower)); from_down=zeros(eltype(P),size(upper))
-    if context.enabled
-        _assert_mpi_thread(context)
-        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
-            source=something(up,MPI.PROC_NULL),recvtag=213)
-        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
-            source=something(down,MPI.PROC_NULL),recvtag=214)
-    end
-    # my upper boundary rows were the lower halo of `up`; my lower boundary rows the upper halo of `down`
-    up===nothing ? (@views P[prefix...,:,width+ly:width+ly].+=sum(upper;dims=ndims(P))) :
-        (@views P[prefix...,:,width+ly-width+1:width+ly].+=from_up)
-    down===nothing ? (@views P[prefix...,:,width+1:width+1].+=sum(lower;dims=ndims(P))) :
-        (@views P[prefix...,:,width+1:width+width].+=from_down)
-    rows=width+1:width+ly
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    lefth=copy(@view P[prefix...,1:width,rows]); righth=copy(@view P[prefix...,width+lx+1:width+lx+width,rows])
-    from_right=zeros(eltype(P),size(lefth)); from_left=zeros(eltype(P),size(righth))
-    if context.enabled
-        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
-            source=something(right,MPI.PROC_NULL),recvtag=211)
-        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
-            source=something(left,MPI.PROC_NULL),recvtag=212)
-    end
-    right===nothing ? (@views P[prefix...,width+lx:width+lx,rows].+=sum(righth;dims=ndims(P)-1)) :
-        (@views P[prefix...,width+lx-width+1:width+lx,rows].+=from_right)
-    left===nothing ? (@views P[prefix...,width+1:width+1,rows].+=sum(lefth;dims=ndims(P)-1)) :
-        (@views P[prefix...,width+1:width+width,rows].+=from_left)
-    return P[prefix...,width+1:width+lx,rows]
+    T=eltype(padded_bar); lead=size(padded_bar)[1:end-2]
+    plan=halo_plan(context,T,(lead...,tile.global_nx,tile.global_ny),tile.process_grid,(width,width))
+    DistributedBridge.exchange_halos_adjoint!(Array{T}(undef,DistributedBridge.local_dims(plan)),Array{T}(padded_bar),plan)
 end
 
-"""Buffers of `exchange_halos!` and `exchange_halos_vjp!` for one nz×lx×ly tile and halo width, allocated once."""
+"""Buffers of `exchange_halos!` and `exchange_halos_vjp!` for one nz×lx×ly tile and halo width, allocated once (the
+messages' buffers are the halo plan's)."""
 struct HaloWork{T}
     width::Int
     padded::Array{T,3}          # nz×(lx+2width)×(ly+2width)
-    xstrips::NTuple{4,Array{T,3}}   # nz×width×ly: send and receive strips of the X stage
-    ystrips::NTuple{4,Array{T,3}}   # nz×(lx+2width)×width: those of the Y stage
+    centre::Array{T,3}          # nz×lx×ly: the cotangent `exchange_halos_vjp!` returns, or a copy of a block not an Array{T,3}
 end
 function HaloWork(::Type{T},nz::Int,lx::Int,ly::Int,width::Int) where T
     width<=min(lx,ly) || throw(ArgumentError("halo width exceeds local tile extent"))
-    x()=zeros(T,nz,width,ly); y()=zeros(T,nz,lx+2width,width)
-    HaloWork{T}(width,zeros(T,nz,lx+2width,ly+2width),(x(),x(),x(),x()),(y(),y(),y(),y()))
+    HaloWork{T}(width,zeros(T,nz,lx+2width,ly+2width),zeros(T,nz,lx,ly))
 end
 
 """In-place `exchange_halos` of a rank's nz×lx×ly `values` into `work.padded` (returned), with the same messages."""
-function exchange_halos!(work::HaloWork,values::AbstractArray{<:Any,3},tile::Tile2D,context::ParallelContext)
-    width=work.width; padded=work.padded; nz,lx,ly=size(values)
-    size(padded)==(nz,lx+2width,ly+2width) || throw(DimensionMismatch("halo buffers are for another tile"))
-    @views padded[:,width+1:width+lx,width+1:width+ly].=values
-    cx,cy=tile.coordinates
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    send_right,send_left,left_recv,right_recv=work.xstrips
-    if context.enabled
-        _assert_mpi_thread(context)
-        @views send_right.=values[:,lx-width+1:lx,:]; @views send_left.=values[:,1:width,:]
-        left===nothing && (@views left_recv.=values[:,1:1,:])
-        right===nothing && (@views right_recv.=values[:,lx:lx,:])
-        MPI.Sendrecv!(send_right,left_recv,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=201,
-            source=something(left,MPI.PROC_NULL),recvtag=201)
-        MPI.Sendrecv!(send_left,right_recv,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=202,
-            source=something(right,MPI.PROC_NULL),recvtag=202)
-    else
-        @views left_recv.=values[:,1:1,:]
-        @views right_recv.=values[:,lx:lx,:]
-    end
-    @views padded[:,1:width,width+1:width+ly].=left_recv
-    @views padded[:,width+lx+1:width+lx+width,width+1:width+ly].=right_recv
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    send_up,send_down,lower_recv,upper_recv=work.ystrips
-    if context.enabled
-        @views send_up.=padded[:,:,width+ly-width+1:width+ly]; @views send_down.=padded[:,:,width+1:width+width]
-        down===nothing && (@views lower_recv.=padded[:,:,width+1:width+1])
-        up===nothing && (@views upper_recv.=padded[:,:,width+ly:width+ly])
-        MPI.Sendrecv!(send_up,lower_recv,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=203,
-            source=something(down,MPI.PROC_NULL),recvtag=203)
-        MPI.Sendrecv!(send_down,upper_recv,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=204,
-            source=something(up,MPI.PROC_NULL),recvtag=204)
-    else
-        @views lower_recv.=padded[:,:,width+1:width+1]
-        @views upper_recv.=padded[:,:,width+ly:width+ly]
-    end
-    @views padded[:,:,1:width].=lower_recv
-    @views padded[:,:,width+ly+1:width+ly+width].=upper_recv
-    padded
+function exchange_halos!(work::HaloWork{T},values::AbstractArray{<:Any,3},tile::Tile2D,context::ParallelContext) where T
+    width=work.width; nz,lx,ly=size(values)
+    size(work.padded)==(nz,lx+2width,ly+2width) || throw(DimensionMismatch("halo buffers are for another tile"))
+    plan=halo_plan(context,T,(nz,tile.global_nx,tile.global_ny),tile.process_grid,(width,width))
+    block=values isa Array{T,3} ? values : copyto!(work.centre,values)
+    DistributedBridge.exchange_halos!(work.padded,block,plan)
 end
 
-"""In-place `exchange_halos_vjp`: `work.padded` holds the cotangent of the padded copy and is overwritten; returns a
-view of its centre, the cotangent of the rank's own values."""
-function exchange_halos_vjp!(work::HaloWork,tile::Tile2D,context::ParallelContext)
-    width=work.width; P=work.padded
-    lx=size(P,2)-2width; ly=size(P,3)-2width
-    cx,cy=tile.coordinates
-    down=_rank_at(tile,cx,cy-1); up=_rank_at(tile,cx,cy+1)
-    lower,upper,from_up,from_down=work.ystrips
-    @views lower.=P[:,:,1:width]; @views upper.=P[:,:,width+ly+1:width+ly+width]
-    fill!(from_up,0); fill!(from_down,0)
-    if context.enabled
-        _assert_mpi_thread(context)
-        MPI.Sendrecv!(lower,from_up,context.comm;dest=something(down,MPI.PROC_NULL),sendtag=213,
-            source=something(up,MPI.PROC_NULL),recvtag=213)
-        MPI.Sendrecv!(upper,from_down,context.comm;dest=something(up,MPI.PROC_NULL),sendtag=214,
-            source=something(down,MPI.PROC_NULL),recvtag=214)
-    end
-    # my upper boundary rows were the lower halo of `up`; my lower boundary rows the upper halo of `down`
-    up===nothing ? _add_strip_sum!(P,upper,3,width+ly) : (@views P[:,:,width+ly-width+1:width+ly].+=from_up)
-    down===nothing ? _add_strip_sum!(P,lower,3,width+1) : (@views P[:,:,width+1:width+width].+=from_down)
-    rows=width+1:width+ly
-    left=_rank_at(tile,cx-1,cy); right=_rank_at(tile,cx+1,cy)
-    lefth,righth,from_right,from_left=work.xstrips
-    @views lefth.=P[:,1:width,rows]; @views righth.=P[:,width+lx+1:width+lx+width,rows]
-    fill!(from_right,0); fill!(from_left,0)
-    if context.enabled
-        MPI.Sendrecv!(lefth,from_right,context.comm;dest=something(left,MPI.PROC_NULL),sendtag=211,
-            source=something(right,MPI.PROC_NULL),recvtag=211)
-        MPI.Sendrecv!(righth,from_left,context.comm;dest=something(right,MPI.PROC_NULL),sendtag=212,
-            source=something(left,MPI.PROC_NULL),recvtag=212)
-    end
-    right===nothing ? _add_strip_sum!(P,righth,2,width+lx;rows) :
-        (@views P[:,width+lx-width+1:width+lx,rows].+=from_right)
-    left===nothing ? _add_strip_sum!(P,lefth,2,width+1;rows) : (@views P[:,width+1:width+width,rows].+=from_left)
-    @view P[:,width+1:width+lx,rows]
-end
-"""P[.., index, ..] += sum of `strip` over `dimension` (2: x, rows `rows` of y; 3: y), as `sum(strip;dims)` would."""
-function _add_strip_sum!(P,strip,dimension,index;rows=axes(P,3))
-    w=size(strip,dimension)
-    if dimension==3
-        for i in axes(strip,2),k in axes(strip,1)
-            s=strip[k,i,1]; for o in 2:w; s+=strip[k,i,o]; end
-            P[k,i,index]+=s
-        end
-    else
-        for (j,jj) in enumerate(rows),k in axes(strip,1)
-            s=strip[k,1,j]; for o in 2:w; s+=strip[k,o,j]; end
-            P[k,index,jj]+=s
-        end
-    end
-    P
+"""In-place `exchange_halos_vjp`: `work.padded` holds the cotangent of the padded copy and is overwritten; returns
+`work.centre`, the cotangent of the rank's own values."""
+function exchange_halos_vjp!(work::HaloWork{T},tile::Tile2D,context::ParallelContext) where T
+    plan=halo_plan(context,T,(size(work.padded,1),tile.global_nx,tile.global_ny),tile.process_grid,(work.width,work.width))
+    DistributedBridge.exchange_halos_adjoint!(work.centre,work.padded,plan)
 end
 
 """Copy one rank-local atmosphere. The returned object owns no global arrays."""
@@ -683,250 +538,24 @@ function _gpu_diagnostics_directory(context::ParallelContext)
     isempty(job_id) ? "" : abspath("gpu-control-diagnostics-slurm-$job_id")
 end
 
-# Bytes of the agreement after rank 0's status: a peer acknowledges the status; rank 0 lets every peer proceed to the
-# post-launch barrier once all have acknowledged, and cancels the call on every peer otherwise.
-const _GPU_STATUS_ACK=0x01
-const _GPU_STATUS_PROCEED=0x02
-const _GPU_STATUS_CANCEL=0x03
-# (functions of their own, so that the MPI tests can make one of them fail)
-_acknowledge_gpu_status(control)=(write(control,_GPU_STATUS_ACK); flush(control); nothing)
-_let_gpu_peer_proceed(socket)=(write(socket,_GPU_STATUS_PROCEED); flush(socket); nothing)
-"""How long a peer waits for rank 0's PROCEED or CANCEL after acknowledging its status [s; 0: no limit]. Rank 0 sends
-one as soon as every acknowledgement has arrived or its wait for them (`connect_timeout`) has ended; with no connect
-timeout that wait ends when every peer has acknowledged or, at its status timeout, closed its connection. Twice that
-bound leaves room for a slow rank 0."""
-_gpu_decision_timeout(connect_timeout,status_timeout)=connect_timeout>0 ? 2connect_timeout :
-    status_timeout>0 ? 2status_timeout : 0.0
-"""Rank 0's PROCEED or CANCEL byte, within `timeout` seconds (0: no limit). The read is not interrupted on expiry: the
-caller aborts the job, since other ranks may wait in the post-launch barrier already."""
-function _read_gpu_decision(control,timeout)
-    timeout>0 || return read(control,UInt8)
-    reply=@async read(control,UInt8)
-    timedwait(() -> istaskdone(reply),timeout;pollint=0.01)===:ok ||
-        error("no PROCEED or CANCEL from rank 0 within $timeout s of acknowledging its status")
-    fetch(reply)
+# DistributedBridge.root_execute's steps, into the GPU-control diagnostics under the names they have always had there
+# (gpu_status_timeout, ...); nothing without diagnostics
+_gpu_events(::Nothing)=nothing
+_gpu_events(diagnostics)=function(kind,name;data...)
+    kind===:phase ? set_diagnostic_context!(diagnostics;phase=name) :
+    kind===:checkpoint ? diagnostic_checkpoint!(diagnostics,"gpu_"*name;data...) :
+    diagnostic_event!(diagnostics,"gpu_"*name;data...)
 end
 
-"""Runs `f()`, closing every socket of `peers` if it has not returned after `seconds` (0: no limit). Returns "" if it
-returned, otherwise what went wrong."""
-function _peer_step_error(f,peers,seconds)
-    guard=ReentrantLock(); finished=Ref(false); expired=Ref(false)
-    timer=seconds>0 ? Timer(seconds) do _
-        lock(guard) do
-            finished[] && return
-            expired[]=true
-            foreach(socket -> isopen(socket) && close(socket),peers)
-        end
-    end : nothing
-    try
-        f(); ""
-    catch exception
-        expired[] ? "timed out after $seconds s" : sprint(showerror,exception)
-    finally
-        lock(() -> finished[]=true,guard)
-        timer===nothing || close(timer)
-    end
-end
-
-function _launch_gpu_control!(coordinator::RootGPUCoordinator,context::ParallelContext,
-        diagnostics,args...;kwargs...)
-    connect_timeout=_gpu_timeout(context,"FFNO_GPU_CONNECT_TIMEOUT",
-        context.options.gpu_connect_timeout_seconds)
-    status_timeout=_gpu_timeout(context,"FFNO_GPU_STATUS_TIMEOUT",
-        context.options.gpu_status_timeout_seconds)
-    set_diagnostic_context!(diagnostics;phase="control_setup")
-    diagnostic_checkpoint!(diagnostics,"gpu_control_setup_start";
-        connect_timeout_s=connect_timeout,status_timeout_s=status_timeout)
-
-    coordinator.launcher_rank == context.root || throw(ArgumentError("GPU coordinator rank differs from ParallelContext root"))
-    _assert_mpi_thread(context)
-
-    # Establish the non-MPI control path before the nested GPU operation. This
-    # is the charge-branch pattern that avoids holding an outer MPI collective
-    # open while Slurm/NCCL launches overlapping work.
-    server=isroot(context) ? listen(ip"0.0.0.0",0) : nothing
-    endpoint=mpi_broadcast(isroot(context) ?
-        (get(ENV,"FFNO_GPU_CONTROL_HOST",string(getipaddr())),Int(getsockname(server)[2])) : nothing,context)
-    # Some MPI transports need root to keep entering MPI until every peer has
-    # consumed the serialized endpoint. Finish that exchange before root blocks
-    # in accept; otherwise a peer can remain inside Bcast and never connect.
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_control_endpoint_ready";host=endpoint[1],port=endpoint[2])
-    peers=TCPSocket[]
-    control=nothing
-    if isroot(context)
-        ranks=Set{Int}()
-        accept_timed_out=Ref(false)
-        accept_timer=connect_timeout>0 ? Timer(connect_timeout) do _
-            accept_timed_out[]=true
-            isopen(server) && close(server)
-        end : nothing
-        try
-            for _ in 1:context.size-1
-                socket=accept(server); rank=Int(read(socket,Int32))
-                rank in ranks && error("duplicate GPU-control connection from MPI rank $rank")
-                push!(ranks,rank); push!(peers,socket)
-                diagnostic_event!(diagnostics,"gpu_control_peer_connected";
-                    peer_rank=rank,connected=length(ranks),expected=context.size-1)
-            end
-        catch exception
-            accept_timed_out[] && error("timed out after $connect_timeout s accepting GPU-control peers; connected=$(length(ranks))/$(context.size-1)$(diagnostic_location(diagnostics))")
-            rethrow(exception)
-        finally
-            accept_timer===nothing || close(accept_timer)
-            isopen(server) && close(server)
-        end
-    else
-        deadline=connect_timeout>0 ? time()+connect_timeout : Inf
-        attempts=0
-        while control===nothing
-            attempts+=1
-            try
-                control=connect(endpoint[1],endpoint[2])
-            catch exception
-                time()>=deadline && error("timed out after $connect_timeout s connecting to rank-0 GPU control at $(endpoint[1]):$(endpoint[2]); attempts=$attempts$(diagnostic_location(diagnostics))")
-                sleep(0.05)
-            end
-        end
-        write(control,Int32(context.rank)); flush(control)
-        diagnostic_checkpoint!(diagnostics,"gpu_control_connected_to_root";attempts=attempts)
-    end
-    set_diagnostic_context!(diagnostics;phase="prelaunch_barrier")
-    diagnostic_checkpoint!(diagnostics,"gpu_prelaunch_barrier_start")
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_prelaunch_barrier_complete")
-    result=nothing; success=true; message=""
-    if isroot(context)
-        set_diagnostic_context!(diagnostics;phase="launcher")
-        launch_start=time()
-        diagnostic_checkpoint!(diagnostics,"gpu_launcher_start")
-        try
-            result=coordinator.launcher(args...;kwargs...)
-        catch exception
-            success=false; message=sprint(showerror,exception,catch_backtrace())
-        end
-        diagnostic_checkpoint!(diagnostics,"gpu_launcher_returned";
-            seconds=time()-launch_start,success=success)
-        notification_errors=String[]
-        for socket in peers
-            try
-                serialize(socket,(success=success,message=message)); flush(socket)
-            catch exception
-                push!(notification_errors,sprint(showerror,exception))
-            end
-        end
-        # Every rank enters the post-launch barrier, or none does. A write to a peer that has given up waiting can
-        # still succeed, so rank 0 waits for every peer's acknowledgement (a peer that gave up has closed its socket)
-        # before it lets them proceed. Otherwise it cancels the call on every peer, over connections still open (a
-        # late acknowledgement does not close them), and waits until each peer has closed its end (closing first, with
-        # an acknowledgement unread, could reset the connection before the cancellation is read); all ranks raise. A
-        # peer left without either reply once it has tried to acknowledge (connection lost, or no reply within
-        # _gpu_decision_timeout) cannot know whether the others proceeded, and aborts the job; so does rank 0 when
-        # telling a peer to proceed fails.
-        acknowledgement_error=""
-        acknowledgements=Task[]
-        if isempty(notification_errors)
-            acknowledgements=[@async(read(socket,UInt8)) for socket in peers]
-            arrived=connect_timeout>0 ? timedwait(() -> all(istaskdone,acknowledgements),connect_timeout;
-                pollint=0.01)===:ok : (foreach(task -> (try wait(task) catch end),acknowledgements); true)
-            if !arrived
-                acknowledgement_error="not every acknowledgement arrived within $connect_timeout s"
-            else
-                for task in acknowledgements
-                    reply=try fetch(task) catch exception; sprint(showerror,exception) end
-                    reply===_GPU_STATUS_ACK && continue
-                    acknowledgement_error=reply isa String ? reply : "unexpected GPU-control acknowledgement $reply"
-                    break
-                end
-            end
-        end
-        if isempty(notification_errors) && isempty(acknowledgement_error)
-            diagnostic_checkpoint!(diagnostics,"gpu_status_acknowledged";peers=length(peers))
-            for (index,socket) in enumerate(peers)
-                try
-                    _let_gpu_peer_proceed(socket)
-                catch exception
-                    # the byte may have reached this peer, and the earlier ones wait in the barrier: none can recover
-                    abort_on_rank_failure(ErrorException("GPU control: telling peer $index of $(length(peers)) to proceed to the post-launch barrier failed: $(sprint(showerror,exception))"),
-                        catch_backtrace(),context)
-                    rethrow()
-                end
-            end
-            foreach(close,peers)
-        else
-            for socket in peers
-                try
-                    write(socket,_GPU_STATUS_CANCEL); flush(socket)
-                catch
-                end
-            end
-            _peer_step_error(peers,connect_timeout) do     # a peer that does not close in time is closed
-                foreach(task -> (try wait(task) catch end),acknowledgements)   # reads still pending on a socket
-                foreach(socket -> while !eof(socket) read(socket,UInt8) end,peers)
-            end
-            foreach(socket -> isopen(socket) && close(socket),peers)
-        end
-        isempty(notification_errors) || error("failed to notify $(length(notification_errors)) GPU-control peers after launcher return: $(join(notification_errors,"; "))$(diagnostic_location(diagnostics))")
-        isempty(acknowledgement_error) || error("GPU-control peers did not acknowledge rank 0's launcher status (a rank stopped waiting for it): $acknowledgement_error$(diagnostic_location(diagnostics))")
-    else
-        set_diagnostic_context!(diagnostics;phase="status_wait")
-        wait_start=time(); timed_out=Ref(false); received=Ref(false); guard=ReentrantLock()
-        diagnostic_checkpoint!(diagnostics,"gpu_status_wait_start";timeout_s=status_timeout)
-        # the status timeout applies until the status is here; then rank 0 decides whether the ranks proceed, within
-        # decision_timeout of the acknowledgement
-        timeout_timer=status_timeout>0 ? Timer(status_timeout) do _
-            lock(guard) do
-                received[] && return
-                timed_out[]=true
-                isopen(control) && close(control)
-            end
-        end : nothing
-        acknowledged=false; cancelled=false
-        status=try
-            value=deserialize(control)
-            lock(() -> timed_out[] || (received[]=true),guard)
-            received[] || error("the status arrived as the timeout closed the connection")
-            acknowledged=true       # from here rank 0 may have the acknowledgement, even if writing it fails
-            _acknowledge_gpu_status(control)
-            reply=_read_gpu_decision(control,_gpu_decision_timeout(connect_timeout,status_timeout))
-            cancelled=reply==_GPU_STATUS_CANCEL
-            cancelled && error("cancelled")
-            reply==_GPU_STATUS_PROCEED || error("unexpected GPU-control reply $reply")
-            value
-        catch exception
-            if timed_out[]
-                diagnostic_checkpoint!(diagnostics,"gpu_status_timeout";
-                    seconds=time()-wait_start,timeout_s=status_timeout)
-                error("timed out after $status_timeout s waiting for rank-0 GPU launcher status$(diagnostic_location(diagnostics))")
-            end
-            cancelled && error("rank 0 cancelled the GPU-control call after its launcher returned, because another rank did not acknowledge its status$(diagnostic_location(diagnostics))")
-            if acknowledged     # the other ranks may wait in the post-launch barrier already
-                abort_on_rank_failure(ErrorException("GPU control: lost rank 0 after acknowledging its status, before it said whether to proceed: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))"),
-                    catch_backtrace(),context)
-                rethrow()
-            end
-            error("lost rank-0 GPU-control connection: $(sprint(showerror,exception))$(diagnostic_location(diagnostics))")
-        finally
-            timeout_timer===nothing || close(timeout_timer)
-            isopen(control) && close(control)
-        end
-        success=status.success; message=status.message
-        diagnostic_checkpoint!(diagnostics,"gpu_status_received";
-            seconds=time()-wait_start,success=success)
-    end
-    set_diagnostic_context!(diagnostics;phase="postlaunch_barrier")
-    diagnostic_checkpoint!(diagnostics,"gpu_postlaunch_barrier_start")
-    barrier(context)
-    diagnostic_checkpoint!(diagnostics,"gpu_postlaunch_barrier_complete")
-    success || error("rank-0 GPU launcher failed:\n$message$(diagnostic_location(diagnostics))")
-    set_diagnostic_context!(diagnostics;phase="complete")
-    diagnostic_checkpoint!(diagnostics,"gpu_control_complete")
-    result
-end
-
+"""Runs `coordinator.launcher(args...;kwargs...)` on the launcher rank (the context's root) while every other rank waits
+for its verdict outside MPI (`DistributedBridge.root_execute`: a TCP connection per call, the agreement on the status,
+an abort when a rank may be left in the final barrier). The launcher's result stays on the root; every rank throws
+when it throws. `FFNO_GPU_CONNECT_TIMEOUT`, `FFNO_GPU_STATUS_TIMEOUT` and `FFNO_GPU_CONTROL_HOST` override the
+options; the steps go to the GPU-control diagnostics (`FFNO_GPU_DIAGNOSTICS_DIR`), whose location is added to an
+error's message."""
 function launch_gpu!(coordinator::RootGPUCoordinator,context::ParallelContext,args...;
         diagnostics=nothing,kwargs...)
-    coordinator.launcher_rank == context.root || throw(ArgumentError("GPU coordinator rank differs from ParallelContext root"))
+    coordinator.launcher_rank == context.root || throw(ArgumentError("the GPU launcher rank must be the context root, which gathers the fields the launcher works on"))
     context.enabled || return coordinator.launcher(args...;kwargs...)
     _assert_mpi_thread(context)
     active=diagnostics; owned=false
@@ -938,9 +567,14 @@ function launch_gpu!(coordinator::RootGPUCoordinator,context::ParallelContext,ar
         owned=true
     end
     try
-        _launch_gpu_control!(coordinator,context,active,args...;kwargs...)
+        DistributedBridge.root_execute(() -> coordinator.launcher(args...;kwargs...),context.bridge;
+            connect_timeout=_gpu_timeout(context,"FFNO_GPU_CONNECT_TIMEOUT",context.options.gpu_connect_timeout_seconds),
+            status_timeout=_gpu_timeout(context,"FFNO_GPU_STATUS_TIMEOUT",context.options.gpu_status_timeout_seconds),
+            host=get(ENV,"FFNO_GPU_CONTROL_HOST",nothing),label="FFNO_RANK_FAILURE",events=_gpu_events(active))
     catch exception
         record_diagnostic_failure!(active,exception,catch_backtrace())
+        location=diagnostic_location(active)
+        isempty(location) || !(exception isa ErrorException) || error(exception.msg*location)
         rethrow(exception)
     finally
         owned && stop_diagnostics!(active)
