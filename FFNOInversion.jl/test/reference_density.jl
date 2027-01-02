@@ -176,6 +176,26 @@ end
     close_equilibrium!(b)
 end
 
+@testset "HSE reference density: no allocation beyond HSEMHS's and the pipelines' ($kind)" for kind in (:log10tau500,:z_m)
+    a=rd_atmosphere(kind); a.delta_logrho=rd_q(a); d=distribute_atmosphere(Float64,a,rd_context)
+    b=prepare_equilibrium(rd_config(kind),d,rd_context;synthesis_eos=eos); set_equilibrium_record!(b,true)
+    @test reconstruct_equilibrium!(b,d,rd_context).valid
+    la=d.local_atmosphere; t=AtmosphereCotangent(la); t.temperature.=0.01 .* la.temperature; t.delta_logrho.=0.01
+    bar=AtmosphereCotangent(la); bar.pgas.=1 ./la.pgas; bar.chi500.=1 ./la.chi500; bar.z.=1e-5; bar.rho.=1 ./la.rho; bar.ne.=1 ./la.ne
+    bytes(f)=(f(); f(); minimum(@allocated(f()) for _ in 1:3))
+    combine=bytes(()->RDF._combine_reference_state!(b,la))
+    jvp=bytes(()->equilibrium_jvp!(t,b,d,rd_context)); vjp=bytes(()->equilibrium_vjp!(bar,b,d,rd_context))
+    # the parts: HSEMHS's tangent and adjoint and the two pipelines', each on its own view
+    h=b.reference; hd=b.reference_distributed; ht=RDF._alias_inputs!(b.href,t)
+    hjvp=bytes(()->equilibrium_jvp!(ht,h,hd,rd_context)); hvjp=bytes(()->equilibrium_vjp!(RDF._alias_inputs!(b.href,bar),h,hd,rd_context))
+    cjvp=bytes(()->equilibrium_jvp!(RDF._alias_inputs!(b.cref,t),b.corrected,b.corrected_distributed,rd_context))
+    bjvp=bytes(()->equilibrium_jvp!(RDF._alias_inputs!(b.bref,t),b.base,b.base_distributed,rd_context))
+    @info "reference density bytes per call after warm-up ($kind)" threads=Threads.nthreads() combine jvp vjp hsemhs_jvp=hjvp hsemhs_vjp=hvjp pipelines_jvp=cjvp+bjvp
+    @test combine==0
+    @test jvp<=hjvp+cjvp+bjvp+4096 && vjp<=hvjp+2*(cjvp+bjvp)+4096
+    close_equilibrium!(b)
+end
+
 @testset "HSE reference density: rejected trials, no accumulation, restart state ($kind)" for kind in (:log10tau500,:log10m)
     a=rd_atmosphere(kind); a.delta_logrho=rd_q(a)
     d=distribute_atmosphere(Float64,a,rd_context)

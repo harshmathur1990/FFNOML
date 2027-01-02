@@ -150,15 +150,21 @@ function _combine_reference_state!(b::ReferenceDensityBackend,a)
     h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere; r=b.base_distributed.local_atmosphere
     T=a.temperature
     copyto!(_density_field!(a,:rho,T),c.rho)
-    for name in (:pgas,:ne,:chi500)
-        out=_density_field!(a,name,T); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
-        @inbounds for i in eachindex(out); out[i]=xh[i]*(xc[i]/xb[i]); end
-    end
-    for name in (:z,:logtau500)
-        out=_density_field!(a,name,T); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
-        @inbounds for i in eachindex(out); out[i]=xh[i]+(xc[i]-xb[i]); end
-    end
+    # the fields are taken by name (Union-typed): the element loops behind typed function barriers
+    _ratio_combine!(_density_field!(a,:pgas,T),h.pgas,c.pgas,r.pgas)
+    _ratio_combine!(_density_field!(a,:ne,T),h.ne,c.ne,r.ne)
+    _ratio_combine!(_density_field!(a,:chi500,T),h.chi500,c.chi500,r.chi500)
+    _difference_combine!(_density_field!(a,:z,T),h.z,c.z,r.z)
+    _difference_combine!(_density_field!(a,:logtau500,T),h.logtau500,c.logtau500,r.logtau500)
     _folded_columns(a.z)
+end
+function _ratio_combine!(out::Array{Float64,3},xh::Array{Float64,3},xc::Array{Float64,3},xb::Array{Float64,3})
+    @inbounds for i in eachindex(out,xh,xc,xb); out[i]=xh[i]*(xc[i]/xb[i]); end
+    out
+end
+function _difference_combine!(out::Array{Float64,3},xh::Array{Float64,3},xc::Array{Float64,3},xb::Array{Float64,3})
+    @inbounds for i in eachindex(out,xh,xc,xb); out[i]=xh[i]+(xc[i]-xb[i]); end
+    out
 end
 """Columns of `z` (nz, nx, ny) that are not strictly decreasing from the top."""
 function _folded_columns(z)
@@ -222,6 +228,31 @@ function gather_equilibrium_outputs(b::ReferenceDensityBackend,distributed,conte
     out
 end
 
+"""X̄_h = X̄ X/X_h (exactly X̄ at q = 0); X̄_c = −X̄_b = X̄ X/X_c at q = 0 (their shares then cancel exactly)."""
+function _ratio_shares!(oh::Array{Float64,3},oc::Array{Float64,3},ob::Array{Float64,3},g::Array{Float64,3},x::Array{Float64,3},
+        xh::Array{Float64,3},xc::Array{Float64,3},xb::Array{Float64,3})
+    @inbounds for i in eachindex(oh,oc,ob,g,x,xh,xc,xb); oh[i]=g[i]*(x[i]/xh[i]); oc[i]=g[i]*(x[i]/xc[i]); ob[i]=-(g[i]*(x[i]/xb[i])); end
+    nothing
+end
+function _difference_shares!(oh::Array{Float64,3},oc::Array{Float64,3},ob::Array{Float64,3},g::Array{Float64,3})
+    @inbounds for i in eachindex(oh,oc,ob,g); z=g[i]; oh[i]=z; oc[i]=z; ob[i]=-z; end
+    nothing
+end
+"""ρ̄_ref = (the pipelines' ρ̄_ref) + 10^q ρ̄, q̄ += ρ ln 10 ρ̄, T̄ += the pipelines' T̄ (their sum first)."""
+function _reference_rho_bar!(hr::Array{Float64,3},q::Array{Float64,3},Tb::Array{Float64,3},rc::Array{Float64,3},rb::Array{Float64,3},
+        rho::Array{Float64,3},rref::Array{Float64,3},rhobar::Array{Float64,3},ct::Array{Float64,3},bt::Array{Float64,3})
+    @inbounds for i in eachindex(hr,q,Tb,rc,rb,rho,rref,rhobar,ct,bt)
+        hr[i]=(rc[i]+rb[i])+(rho[i]/rref[i])*rhobar[i]
+        q[i]+=rho[i]*log(10.0)*rhobar[i]
+        Tb[i]+=ct[i]+bt[i]
+    end
+    nothing
+end
+function _add_sum!(out::Array{Float64,3},u::Array{Float64,3},v::Array{Float64,3})
+    @inbounds for i in eachindex(out,u,v); out[i]+=u[i]+v[i]; end
+    out
+end
+
 """Point `t`'s input fields (temperature, field, density correction) at `d`'s arrays; its outputs stay its own."""
 function _alias_inputs!(t,d)
     t.temperature=d.temperature; t.magnetic_field=d.magnetic_field
@@ -244,14 +275,17 @@ function equilibrium_jvp!(d,b::ReferenceDensityBackend,distributed,context)
     a=distributed.local_atmosphere; h=b.reference_distributed.local_atmosphere; c=b.corrected_distributed.local_atmosphere
     r=b.base_distributed.local_atmosphere
     copyto!(d.rho,cd.rho)
-    for name in (:pgas,:ne,:chi500)
-        out=getfield(d,name); x=getfield(a,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
-        th=getfield(hd,name); tc=getfield(cd,name); tb=getfield(bd,name)
-        # δX = δX_h (X/X_h) + X (δX_c/X_c − δX_b/X_b): at q = 0 exactly δX_h (X/X_h = 1 and the bracket 0, bitwise)
-        @inbounds for i in eachindex(out); out[i]=th[i]*(x[i]/xh[i])+x[i]*(tc[i]/xc[i]-tb[i]/xb[i]); end
-    end
-    @inbounds for i in eachindex(d.z); d.z[i]=hd.z[i]+(cd.z[i]-bd.z[i]); end
+    _ratio_tangent!(d.pgas,a.pgas,h.pgas,c.pgas,r.pgas,hd.pgas,cd.pgas,bd.pgas)
+    _ratio_tangent!(d.ne,a.ne,h.ne,c.ne,r.ne,hd.ne,cd.ne,bd.ne)
+    _ratio_tangent!(d.chi500,a.chi500,h.chi500,c.chi500,r.chi500,hd.chi500,cd.chi500,bd.chi500)
+    _difference_combine!(d.z,hd.z,cd.z,bd.z)
     d
+end
+"""δX = δX_h (X/X_h) + X (δX_c/X_c − δX_b/X_b): at q = 0 exactly δX_h (X/X_h = 1 and the bracket 0, bitwise)."""
+function _ratio_tangent!(out::Array{Float64,3},x::Array{Float64,3},xh::Array{Float64,3},xc::Array{Float64,3},xb::Array{Float64,3},
+        th::Array{Float64,3},tc::Array{Float64,3},tb::Array{Float64,3})
+    @inbounds for i in eachindex(out,x,xh,xc,xb,th,tc,tb); out[i]=th[i]*(x[i]/xh[i])+x[i]*(tc[i]/xc[i]-tb[i]/xb[i]); end
+    out
 end
 
 """
@@ -272,29 +306,21 @@ function equilibrium_vjp!(bar,b::ReferenceDensityBackend,distributed,context)
     cb.temperature=cs.temperature; cb.magnetic_field=cs.magnetic_field; cb.delta_logrho=bar.delta_logrho
     bb.temperature=bs.temperature; bb.magnetic_field=bs.magnetic_field
     hb=_alias_inputs!(b.href,bar)
-    for name in (:pgas,:ne,:chi500)
-        g=getfield(bar,name); x=getfield(a,name)
-        oh=getfield(hb,name); oc=getfield(cb,name); ob=getfield(bb,name); xh=getfield(h,name); xc=getfield(c,name); xb=getfield(r,name)
-        # X̄_h = X̄ X/X_h (exactly X̄ at q = 0); X̄_c = −X̄_b = X̄ X/X_c at q = 0 (their shares then cancel exactly)
-        @inbounds for i in eachindex(g); oh[i]=g[i]*(x[i]/xh[i]); oc[i]=g[i]*(x[i]/xc[i]); ob[i]=-(g[i]*(x[i]/xb[i])); end
-    end
-    @inbounds for i in eachindex(bar.z); z=bar.z[i]; hb.z[i]=z; cb.z[i]=z; bb.z[i]=-z; end
+    _ratio_shares!(hb.pgas,cb.pgas,bb.pgas,bar.pgas,a.pgas,h.pgas,c.pgas,r.pgas)
+    _ratio_shares!(hb.ne,cb.ne,bb.ne,bar.ne,a.ne,h.ne,c.ne,r.ne)
+    _ratio_shares!(hb.chi500,cb.chi500,bb.chi500,bar.chi500,a.chi500,h.chi500,c.chi500,r.chi500)
+    _difference_shares!(hb.z,cb.z,bb.z,bar.z)
     # ρ = ρ_ref 10^q: its own cotangent is added here (ρ̄_ref += 10^q ρ̄, q̄ += ρ ln 10 ρ̄), not through the pipelines, so that
     # their ρ̄_ref shares cancel exactly at q = 0
     fill!(cb.rho,0.0); fill!(bb.rho,0.0)
     equilibrium_vjp!(cb,b.corrected,b.corrected_distributed,context)
     equilibrium_vjp!(bb,b.base,b.base_distributed,context)
-    rc=b.corrected.rho_ref_bar; rb=b.base.rho_ref_bar; rho=c.rho; rref=h.rho; q=bar.delta_logrho
-    @inbounds for i in eachindex(hb.rho)
-        hb.rho[i]=(rc[i]+rb[i])+(rho[i]/rref[i])*bar.rho[i]
-        q[i]+=rho[i]*log(10.0)*bar.rho[i]
-        bar.temperature[i]+=cs.temperature[i]+bs.temperature[i]
-    end
+    _reference_rho_bar!(hb.rho,bar.delta_logrho,bar.temperature,b.corrected.rho_ref_bar,b.base.rho_ref_bar,c.rho,h.rho,bar.rho,
+        cs.temperature,bs.temperature)
     if bar.magnetic_field!==nothing && cs.magnetic_field!==nothing
-        for n in (:Bx,:By,:Bz)
-            out=getfield(bar.magnetic_field,n); u=getfield(cs.magnetic_field,n); v=getfield(bs.magnetic_field,n)
-            @inbounds for i in eachindex(out); out[i]+=u[i]+v[i]; end
-        end
+        _add_sum!(bar.magnetic_field.Bx,cs.magnetic_field.Bx,bs.magnetic_field.Bx)
+        _add_sum!(bar.magnetic_field.By,cs.magnetic_field.By,bs.magnetic_field.By)
+        _add_sum!(bar.magnetic_field.Bz,cs.magnetic_field.Bz,bs.magnetic_field.Bz)
     end
     equilibrium_vjp!(hb,b.reference,b.reference_distributed,context)
 end
