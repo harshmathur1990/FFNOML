@@ -259,6 +259,25 @@ end
     @info "density backend persistent memory, EOS nₑ ($kind)" bytes_per_point=DB.density_backend_bytes(b)/(nz*nx*ny)
 end
 
+@testset "Density backend: Kurucz LTE lines in the synthesis setup follow the nₑ source" begin
+    fe=joinpath(dir,"fe.list")
+    write(fe,"  656.9214 -0.420 26.00   53393.669  4.0 (4F)4d g5F   38175.352  3.0 (4F)4p y3D  8.36 -4.38 -7.70FMW  0 0  0 0.000  0 0.000    0    0           1287 1324\n")
+    b,d,ctx=_db_prepare(tab,eos,_db_eos_atmosphere(tab,:log10tau500);electron_density=:eos); a=d.local_atmosphere
+    region=SpectralRegionConfig(656.90e-9,0.05e-9,7,1.0,:none,nothing,[SpectralSourceConfig(:kurucz_lte,fe)])
+    eq(source)=(backend="density",eos_model="lte",density=(electron_density=source,))
+    setup(source)=build_synthesis_setup((regions=[region],equilibrium=eq(source)),a,Dict{Symbol,Any}(),eos;atom_files=Dict(),
+        nlte_hydrogen=synthesis_hydrogen(b))
+    # the EOS's nₑ: the LTE Kurucz line is built (Wittmann's own nₑ is the run's); a prescribed one is refused here too
+    @test any(c.model isa KuruczLTEModel for c in only(setup(:eos)).synthesizer.contributors)
+    err=try setup(:prescribed); "" catch e; sprint(showerror,e) end
+    @test occursin("Wittmann's own electron pressure",err)
+    # the one rule of the configuration check and the synthesis setup
+    @test !DB.density_kurucz_lte_conflict(eq(:eos),[region];lte_hydrogen=true)
+    @test DB.density_kurucz_lte_conflict(eq(:prescribed),[region];lte_hydrogen=true)
+    @test !DB.density_kurucz_lte_conflict(eq(:prescribed),[region];lte_hydrogen=false)
+    @test !DB.density_kurucz_lte_conflict(nothing,[region];lte_hydrogen=true)
+end
+
 @testset "Density backend: agreement with GivenAtmosphereBackend ($kind)" for kind in (:log10tau500,:log10m,:z_m)
     b,d,ctx=_db_prepare(tab,eos,_db_atmosphere(tab,kind);anchor=kind===:z_m ? :default : :tau_unity)
     a=d.local_atmosphere

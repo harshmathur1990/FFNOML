@@ -535,6 +535,18 @@ const _DENSITY_KURUCZ_LTE_REFUSAL="Kurucz LTE lines (mode = \"kurucz_lte\") with
     "their lower levels take Wittmann's own electron pressure at (T, P), not the prescribed ne (docs/physics.md); use "*
     "[electron_density] source = \"eos\", or [equilibrium] eos_model = \"nlte\", whose Kurucz populations take the prescribed ne, "*
     "or leave the Kurucz lines out"
+"""
+    density_kurucz_lte_conflict(equilibrium, regions; lte_hydrogen) -> Bool
+
+Whether Kurucz LTE lines in `regions` would mix two electron densities: a `[density]` run with a prescribed nₑ whose
+synthesis takes the LTE EOS's Wittmann-Kurucz hydrogen (`lte_hydrogen`), where their lower levels take Wittmann's own
+electron pressure at (T, P). With the EOS's nₑ, or the NLTE EOS (whose Kurucz populations take the atmosphere's nₑ),
+there is no conflict. The one rule of the configuration check (IO.jl) and of `build_synthesis_setup`.
+"""
+density_kurucz_lte_conflict(equilibrium,regions;lte_hydrogen::Bool)=equilibrium!==nothing && equilibrium.backend=="density" &&
+    lte_hydrogen && equilibrium.density.electron_density===:prescribed &&
+    any(source.mode===:kurucz_lte for region in regions for source in region.sources)
+
 const _DENSITY_GEOMETRY_KEYS=("anchor","anchor_value","reference_heights","chi500","top_column_mass")
 const _ELECTRON_DENSITY_KEYS=("source",)
 const _DENSITY_EQUILIBRIUM_KEYS=("gravity_m_s2","eos_table_file","eos_model")

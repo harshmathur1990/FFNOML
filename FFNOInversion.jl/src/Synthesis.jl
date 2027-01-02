@@ -224,10 +224,9 @@ function build_synthesis_setup(config,atmosphere::Atmosphere3D,populations::Abst
     if nlte_hydrogen===nothing && !given && equilibrium!==nothing && equilibrium.backend in ("HSEMHS","given","density") && equilibrium.eos_model=="nlte"
         throw(ArgumentError("[equilibrium] eos_model = \"nlte\": pass build_synthesis_setup(...; nlte_hydrogen=synthesis_hydrogen(equilibrium)) so that the synthesis uses the NLTE EOS"))
     end
-    # Kurucz lines with the LTE EOS take Wittmann's own electron pressure at (T, P), not the prescribed nₑ (docs/physics.md)
-    equilibrium!==nothing && equilibrium.backend=="density" && nlte_hydrogen===nothing &&
-        any(source.mode===:kurucz_lte for region in config.regions for source in region.sources) && throw(ArgumentError(
-            _DENSITY_KURUCZ_LTE_REFUSAL))
+    # Kurucz lines with the LTE EOS take Wittmann's own electron pressure at (T, P), not a prescribed nₑ (docs/physics.md)
+    density_kurucz_lte_conflict(equilibrium,config.regions;lte_hydrogen=nlte_hydrogen===nothing) &&
+        throw(ArgumentError(_DENSITY_KURUCZ_LTE_REFUSAL))
     hydrogen_state()=given ? nothing : nlte_hydrogen===nothing ? WittmannKuruczState(eos) : nlte_hydrogen
     line_center=hasproperty(config,:line_center) ? config.line_center : :air
     population_limit=hasproperty(config,:ffno_population_limit) ? config.ffno_population_limit : 0.0
